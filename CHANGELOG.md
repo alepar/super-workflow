@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.4.22
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.4.22`. GitHub installs use the plugin tag
+`plugin-v0.4.22`. This release adds a standalone prompt template package. No
+definition hash or journal shape changes, and nothing in the engine uses it
+yet.
+
+### What changed
+
+- **Typed prompt templates (sw-e5xn, slice 1).** The new `prompttmpl` package
+  parses a set of `.tmpl.md` sources with one `{{ }}` syntax, checks an entry
+  file or section against a typed input schema without needing values, and
+  renders typed inputs into text and typed slot parts. It supports includes
+  and named sections, `#if` with an explicit `present` guard for optional
+  inputs, `#match` on enums and on the target model family and class (with a
+  required `#otherwise`), and `#each` over typed lists. Each value is escaped
+  by its kind and position: typed scalars as code spans, shell words only in
+  shell fences, untrusted text only as a standalone data block, and a one-line
+  `label` kind for model-written titles. Control flow cannot change Markdown
+  fence state. Check errors use a fixed set of diagnostic codes. The engine
+  does not call it yet; wiring it into agent states comes in a later release.
+
 ## v0.4.21
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
