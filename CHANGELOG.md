@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.4.21
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.4.21`. GitHub installs use the plugin tag
+`plugin-v0.4.21`. This release adds a library export of agent result
+schemas. No definition hash or journal shape changes.
+
+### What changed
+
+- **Agent result schemas can be exported (sw-kxdv).**
+  `wf.AgentOutputSchemas(def)` returns the declared JSON result schema of
+  every agent state in a definition and its children, sorted by full state
+  path, with the same enums and field rules as the schema the agent's prompt
+  carries. It reads no prompt assets and runs no steps.
+  `wf.OutputSchemaFor[T](def)` renders the same schema for a typed result
+  that is not an agent state, using the definition's registered enums. A
+  workflow can write these to files for a reader outside Go or check them
+  for freshness.
+
 ## v0.4.20
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
