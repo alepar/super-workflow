@@ -79,6 +79,12 @@ docs/proposals/go-api/harness/testdata/started/pi-coordinator.jsonl
 docs/proposals/go-api/internal/foldcheck/foldcheck.go
 docs/proposals/go-api/internal/harnessfixture/files.go
 docs/proposals/go-api/opencode/super-workflow.js
+docs/proposals/go-api/prompttmpl/check.go
+docs/proposals/go-api/prompttmpl/lexer.go
+docs/proposals/go-api/prompttmpl/markdown.go
+docs/proposals/go-api/prompttmpl/parse.go
+docs/proposals/go-api/prompttmpl/render.go
+docs/proposals/go-api/prompttmpl/types.go
 docs/proposals/go-api/shell/detached.go
 docs/proposals/go-api/shell/pdeathsig_linux.go
 docs/proposals/go-api/shell/pdeathsig_other.go
