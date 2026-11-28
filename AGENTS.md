@@ -62,6 +62,15 @@ verification commands and results when handing off a change.
   its totals). A count may go down, never up without a reviewed reason; when you remove a
   site, lower or delete its line.
 
+### Writing agent prompts
+
+- State the goal and what done looks like. Leave the method to the agent.
+- Hard rules only for a machine contract the engine or a parser reads (a typed output, a printed engine step), a decision the user reserved, or a side effect outside the run. Say which of these a hard rule is.
+- Everything else is guidance. The agent may depart from it and says why in its report.
+- Name the hazard, not a procedure: "the tests must import this worktree's copy of the package", not "check that the runner resolves inside the worktree".
+- Do not write rules for situations nobody has seen. The agent handles what is not foreseen; that is why it is in the loop.
+- When an agent fails by following text literally, first delete or loosen text. Add a rule only when nothing smaller fixes it.
+
 ## Merge policy
 
 A feature lands on main as one squash commit. Published history on main is
