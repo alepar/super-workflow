@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- **What a key promises is stated in one place (sw-cqnr).** The engine guide
+  has a new section, "What a key promises, and what recovery does", under
+  "Your own adapter and exactly-once effects". It says what a key, the
+  Idempotent mark and `NonIdempotent` each promise, how each journaled outcome
+  reads (landed, may have landed, never ran), and what the engine does next
+  for an edge effect and for a Command after a clean result, a failed,
+  unavailable, uncertain or refused one, a timeout and a crash with an open
+  intent. The rule was spread over several releases' notes; the guide's
+  earlier paragraphs now point at the section. No behaviour changes.
+- **The in-tree adapters' outcomes are pinned by a test (sw-cqnr).**
+  `TestAdapterResultClasses` makes each of `bd`, `gh`, `git`, `shell` and
+  `fsx` answer an `Apply` in each way it can, and asserts the outcome the
+  engine journals and whether the call that writes was started. It records
+  one known gap without changing it: the `bd` adapter classes a failed write
+  whose message names a lock or a timeout as `unavailable`, which the engine
+  applies again with no check. `bd.create` is the op that can file a
+  duplicate that way; the other `bd` writes read the bead first and write
+  only what differs.
+
 ## v0.4.29
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`

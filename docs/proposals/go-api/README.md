@@ -120,30 +120,17 @@ takes an edge, the run ends there instead of stopping.
 
 An adapter runtime (`wf.AdapterRuntime`) performs its ops' effects with
 `Apply` and answers `Check`: whether the effect with this key already took
-effect in the world. The engine checks a keyed effect by its key before it
-applies it again whenever an earlier application is in doubt. That covers a
-crash between intent and result, a call that failed, and a tool call that
-timed out (journaled `uncertain`: the request may have landed). A check that
-answers done is not applied again. Implement `wf.CheckResultRuntime` to return
-what the check found, such as the created issue; it is journaled on the
-`done` result, so later states read it as they would an applied result. A
-NonIdempotent effect has no check, so an effect in doubt goes to manual
-verification instead.
+effect in the world. Implement `wf.CheckResultRuntime` to return what the
+check found, such as the created issue; it is journaled on the `done` result,
+so later states read it as they would an applied result. When the engine
+asks `Check`, and when it applies an effect again, is stated once, in
+[What a key promises](#what-a-key-promises-and-what-recovery-does) below.
 
-A crash never re-applies an effect without limit. Every apply inside the
-coordinator after an effect's first is journaled first, as a fresh
-`effect_intent` whose `Rerun` names the open one with `Inline` set and
-carries `Crashed`, the number of applies of that chain that ended with the
-coordinator stopped. A keyed Command or keyed edge effect whose check answers
-not done is applied once more (`Crashed` 1), and a Command declared
-`.Idempotent()` is re-run once with no check; neither spends an attempt. An
-intent found open with `Crashed` 1 is not applied again: its check is asked
-once more, done settles it, and anything else is Uncertain, which takes the
-state's `OnClass(Uncertain)` route with no attempt spent, or waits for manual
-verification when the state has none. A detached command stepped down to run
-in-process journals such an intent (`Crashed` 0) before it applies, and gets
-the same one free re-run. So an effect that kills its coordinator every time
-ends Uncertain within two recoveries, whatever its check answers. The count
+Every apply inside the coordinator after an effect's first is journaled
+first, as a fresh `effect_intent` whose `Rerun` names the open one with
+`Inline` set and carries `Crashed`, the number of applies of that chain that
+ended with the coordinator stopped. A detached command stepped down to run
+in-process journals such an intent (`Crashed` 0) before it applies. The count
 belongs to one chain: a result, a settlement, a failed attempt or a new visit
 starts a new one, and so does the re-issue after a not-applied settlement.
 Settle the effect id the manual verification names; an earlier intent of the
@@ -152,6 +139,96 @@ chain is no longer open and is refused.
 An Apply that finds the world neither done nor not done
 for its effect returns `wf.ErrUncertain`: nothing is applied, and the effect
 is journaled `uncertain`, like a timed-out call.
+
+#### What a key promises, and what recovery does
+
+A definition makes up to two promises about an effect, and they are separate.
+
+- A **key** (`wf.KeyOf` on an edge effect, `.Key` on a Command) promises
+  that the runtime's `Check` can tell whether the effect took effect. The key
+  names the effect in the world: within a run, the same adapter, op and key
+  are the same effect, in any state or instance. Nothing more follows from a
+  key than this: when `Check` answers not done, the effect may be applied.
+- **Idempotent** (`.Idempotent()`, on a Command only) promises that the
+  command may run again without asking. It needs a key (lint `command-key`).
+- `wf.NonIdempotent(reason)` on an edge effect, or a Command with no key,
+  promises neither: it cannot be checked and is never applied twice on
+  the engine's own judgment.
+
+An edge effect carries a key or `NonIdempotent` (lint `effect-key`). It has no
+separate idempotent mark: a keyed edge effect is always checked.
+
+The engine reads the outside system through the journaled outcome of each
+apply. An adapter chooses the outcome by the error its `Apply` returns.
+
+| Outcome | `Apply` returned | Read as |
+|---|---|---|
+| `applied` | no error | landed |
+| `done` | nothing: `Check` found the effect | landed |
+| `failed` | any other error; on an edge, also a `shell.run` that exits non-zero | may have landed |
+| `uncertain` | `wf.ErrTimedOut` (a tool call killed at its timeout) or `wf.ErrUncertain` | may have landed |
+| `unavailable` | `wf.ErrUnavailable`: no runtime for the op, or its tool is missing | never ran |
+| `refused` | `wf.ErrSandboxRefused` | never ran |
+
+Return `wf.ErrUnavailable` only where the call that writes was not started:
+the engine applies an unavailable effect again with no check.
+`TestAdapterResultClasses` (`wf/adapter_result_classes_test.go`) lists what
+each in-tree adapter's `Apply` can return and the outcome it gets. It pins
+one known exception: the `bd` adapter classes a failed write whose message
+names a lock or a timeout as unavailable.
+
+Below, **checked first** means the engine asks `Check` before it applies.
+Done is journaled `done` and the effect is not applied. Not done applies it.
+Unknown is Uncertain. A `Check` that returns an error is transient: nothing
+is journaled and the next call asks again. A sandboxed run's refused check
+is Uncertain. **Uncertain** means the effect is never applied again by the
+engine: the state takes its Uncertain route with no attempt spent, and with
+no such route the run waits for a manual verification. The route is the
+state's own `OnClass(wf.Uncertain)`, else the definition's
+`OnFailure(wf.Uncertain, ...)` default, else, in a definition that declares
+`OnFailureAs(wf.Uncertain, wf.Blocked)`, the state's Blocked route (see
+[Routing and child results](#routing-and-child-results)). A state with none
+of the three waits. The coordinator settles a manual verification as applied or not
+applied. Applied continues the run. Not applied is a failed step: an edge
+effect's state takes its Blocked route or halts.
+
+An edge effect:
+
+| What happened | Keyed | `NonIdempotent` |
+|---|---|---|
+| Clean result | The edge goes on. Reaching the effect again later applies it again; the key is not consulted. | The same. |
+| `failed` | The edge stops unless it is Optional, and the state takes its Blocked route or halts. When the effect next comes up anywhere in the run it is checked first. | The edge stops the same way. When the same instance brings the same effect up again it is Uncertain, with no check. |
+| `unavailable` | The edge is tried again on the state's Unavailable schedule, then takes the Unavailable route, or Blocked when there is none. Each try applies with no check. | The same. |
+| `uncertain` | The edge is tried again on the Unavailable schedule, and the try is checked first. | The try is Uncertain. |
+| `refused` | The edge stops Blocked. It is not tried again. | The same. |
+| Crash with an open intent | Checked first, and a not-done answer applies it once more, as a fresh intent, with no attempt spent. If the coordinator stops during that apply too, `Check` is asked once more: done settles it, anything else is Uncertain. | Uncertain, with no check. |
+
+A Command, whose effect is its `shell.run`:
+
+| What happened | No key | Key | Key and Idempotent |
+|---|---|---|---|
+| Clean result, any exit code | Routed on the result. A later visit runs it again. | The same; the key is not consulted. | The same. |
+| Timeout | A `.Detached(max)` command killed at its maximum is a clean result with exit 124. Inline with no maximum, the runtime's own timeout is `failed`. | The same. | The same. |
+| `failed` or `uncertain` | A failed attempt: Refused under a retry policy, Blocked without one. The next attempt runs the command again. | The same, with no check. | The same. |
+| `unavailable` | An Unavailable attempt: the working directory or the program is missing, or the detached runner could not start. The next attempt runs it again. | The same. | The same. |
+| Crash with an open intent | Uncertain. | Checked first, and a not-done answer runs it once more with no attempt spent. If the coordinator stops again, `Check` is asked once more: done settles it, anything else is Uncertain. | Run once more with no check and no attempt spent. If the coordinator stops again, `Check` is asked: done settles it, anything else is Uncertain. |
+| A detached launch died with no result | Uncertain. | Checked first; not done launches it again, a detach mode down where there is one. | Launched again, a detach mode down where there is one, with no check. |
+| Settled as not applied | Blocked. | Issued again once, with nothing spent; after that Blocked. | The same. |
+
+A Command with a `DoneWhen` is asked that first, before each attempt and on
+every recovery of an open intent: when it holds, the command completes as an
+exit 0 without running. A done `Check` on a Command is journaled as an exit 0
+result. The in-tree shell runtime cannot tell whether a command ran, so its
+`Check` answers not done for every keyed command and keyed `shell.run` edge
+effect: there a key alone permits the re-run, and the bound of one re-run
+per crash chain is what stops it. A detached command needs a key and either
+Idempotent or a `DoneWhen` (lint `command-key`); the detach modes bound its
+relaunches, and with none left the step settles a result with exit 125.
+
+So an effect that kills its coordinator every time ends Uncertain within two
+recoveries, whatever its check answers. Two things a key does not do: it
+does not stop a second apply after a clean result, and for a Command it is
+not consulted after a failed result.
 
 A key of two or more parts (`wf.KeyOf("fix", id)`, `wf.KeyWith`) escapes each
 bound part's `/` as `%2F` and `%` as `%25` before joining them with `/`, so a
