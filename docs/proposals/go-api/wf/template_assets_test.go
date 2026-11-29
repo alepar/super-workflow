@@ -166,3 +166,17 @@ func TestTemplateBoundPathChangesHashUnderSamePresentation(t *testing.T) {
 		t.Fatal("definition hash ignored the path semantics of the BoundPath source")
 	}
 }
+
+func TestTemplateBoundRevisionKindsChangeHashUnderSamePresentation(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "entry.tmpl.md", "Review {{revision}}.\n")
+	hashes := map[string]bool{}
+	for _, in := range []wf.Input{wf.Bound("input", "{revision}"), wf.BoundCommit("input", "{revision}"), wf.BoundBranch("input", "{revision}")} {
+		d, _ := simple("template-hash-bound-revision", wf.PromptTemplate("{assets}/entry.tmpl.md", wf.Label("revision", in)))
+		hash := d.Assets(root).Hash()
+		if hashes[hash] {
+			t.Fatal("definition hash ignored the source kind of a labelled input")
+		}
+		hashes[hash] = true
+	}
+}

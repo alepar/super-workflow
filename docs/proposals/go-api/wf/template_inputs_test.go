@@ -254,3 +254,13 @@ func TestTemplateBoundPathWithJSONInput(t *testing.T) {
 		}
 	})
 }
+
+func TestTemplateBoundPathKeepsItsSourceFingerprint(t *testing.T) {
+	d := New("example")
+	consumer := NewAgent[struct{ Consumer int }, struct{}](d)
+	consumer.k.prompt.inputs = []Input{BoundPath("path", "{workspace}/report.md")}
+	got, err := json.Marshal(templateInputSources(consumer.n))
+	if want := `[{"Source":"bound path = {workspace}/report.md","BoundPath":true}]`; err != nil || string(got) != want {
+		t.Fatalf("BoundPath fingerprint = %s, %v, want %s", got, err, want)
+	}
+}

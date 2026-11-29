@@ -286,6 +286,10 @@ shared operational failure target. State-local routes take precedence; later
 defaults replace earlier ones for the same class. `OnFailure(class, target)`
 still declares a single default.
 
+The engine classifies a malformed typed bound input as `wf.Blocked` at
+agent issue. See [Typed prompt templates](#typed-prompt-templates) for the input
+declarations and offline checks.
+
 `d.OnFailureAs(wf.Uncertain, wf.Blocked)` sends a class to each state's own
 route for another class instead of one shared target. Every state with no
 route of its own for `Uncertain` and a `Blocked` route (its own `OnClass`, or
@@ -668,6 +672,12 @@ to bind a scope path and insert it as `{{report}}`. In prose the renderer
 adds a Markdown code span around the path. Bind the whole path and let the
 renderer choose the backticks. Use `wf.ShellBound` for a shell argument.
 
+Use `wf.BoundCommit("commit", "{head_sha}")` for a full lowercase Git object
+ID and `wf.BoundBranch("branch", "{topic_branch}")` for a Git branch name.
+Both resolve scope like `wf.Bound` and require a nonempty value. In prose
+write `{{commit}}` or `{{branch}}` directly, even on a line by itself. The
+renderer chooses code span delimiters that preserve any backticks in the value.
+
 An include such as `{{> review/common}}` reads `review/common.tmpl.md` under the
 same root. `{{> review/common#scope}}` includes the declared `scope` section.
 The definition hash includes files reached by these includes. Use
@@ -728,12 +738,14 @@ A named workflow binary exposes three offline inspection commands.
 ./workflow wf prompt render --def review --state review/Review --model gpt-6.2-astra --inputs inputs.json
 ```
 
-`check` validates template declarations without values, and `list` shows their
-source files, includes, sections, input kinds and named model families. Both
-accept `--assets` to check an alternate root. To preview a per-item template,
-pass a declared `--section`. To preview a model variant, pass a concrete ID with
-`--model`. The preview uses `#otherwise` for an omitted ID, unknown ID or
-harness-specific alias. `render` reads a JSON object keyed by declared input
+`check` validates template declarations and literal values in `BoundPath`,
+`BoundCommit` and `BoundBranch`. Values with scope placeholders resolve and
+validate at issue. `list` shows source files, includes, sections, input kinds
+and named model families. Both accept `--assets` to check an alternate root.
+To preview a per-item template, pass a declared `--section`. To preview a
+model variant, pass a concrete ID with `--model`. The preview uses
+`#otherwise` for an omitted ID, unknown ID or harness-specific alias.
+`render` reads a JSON object keyed by declared input
 name and prints the preview as JSON. The response's `parts` preserve slots
 the preview cannot fill, and `unresolved` lists their names (for example,
 `["submission"]`).

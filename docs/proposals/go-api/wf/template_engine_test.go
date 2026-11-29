@@ -89,3 +89,58 @@ func TestTemplateBoundPathIsIssuedAndFetched(t *testing.T) {
 		}
 	}
 }
+
+func TestTemplateBoundRevisionsAreIssuedAsCodeSpans(t *testing.T) {
+	assets := t.TempDir()
+	writeFile(t, assets, "entry.tmpl.md", "Branch\n{{branch}}\nCommit\n{{commit}}\nRead {{path}}.\n")
+	d, _ := simple("template-bound-revisions", wf.PromptTemplate("{assets}/entry.tmpl.md",
+		wf.BoundBranch("branch", "{topic}"), wf.BoundCommit("commit", "{head}"), wf.BoundPath("path", "work/report")))
+	d.Assets(assets)
+	if problems := wf.CheckTemplates(d); len(problems) != 0 {
+		t.Fatalf("check rejected lone revision values: %v", problems)
+	}
+	branch := "topic/fix`docs"
+	commit := strings.Repeat("0123456789abcdef", 4)
+	h := newHarness(t, d, nil)
+	run := h.run(d, map[string]string{"topic": branch, "head": commit})
+	_ = h.next(run)
+	var issued wf.InstructionIssuedData
+	if records := h.kind(run, wf.JournalInstructionIssued); len(records) != 1 || json.Unmarshal(records[0].Data, &issued) != nil {
+		t.Fatalf("expected a typed issue, got %+v", records)
+	}
+	want := "Branch\n``topic/fix`docs``\nCommit\n`" + commit + "`\nRead `work/report`.\n"
+	if !strings.Contains(issued.Prompt, want) || issued.Inputs["branch"] != branch || issued.Inputs["commit"] != commit {
+		t.Fatalf("issue rendered %q with inputs %v", issued.Prompt, issued.Inputs)
+	}
+}
+
+func TestTemplateBoundRevisionsRefuseMalformedValuesAtIssue(t *testing.T) {
+	assets := t.TempDir()
+	writeFile(t, assets, "entry.tmpl.md", "{{@json value}}\n")
+	for _, tc := range []struct {
+		name  string
+		bind  func(string, string) wf.Input
+		value string
+	}{
+		{"short commit", wf.BoundCommit, "abc123"},
+		{"empty commit", wf.BoundCommit, ""},
+		{"invalid branch", wf.BoundBranch, "topic//docs"},
+		{"empty branch", wf.BoundBranch, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _ := simple("template-bound-revision-refusal", wf.PromptTemplate("{assets}/entry.tmpl.md",
+				wf.JSONInput("value", tc.bind("value", "{revision}"))))
+			d.Assets(assets)
+			h := newHarness(t, d, nil)
+			run := h.run(d, map[string]string{"revision": tc.value})
+			_ = h.next(run)
+			if records := h.kind(run, wf.JournalInstructionIssued); len(records) != 0 {
+				t.Fatalf("issued a prompt with revision %q", tc.value)
+			}
+			refused := h.kind(run, wf.JournalRefused)
+			if len(refused) != 1 || refused[0].Class != wf.Blocked {
+				t.Fatalf("expected Blocked for %q, got %+v", tc.value, refused)
+			}
+		})
+	}
+}

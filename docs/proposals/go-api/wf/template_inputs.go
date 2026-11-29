@@ -15,7 +15,7 @@ import (
 // templateInputSpec carries modifiers without changing the input's graph
 // identity. A projected Out still has to name a valid upstream producer.
 type templateInputSpec struct {
-	boundPath bool
+	boundKind prompttmpl.Kind
 	kind      prompttmpl.Kind
 	optional  bool
 	projected bool
@@ -52,7 +52,23 @@ func Untrusted(name string, in Input) Input {
 // to a PromptTemplate as an operational path. The renderer writes the code
 // span in prose. The bound value must be a clean absolute or repository path.
 func BoundPath(name, template string) Input {
-	return qualifiedTemplateInput{Bound(name, template), func(d *inputDesc) { d.typed.boundPath = true }}
+	return typedBound(name, template, prompttmpl.Path)
+}
+
+// BoundCommit resolves a scope template to a full Git commit ID for a
+// PromptTemplate. In prose the renderer supplies the code span.
+func BoundCommit(name, template string) Input {
+	return typedBound(name, template, prompttmpl.Commit)
+}
+
+// BoundBranch resolves a scope template to a Git branch name for a
+// PromptTemplate. In prose the renderer supplies the code span.
+func BoundBranch(name, template string) Input {
+	return typedBound(name, template, prompttmpl.Branch)
+}
+
+func typedBound(name, template string, kind prompttmpl.Kind) Input {
+	return qualifiedTemplateInput{Bound(name, template), func(d *inputDesc) { d.typed.boundKind = kind }}
 }
 
 // AuthorText binds text that the definition owns and can present as prose.
@@ -103,6 +119,7 @@ func EnumParam[V comparable](p Param, e Enum[V]) Input {
 type templateInputOrigin struct {
 	Source    string
 	BoundPath bool   `json:",omitempty"`
+	BoundKind string `json:",omitempty"`
 	Member    string `json:",omitempty"`
 	ParamFlag bool   `json:",omitempty"`
 	ParamEnum string `json:",omitempty"`
@@ -116,7 +133,15 @@ func templateInputSources(n *node) []templateInputOrigin {
 		d := in.inputRef()
 		origin := templateInputOrigin{
 			Source: inputString(d), Member: d.typed.member,
-			BoundPath: d.typed.boundPath, ParamFlag: d.typed.paramFlag,
+			ParamFlag: d.typed.paramFlag,
+		}
+		switch d.typed.boundKind {
+		case 0:
+		case prompttmpl.Path:
+			// Keep the original BoundPath representation in definition hashes.
+			origin.BoundPath = true
+		default:
+			origin.BoundKind = d.typed.boundKind.String()
 		}
 		if d.typed.paramEnum != nil {
 			origin.ParamEnum = d.typed.paramEnum.name
@@ -209,8 +234,8 @@ func templateSourceField(n *node, d inputDesc) (prompttmpl.Field, error) {
 	case "artifact":
 		return prompttmpl.Field{Type: &prompttmpl.Type{Kind: prompttmpl.Path}}, nil
 	case "bound":
-		if d.typed.boundPath {
-			return prompttmpl.Field{Type: &prompttmpl.Type{Kind: prompttmpl.Path}}, nil
+		if d.typed.boundKind != 0 {
+			return prompttmpl.Field{Type: &prompttmpl.Type{Kind: d.typed.boundKind}}, nil
 		}
 		switch d.shell {
 		case shellWord:
@@ -510,11 +535,8 @@ func (s scope) templateSourceValue(n *node, d inputDesc) (json.RawMessage, error
 		if err != nil {
 			return nil, err
 		}
-		if d.typed.boundPath {
-			if err := prompttmpl.ValidatePath(value); err != nil {
-				return nil, err
-			}
-			return json.Marshal(value)
+		if d.typed.boundKind != 0 {
+			return templateBoundWireValue(d.typed.boundKind, value)
 		}
 		if d.shell != "" {
 			if !utf8.ValidString(value) {
@@ -559,6 +581,30 @@ func (s scope) templateSourceValue(n *node, d inputDesc) (json.RawMessage, error
 		return json.Marshal(v.Elem().FieldByIndex(field.Index).Interface())
 	}
 	return nil, fmt.Errorf("unsupported template input %q", d.kind)
+}
+
+func templateBoundWireValue(kind prompttmpl.Kind, value string) (json.RawMessage, error) {
+	switch kind {
+	case prompttmpl.Path:
+		if err := prompttmpl.ValidatePath(value); err != nil {
+			return nil, err
+		}
+		return json.Marshal(value)
+	case prompttmpl.Commit:
+		commit, err := form.Parse[form.CommitID](value)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(commit)
+	case prompttmpl.Branch:
+		branch, err := prompttmpl.ParseBranch(value)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(branch)
+	default:
+		return nil, fmt.Errorf("unsupported typed bound kind %s", kind)
+	}
 }
 
 func templateTextValue(d inputDesc, value string) (json.RawMessage, error) {

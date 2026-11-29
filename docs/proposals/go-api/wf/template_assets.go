@@ -266,8 +266,8 @@ func (c *cycle) checkedTemplate(in *instance, n *node) (*checkedTemplate, error)
 	return t, err
 }
 
-// CheckTemplates checks the definition's typed templates without input
-// values or selector calls.
+// CheckTemplates checks the definition's typed templates and literal typed
+// bound inputs without resolving run scope or calling selectors.
 func CheckTemplates(d *Def) []Problem {
 	return checkTemplatesAt(d, assetRoots(d, ""))
 }
@@ -286,8 +286,11 @@ func checkTemplatesAt(d *Def, roots map[string]string) []Problem {
 				out = append(out, templateProblems(s.Path, err)...)
 				continue
 			}
-			_, err := loadTemplateAt(s.node, roots[key])
+			t, err := loadTemplateAt(s.node, roots[key])
 			out = append(out, templateProblems(s.Path, err)...)
+			if err == nil {
+				out = append(out, templateBoundLiteralProblems(k.prompt.inputs, s.Path, t.entry)...)
+			}
 			out = append(out, templateFenceNotes(s.node, s.Path, roots[key])...)
 		}
 		for _, child := range v.Children {
@@ -296,6 +299,28 @@ func checkTemplatesAt(d *Def, roots map[string]string) []Problem {
 	}
 	walk(inspectStructure(d), "")
 	return out
+}
+
+func templateBoundLiteralProblems(inputs []Input, state, entry string) []Problem {
+	var problems []Problem
+	for _, in := range inputs {
+		d := in.inputRef()
+		if d.typed.boundKind == 0 {
+			continue
+		}
+		value := boundPromptText(d.tmpl)
+		if bindPattern.MatchString(value) {
+			continue
+		}
+		if _, err := templateBoundWireValue(d.typed.boundKind, value); err != nil {
+			problems = append(problems, templateProblems(state, prompttmpl.Diagnostic{
+				Code:    prompttmpl.InvalidValue,
+				Pos:     prompttmpl.Position{File: entry, Line: 1, Column: 1},
+				Message: fmt.Sprintf("template input %q: %v", templateInputName(d), err),
+			})...)
+		}
+	}
+	return problems
 }
 
 func templateProblems(state string, err error) []Problem {

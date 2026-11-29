@@ -828,7 +828,11 @@ func (s scope) boundPromptValue(d inputDesc) (string, error) {
 	}
 	// A path embedded in prose keeps its text form rather than claiming
 	// the whole sentence as a path.
-	return s.bindString(strings.ReplaceAll(d.tmpl, pathTemplatePrefix, ""))
+	return s.bindString(boundPromptText(d.tmpl))
+}
+
+func boundPromptText(template string) string {
+	return strings.ReplaceAll(template, pathTemplatePrefix, "")
 }
 
 // promptDocument resolves typed paths for delivery, preserving the stored

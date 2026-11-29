@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
@@ -241,6 +242,47 @@ func TestTemplateCLICheckUsesAssetOverrideAndReportsLocation(t *testing.T) {
 	code, out, stderr := cliCall(cfg, "wf", "prompt", "check", "--assets", override)
 	if code == 0 || !strings.Contains(out+stderr, "entry.tmpl.md:2:") || !strings.Contains(out+stderr, "unknown-name") {
 		t.Fatalf("check with override exited %d: %s%s", code, out, stderr)
+	}
+}
+
+func TestTemplateCLICheckValidatesLiteralTypedBounds(t *testing.T) {
+	root := t.TempDir()
+	templateCLIFile(t, root, "entry.tmpl.md", "Use {{value}}.\n")
+	for _, tc := range []struct {
+		name  string
+		input wf.Input
+		valid bool
+	}{
+		{"root path", wf.BoundPath("value", "/"), true},
+		{"run-scoped path", wf.BoundPath("value", "{workspace}/"), true},
+		{"trailing slash path", wf.BoundPath("value", "/work/report/"), false},
+		{"short commit", wf.BoundCommit("value", "abc123"), false},
+		{"empty branch", wf.BoundBranch("value", ""), false},
+		{"multiline branch", wf.BoundBranch("value", "topic/one\u2028two"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _ := simple("check-typed-bound", wf.PromptTemplate("{assets}/entry.tmpl.md", tc.input))
+			d.Assets(root)
+			cfg := wf.MainConfig{Binary: "example", Defs: []wf.Registration{{Def: d}}}
+			code, stdout, stderr := cliCall(cfg, "wf", "prompt", "check")
+			var result struct{ Problems []wf.Problem }
+			if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+				t.Fatalf("check output = %s%s, decode: %v", stdout, stderr, err)
+			}
+			if tc.valid {
+				if code != 0 || len(result.Problems) != 0 {
+					t.Fatalf("check exited %d: %s%s", code, stdout, stderr)
+				}
+				return
+			}
+			if code == 0 || len(result.Problems) != 1 {
+				t.Fatalf("invalid literal check exited %d: %s%s", code, stdout, stderr)
+			}
+			diagnostic := result.Problems[0].TemplateDiagnostic
+			if diagnostic == nil || diagnostic.Code != prompttmpl.InvalidValue || diagnostic.Pos.File != "entry.tmpl.md" {
+				t.Fatalf("check diagnostic = %+v", result.Problems[0])
+			}
+		})
 	}
 }
 

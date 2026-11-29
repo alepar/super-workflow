@@ -314,10 +314,7 @@ func checkValueShape(value any, typ *Type) error {
 		_, err := form.Parse[form.CommitID](s)
 		return err
 	case Branch:
-		if !singleLine(s) {
-			return fmt.Errorf("branch must fit on one line")
-		}
-		_, err := form.Parse[form.BranchName](s)
+		_, err := ParseBranch(s)
 		return err
 	case ID:
 		// The producer owns the ID vocabulary and minting. The renderer only
@@ -333,6 +330,14 @@ func checkValueShape(value any, typ *Type) error {
 		}
 	}
 	return nil
+}
+
+// ParseBranch parses a Git branch name that can be presented on one prompt line.
+func ParseBranch(s string) (form.Of[form.BranchName], error) {
+	if !singleLine(s) {
+		return form.Of[form.BranchName]{}, fmt.Errorf("branch must fit on one line")
+	}
+	return form.Parse[form.BranchName](s)
 }
 
 // ValidatePath checks the string accepted by a template Path value.

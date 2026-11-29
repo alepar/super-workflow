@@ -50,6 +50,12 @@
   the state, the nearest upstream agents and the edges. It is advisory: `Lint`
   and `LintServed` are unchanged, and no definition fails on it. It appears in
   `Def.Notes()` and in `lint` output after `ok`.
+- **Typed bound revisions in prompt templates (sw-9x6q).** `wf.BoundCommit`
+  and `wf.BoundBranch` validate scope values as full Git object IDs and branch
+  names. Use bare template placeholders in prose and let the renderer write
+  the code spans. `wf prompt check` now validates literal typed bound values,
+  including `wf.BoundPath`. Bounds with scope placeholders are validated when
+  the agent unit is issued.
 
 ### Upgrading
 
