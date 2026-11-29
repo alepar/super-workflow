@@ -131,8 +131,8 @@ func TestEveryDeclaredOpHasARuntime(t *testing.T) {
 			declared["bd."+m[1]] = true
 		}
 	}
-	if len(declared) != 10 {
-		t.Fatalf("found %d declared ops %v, want 10: the source scan is stale", len(declared), declared)
+	if len(declared) != 11 {
+		t.Fatalf("found %d declared ops %v, want 11: the source scan is stale", len(declared), declared)
 	}
 	have := bd.Runtime(bd.Config{}).Ops()
 	for op := range declared {
@@ -306,6 +306,71 @@ func TestDepAddRecordsReasonAndIsIdempotent(t *testing.T) {
 	// B blocks A, so only B is ready.
 	if r := ids(read[[]bd.Issue](t, rt, dir, bd.Ready("").Desc())); !slices.Equal(r, []string{b.ID}) {
 		t.Errorf("ready = %v, want [%s]", r, b.ID)
+	}
+}
+
+func TestDepAddBatchWiresMultipleBlockersAndIsIdempotent(t *testing.T) {
+	dir := tempTracker(t)
+	rt := bd.Runtime(bd.Config{})
+	sweep := apply(t, rt, dir, bd.Create(wf.KeyOf("sweep"), bd.Issue{Title: "Sweep", Description: "about Sweep"}))
+	var blockers []bd.Blocker
+	var leafIDs []string
+	for i := range 6 {
+		title := fmt.Sprintf("Leaf %d", i+1)
+		leaf := apply(t, rt, dir, bd.Create(wf.KeyOf("leaf", title), bd.Issue{Title: title}))
+		leafIDs = append(leafIDs, leaf.ID)
+		blockers = append(blockers, bd.Blocker{
+			ID:     leaf.ID,
+			Reason: fmt.Sprintf("blocked-by %s: leaf %d", leaf.ID, i+1),
+		})
+	}
+	e := bd.DepAddBatch(wf.KeyOf("sweep-deps", sweep.ID), sweep.ID, blockers)
+	if st := check(t, rt, dir, e); st != wf.EffectNotDone {
+		t.Fatalf("check before = %v, want not done", st)
+	}
+	// Pre-wire one edge without its reason line to test partial recovery.
+	bdDirect(t, dir, "dep", "add", sweep.ID, leafIDs[0])
+	if st := check(t, rt, dir, e); st != wf.EffectNotDone {
+		t.Fatalf("check with partial edge = %v, want not done", st)
+	}
+	apply(t, rt, dir, e)
+	got := apply(t, rt, dir, e) // second apply must not duplicate any reason line
+	if !strings.Contains(got.Description, "about Sweep") {
+		t.Errorf("original description lost: %q", got.Description)
+	}
+	for _, bl := range blockers {
+		if n := strings.Count(got.Description, bl.Reason); n != 1 {
+			t.Errorf("reason %q appeared %d times in %q; want 1", bl.Reason, n, got.Description)
+		}
+	}
+	if st := check(t, rt, dir, e); st != wf.EffectDone {
+		t.Errorf("check after = %v, want done", st)
+	}
+	// All leaves are ready; sweep is blocked on all of them.
+	ready := ids(read[[]bd.Issue](t, rt, dir, bd.Ready("").Desc()))
+	if slices.Contains(ready, sweep.ID) {
+		t.Errorf("sweep %s is still ready after DepAddBatch; ready=%v", sweep.ID, ready)
+	}
+	for _, id := range leafIDs {
+		if !slices.Contains(ready, id) {
+			t.Errorf("leaf %s missing from ready=%v", id, ready)
+		}
+	}
+	// Cycle check still refuses a cycle through bulk wiring.
+	cycle := bd.DepAddBatch(wf.KeyOf("cycle"), leafIDs[0], []bd.Blocker{{ID: sweep.ID, Reason: "cycle"}})
+	if _, err := rt.Apply(dir, cycle); err == nil {
+		t.Errorf("expected cycle error from DepAddBatch, got nil")
+	}
+	// Empty or NUL-containing inputs are refused before calling bd.
+	for _, bad := range []wf.ExternalEffect{
+		bd.DepAddBatch(wf.KeyOf("bad-empty-dep"), "", []bd.Blocker{{ID: leafIDs[0]}}),
+		bd.DepAddBatch(wf.KeyOf("bad-empty-blk"), sweep.ID, []bd.Blocker{{ID: ""}}),
+		bd.DepAddBatch(wf.KeyOf("bad-nul-blk"), sweep.ID, []bd.Blocker{{ID: leafIDs[0] + "\x00"}}),
+		bd.DepAddBatch(wf.KeyOf("bad-nul-rsn"), sweep.ID, []bd.Blocker{{ID: leafIDs[0], Reason: "bad\x00"}}),
+	} {
+		if _, err := rt.Apply(dir, bad); err == nil {
+			t.Errorf("expected error for %s, got nil", bad.KeyID())
+		}
 	}
 }
 

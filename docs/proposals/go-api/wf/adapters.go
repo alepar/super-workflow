@@ -75,6 +75,7 @@ type Tool struct {
 	Bin      string
 	Args     []string
 	Dir      string
+	Stdin    []byte
 	Timeout  time.Duration // 0 means ToolTimeout
 }
 
@@ -133,6 +134,9 @@ func RunTool(t Tool) (ToolResult, error) {
 	cmd.WaitDelay = time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if len(t.Stdin) > 0 {
+		cmd.Stdin = bytes.NewReader(t.Stdin)
+	}
 	runErr := cmd.Run()
 	res := ToolResult{Stdout: stdout.String(), Stderr: stderr.String()}
 	var ee *exec.ExitError

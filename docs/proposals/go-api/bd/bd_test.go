@@ -23,6 +23,7 @@ func TestEffects(t *testing.T) {
 	for op, e := range map[string]wf.ExternalEffect{
 		"update_status": bd.UpdateStatus(k, "b-1", bd.Closed),
 		"dep_add":       bd.DepAdd(k, "b-2", "b-1", "blocked-by b-1: consumes X"),
+		"dep_add_batch": bd.DepAddBatch(k, "b-3", []bd.Blocker{{ID: "b-1", Reason: "r1"}, {ID: "b-2", Reason: "r2"}}),
 		"close":         bd.Close(k, "b-1", "done"),
 	} {
 		if e.Adapter != "bd" || e.Op != op || e.Key == nil {

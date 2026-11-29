@@ -189,6 +189,9 @@ func bdCases() []classCase {
 		c("dep_add: edge added, then the reason write names a lock", bd.DepAdd(key, "x-1", "x-2", "because"), "dep_add",
 			[]stubRule{showOpen, {`"dep add"*`, "echo '{}'"}, {"update*", lockFailure("database is locked")}}, "unavailable", neverRan, true,
 			"the first of two writes landed and the second is classed transient"),
+		c("dep_add_batch: edges added, then the reason write names a lock", bd.DepAddBatch(key, "x-1", []bd.Blocker{{ID: "x-2", Reason: "because"}, {ID: "x-3", Reason: "also"}}), "dep_add",
+			[]stubRule{showOpen, {`"dep add"*`, "echo '{}'"}, {"update*", lockFailure("database is locked")}}, "unavailable", neverRan, true,
+			"the first of two writes landed and the second is classed transient"),
 	}
 }
 

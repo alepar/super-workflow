@@ -156,6 +156,23 @@ func DepAdd(key wf.Key, dependent, blocker, reason string) wf.ExternalEffect {
 	return wf.ExternalEffect{Adapter: "bd", Op: "dep_add", Args: map[string]any{"dependent": dependent, "blocker": blocker, "reason": reason}, Key: key}
 }
 
+// Blocker is one blocking dependency in a DepAddBatch call, with an optional
+// reason line appended to the dependent's description.
+type Blocker struct {
+	ID     string `json:"id"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// DepAddBatch makes dependent blocked by every entry in blockers in one bulk
+// `bd dep add --file -` call and at most one description update for any
+// missing reason lines.
+//
+// Idempotent. already_done: the adapter reads dependent once and reports done
+// when every blocker and every non-empty reason line is already present.
+func DepAddBatch(key wf.Key, dependent string, blockers []Blocker) wf.ExternalEffect {
+	return wf.ExternalEffect{Adapter: "bd", Op: "dep_add_batch", Args: map[string]any{"dependent": dependent, "blockers": blockers}, Key: key}
+}
+
 // Close closes a bead with a reason.
 //
 // Idempotent: closing a closed bead is a no-op. already_done: the adapter reads

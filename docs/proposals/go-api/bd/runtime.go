@@ -48,9 +48,15 @@ func Runtime(cfg Config) wf.AdapterRuntime {
 type runtime struct {
 	bin     string
 	timeout time.Duration
+	stdin   []byte
 	// sandbox runs every call with --sandbox: the run is a fork, and bd must
 	// not sync it to a configured remote (EffectContext.Sandboxed).
 	sandbox bool
+}
+
+func (r runtime) withStdin(b []byte) runtime {
+	r.stdin = b
+	return r
 }
 
 // at is the runtime for one call of a run: sandboxed for a fork.
@@ -77,7 +83,7 @@ func (r runtime) CheckAt(workspace string, ctx wf.EffectContext, e wf.ExternalEf
 var metadataKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 func (runtime) Ops() []string {
-	return []string{"bd.ready", "bd.show", "bd.list", "bd.epic_close_eligible", "bd.create", "bd.update_status", "bd.set_metadata", "bd.dep_add", "bd.close", "bd.supersede"}
+	return []string{"bd.ready", "bd.show", "bd.list", "bd.epic_close_eligible", "bd.create", "bd.update_status", "bd.set_metadata", "bd.dep_add", "bd.dep_add_batch", "bd.close", "bd.supersede"}
 }
 
 // run invokes bd in workspace and returns its stdout.
@@ -91,7 +97,7 @@ func (r runtime) run(workspace string, args ...string) ([]byte, error) {
 	}
 	// bd's first call under a fresh HOME prints a metrics notice that would
 	// prefix every error the adapter quotes; metrics are off for the adapter.
-	tool := wf.Tool{Bin: r.bin, Dir: workspace, Timeout: r.timeout, Env: []string{"BD_DISABLE_METRICS=1"}}
+	tool := wf.Tool{Bin: r.bin, Dir: workspace, Timeout: r.timeout, Stdin: r.stdin, Env: []string{"BD_DISABLE_METRICS=1"}}
 	if r.sandbox {
 		args = append([]string{"--sandbox"}, args...)
 		// A sandboxed call runs with an empty environment but PATH and
@@ -599,6 +605,8 @@ func (r runtime) Apply(workspace string, e wf.ExternalEffect) (json.RawMessage, 
 		return json.Marshal(b.issue())
 	case "dep_add":
 		return r.depAdd(workspace, e)
+	case "dep_add_batch":
+		return r.depAddBatch(workspace, e)
 	case "supersede":
 		b, done, err := r.supersedeState(workspace, e)
 		if err != nil {
@@ -732,6 +740,105 @@ func (r runtime) depAdd(workspace string, e wf.ExternalEffect) (json.RawMessage,
 	return json.Marshal(b.issue())
 }
 
+func blockersArg(args map[string]any) ([]Blocker, error) {
+	raw, ok := args["blockers"]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil, fmt.Errorf("encode blockers arg: %w", err)
+	}
+	var out []Blocker
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, fmt.Errorf("decode blockers arg: %w", err)
+	}
+	for i := range out {
+		out[i].ID = jsonText(out[i].ID)
+		out[i].Reason = jsonText(out[i].Reason)
+	}
+	return out, nil
+}
+
+// depAddBatch wires all missing blockers on dependent in one bulk
+// `bd dep add --file - --no-cycle-check` call (which still runs a single
+// whole-graph cycle check before commit), then appends all missing reason
+// lines in one `bd update --description` call.
+func (r runtime) depAddBatch(workspace string, e wf.ExternalEffect) (json.RawMessage, error) {
+	dependent := argStr(e.Args, "dependent")
+	blockers, err := blockersArg(e.Args)
+	if err != nil {
+		return nil, err
+	}
+	if dependent == "" {
+		return nil, fmt.Errorf("bd dep_add_batch: empty dependent")
+	}
+	if err := sink.CheckArg(dependent); err != nil {
+		return nil, fmt.Errorf("bd dep_add_batch: dependent %q: %w", dependent, err)
+	}
+	for _, bl := range blockers {
+		if bl.ID == "" {
+			return nil, fmt.Errorf("bd dep_add_batch: empty blocker id")
+		}
+		if err := sink.CheckArg(bl.ID); err != nil {
+			return nil, fmt.Errorf("bd dep_add_batch: blocker %q: %w", bl.ID, err)
+		}
+		if err := sink.CheckArg(bl.Reason); err != nil {
+			return nil, fmt.Errorf("bd dep_add_batch: reason %q: %w", bl.Reason, err)
+		}
+	}
+	b, err := r.show(workspace, dependent)
+	if err != nil {
+		return nil, err
+	}
+	var jsonl bytes.Buffer
+	seen := map[string]bool{}
+	for _, bl := range blockers {
+		if seen[bl.ID] || blocks(b, bl.ID) {
+			continue
+		}
+		seen[bl.ID] = true
+		line, err := json.Marshal(struct {
+			From string `json:"from"`
+			To   string `json:"to"`
+			Type string `json:"type"`
+		}{From: dependent, To: bl.ID, Type: "blocks"})
+		if err != nil {
+			return nil, err
+		}
+		jsonl.Write(line)
+		jsonl.WriteByte('\n')
+	}
+	if jsonl.Len() > 0 {
+		if _, err := r.withStdin(jsonl.Bytes()).run(workspace, "dep", "add", "--file", "-", "--no-cycle-check"); err != nil {
+			return nil, err
+		}
+	}
+	desc := b.Description
+	descChanged := false
+	for _, bl := range blockers {
+		if bl.Reason == "" || hasReason(desc, bl.Reason) {
+			continue
+		}
+		if desc != "" {
+			desc = strings.TrimRight(desc, "\n") + "\n" + bl.Reason
+		} else {
+			desc = bl.Reason
+		}
+		descChanged = true
+	}
+	if descChanged {
+		if _, err := r.run(workspace, "update", "--description", desc, "--json", "--", dependent); err != nil {
+			return nil, err
+		}
+	}
+	b, err = r.show(workspace, dependent)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(b.issue())
+}
+
 func blocks(b rawIssue, blocker string) bool {
 	for _, d := range b.Dependencies {
 		if d.ID == blocker && d.Type != "parent-child" {
@@ -836,9 +943,9 @@ func (r runtime) Check(workspace string, e wf.ExternalEffect) (wf.EffectStatus, 
 	case "set_metadata":
 		// Rewriting the same values is harmless: recovery applies it again.
 		return wf.EffectNotDone, nil
-	case "update_status", "close", "dep_add":
+	case "update_status", "close", "dep_add", "dep_add_batch":
 		id := argStr(e.Args, "id")
-		if e.Op == "dep_add" {
+		if e.Op == "dep_add" || e.Op == "dep_add_batch" {
 			id = argStr(e.Args, "dependent")
 		}
 		b, err := r.show(workspace, id)
@@ -850,6 +957,17 @@ func (r runtime) Check(workspace string, e wf.ExternalEffect) (wf.EffectStatus, 
 			return yes(b.Status == argStr(e.Args, "status")), nil
 		case "close":
 			return yes(b.Status == string(Closed)), nil
+		case "dep_add_batch":
+			blockers, err := blockersArg(e.Args)
+			if err != nil {
+				return wf.EffectUnknown, err
+			}
+			for _, bl := range blockers {
+				if !blocks(b, bl.ID) || (bl.Reason != "" && !hasReason(b.Description, bl.Reason)) {
+					return wf.EffectNotDone, nil
+				}
+			}
+			return wf.EffectDone, nil
 		}
 		// An edge without its reason line is not done: recovery re-applies
 		// the idempotent depAdd.

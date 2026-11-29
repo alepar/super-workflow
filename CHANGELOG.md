@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### What changed
+
+- **`bd.DepAddBatch` wires multiple blocking dependencies in one bulk `bd` call (sw-50q).** `bd.DepAddBatch(key, dependent, blockers)` adds all missing `blocks` edges in a single `bd dep add --file - --no-cycle-check` invocation (which still runs one whole-graph cycle check before commit) and appends all missing reason lines in at most one `bd update --description` call, instead of four `bd` invocations per edge. `Check` reads `dependent` once and reports `EffectDone` only when every blocker and non-empty reason line is present.
+- **`wf.Tool.Stdin`.** `wf.Tool` gains an optional `Stdin []byte` field so adapter CLI calls can pipe structured payloads to subprocesses without temporary files.
+
 ## v0.4.32
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
