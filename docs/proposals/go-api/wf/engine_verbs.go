@@ -123,7 +123,7 @@ func (e *Engine) StartedNote(run RunID, name string, cl Claim) (string, error) {
 		if c.st.paused && u.State == UnitHanded {
 			return fmt.Errorf("%w: started: %s", ErrRejected, stoppedNoNewClaim(c.run))
 		}
-		if cur := c.st.segment(); u.State == UnitHanded && cur != nil && u.HandSegment != 0 && u.HandSegment != cur.Start {
+		if c.offerFromEarlierSegment(u) {
 			// A started would newly claim an earlier segment's offer, which
 			// expired at the boundary.
 			return fmt.Errorf("%w: started: unit %s: this offer expired when the run was stopped and resumed; exit without working", ErrRejected, name)
@@ -423,7 +423,7 @@ func (e *Engine) promptFetch(run RunID, name, claim string, who harness.Caller, 
 		if claim != "" {
 			args = append([]string{"--claim", claim}, args[1:]...)
 		}
-		if text, f.Inputs, err = p.renderPrompt(c, in, n, c.verbLine("done", args...)); err != nil {
+		if text, f.Inputs, err = p.renderPrompt(c, in, n, c.verbLine("done", args...), fetchTemplateTarget(in, u, claim)); err != nil {
 			return refuse(err)
 		}
 		text += "\n\n" + c.childRules(name, output, claim) + "\n\n" + c.finishLine(name, output, claim) + "\n"
@@ -776,7 +776,22 @@ func (c *cycle) fetchable(name, claim string, who harness.Caller) (*instance, *u
 		// token). An earlier segment's offer expired at the boundary.
 		return nil, nil, "", fmt.Errorf("%w: prompt: unit %s: this offer expired when the run was stopped and resumed; exit without working", ErrRejected, name)
 	}
+	if k, ok := in.node().kind.(*agentKind); claim == "" && ok && k.prompt.template != nil {
+		if c.offerFromEarlierSegment(u) {
+			return nil, nil, "", fmt.Errorf("%w: prompt: unit %s: this offer expired when the run was stopped and resumed; use next to obtain a new claim", ErrRejected, name)
+		}
+		if c.ambiguousTemplateOffer(in, u) {
+			return nil, nil, "", fmt.Errorf("%w: prompt: unit %s has offers with different template variants; use --claim", ErrRejected, name)
+		}
+	}
 	return in, u, name, nil
+}
+
+// offerFromEarlierSegment prevents an unclaimed unit from being started by
+// name after its offers expired at a model or harness boundary.
+func (c *cycle) offerFromEarlierSegment(u *unit) bool {
+	cur := c.st.segment()
+	return u.State == UnitHanded && cur != nil && u.HandSegment != 0 && u.HandSegment != cur.Start
 }
 
 func (c *cycle) expiredOffer(u *unit, claim string) bool {

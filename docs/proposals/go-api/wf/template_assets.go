@@ -13,6 +13,11 @@ import (
 	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 )
 
+// RuleTemplateModelDeferred identified model selectors before claim pinning.
+//
+// Deprecated: the checker now supports model selectors.
+const RuleTemplateModelDeferred prompttmpl.Code = "model-selector-deferred"
+
 type templateSpec struct {
 	section string
 	err     error
@@ -113,6 +118,7 @@ type checkedTemplate struct {
 	sections []string
 	sources  map[string]string
 	includes []string
+	families []string
 	schema   prompttmpl.Schema
 	programs map[string]*prompttmpl.Program
 }
@@ -158,16 +164,6 @@ func loadTemplate(n *node, assets assetFS) (*checkedTemplate, error) {
 	if err != nil {
 		return t, err
 	}
-	if len(selectors) > 0 {
-		var ds []prompttmpl.Diagnostic
-		for _, m := range selectors {
-			ds = append(ds, prompttmpl.Diagnostic{
-				Code: RuleTemplateModelDeferred, Pos: m.Position,
-				Message: fmt.Sprintf("%s requires claim-pinned model variants (deferred to slice 2b)", m.Key),
-			})
-		}
-		return t, joinTemplateDiagnostics(ds)
-	}
 	t.schema, err = templateInputSchema(n)
 	if err != nil {
 		return t, prompttmpl.Diagnostic{
@@ -175,6 +171,17 @@ func loadTemplate(n *node, assets assetFS) (*checkedTemplate, error) {
 			Message: err.Error(),
 		}
 	}
+	t.schema.Families = templateModelFamilies
+	t.schema.Classes = templateModelClasses
+	families := map[string]bool{}
+	for _, selector := range selectors {
+		if selector.Key == "@model" {
+			for _, family := range selector.Arms {
+				families[family] = true
+			}
+		}
+	}
+	t.families = slices.Sorted(maps.Keys(families))
 	t.programs = make(map[string]*prompttmpl.Program, len(t.sections))
 	var problems []error
 	for _, section := range t.sections {
@@ -187,10 +194,6 @@ func loadTemplate(n *node, assets assetFS) (*checkedTemplate, error) {
 	}
 	return t, errors.Join(problems...)
 }
-
-// RuleTemplateModelDeferred is the template diagnostic for a target selector
-// in an engine definition before dispatch pins a model to its claim.
-const RuleTemplateModelDeferred prompttmpl.Code = "model-selector-deferred"
 
 func openTemplateAssets(root string) (assetFS, func()) {
 	if root == "" {

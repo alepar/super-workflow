@@ -8,6 +8,7 @@ import (
 type ModelSelector struct {
 	Position Position
 	Key      string
+	Arms     []string // names declared by #when
 }
 
 // ParseReachable parses entries and their transitive includes. The caller
@@ -90,7 +91,11 @@ func (g *sourceGraph) walk(nodes []node) {
 			g.visit(Entry{File: n.text, Section: n.section}, n.pos)
 		case matchNode:
 			if len(n.ref) == 1 && (n.ref[0] == "@model" || n.ref[0] == "@class") {
-				g.selectors = append(g.selectors, ModelSelector{Position: n.pos, Key: n.ref[0]})
+				selector := ModelSelector{Position: n.pos, Key: n.ref[0]}
+				for _, arm := range n.arms {
+					selector.Arms = append(selector.Arms, arm.value)
+				}
+				g.selectors = append(g.selectors, selector)
 			}
 			for _, arm := range n.arms {
 				g.walk(arm.body)

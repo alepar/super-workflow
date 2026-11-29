@@ -261,6 +261,7 @@ docs/proposals/go-api/wf/stop.go
 docs/proposals/go-api/wf/template_assets.go
 docs/proposals/go-api/wf/template_contract.go
 docs/proposals/go-api/wf/template_inputs.go
+docs/proposals/go-api/wf/template_models.go
 docs/proposals/go-api/wf/template_render.go
 docs/proposals/go-api/wf/tracker_rules.go
 docs/proposals/go-api/wf/types.go

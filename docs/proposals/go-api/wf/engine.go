@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 	"io"
 	"maps"
@@ -1083,7 +1084,7 @@ func (e *Engine) Next(run RunID, child string) ([]Instruction, error) {
 			if child != "" && in.ID != child {
 				continue
 			}
-			_, offered, err := c.handOut(in)
+			_, offered, err := c.handOut(in, true)
 			if err != nil {
 				return err
 			}
@@ -2477,9 +2478,9 @@ func (k *agentKind) submit(c *cycle, in *instance, n *node, s Submission) (Submi
 }
 
 // renderPrompt lets the typed ops of an agent render the prompt at fetch time.
-func (k *agentKind) renderPrompt(c *cycle, in *instance, n *node, submit string) (string, map[string]string, error) {
+func (k *agentKind) renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target) (string, map[string]string, error) {
 	if p, ok := k.ops.(prompter); ok {
-		return p.renderPrompt(c, in, n, submit)
+		return p.renderPrompt(c, in, n, submit, target)
 	}
 	return "", nil, fmt.Errorf("state %s has no prompt", n.name)
 }

@@ -548,8 +548,25 @@ The definition hash includes files reached by these includes. Use
 `.Section("scope")` for a fixed section or
 `wf.PromptTemplateFor(selector, file, sections, inputs...)` to select from a
 declared list for each typed child item. Static checks cover every candidate.
-Model and class matches and per-input `wf.Reference` paging are deferred to
-slice 2b. A paged run delivers the rendered template as text.
+A paged run delivers the rendered template as text. For large inputs, pass a
+file path. Typed templates reject the deprecated `wf.Reference` qualifier.
+
+Use `{{#match @model}}` to match `claude`, `gpt`, `gemini` or `open`. Use
+`{{#match @class}}` to match `light`, `standard`, `strong` or `top`. Both
+matches require `{{#otherwise}}`. The engine selects arms using the concrete
+dispatch model after `--model-map` is applied and pins the selection for the
+claim. Unknown and inherited models use the `#otherwise` arms.
+
+| Family | Light | Standard | Strong | Top |
+| --- | --- | --- | --- | --- |
+| `claude` | `claude-haiku-5-5`, `haiku` | `claude-sonnet-5-5`, `sonnet` | `claude-opus-5-5`, `opus` | `fable` |
+| `gpt` | `gpt-6-luna` | `gpt-6.1-terra` | `gpt-6.2-sol` | `gpt-6.2-astra` |
+| `gemini` | `flash_lite` | `gemini-3.8-flash-low`, `gemini-3.8-flash-high`, `flash` | `carbon` | `neon` |
+| `open` | `openrouter/deepseek/deepseek-v4.1-flash-1017` | | `openrouter/z-ai/glm-5.3-flash` | |
+
+The short aliases in the Claude and Gemini rows apply only to the `claude`
+and `agy` harnesses, respectively. A concrete model keeps its class at every
+requested dispatch tier and reasoning effort.
 
 Place `{{@contract}}` where the result contract belongs and `{{@submission}}`
 where the agent needs the working directory and exact submit command.
@@ -581,15 +598,17 @@ A named workflow binary exposes three offline inspection commands.
 ```sh
 ./workflow wf prompt check --def review
 ./workflow wf prompt list --def review
-./workflow wf prompt render --def review --state review/Review --inputs inputs.json
+./workflow wf prompt render --def review --state review/Review --model gpt-6.2-astra --inputs inputs.json
 ```
 
 `check` validates template declarations without values, and `list` shows their
-source files, includes, sections and input kinds. Both accept `--assets` to
-check an alternate root. To preview a per-item template, pass a declared
-`--section`. `render` reads a JSON object keyed by declared input name and
-prints the preview as JSON. The response's `parts` preserve any slots the
-preview cannot fill, and `unresolved` lists their names (for example,
+source files, includes, sections, input kinds and named model families. Both
+accept `--assets` to check an alternate root. To preview a per-item template,
+pass a declared `--section`. To preview a model variant, pass a concrete ID with
+`--model`. The preview uses `#otherwise` for an omitted ID, unknown ID or
+harness-specific alias. `render` reads a JSON object keyed by declared input
+name and prints the preview as JSON. The response's `parts` preserve slots
+the preview cannot fill, and `unresolved` lists their names (for example,
 `["submission"]`).
 
 For a preview with an exact submission command or artifact allocation, pass

@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 )
 
 // agentOps is the typed half of an Agent: it issues the instruction and takes
@@ -64,16 +66,25 @@ func (o agentOps[S, O]) execute(c *cycle, in *instance, n *node) error {
 	c.issuing = in // the render and dispatch below are this issue's (unitModels)
 	c.issueReads, c.issueToken = map[string]ObservedData{}, token
 	defer func() { c.issuing, c.issueReads, c.issueToken = nil, nil, "" }()
-	text, inputs, reads, ok, err := o.render(c, in, n, submit)
+	var dispatch DispatchHints
+	var pin *prompttmpl.Target
+	typed := k.prompt.template != nil
+	if typed {
+		dispatch, ok, err = c.agentDispatch(in, n, hintsOf(k.dispatch))
+		if err != nil || !ok {
+			return err
+		}
+		pin = c.issueTemplateTarget(in, dispatch)
+	}
+	text, inputs, reads, ok, err := o.render(c, in, n, submit, templateTargetValue(pin))
 	if err != nil || !ok {
 		return err
 	}
-	dispatch, err := c.mapModel(in, hintsOf(k.dispatch))
-	if errors.Is(err, ErrUnavailable) {
-		return c.fail(in, n, Unavailable, []string{err.Error()}, "")
-	}
-	if err != nil {
-		return c.failErr(in, n, err)
+	if !typed {
+		dispatch, ok, err = c.agentDispatch(in, n, hintsOf(k.dispatch))
+		if err != nil || !ok {
+			return err
+		}
 	}
 	descs, err := c.bindDescs(in, k.inputs)
 	if err != nil {
@@ -88,7 +99,7 @@ func (o agentOps[S, O]) execute(c *cycle, in *instance, n *node) error {
 	}
 	return c.emit(in, JournalInstructionIssued, 0, InstructionIssuedData{
 		Token: token, Prompt: text, Inputs: inputs, Submit: submit, GitAuthority: k.gitAuth,
-		Dispatch: dispatch, Digest: obsDigest(reads), InputDigest: inputDigest, Workspace: c.workdir(in),
+		Dispatch: dispatch, Digest: obsDigest(reads), InputDigest: inputDigest, Workspace: c.workdir(in), TemplateTarget: pin,
 	})
 }
 
@@ -96,10 +107,10 @@ func (o agentOps[S, O]) execute(c *cycle, in *instance, n *node) error {
 // bound prompt, the Inputs block and the Submission block ending in submit. It
 // also returns the input values and the declared observations it read. ok is
 // false when a failure was journaled instead.
-func (o agentOps[S, O]) render(c *cycle, in *instance, n *node, submit string) (text string, inputs map[string]string, reads []ObservedData, ok bool, err error) {
+func (o agentOps[S, O]) render(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target) (text string, inputs map[string]string, reads []ObservedData, ok bool, err error) {
 	k := o.a.k
 	if k.prompt.template != nil {
-		return c.renderTypedTemplate(in, n, submit)
+		return c.renderTypedTemplate(in, n, submit, target)
 	}
 	sc := c.scope(in)
 	text, ok, err = o.promptText(c, in, n)
@@ -265,13 +276,13 @@ func (c *cycle) fetched(name string) bool {
 // prompter is implemented by the ops of a kind that renders a prompt at fetch
 // time (wf prompt).
 type prompter interface {
-	renderPrompt(c *cycle, in *instance, n *node, submit string) (string, map[string]string, error)
+	renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target) (string, map[string]string, error)
 }
 
 // renderPrompt renders the state's prompt for a subagent that fetches it. A failed
 // render is journaled by render; the caller sees ErrRejected.
-func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit string) (string, map[string]string, error) {
-	text, inputs, _, ok, err := o.render(c, in, n, submit)
+func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target) (string, map[string]string, error) {
+	text, inputs, _, ok, err := o.render(c, in, n, submit, target)
 	if err != nil {
 		return "", nil, err
 	}
@@ -638,6 +649,19 @@ func descsOfObs(ds []ObservationDesc) []ObservationDesc { return ds }
 // rejections, compute fingerprints or print anything.
 func (c *cycle) refuse(in *instance, n *node, reasons []string, fp string) (SubmitResult, error) {
 	return SubmitResult{Class: Refused, Refusal: reasons}, c.failSubmitted(in, n, reasons, fp)
+}
+
+// agentDispatch resolves an issue's dispatch and settles a refused resolution.
+func (c *cycle) agentDispatch(in *instance, n *node, hints DispatchHints) (DispatchHints, bool, error) {
+	dispatch, err := c.mapModel(in, hints)
+	switch {
+	case errors.Is(err, ErrUnavailable):
+		return DispatchHints{}, false, c.fail(in, n, Unavailable, []string{err.Error()}, "")
+	case err != nil:
+		return DispatchHints{}, false, c.failErr(in, n, err)
+	default:
+		return dispatch, true, nil
+	}
 }
 
 // mapModel sets the concrete model of a dispatch hint at issue: the current

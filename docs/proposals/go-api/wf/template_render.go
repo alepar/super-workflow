@@ -18,6 +18,7 @@ type templateRenderContext struct {
 	workspace, output, submit string
 	artifacts                 *string
 	returned                  json.RawMessage
+	target                    prompttmpl.Target
 }
 
 type templateRenderResult struct {
@@ -33,7 +34,7 @@ func assembleTemplate(n *node, t *checkedTemplate, section string, source prompt
 	if !ok {
 		return templateRenderResult{}, fmt.Errorf("template section %q was not checked", section)
 	}
-	rendered, err := program.RenderWith(source, prompttmpl.Target{})
+	rendered, err := program.RenderWith(source, ctx.target)
 	if err != nil {
 		return templateRenderResult{}, err
 	}
@@ -178,7 +179,7 @@ func templateArtifactBlock(artifacts []templateArtifact) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func (c *cycle) renderTypedTemplate(in *instance, n *node, submit string) (string, map[string]string, []ObservedData, bool, error) {
+func (c *cycle) renderTypedTemplate(in *instance, n *node, submit string, target prompttmpl.Target) (string, map[string]string, []ObservedData, bool, error) {
 	k := n.kind.(*agentKind)
 	t, err := c.checkedTemplate(in, n)
 	if errors.Is(err, ErrDefChanged) {
@@ -201,7 +202,7 @@ func (c *cycle) renderTypedTemplate(in *instance, n *node, submit string) (strin
 		// in their working directory.
 		workspace = "."
 	}
-	ctx := templateRenderContext{workspace: workspace, submit: submit, artifacts: &artifacts}
+	ctx := templateRenderContext{workspace: workspace, submit: submit, artifacts: &artifacts, target: target}
 	if in.Unit != nil && (in.Unit.State == UnitHanded || in.Unit.State.claimed()) {
 		ctx.output, err = c.outputPath(in.Unit.Name)
 		if err != nil {
@@ -280,4 +281,88 @@ func (c *cycle) templateSection(in *instance, p Prompt) (string, error) {
 		}
 	}
 	return p.selectTemplateSection(item.Elem().Interface())
+}
+
+// issueTemplateTarget freezes the selectors before the issue prompt is rendered.
+// Replay keeps the original facts, including no facts in an old issue.
+func (c *cycle) issueTemplateTarget(in *instance, dispatch DispatchHints) *prompttmpl.Target {
+	if rm := c.e.replayModels; rm != nil {
+		n := c.st.issuedAt[replayKey(in.ID, in.Cur)]
+		if target, ok := rm.issueTemplateTarget(in.ID, in.Cur, n); ok {
+			return target
+		}
+	}
+	h := string(dispatch.Family)
+	if h == "" {
+		h = c.segmentHarness(len(c.st.segments) - 1)
+	}
+	target := templateTarget(dispatch.Model, h)
+	return &target
+}
+
+// offerTemplateTarget classifies the concrete dispatch of a new offer.
+func (c *cycle) offerTemplateTarget(in *instance, dispatch DispatchHints) *prompttmpl.Target {
+	k, ok := in.node().kind.(*agentKind)
+	if !ok || k.prompt.template == nil {
+		return nil
+	}
+	if rm := c.e.replayModels; rm != nil {
+		n := c.st.issuedAt[replayKey(in.ID, in.Cur)] - 1
+		if spawn, ok := rm.templateOffer(in.ID, in.Cur, n); ok {
+			if spawn != nil {
+				return spawn.TemplateTarget
+			}
+			return nil
+		}
+		if target, ok := rm.issueTemplateTarget(in.ID, in.Cur, n); ok {
+			return target
+		}
+	}
+	h := string(dispatch.Family)
+	if h == "" {
+		h = c.coordinatorDispatchHarness()
+	}
+	target := templateTarget(dispatch.Model, h)
+	return &target
+}
+
+func templateTargetValue(pin *prompttmpl.Target) prompttmpl.Target {
+	if pin == nil {
+		return prompttmpl.Target{}
+	}
+	return *pin
+}
+
+// fetchTemplateTarget takes the target of the offer validated for this fetch.
+// Name-only reads use the bound offer or, before binding, the latest offer.
+func fetchTemplateTarget(in *instance, u *unit, claim string) prompttmpl.Target {
+	// The wave alias delivers the issued prompt inline.
+	if u.Claim != nil && u.Claim.Harness == waveSession {
+		return templateTargetValue(in.Issued.TemplateTarget)
+	}
+	if claim == "" {
+		claim = u.Bound
+		if claim == "" && len(u.Offered) != 0 {
+			claim = u.Offered[len(u.Offered)-1]
+		}
+	}
+	if spawn := u.Origins[claim].Spawn; spawn != nil {
+		return templateTargetValue(spawn.TemplateTarget)
+	}
+	return templateTargetValue(in.Issued.TemplateTarget)
+}
+
+// ambiguousTemplateOffer protects the first delivery from picking a variant
+// on behalf of a name-only caller when different offers can still bind.
+func (c *cycle) ambiguousTemplateOffer(in *instance, u *unit) bool {
+	if u.Bound != "" || len(u.Offered) < 2 {
+		return false
+	}
+	target := fetchTemplateTarget(in, u, "")
+	for _, claim := range u.Offered {
+		if !c.expiredOffer(u, claim) && fetchTemplateTarget(in, u, claim) != target {
+			return true
+		}
+	}
+	return false
 }

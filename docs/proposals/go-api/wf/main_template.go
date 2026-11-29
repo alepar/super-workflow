@@ -68,7 +68,7 @@ func promptUsesRunArguments(cfg MainConfig, args []string) bool {
 }
 
 type promptTemplateFlags struct {
-	def, assets, state, section, inputs, context string
+	def, assets, state, section, inputs, context, model string
 }
 
 func (c *cli) promptTemplateCommand(verb string, args []string) int {
@@ -84,9 +84,7 @@ func (c *cli) promptTemplateCommand(verb string, args []string) int {
 		fs.StringVar(&f.section, "section", "", "declared section to render")
 		fs.StringVar(&f.inputs, "inputs", "", "path to the JSON object of input values")
 		fs.StringVar(&f.context, "context", "", "path to the JSON object of trusted submission and artifact context")
-		fs.Func("model", "model selection is unavailable until prompt template slice 2b", func(string) error {
-			return errors.New("model selection is unavailable until prompt template slice 2b")
-		})
+		fs.StringVar(&f.model, "model", "", "concrete model ID for template variants")
 	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -206,7 +204,7 @@ func (c *cli) listPromptTemplates(name string, states []previewTemplateState) in
 		}
 		rows = append(rows, templateInfo{
 			State: state.path, File: t.entry, Sections: append([]string{}, t.sections...),
-			Includes: append([]string{}, t.includes...), Inputs: inputs, Families: []string{},
+			Includes: append([]string{}, t.includes...), Inputs: inputs, Families: append([]string{}, t.families...),
 		})
 	}
 	return c.printJSON(struct {
@@ -271,6 +269,7 @@ func (c *cli) previewPromptTemplate(name string, states []previewTemplateState, 
 	if err != nil {
 		return c.failf(exitUsage, "%s: --context: %v", name, err)
 	}
+	ctx.target = templateTarget(f.model, "")
 	lookup := func(name string) (json.RawMessage, bool, error) {
 		value, ok := values[name]
 		return value, ok, nil

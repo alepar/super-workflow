@@ -6,6 +6,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 )
 
 // segmentModels is what segment i spawns with when driven from harness h
@@ -170,16 +172,30 @@ func (c *cycle) renderModels(in *instance) SegmentModels {
 // index), so a state visited again, whose attempt numbering restarts, is
 // another key. An issue gets the models of the segment it was recorded in;
 // the fetches after it the segment of its latest hand-out before the first
-// fetch (else the issue's); its hand-out the model and effort the recorded
-// hand-out that a child claimed (the one before the first fetch, else the
-// latest) was made with. A segment's models are its binding record's (or a
-// fork note's), even for an event before the binding, else the start's for
-// the first segment, else the previous segment's: never a tier table.
+// fetch (else the issue's). It also retains the issue's frozen template
+// target and the original offer used to simulate the hand-out. A segment's
+// models are its binding record's (or a fork note's), even for an event
+// before the binding, else the start's for the first segment, else the
+// previous segment's: never a tier table.
 type recordedModels struct {
 	segs    []*SegmentModels
-	issues  map[string][]int         // instance|state -> segment of each issue
-	fetches map[string]int           // issue key -> segment its first fetch rendered with
-	hands   map[string]HandedOutData // issue key -> the hand-out a child claimed
+	issues  map[string][]recordedIssue // instance|state -> issues in journal order
+	fetches map[string]int             // issue key -> segment its first fetch rendered with
+	hands   map[string]*HandOutSpawn   // issue key -> selected offer, nil for an old hand-out
+}
+
+type recordedIssue struct {
+	segment int
+	target  *prompttmpl.Target
+}
+
+// pendingRecordedIssue tracks offers for an instance's latest issue until a
+// fetch binds its claim.
+type pendingRecordedIssue struct {
+	key            string
+	segment        int // latest hand-out's segment, or this issue's
+	hasTargetFacts bool
+	offers         map[string]*HandOutSpawn // claim token -> its original offer
 }
 
 func issueKey(instance, state string, n int) string {
@@ -187,16 +203,14 @@ func issueKey(instance, state string, n int) string {
 }
 
 func recordedEventModels(recs []JournalRecord) *recordedModels {
-	rm := &recordedModels{issues: map[string][]int{}, fetches: map[string]int{}, hands: map[string]HandedOutData{}}
+	rm := &recordedModels{issues: map[string][]recordedIssue{}, fetches: map[string]int{}, hands: map[string]*HandOutSpawn{}}
 	var bound []bool
 	set := func(sm *SegmentModels) {
 		if n := len(rm.segs); n > 0 && !bound[n-1] {
 			rm.segs[n-1], bound[n-1] = sm, true
 		}
 	}
-	latest := map[string]string{} // instance -> key of its latest issue
-	handSeg := map[string]int{}   // instance -> segment of its latest hand-out since that issue
-	fetched := map[string]bool{}  // issue key -> a fetch followed it
+	latest := map[string]*pendingRecordedIssue{}
 	for _, r := range recs {
 		cur := len(rm.segs) - 1
 		switch r.Kind {
@@ -223,29 +237,55 @@ func recordedEventModels(recs []JournalRecord) *recordedModels {
 			}
 		case JournalInstructionIssued:
 			k := replayKey(r.Instance, r.State)
-			latest[r.Instance] = issueKey(r.Instance, r.State, len(rm.issues[k]))
-			rm.issues[k] = append(rm.issues[k], cur)
-			delete(handSeg, r.Instance)
+			var d InstructionIssuedData
+			_ = json.Unmarshal(r.Data, &d)
+			latest[r.Instance] = &pendingRecordedIssue{key: issueKey(r.Instance, r.State, len(rm.issues[k])), segment: cur, hasTargetFacts: d.TemplateTarget != nil}
+			rm.issues[k] = append(rm.issues[k], recordedIssue{segment: cur, target: d.TemplateTarget})
 		case JournalHandedOut:
-			handSeg[r.Instance] = cur
-			if k, ok := latest[r.Instance]; ok && !fetched[k] {
-				var d HandedOutData
-				if json.Unmarshal(r.Data, &d) == nil {
-					rm.hands[k] = d
-				}
-			}
-		case JournalPromptFetched:
-			k, ok := latest[r.Instance]
-			if !ok || fetched[k] {
+			issue := latest[r.Instance]
+			if issue == nil {
 				continue
 			}
-			fetched[k] = true
-			seg, handed := handSeg[r.Instance]
-			if !handed {
-				l := rm.issues[replayKey(r.Instance, r.State)]
-				seg = l[len(l)-1]
+			if _, fetched := rm.fetches[issue.key]; fetched {
+				continue
 			}
-			rm.fetches[k] = seg
+			issue.segment = cur
+			var d HandedOutData
+			if json.Unmarshal(r.Data, &d) != nil {
+				continue
+			}
+			rm.hands[issue.key] = d.Spawn
+			issue.hasTargetFacts = issue.hasTargetFacts || d.Spawn != nil && d.Spawn.TemplateTarget != nil
+			if d.Claim != "" {
+				if issue.offers == nil {
+					issue.offers = map[string]*HandOutSpawn{}
+				}
+				issue.offers[d.Claim] = d.Spawn
+			}
+		case JournalPromptFetched:
+			issue := latest[r.Instance]
+			if issue == nil {
+				continue
+			}
+			if _, fetched := rm.fetches[issue.key]; !fetched {
+				rm.fetches[issue.key] = issue.segment
+			}
+			if len(issue.offers) == 0 {
+				continue
+			}
+			var d PromptFetchedData
+			if json.Unmarshal(r.Data, &d) != nil {
+				continue
+			}
+			if d.Claim != "" {
+				// Older journals keep the last offer before the first
+				// fetch. With frozen targets the binding token identifies
+				// the original offer, which may be an earlier one.
+				if spawn, offered := issue.offers[d.Claim]; offered && issue.hasTargetFacts {
+					rm.hands[issue.key] = spawn
+				}
+				issue.offers = nil
+			}
 		}
 	}
 	for i := 1; i < len(rm.segs); i++ {
@@ -268,7 +308,7 @@ func (rm *recordedModels) segment(i int) (SegmentModels, bool) {
 func (rm *recordedModels) models(kind JournalKind, instance, state string, n int) (SegmentModels, bool) {
 	if kind == JournalInstructionIssued {
 		if l := rm.issues[replayKey(instance, state)]; n >= 0 && n < len(l) {
-			return rm.segment(l[n])
+			return rm.segment(l[n].segment)
 		}
 		return SegmentModels{}, false
 	}
@@ -278,16 +318,31 @@ func (rm *recordedModels) models(kind JournalKind, instance, state string, n int
 	return SegmentModels{}, false
 }
 
+// issueTemplateTarget returns the frozen template target for a source issue.
+// A legacy issue exists but records a nil target.
+func (rm *recordedModels) issueTemplateTarget(instance, state string, n int) (*prompttmpl.Target, bool) {
+	if l := rm.issues[replayKey(instance, state)]; n >= 0 && n < len(l) {
+		return l[n].target, true
+	}
+	return nil, false
+}
+
+// templateOffer returns the source hand-out selected for simulation. A
+// legacy hand-out can exist without a spawn record or a template target.
+func (rm *recordedModels) templateOffer(instance, state string, n int) (*HandOutSpawn, bool) {
+	spawn, ok := rm.hands[issueKey(instance, state, n)]
+	return spawn, ok
+}
+
 // handOut is the model and effort the recorded hand-out of instance's n-th
 // issue in state spawned its child with.
 func (rm *recordedModels) handOut(instance, state string, n int) (model, effort string, ok bool) {
-	// A hand-out from before an earlier revision recorded no spawn: the issued dispatch
-	// stands, as it did then.
-	d, ok := rm.hands[issueKey(instance, state, n)]
-	if !ok || d.Spawn == nil {
+	// The issued dispatch stands when the source hand-out recorded no spawn.
+	spawn, ok := rm.templateOffer(instance, state, n)
+	if !ok || spawn == nil {
 		return "", "", false
 	}
-	return d.Spawn.Model, d.Spawn.Effort, true
+	return spawn.Model, spawn.Effort, true
 }
 
 // currentModels is what the current segment spawns with from harness h ("":

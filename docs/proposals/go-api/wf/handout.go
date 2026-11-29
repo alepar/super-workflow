@@ -202,7 +202,7 @@ func (c *cycle) handOutCycle(n int, co Coordinator) ([]Instruction, error) {
 			}
 		}
 		prev := lastErrLog(in)
-		ins, offered, err := c.handOut(in)
+		ins, offered, err := c.handOut(in, false)
 		if err != nil {
 			return nil, err
 		}
@@ -627,7 +627,7 @@ func newClaimToken() string {
 // Order before the hand-out is journaled: compute the brief, the stderr-path
 // check (adapters with StartLog), the brief check (adapters with BriefChecker),
 // the child-log directory, then the journal. Keep it when adding a step.
-func (c *cycle) handOut(in *instance) (Instruction, bool, error) {
+func (c *cycle) handOut(in *instance, inline bool) (Instruction, bool, error) {
 	name := c.offerName(in)
 	// A re-offer keeps the spelling its first hand-out recorded; a new unit
 	// gets the literal slug path.
@@ -642,6 +642,11 @@ func (c *cycle) handOut(in *instance) (Instruction, bool, error) {
 	claim := newClaimToken()
 	brief := c.brief(claim)
 	dispatch := c.callerDispatch(in)
+	target := c.offerTemplateTarget(in, dispatch)
+	if k, ok := in.node().kind.(*agentKind); inline && ok && k.prompt.template != nil {
+		// Wave delivers the issued prompt and dispatch together.
+		dispatch, target = in.Issued.Dispatch, in.Issued.TemplateTarget
+	}
 	if dispatch.Family != "" {
 		// A unit of another harness never falls back to the coordinator's:
 		// its harness unavailable now (another coordinator, a failed
@@ -676,7 +681,10 @@ func (c *cycle) handOut(in *instance) (Instruction, bool, error) {
 	}
 	if err := c.emit(in, JournalHandedOut, 0, HandedOutData{
 		Name: name, Token: in.Token, Session: c.caller.Session, Harness: c.caller.Harness, Root: c.caller.Root, Expires: c.now().Add(c.e.opts.HandOutWindow), Claim: claim, Output: rel, Segment: c.st.segment().Start,
-		Call: c.handCall, Spawn: &HandOutSpawn{Model: dispatch.Model, Effort: dispatch.Effort, ErrLog: errLog, Harness: string(dispatch.Family)},
+		Call: c.handCall, Spawn: &HandOutSpawn{
+			Model: dispatch.Model, Effort: dispatch.Effort, ErrLog: errLog, Harness: string(dispatch.Family),
+			TemplateTarget: target,
+		},
 	}); err != nil {
 		return Instruction{}, false, err
 	}
@@ -806,15 +814,16 @@ func (c *cycle) callerDispatch(in *instance) DispatchHints {
 		// A replay hands out as the recorded hand-out of this issue that a
 		// child claimed did; the issued record keeps the issue's dispatch.
 		d := in.Issued.Dispatch
-		if m, e, ok := rm.handOut(in.ID, in.Cur, c.st.issuedAt[replayKey(in.ID, in.Cur)]-1); ok {
+		n := c.st.issuedAt[replayKey(in.ID, in.Cur)] - 1
+		if spawn, ok := rm.templateOffer(in.ID, in.Cur, n); ok && spawn != nil && spawn.TemplateTarget != nil {
+			return spawn.applyDispatch(d)
+		}
+		if m, e, ok := rm.handOut(in.ID, in.Cur, n); ok {
 			d.Model, d.Effort = m, e
 		}
 		return d
 	}
-	h := normalizeHarness(c.caller.Harness)
-	if h == "" {
-		h = c.segmentHarness(len(c.st.segments) - 1)
-	}
+	h := c.coordinatorDispatchHarness()
 	// handOutCycle refused a map this harness does not take before any
 	// hand-out, so the error is unreachable here; none is shown models-less.
 	// A family with no harness for this coordinator keeps its unresolved
@@ -823,6 +832,39 @@ func (c *cycle) callerDispatch(in *instance) DispatchHints {
 	d, err := c.resolveDispatch(hints, h, shown(c.currentModels(h)))
 	if err != nil {
 		return hints
+	}
+	return d
+}
+
+func (c *cycle) coordinatorDispatchHarness() string {
+	if h := normalizeHarness(c.caller.Harness); h != "" {
+		return h
+	}
+	return c.segmentHarness(len(c.st.segments) - 1)
+}
+
+// dispatchForOffer preserves the spawn tuple associated with a template claim.
+func (c *cycle) dispatchForOffer(in *instance, u *unit, claim string) DispatchHints {
+	spawn := u.Origins[claim].Spawn
+	if spawn == nil {
+		return c.callerDispatch(in)
+	}
+	k := in.node().kind.(*agentKind)
+	d := hintsOf(k.dispatch)
+	if d.AgentType == "" && spawn.Harness == "" {
+		h := u.HandHarness
+		if h == "" {
+			h = c.coordinatorDispatchHarness()
+		}
+		d.AgentType = harnessAgentType(h)
+	}
+	return spawn.applyDispatch(d)
+}
+
+func (s *HandOutSpawn) applyDispatch(d DispatchHints) DispatchHints {
+	d.Model, d.Effort, d.Family = s.Model, s.Effort, Family(s.Harness)
+	if d.Family != "" {
+		d.AgentType = ""
 	}
 	return d
 }
@@ -1256,7 +1298,7 @@ func (c *cycle) relist(co Coordinator) ([]Instruction, error) {
 		ins.SameClaim = offered // the text says so: two children of it would share the claim
 		if !offered {
 			// No offer of this session and segment to repeat: a fresh one.
-			if ins, offered, err = c.handOut(in); err != nil {
+			if ins, offered, err = c.handOut(in, false); err != nil {
 				return nil, err
 			}
 		}
@@ -1275,12 +1317,11 @@ func (c *cycle) relist(co Coordinator) ([]Instruction, error) {
 // The bool is false when the unit has no offer made to the calling session
 // in the current segment.
 func (c *cycle) sameOffer(in *instance) (Instruction, bool, error) {
-	u := in.Unit
-	cur := c.st.segment()
-	if u == nil || len(u.Offered) == 0 || u.HandSession != c.caller.Session || cur == nil || (u.HandSegment != 0 && u.HandSegment != cur.Start) || in.Issued == nil {
+	claim := c.repeatOfferClaim(in)
+	if claim == "" {
 		return Instruction{}, false, nil
 	}
-	claim := u.Offered[len(u.Offered)-1]
+	u := in.Unit
 	output, err := c.outputAt(u.Name, u.Output)
 	if err != nil {
 		return Instruction{}, false, err
@@ -1290,12 +1331,22 @@ func (c *cycle) sameOffer(in *instance) (Instruction, bool, error) {
 			return Instruction{}, false, err
 		}
 	}
+	dispatch := c.dispatchForOffer(in, u, claim)
 	return Instruction{
 		Run: c.run, State: c.st.qualified(in), Kind: InstructionAgent, Attempt: in.Attempt,
 		Name: u.Name, Output: output, Class: c.st.qualified(in), Brief: c.brief(claim), Claim: claim, Child: in.ID,
-		Dispatch: c.callerDispatch(in), Spawn: c.spawnCommand(claim, c.callerDispatch(in)), ErrLog: u.errLogOf(claim), GitAuthority: in.Issued.GitAuthority, Workspace: in.Issued.Workspace, Context: ContextFresh,
+		Dispatch: dispatch, Spawn: c.spawnCommand(claim, dispatch), ErrLog: u.errLogOf(claim), GitAuthority: in.Issued.GitAuthority, Workspace: in.Issued.Workspace, Context: ContextFresh,
 		PreviousRefusal: previousRefusal(in),
 	}, true, nil
+}
+
+func (c *cycle) repeatOfferClaim(in *instance) string {
+	u := in.Unit
+	cur := c.st.segment()
+	if u == nil || len(u.Offered) == 0 || u.HandSession != c.caller.Session || cur == nil || (u.HandSegment != 0 && u.HandSegment != cur.Start) || in.Issued == nil {
+		return ""
+	}
+	return u.Offered[len(u.Offered)-1]
 }
 
 // relistEvidence is what a whole wait with no fetch showed about an offer,
@@ -1349,7 +1400,13 @@ func (c *cycle) unitsThatFit(order []*instance, others []Instruction, co Coordin
 	}
 	size := func(in *instance) (int, int) {
 		zero := strings.Repeat("0", 16)
-		ins := Instruction{Kind: InstructionAgent, Name: c.offerName(in), Brief: c.brief(zero), Claim: zero, Dispatch: c.callerDispatch(in), NotStarted: relist || c.passedOver(in, co), SameClaim: relist}
+		dispatch := c.callerDispatch(in)
+		if relist {
+			if claim := c.repeatOfferClaim(in); claim != "" {
+				dispatch = c.dispatchForOffer(in, in.Unit, claim)
+			}
+		}
+		ins := Instruction{Kind: InstructionAgent, Name: c.offerName(in), Brief: c.brief(zero), Claim: zero, Dispatch: dispatch, NotStarted: relist || c.passedOver(in, co), SameClaim: relist}
 		if startLogOf(a) != nil {
 			worst := c.childErrLog(strings.Repeat("0", 16))
 			ins.ErrLog = worst

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 )
 
 // RunID identifies one run of a definition.
@@ -882,7 +883,9 @@ type InstructionIssuedData struct {
 	// InputDigest covers the agent's input observations (Agent.Observes) at
 	// issue: the staleness token.
 	InputDigest string `json:",omitempty"`
-	Workspace   string `json:",omitempty"`
+	// TemplateTarget pins the issued variant. Nil means a legacy record.
+	TemplateTarget *prompttmpl.Target `json:",omitempty"`
+	Workspace      string             `json:",omitempty"`
 	// GitAuthority is the state's declared git authority, nil when it declares none.
 	GitAuthority *GitAuthority `json:",omitempty"`
 	// ArtifactHashes is no longer written or read: an allocated artifact that
@@ -1556,6 +1559,8 @@ type HandOutSpawn struct {
 	// Harness is the child's harness when it is not the coordinator's: the
 	// unit is started by the spawn verb as a headless process of it.
 	Harness string `json:",omitempty"`
+	// TemplateTarget is present on a template offer, including an unknown target.
+	TemplateTarget *prompttmpl.Target `json:",omitempty"`
 }
 
 // AttemptStartedData is the payload of attempt_started: the claim of a handed

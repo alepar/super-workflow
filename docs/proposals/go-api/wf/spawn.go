@@ -210,7 +210,7 @@ func (e *Engine) Spawn(run RunID, claim string, co Coordinator, environ []string
 		if hl == nil {
 			return fmt.Errorf("%w: spawn: harness %s has no headless launch", ErrRejected, target)
 		}
-		d := c.callerDispatch(in)
+		d := c.dispatchForOffer(in, u, claim)
 		brief := c.brief(claim)
 		errLog := u.errLogOf(claim)
 		if errLog == "" {

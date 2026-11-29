@@ -121,7 +121,8 @@ func (e *Engine) deliverPage(run RunID, name, claim string, who harness.Caller, 
 				return err
 			}
 		}
-		if u.PagesFetched[key] {
+		binds := u.Bound == "" && claim != ""
+		if u.PagesFetched[key] && (!binds || u.Origins[claim].Spawn == nil) {
 			return nil
 		}
 		startedFirst := u.State.claimed()
@@ -158,7 +159,7 @@ func (e *Engine) deliverPage(run RunID, name, claim string, who harness.Caller, 
 		if fresh {
 			d.Packet = packet
 		}
-		if u.Bound == "" {
+		if binds {
 			d.Claim = claim
 		}
 		return c.emit(in, JournalPromptFetched, 0, d)
@@ -258,7 +259,7 @@ func (c *cycle) buildPromptPacket(in *instance, u *unit, claim string, who harne
 		}
 		defer func() { c.promptPresentation = nil }()
 	}
-	text, inputs, err := p.renderPrompt(c, in, n, c.verbLine("done", args...))
+	text, inputs, err := p.renderPrompt(c, in, n, c.verbLine("done", args...), fetchTemplateTarget(in, u, claim))
 	if err != nil {
 		return nil, err
 	}

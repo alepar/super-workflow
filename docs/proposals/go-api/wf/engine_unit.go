@@ -198,23 +198,31 @@ func (cl unitClaim) merge(add unitClaim) (unitClaim, bool) {
 
 // offer records a claim token a hand-out of u minted; empty (an old record) is
 // none.
-func (u *unit) offer(claim, session string, call, segment int64, errLog string) {
+func (u *unit) offer(claim, session string, call, segment int64, spawn *HandOutSpawn) {
 	if claim != "" {
 		u.Offered = append(u.Offered, claim)
 		if u.Origins == nil {
 			u.Origins = map[string]offerOrigin{}
 		}
-		u.Origins[claim] = offerOrigin{Session: session, Call: call, Segment: segment, ErrLog: errLog}
+		origin := offerOrigin{Session: session, Call: call, Segment: segment}
+		if spawn != nil {
+			origin.ErrLog = spawn.ErrLog
+			if spawn.TemplateTarget != nil {
+				origin.Spawn = spawn
+			}
+		}
+		u.Origins[claim] = origin
 	}
 }
 
 // offerOrigin is the coordinator session, next call and harness segment of
 // one hand-out.
 type offerOrigin struct {
-	Session string `json:",omitempty"`
-	Call    int64  `json:",omitempty"`
-	Segment int64  `json:",omitempty"`
-	ErrLog  string `json:",omitempty"` // the stderr file the hand-out chose, "" when its adapter has none
+	Session string        `json:",omitempty"`
+	Call    int64         `json:",omitempty"`
+	Segment int64         `json:",omitempty"`
+	ErrLog  string        `json:",omitempty"` // the stderr file the hand-out chose, "" when its adapter has none
+	Spawn   *HandOutSpawn `json:",omitempty"` // recorded launch for a template offer
 }
 
 // errLogOf is the stderr file the hand-out that minted token recorded.
@@ -227,14 +235,6 @@ func (d *HandedOutData) childHarness() string {
 		return ""
 	}
 	return d.Spawn.Harness
-}
-
-// spawnErrLog is the stderr file a handed_out record carries.
-func (d *HandedOutData) spawnErrLog() string {
-	if d.Spawn == nil {
-		return ""
-	}
-	return d.Spawn.ErrLog
 }
 
 // conflict names the first field of add that contradicts cl.
@@ -532,7 +532,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			if d.Output != "" {
 				u.Output = d.Output
 			}
-			u.offer(d.Claim, d.Session, d.Call, u.HandSegment, d.spawnErrLog())
+			u.offer(d.Claim, d.Session, d.Call, u.HandSegment, d.Spawn)
 			return true, nil
 		}
 		if _, used := st.names[d.Name]; used || st.retired[d.Name] {
@@ -550,7 +550,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		in.Unit = &unit{Name: d.Name, State: UnitHanded, Attempt: in.Attempt, Token: d.Token,
 			HandedAt: r.At, HandExpires: d.Expires, Predecessor: pred, Output: d.Output, HandSession: d.Session,
 			HandHarness: d.Harness, HandRoot: d.Root, ChildHarness: d.childHarness(), FirstHandedAt: r.At, SessionSince: r.At, HandCall: d.call(r), HandSegment: st.countHandOut(d)}
-		in.Unit.offer(d.Claim, d.Session, d.Call, in.Unit.HandSegment, d.spawnErrLog())
+		in.Unit.offer(d.Claim, d.Session, d.Call, in.Unit.HandSegment, d.Spawn)
 		st.names[d.Name] = unitRef{Instance: in.ID, State: in.Cur, Attempt: in.Attempt}
 		st.nameToken[d.Name] = d.Token
 	case *HeadlessStartedData:

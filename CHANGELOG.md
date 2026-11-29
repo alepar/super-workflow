@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### What changed
+
+- Typed prompt templates can select the resolved child model family with
+  `#match @model` and capability class with `#match @class`. The variant
+  follows the offer's claim on fetch and replay. An inherited or unknown
+  model uses the template's default arms.
+
+### Upgrading
+
+- The engine records optional `TemplateTarget` facts on typed
+  `instruction_issued` records and each `handed_out` record's `Spawn`. Journal
+  consumers should keep these facts with the offer's claim token. A present
+  target with empty selectors pins the default. An older offer without a
+  target falls back to its recorded issue target, or the default when the
+  issue has no facts. An already recorded prompt packet keeps its bytes.
+  The runtime facts do not change the definition hash. When eligible offers
+  have different targets, a first fetch must specify `--claim`.
+- `wf.Reference` is a permanent check error in typed prompt templates.
+  Put large inputs in files and pass their paths.
+
 ## v0.4.25
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`

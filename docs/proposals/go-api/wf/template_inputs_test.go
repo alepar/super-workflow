@@ -125,7 +125,8 @@ func TestTemplateInputDeclarationsRejectUnsupportedPresentation(t *testing.T) {
 		in      Input
 		message string
 	}{
-		{Reference(ShellBound("word", "text"), true), "2b"},
+		{Reference(ShellBound("word", "text"), true), "deprecated; large inputs go to a file"},
+		{Reference(ShellBound("word", "text"), false), "deprecated; large inputs go to a file"},
 		{Bound("dynamic", "{workspace}"), "provenance"},
 		{Untrusted("text", ShellWords("words", "a b")), "text"},
 	}

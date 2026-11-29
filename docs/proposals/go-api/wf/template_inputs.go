@@ -145,7 +145,7 @@ func templateInputSchema(n *node) (prompttmpl.Schema, error) {
 		d := in.inputRef()
 		name := templateInputName(d)
 		if d.referenceDeclared {
-			return schema, fmt.Errorf("template input %q: Reference requires typed pagination in slice 2b", name)
+			return schema, fmt.Errorf("template input %q: Reference is deprecated; large inputs go to a file", name)
 		}
 		if _, exists := schema.Inputs[name]; exists {
 			return schema, fmt.Errorf("duplicate template input %q", name)

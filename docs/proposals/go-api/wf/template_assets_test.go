@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
@@ -52,17 +53,24 @@ func TestTemplateLintDoesNotFollowEscapingLink(t *testing.T) {
 	}
 }
 
-func TestTemplateLintRejectsModelMatchInAnInclude(t *testing.T) {
+func TestTemplateLintChecksModelMatchesInAnInclude(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "entry.tmpl.md", "{{> child}}\n")
 	writeFile(t, root, "child.tmpl.md", "{{#match @model}}\n{{#when claude}}\nClaude\n{{#otherwise}}\nOther\n{{/match}}\n")
 	d, _ := simple("template-model", wf.PromptTemplate("{assets}/entry.tmpl.md"))
 	d.Assets(root)
+	if ps := wf.CheckTemplates(d); len(ps) != 0 {
+		t.Fatalf("lint rejected a supported family in an included template: %v", ps)
+	}
+	writeFile(t, root, "child.tmpl.md", "{{#match @class}}\n{{#when high}}\nHigh\n{{/match}}\n")
 	ps := wf.CheckTemplates(d)
-	if !slices.ContainsFunc(ps, func(p wf.Problem) bool {
-		return p.Rule == wf.RulePromptTemplate && strings.Contains(p.Msg, "child.tmpl.md:1:1") && strings.Contains(p.Msg, "2b")
-	}) {
-		t.Fatalf("lint accepted model selection in an included template: %v", ps)
+	if len(ps) != 2 {
+		t.Fatalf("lint = %v, want invalid case and missing otherwise", ps)
+	}
+	for _, p := range ps {
+		if p.TemplateDiagnostic == nil || p.TemplateDiagnostic.Code != prompttmpl.EnumCoverage || p.TemplateDiagnostic.Pos.File != "child.tmpl.md" {
+			t.Fatalf("lint = %v, want model match error in the included template", p)
+		}
 	}
 }
 

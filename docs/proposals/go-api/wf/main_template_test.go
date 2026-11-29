@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -160,6 +161,69 @@ func TestTemplateCLIRejectsInvalidInputFiles(t *testing.T) {
 			code, _, stderr := cliCall(cfg, "wf", "prompt", "render", "--state", state, "--inputs", inputs)
 			if code == 0 || !strings.Contains(stderr, test.want) {
 				t.Fatalf("render exited %d: %s", code, stderr)
+			}
+		})
+	}
+}
+
+func TestTemplateCLIListsReachableModelFamilies(t *testing.T) {
+	root := t.TempDir()
+	templateCLIFile(t, root, "entry.tmpl.md", `{{#section chosen}}
+{{> content}}
+{{/section}}
+{{#section unused}}
+{{#match @model}}{{#when open}}Open{{#otherwise}}Other{{/match}}
+{{/section}}
+`)
+	templateCLIFile(t, root, "content.tmpl.md", `{{#match @model}}
+{{#when gpt}}{{#match @model}}{{#when gpt}}GPT{{#otherwise}}Other{{/match}}
+{{#when claude}}Claude
+{{#otherwise}}Other
+{{/match}}
+{{#match @class}}{{#when top}}Top{{#otherwise}}Other{{/match}}
+`)
+	d, _ := simple("preview", wf.PromptTemplate("{assets}/entry.tmpl.md").Section("chosen"))
+	d.Assets(root)
+	cfg := wf.MainConfig{Binary: "example", Defs: []wf.Registration{{Def: d}}}
+	out := templateCLI(t, cfg, "list")
+	var listed struct {
+		Templates []struct {
+			Families []string `json:"families"`
+		} `json:"templates"`
+	}
+	if err := json.Unmarshal([]byte(out), &listed); err != nil || len(listed.Templates) != 1 || !slices.Equal(listed.Templates[0].Families, []string{"claude", "gpt"}) {
+		t.Fatalf("list = %s, %v, want each reachable family once", out, err)
+	}
+}
+
+func TestTemplateCLIPreviewsConcreteModel(t *testing.T) {
+	root := t.TempDir()
+	templateCLIFile(t, root, "entry.tmpl.md", `{{#match @model}}{{#when gpt}}GPT family{{#otherwise}}Default family{{/match}}
+{{#match @class}}{{#when top}}Top class{{#when strong}}Strong class{{#otherwise}}Default class{{/match}}
+`)
+	d, _ := simple("preview", wf.PromptTemplate("{assets}/entry.tmpl.md"))
+	d.Assets(root)
+	state := wf.Inspect(d).States[0].Path
+	cfg := wf.MainConfig{Binary: "example", Defs: []wf.Registration{{Def: d}}}
+	for _, tc := range []struct {
+		model, family, class string
+	}{
+		{"gpt-6.2-astra", "GPT family", "Top class"},
+		{"gpt-6.2-sol", "GPT family", "Strong class"},
+		{"gpt-unlisted", "Default family", "Default class"},
+		{"", "Default family", "Default class"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			args := []string{"render", "--state", state}
+			if tc.model != "" {
+				args = append(args, "--model", tc.model)
+			}
+			out := templateCLI(t, cfg, args...)
+			var preview struct {
+				Prompt string `json:"prompt"`
+			}
+			if err := json.Unmarshal([]byte(out), &preview); err != nil || !strings.HasPrefix(preview.Prompt, tc.family+"\n"+tc.class+"\n") {
+				t.Fatalf("preview = %s, %v, want %q and %q", out, err, tc.family, tc.class)
 			}
 		})
 	}
