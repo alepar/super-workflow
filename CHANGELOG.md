@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased
+## v0.4.24
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.4.24`. GitHub installs use the plugin tag
+`plugin-v0.4.24`. This release fixes two gaps in typed prompt templates and
+documents a v0.4.23 change to issued inputs. Definitions that do not use
+typed templates keep their hash and journal bytes.
+
+### What changed
+
+- **Typed paths in templates (sw-k9vn).** `wf.BoundPath(name, template)`
+  binds a scope-substituted path as a typed path, so a template renders it
+  as an escaped code span and a path holding a backtick no longer fails
+  placement. Write `{{report}}` without backticks around it.
+- **The typed Submission keeps its worktree warning (sw-9slu).** A result
+  file left in a worktree stops its removal; v0.4.23's typed Submission
+  omitted that sentence.
 
 ### Upgrading
 
