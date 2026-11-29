@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## v0.4.28
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.4.28`. GitHub installs use the plugin tag
+`plugin-v0.4.28`.
 
 Crash recovery no longer re-applies an effect without limit. Three recovery
 paths still did after v0.4.25: a keyed command whose Check answers not done,
