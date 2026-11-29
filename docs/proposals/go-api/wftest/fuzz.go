@@ -1151,7 +1151,45 @@ func (f *fuzzRun) corpus(in wf.Instruction, corpus map[string][]json.RawMessage)
 	return nil
 }
 
-func (f *fuzzRun) find(rule, why string) { f.findAt(f.last.State, rule, why) }
+// find records a finding at the last handed-out instruction's state. A
+// liveness finding whose journal ends in an open effect_intent is filed at
+// the state that owns the intent instead: that effect is what the run keeps
+// recovering, whatever instruction came before it.
+func (f *fuzzRun) find(rule, why string) {
+	if rule == "liveness" || rule == "loops-unbounded" {
+		if state, ok := f.openIntentState(); ok {
+			f.findAt(state, rule, why)
+			return
+		}
+	}
+	f.findAt(f.last.State, rule, why)
+}
+
+// openIntentState is the definition path of the instance state that owns the
+// effect_intent the journal ends in, from the run's status.
+func (f *fuzzRun) openIntentState() (string, bool) {
+	if f.runner == nil || f.engine == nil {
+		return "", false
+	}
+	records := f.runner.trace().Journal()
+	if len(records) == 0 {
+		return "", false
+	}
+	last := records[len(records)-1]
+	if last.Kind != wf.JournalEffectIntent {
+		return "", false
+	}
+	status, err := f.engine.Status(f.runner.id)
+	if err != nil {
+		return "", false
+	}
+	for _, in := range status.Instances {
+		if in.ID == last.Instance {
+			return f.defOf(in.ID) + "/" + in.State, true
+		}
+	}
+	return "", false
+}
 
 // findAt records the first finding at state, a path relative to the root
 // definition or already qualified by it.

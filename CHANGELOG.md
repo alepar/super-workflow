@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+### What changed
+
+- **Crash re-runs of idempotent commands are bounded (sw-le3n).** Recovery
+  used to re-run an open `.Key(...).Idempotent()` command intent under the
+  same seq with nothing journaled, so a command that stopped its coordinator
+  on every apply looped forever. Recovery now re-runs it once, free, as a
+  fresh `effect_intent`; if that re-run is found open in turn, the Key's
+  Check decides: done settles it, not done re-applies, unknown is Uncertain
+  (the state's `OnClass(Uncertain)` route, else manual verification).
+  `wftest.Check` no longer reports `loops-unbounded` for such a command.
+- **Loop findings name the open effect's state.** A `wftest` liveness or
+  `loops-unbounded` finding whose journal ends in an open `effect_intent`
+  is filed at the state that owns the intent, not at the last instruction's
+  state or the definition's name.
+- **Uncertain applies to every command.** The inspection no longer marks the
+  Uncertain class inapplicable for an idempotent command, so coverage asks
+  for its route like any other command's. `wftest.Check` adds a sustained
+  `effect-uncertain` coverage run for each inline idempotent command, which
+  reaches that route through the second recovery's Check.
+
+### Upgrading
+
+- **New journal field.** The crash re-run's `effect_intent` carries
+  `Rerun: {Of: <open intent seq>, Reason, Inline: true}` (`Pid` and `Pgid`
+  are zero). `Inline` is new and omitted when false; no record kind is
+  added. Events show it as `re-run of effect <seq>`, and `status` does not
+  list it as a dead detached launch.
+- **Held runs.** A run held with an open idempotent command intent written
+  by an earlier engine has no `Rerun` on that intent, so the first recovery
+  after the upgrade takes the one free re-run and journals the new intent;
+  only if that re-run is also found open does the Check decide. A re-run of
+  a dead detached launch (`Rerun` without `Inline`) recovers as before.
+  An older engine reading the new record ignores `Inline` and treats the
+  intent as a dead-launch re-run, so do not downgrade a run that has one.
+
 ## v0.4.24
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`

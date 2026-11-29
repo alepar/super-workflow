@@ -345,8 +345,11 @@ func (c *Command[S]) Key(parts ...string) *Command[S] {
 	return c
 }
 
-// Idempotent declares the command safe to run again: recovery re-runs it with
-// no Check. It needs a Key (lint command-key). It returns c.
+// Idempotent declares the command safe to run again: recovery re-runs an open
+// intent once with no Check, journaled as a fresh effect_intent and spending
+// no attempt. A re-run found open in turn is asked through the Key's Check like
+// any keyed command, so it may become Uncertain. It needs a Key (lint
+// command-key). It returns c.
 func (c *Command[S]) Idempotent() *Command[S] {
 	c.k.idempotent = true
 	return c

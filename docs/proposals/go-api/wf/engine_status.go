@@ -562,7 +562,7 @@ func (c *cycle) statusReasons(rs *RunStatus, now time.Time) {
 				if start, max := cmd.detachedClock(); max > 0 {
 					oi.Due = start.Add(max)
 				}
-				if r := cmd.Rerun; r != nil {
+				if r := cmd.Rerun; r != nil && !r.Inline {
 					oi.Reason, oi.RerunOf = r.Reason, r.Of
 					if cmd.Started == nil {
 						oi.WaitGroup = r.Pgid

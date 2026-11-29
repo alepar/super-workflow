@@ -364,7 +364,8 @@ type cmdIntent struct {
 	Result *EffectResultData
 	// At, Max, Rerun and Mode are the effect_intent's stamp, detached maximum
 	// duration, the dead launch it re-runs and its detach mode. Dead counts the
-	// dead launches of this step attempt before this one.
+	// dead detached launches of this step attempt before this one (an Inline
+	// crash re-run is not one).
 	At    time.Time     `json:",omitzero"`
 	Max   time.Duration `json:",omitempty"`
 	Rerun *EffectRerun  `json:",omitempty"`
@@ -582,7 +583,10 @@ func (st *runState) apply(r JournalRecord) error {
 			next := &cmdIntent{Seq: r.Seq, Effect: d.Effect, At: r.At, Max: d.Max, Rerun: d.Rerun, Mode: d.Mode}
 			st.detach = lowerMode(st.detach, d.Mode)
 			if prev := in.Cmd; d.Rerun != nil && prev != nil && prev.Seq == d.Rerun.Of && prev.Result == nil {
-				next.Dead = prev.Dead + 1
+				next.Dead = prev.Dead
+				if !d.Rerun.Inline {
+					next.Dead++
+				}
 			}
 			in.Cmd = next
 		}

@@ -1151,11 +1151,17 @@ type EffectIntentData struct {
 // EffectRerun is the dead launch an effect_intent re-runs: its intent seq and
 // process (from its effect_started or, when that was lost, its proc record) and
 // why it died (the tail of its .log, else a note naming the pid).
+//
+// Inline marks the one free re-run crash recovery gives an Idempotent command
+// whose intent Of was found open: the launch ran inside a coordinator that
+// stopped before journaling its result, so there is no process to wait on.
+// An intent that is itself such a re-run is not re-run again for free.
 type EffectRerun struct {
 	Of         int64
 	Pid, Pgid  int
 	StartTicks uint64 `json:",omitempty"`
 	Reason     string
+	Inline     bool `json:",omitempty"`
 }
 
 // EffectResultData is the payload of effect_result: the outcome of the intent

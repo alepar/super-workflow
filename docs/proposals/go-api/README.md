@@ -128,7 +128,11 @@ answers done is not applied again. Implement `wf.CheckResultRuntime` to return
 what the check found, such as the created issue; it is journaled on the
 `done` result, so later states read it as they would an applied result. A
 NonIdempotent effect has no check, so an effect in doubt goes to manual
-verification instead. An Apply that finds the world neither done nor not done
+verification instead. A Command declared `.Idempotent()` is re-run once after
+a crash with no check and no attempt spent, journaled as a fresh
+`effect_intent` whose `Rerun` names the open one with `Inline` set. If that
+re-run is found open in turn, its Key's check decides as above, so a command
+that kills its coordinator every time ends Uncertain instead of looping. An Apply that finds the world neither done nor not done
 for its effect returns `wf.ErrUncertain`: nothing is applied, and the effect
 is journaled `uncertain`, like a timed-out call.
 

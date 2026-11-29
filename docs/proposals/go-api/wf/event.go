@@ -208,6 +208,9 @@ func (c *cycle) events(baseline int64, cursor bool, due []dueDeadline) []Event {
 				continue
 			}
 			ev.Kind, ev.Detail = EventEffect, fmt.Sprintf("re-run after dead launch %d: %s", rr.Of, rr.Reason)
+			if rr.Inline {
+				ev.Detail = fmt.Sprintf("re-run of effect %d: %s", rr.Of, rr.Reason)
+			}
 		case JournalEffectResult:
 			d, err := decodeData(r)
 			if err != nil {

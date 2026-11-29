@@ -64,11 +64,8 @@ func (s StateView) DefaultEdgeInapplicable(index int) string {
 		if hasEdges {
 			return ""
 		}
-		if k, ok := s.node.kind.(*commandKind); ok {
-			if !k.idempotent {
-				return ""
-			}
-			return "idempotent command retries its open intent; no edge effect can become uncertain"
+		if _, ok := s.node.kind.(*commandKind); ok {
+			return ""
 		}
 		return "no command or edge effect can leave an unresolved intent"
 	case Stale:

@@ -37,6 +37,12 @@ func checkRepeatedFaultPaths(factory func() *Sim, cfg CheckConfig, record func(*
 				for _, class := range []string{"effect-error", "effect-adverse", "effect-unavailable"} {
 					run(state, effect, class)
 				}
+				// An inline idempotent command re-runs an uncertain apply once
+				// for free; only a sustained fault reaches its Check and the
+				// Uncertain route.
+				if state.Idempotent && state.Detached == 0 {
+					run(state, effect, "effect-uncertain")
+				}
 			}
 			for _, observation := range state.ObservationKinds() {
 				for _, class := range []string{"observation-unavailable", "observation-error"} {
