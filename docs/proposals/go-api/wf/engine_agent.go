@@ -276,7 +276,7 @@ func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit str
 		return "", nil, err
 	}
 	if !ok {
-		return "", nil, fmt.Errorf("%w: the prompt cannot be rendered: see the journal", ErrRejected)
+		return "", nil, errPromptNotRendered
 	}
 	return text, inputs, nil
 }

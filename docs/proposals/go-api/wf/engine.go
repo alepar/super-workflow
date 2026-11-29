@@ -121,8 +121,12 @@ type EngineOptions struct {
 	// GivenParams are the param names the caller gave (run --param), as
 	// against those the registration derived; run_started journals them, so
 	// a resume line repeats only what was given.
-	GivenParams   []string
-	HandOutWindow time.Duration // default 2m: a handed unit not started by then is lost
+	GivenParams []string
+	// HandOutWindow (default 2m) is how long a unit handed to a coordinator
+	// whose session the engine cannot read may stay unclaimed while no unit
+	// of the run is claimed; it is then offered again. Nothing is lost
+	// before the claim.
+	HandOutWindow time.Duration
 	SpawnWindow   time.Duration // default 3m: a unit claimed by started and never fetched is lost by then (except wave aliases)
 	// UnstartedGrace (default 5m) is how long a unit handed to a coordinator
 	// session may stay unfetched before that coordinator's next offers it
@@ -2358,6 +2362,7 @@ const (
 	failSubmitted                   // a validation refusal of the submitted output
 	failChild                       // the child's own failed verb
 	failGaveUp                      // the coordinator's give-up of an ended child: a halt it causes is not offered back to it
+	failRefusal                     // the engine could not build the unit's prompt at its first fetch: no backoff (refuseUnbuilt)
 )
 
 // failSubmitted fails the attempt as Refused for a validation refusal of its
@@ -2368,8 +2373,10 @@ func (c *cycle) failSubmitted(in *instance, n *node, reasons []string, fp string
 }
 
 func (c *cycle) failAs(in *instance, n *node, class OutcomeClass, reasons []string, fp string, origin failOrigin) error {
-	if scheduled, err := c.backoff(in, n, class, reasons, origin == failChild); scheduled || err != nil {
-		return err
+	if origin != failRefusal {
+		if scheduled, err := c.backoff(in, n, class, reasons, origin == failChild); scheduled || err != nil {
+			return err
+		}
 	}
 	rd, err := c.decide(in, n, class, reasons, fp)
 	if err != nil {

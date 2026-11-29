@@ -1107,8 +1107,11 @@ const childFailedInstruction = "run your failed command with --reason saying wha
 const childHeldInstruction = "run failed with the same --claim and --reason saying what blocked you and what you need, so the run can route it."
 
 // childExitInstruction is for a child with no failed to run: its failed was
-// itself refused, its attempt is spent (the run has recorded why), or its
-// fetch bound nothing, so it never took the unit.
+// itself refused, its attempt is spent (the run has recorded why: a refused
+// done, or a first fetch whose prompt the engine could not build), or its
+// fetch bound nothing, so it never took the unit (another child owns it, or
+// its offer expired). In each case the coordinator's next has an outcome: the
+// recorded route, or the unit with its owner or offered again.
 const childExitInstruction = "tell your coordinator the exact error and end only your child task. The coordinator continues with next."
 
 // childBlocked is what a child that cannot resolve verb's error does next.
@@ -1892,7 +1895,13 @@ func (c *cli) validated(res SubmitResult) int {
 func (c *cli) fromError(cmd string, err error) int {
 	var accepted *alreadyAccepted
 	var failed *alreadyFailed
+	var unbuilt *PromptRefusedError
 	switch {
+	case errors.As(err, &unbuilt):
+		fmt.Fprintf(c.stderr, "%s: refused: %v\n", cmd, unbuilt)
+		fmt.Fprintf(c.stderr, "%s: this attempt is spent\n", cmd)
+		c.refusalSpent()
+		return exitRefused
 	case errors.As(err, &accepted):
 		fmt.Fprintln(c.stdout, accepted.Error())
 		return exitOK

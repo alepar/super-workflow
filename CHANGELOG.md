@@ -21,6 +21,33 @@
   for its route like any other command's. `wftest.Check` adds a sustained
   `effect-uncertain` coverage run for each inline idempotent command, which
   reaches that route through the second recovery's Check.
+- **An engine refusal before the claim is an outcome (sw-da2h).** A unit
+  whose prompt the engine refuses to build at its first fetch was handed
+  out without end: the failed fetch journaled nothing, `failed` needs a
+  claimed unit, and nothing expires before the claim. Two refusals now
+  settle the attempt, because any child would get the same one: a paged
+  page that cannot fit the fetching child's envelope, and a definition
+  error found while building the prompt. The fetch claims the unit for the
+  fetching child and fails the attempt `blocked` with the refusal as its
+  reason, skipping any backoff schedule, so the state's Blocked route (or
+  the recovery offer) decides. A render that journals its own failure
+  (an off-candidates prompt selector, for one) was already settled; the
+  fetch now drives the run past it at once. The child gets
+  `wf.PromptRefusedError`; through the CLI it exits 5, is told the attempt
+  is spent and ends its task.
+- **Transient faults are not refusals.** An I/O error while building the
+  prompt (a result directory that cannot be created, a prompt file that
+  cannot be written) records nothing, as before: the unit stays handed and
+  is offered again. An absent child is still offered again without end.
+- **Typed page overflow.** A paged prompt that cannot fit its envelope is
+  refused with `wf.PromptOverflowError`: unit, reference (if any), page,
+  framing bytes, envelope and overflow per bound.
+- **No fit check at hand-out.** The envelope belongs to the fetching child:
+  the CLI derives it from the child's own harness and environment, which
+  `next` cannot see, and a headless child may run another harness. A check
+  in `next` would either guess and wrongly settle a unit its child could
+  fetch, or use the largest envelope and catch little. Settling at the
+  first fetch caps the cost of an unfit prompt at one child spawn.
 
 ### Upgrading
 
@@ -36,6 +63,17 @@
   a dead detached launch (`Rerun` without `Inline`) recovers as before.
   An older engine reading the new record ignores `Inline` and treats the
   intent as a dead-launch re-run, so do not downgrade a run that has one.
+- **Journal shape (refused first fetch).** No new record kinds or fields. A
+  first fetch refused for page overflow now appends `attempt_started` (the
+  fetching child's claim, with no lease), then `refused` of class `blocked`
+  whose reason is the overflow's text, then whatever the Blocked route takes
+  (a definition error found there appends the `refused` halt instead).
+  Before, it appended nothing. Such a `refused` never follows a
+  `backoff_scheduled`.
+- **Held runs (overflowing prompts).** A run already looping on an
+  overflowing unit settles the next time a child fetches it with this
+  binary: the unit leaves the hand-out loop and takes its Blocked route.
+  Other runs are unchanged.
 
 ## v0.4.24
 

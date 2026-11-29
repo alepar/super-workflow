@@ -403,10 +403,19 @@ func (e *Engine) promptFetch(run RunID, name, claim string, who harness.Caller, 
 		if !ok {
 			return fmt.Errorf("%w: prompt: state %s has no prompt", ErrRejected, n.name)
 		}
+		// A first fetch the engine refuses to build a prompt for settles
+		// the attempt (refuseUnbuilt); a later one leaves the claim with
+		// its child, which runs failed.
+		refuse := func(err error) error {
+			if u.FetchedAt.IsZero() {
+				return c.refuseUnbuilt(in, u, name, who, err)
+			}
+			return err
+		}
 		args := []string{name, "--output", "<file>"}
 		output, err := c.outputPath(name)
 		if err != nil {
-			return err
+			return refuse(err)
 		}
 		if output != "" {
 			args = []string{name}
@@ -415,7 +424,7 @@ func (e *Engine) promptFetch(run RunID, name, claim string, who harness.Caller, 
 			args = append([]string{"--claim", claim}, args[1:]...)
 		}
 		if text, f.Inputs, err = p.renderPrompt(c, in, n, c.verbLine("done", args...)); err != nil {
-			return err
+			return refuse(err)
 		}
 		text += "\n\n" + c.childRules(name, output, claim) + "\n\n" + c.finishLine(name, output, claim) + "\n"
 		f.Prompt = text
@@ -430,7 +439,7 @@ func (e *Engine) promptFetch(run RunID, name, claim string, who harness.Caller, 
 		if text, promptDir, err = deliverPrompt(text, runDir, name, func(body string) string {
 			return c.childPage(name, output, workspace, body, claim)
 		}); err != nil {
-			return err
+			return refuse(err)
 		}
 		startedFirst := u.State.claimed() // a started claimed it before this fetch
 		if u.State == UnitHanded {

@@ -1432,6 +1432,9 @@ func (c *cycle) passNow() time.Time {
 // long as the run goes on, each time with what its last spawn printed, and
 // no count of them ends the session. Each offer waits for its evidence (a
 // later offer's fetch, the grace, or J4's whole wait), so next never spins.
+// This covers an absent child only: a fetch the engine refused because it
+// could not build the prompt settled the attempt (refuseUnbuilt), so that
+// unit is no longer handed.
 func (c *cycle) unstartedCause(u *unit) string {
 	switch {
 	case u.State != UnitHanded || u.HandSession == "":

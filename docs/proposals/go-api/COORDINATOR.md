@@ -583,6 +583,18 @@ fetched is offered again only in two cases:
   coordinator never spawned it). A coordinator with a session gets its own
   hand-out again only as `not started yet`, at the end of a wait (above).
 
+Absence before the claim costs nothing, but a refusal of the engine's own is
+an outcome. When the engine refuses to build a unit's prompt at its first
+fetch, so that any child would be refused the same way (page one of a paged
+prompt does not fit the child's output envelope, or the prompt does not
+render), that fetch records the attempt as failed `blocked` with the refusal
+as its reason, skipping any backoff: waiting would build the same prompt. The
+state's Blocked route (or, with none, the recovery offer of section 7a)
+decides what comes next, and the child is told its attempt is spent and to
+end its task. The unit is not offered again as never started. A transient
+fault (a result directory that cannot be created) records nothing: the unit
+stays handed, as for an absent child.
+
 A re-offer keeps the unit's name and mints a fresh claim token; the end of a
 wait that only shows you your own unstarted units again mints none (above). A
 late child from the first offer still claims with its own token. A second child for an

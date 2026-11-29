@@ -453,7 +453,7 @@ call	wf/paged_delivery.go	cycle.buildPromptPacket	strings.Cut	1	seed, unclassifi
 call	wf/paged_delivery.go	cycle.buildPromptPacket	strings.Join	1	seed, unclassified
 call	wf/paged_delivery.go	cycle.buildPromptPacket	strings.TrimPrefix	1	seed, unclassified
 call	wf/paged_delivery.go	isCommandLine	strings.HasPrefix	3	F7 model text prefix-tested
-call	wf/paged_delivery.go	pageFits	strings.Split	1	seed, unclassified
+call	wf/paged_delivery.go	pageExcess	strings.Split	1	seed, unclassified
 call	wf/paged_delivery.go	pageText	strings.Join	3	seed, unclassified
 call	wf/paged_delivery.go	readableLines	strings.Split	1	seed, unclassified
 call	wf/paged_delivery.go	referenceSections	strings.Split	1	seed, unclassified

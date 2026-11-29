@@ -610,7 +610,13 @@ is idempotent.
 The adapter bounds each complete response by bytes, physical lines and columns:
 6 KiB where the route is known to allow it, a 3 KiB fallback, at most 150 lines
 and 100 columns. Smaller configured output limits lower the envelope. Unicode
-characters conservatively count as two columns. Impossible framing is refused.
+characters conservatively count as two columns. Impossible framing is refused
+with a typed `wf.PromptOverflowError` (unit, page, framing bytes, envelope and
+overflow). Such a refusal at a unit's first fetch, like a render refusal, is
+the attempt's outcome: the fetch claims the unit, fails it `blocked` with the
+refusal as its reason and returns `wf.PromptRefusedError`, so the state's
+Blocked route decides; the unit is not handed out again. A transient I/O
+error leaves the unit handed.
 The identity, goal, required-reference manifest and finishing commands appear
 on the first and last pages. `prompt --json` is unavailable in this mode.
 

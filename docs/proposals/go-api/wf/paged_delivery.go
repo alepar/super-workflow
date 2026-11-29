@@ -3,6 +3,7 @@ package wf
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -90,7 +91,7 @@ func (e *Engine) deliverPage(run RunID, name, claim string, who harness.Caller, 
 		if fresh {
 			packet, err = c.buildPromptPacket(in, u, claim, who, req.Envelope)
 			if err != nil {
-				return err
+				return c.refuseUnbuilt(in, u, name, who, err)
 			}
 		}
 		pages, codes := packet.Pages, packet.Codes
@@ -165,7 +166,12 @@ func (e *Engine) deliverPage(run RunID, name, claim string, who harness.Caller, 
 	return result, e.childClaimError(run, "prompt", err)
 }
 
-func (c *cycle) buildPromptPacket(in *instance, u *unit, claim string, who harness.Caller, envelope harness.PromptEnvelope) (*PromptPacket, error) {
+func (c *cycle) buildPromptPacket(in *instance, u *unit, claim string, who harness.Caller, envelope harness.PromptEnvelope) (_ *PromptPacket, err error) {
+	defer func() {
+		if overflow := (*PromptOverflowError)(nil); errors.As(err, &overflow) {
+			overflow.Unit = u.Name
+		}
+	}()
 	n := in.node()
 	p, ok := n.kind.(prompter)
 	if !ok {
@@ -222,6 +228,9 @@ func (c *cycle) buildPromptPacket(in *instance, u *unit, claim string, who harne
 			pages, codes, e := pageText(rendered, header, env, func(page int, code string) string {
 				return c.pageFetchLine("read", refID, claim, page, code)
 			}, nonce+refID, commandPrefix, false)
+			if overflow := (*PromptOverflowError)(nil); errors.As(e, &overflow) {
+				overflow.Reference = key
+			}
 			if e != nil {
 				return "", e
 			}
@@ -441,6 +450,77 @@ func (b pageBody) fit(start, limit int, fixed string, env harness.PromptEnvelope
 	return fit
 }
 
+// PromptOverflowError is a paged prompt the engine cannot deliver within its
+// fetcher's envelope: a page's framing (its header, the contract on page one,
+// the continuation command) leaves no room for one line of the body, or a
+// finished page exceeds the envelope. Nothing a re-offer changes makes it fit.
+type PromptOverflowError struct {
+	Unit string
+	// Reference is the prompt input whose reference pages overflowed; "" for
+	// the unit's own prompt pages.
+	Reference string
+	Page      int
+	Framing   int // bytes of the page's framing
+	Envelope  harness.PromptEnvelope
+	// Overflow is by how much the smallest page exceeds Envelope in each of
+	// its bounds; zero where it fits.
+	Overflow harness.PromptEnvelope
+}
+
+func (e *PromptOverflowError) Error() string {
+	what := "prompt"
+	if e.Reference != "" {
+		what = "reference " + e.Reference
+	}
+	return fmt.Sprintf("prompt envelope cannot fit contract, payload and continuation: unit %s, %s page %d has %d bytes of framing; the envelope is %d bytes, %d lines, %d columns; the page is over by %d bytes, %d lines, %d columns",
+		e.Unit, what, e.Page, e.Framing, e.Envelope.Bytes, e.Envelope.Lines, e.Envelope.Columns, e.Overflow.Bytes, e.Overflow.Lines, e.Overflow.Columns)
+}
+
+// smallest is the size of the smallest page fit could cut from start: fixed,
+// a continued data block's reopening, and body lines up to the first cut it
+// may take.
+func (b pageBody) smallest(start, limit int, fixed string) (size, rows int) {
+	size, rows = len(fixed), strings.Count(fixed, "\n")
+	if fence := b.cuts[start].fence; fence != nil {
+		size += len(fence.open)
+		rows += fence.openRows
+	}
+	for i := start; i < max(limit, start+1) && i < len(b.lines); i++ {
+		size += len(b.lines[i]) + 1
+		rows++
+		cut := b.cuts[i+1]
+		if cut.blocked {
+			continue
+		}
+		if cut.fence != nil {
+			size += len(cut.fence.close)
+			rows++
+		}
+		break
+	}
+	return size, rows
+}
+
+// pageExcess is by how much page exceeds env in each bound (pageFits).
+func pageExcess(page string, env harness.PromptEnvelope, commandPrefix string) harness.PromptEnvelope {
+	over := harness.PromptEnvelope{Bytes: max(0, len(page)-env.Bytes), Lines: max(0, strings.Count(page, "\n")-env.Lines)}
+	for _, line := range strings.Split(page, "\n") {
+		if isCommandLine(line, commandPrefix) {
+			continue
+		}
+		columns := 0
+		for _, r := range line {
+			if r > 127 {
+				columns += 2
+			} else {
+				columns++
+			}
+		}
+		over.Columns = max(over.Columns, columns-env.Columns)
+	}
+	return over
+}
+
 func pageText(text, contract string, env harness.PromptEnvelope, next func(int, string) string, nonce, commandPrefix string, commandFirst bool) ([]string, []string, error) {
 	if env.Bytes <= 0 || env.Lines <= 0 || env.Columns < 8 {
 		return nil, nil, fmt.Errorf("invalid prompt envelope")
@@ -450,6 +530,7 @@ func pageText(text, contract string, env harness.PromptEnvelope, next func(int, 
 	body := readableLines(text, env.Columns, commandPrefix, commandFirst)
 	rules := strings.Join(readableLines(contract, env.Columns, commandPrefix, false).lines, "\n") + "\n"
 	var pages, codes []string
+	var framings []int // each page's framing bytes, for an overflow's report
 	for start := 0; start < len(body.lines); {
 		index := len(pages) + 1
 		header := fmt.Sprintf("Required prompt page %06d of 999999\n", index)
@@ -466,6 +547,7 @@ func pageText(text, contract string, env harness.PromptEnvelope, next func(int, 
 		if body.fit(start, len(body.lines), header+rules+ending, env) == len(body.lines) {
 			pages = append(pages, header+rules+reopen+strings.Join(body.lines[start:], "\n")+"\n"+ending)
 			codes = append(codes, code)
+			framings = append(framings, len(header+rules+ending))
 			break
 		}
 		command := next(index+1, code)
@@ -477,21 +559,23 @@ func pageText(text, contract string, env harness.PromptEnvelope, next func(int, 
 		// Keep at least one payload line for a last page carrying the contract.
 		take := body.fit(start, len(body.lines)-1, framing+footer, env)
 		if take == start {
-			return nil, nil, fmt.Errorf("prompt envelope cannot fit contract, payload and continuation")
+			bytes, lines := body.smallest(start, len(body.lines)-1, framing+footer)
+			return nil, nil, &PromptOverflowError{Page: index, Framing: len(framing + footer), Envelope: env,
+				Overflow: harness.PromptEnvelope{Bytes: max(0, bytes-env.Bytes), Lines: max(0, lines-env.Lines)}}
 		}
 		if fence := body.cuts[take].fence; fence != nil {
 			footer = fence.close + footer
 		}
 		pages = append(pages, framing+reopen+strings.Join(body.lines[start:take], "\n")+"\n"+footer)
 		codes = append(codes, code)
+		framings = append(framings, len(framing+footer))
 		start = take
 	}
 	for i := range pages {
 		pages[i] = strings.Replace(pages[i], "of 999999", fmt.Sprintf("of %06d", len(pages)), 1)
 		if !pageFits(pages[i], env, commandPrefix) {
-			return nil, nil, fmt.Errorf("prompt framing exceeds the delivery envelope")
+			return nil, nil, &PromptOverflowError{Page: i + 1, Framing: framings[i], Envelope: env, Overflow: pageExcess(pages[i], env, commandPrefix)}
 		}
-
 	}
 	return pages, codes, nil
 }
@@ -648,26 +732,7 @@ func referenceSections(pages []string, header string, width int, commandPrefix s
 }
 
 func pageFits(page string, env harness.PromptEnvelope, commandPrefix string) bool {
-	if len(page) > env.Bytes || strings.Count(page, "\n") > env.Lines {
-		return false
-	}
-	for _, line := range strings.Split(page, "\n") {
-		if isCommandLine(line, commandPrefix) {
-			continue
-		}
-		columns := 0
-		for _, r := range line {
-			if r > 127 {
-				columns += 2
-			} else {
-				columns++
-			}
-		}
-		if columns > env.Columns {
-			return false
-		}
-	}
-	return true
+	return pageExcess(page, env, commandPrefix) == harness.PromptEnvelope{}
 }
 
 func (c *cycle) pageFetchLine(verb, target, claim string, page int, code string) string {

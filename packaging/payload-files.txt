@@ -222,6 +222,7 @@ docs/proposals/go-api/wf/preflight.go
 docs/proposals/go-api/wf/preflight_run.go
 docs/proposals/go-api/wf/prefold.go
 docs/proposals/go-api/wf/prompt_hash.go
+docs/proposals/go-api/wf/prompt_refusal.go
 docs/proposals/go-api/wf/promptref.go
 docs/proposals/go-api/wf/recorded_context.go
 docs/proposals/go-api/wf/recorded_probe.go
