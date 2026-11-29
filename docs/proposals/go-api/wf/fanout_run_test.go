@@ -3,6 +3,7 @@ package wf
 import (
 	"encoding/json"
 	"errors"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"os"
 	"path/filepath"
@@ -178,7 +179,7 @@ func TestFanoutFreshCoordinatorDoesNotInheritChildIdentity(t *testing.T) {
 	}
 	t.Setenv("HERMES_HOME", "profile")
 	values := map[string]string{}
-	for _, entry := range fanoutEnvironment() {
+	for _, entry := range fanoutEnvironment(childenv.For(childenv.IsolatedGit, os.Environ())) {
 		name, value, _ := strings.Cut(entry, "=")
 		values[name] = value
 	}

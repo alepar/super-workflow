@@ -43,6 +43,8 @@ call	bd/snapshot.go	envStorageOverride	strings.Split	1	adapter: bd config/.env r
 call	bd/snapshot.go	nativeGateFile	strings.HasSuffix	2	adapter: bd config/.env reader (audit BROKEN)
 call	bd/snapshot.go	snapshotEnvironment	strings.Cut	1	adapter: bd config/.env reader (audit BROKEN)
 call	bd/snapshot.go	stripRemotes	strings.TrimSuffix	1	adapter: bd config/.env reader (audit BROKEN)
+call	childenv/childenv.go	Drops	strings.HasPrefix	1	process environment: the dropped-name table's prefix rows (GIT_CONFIG_KEY_n)
+call	childenv/childenv.go	For	strings.Cut	1	process environment: NAME=value entries of os.Environ
 call	examples/feature/contracts.go	-	regexp.MustCompile	1	seed, unclassified
 call	examples/feature/contracts.go	checkPlan	strings.HasPrefix	2	seed, unclassified
 call	examples/feature/contracts.go	goalTestStaysExternal	strings.Split	1	seed, unclassified
@@ -79,8 +81,6 @@ call	git/snapshot.go	runtime.restoreIncluded	strings.Fields	1	adapter: git snaps
 call	git/snapshot.go	runtime.restoreIncluded	strings.TrimSuffix	1	adapter: git snapshot
 call	git/snapshot.go	runtime.snapshotGit	strings.Join	1	adapter: git snapshot
 call	git/snapshot.go	runtime.snapshotLocalConfig	strings.TrimSuffix	1	adapter: git snapshot
-call	git/snapshot.go	runtime.snapshotTool	strings.Cut	1	adapter: git snapshot
-call	git/snapshot.go	runtime.snapshotTool	strings.HasPrefix	1	adapter: git snapshot
 call	git/snapshot.go	runtime.wipFiles	strings.Split	1	adapter: git snapshot
 call	git/snapshot.go	runtime.wipFiles	strings.TrimSuffix	1	adapter: git snapshot
 call	git/snapshot.go	snapshotBelow	strings.HasPrefix	1	adapter: git snapshot
@@ -95,8 +95,6 @@ call	git/snapshot.go	snapshotRefName	strings.Split	1	adapter: git snapshot
 call	git/snapshot.go	snapshotTreePath	strings.Split	1	adapter: git snapshot
 call	git/snapshot.go	writeIncluded	strings.Split	1	adapter: git snapshot
 call	git/writable.go	probeGit	strings.Join	2	seed, unclassified
-call	git/writable.go	probeUnset	strings.Cut	1	seed, unclassified
-call	git/writable.go	probeUnset	strings.HasPrefix	2	seed, unclassified
 call	harness/agy.go	agy.CheckModel	strings.Join	1	seed, unclassified
 call	harness/agy.go	agyJSON	strings.TrimSuffix	1	seed, unclassified
 call	harness/agy_transcript.go	-	regexp.MustCompile	2	H-G transcript reader
@@ -180,7 +178,6 @@ call	shell/detached.go	systemdAnswer	strings.Cut	1	adapter: detached runner argv
 call	shell/detached.go	unitName	strings.TrimSuffix	1	adapter: detached runner argv
 call	shell/procstat_linux.go	procStat	bytes.LastIndexByte	1	F12 /proc stat
 call	shell/procstat_linux.go	procStat	strings.Fields	1	F12 /proc stat
-call	shell/runtime.go	commandEnv	strings.Cut	1	seed, unclassified
 call	wf/adapters.go	Adapters.Register	strings.Cut	1	F14 op names
 call	wf/adapters.go	RunTool	strings.Cut	1	F14 op names
 call	wf/adapters.go	RunTool	strings.Join	2	F14 op names
@@ -305,7 +302,7 @@ call	wf/fanout_plan.go	Engine.PlanFanout	strings.Join	1	seed, unclassified
 call	wf/fanout_plan.go	Engine.checkFanoutSnapshot	strings.HasPrefix	1	seed, unclassified
 call	wf/fanout_plan.go	selectFanout	strings.Split	1	seed, unclassified
 call	wf/fanout_run.go	fanoutEnvironment	strings.Cut	1	seed, unclassified
-call	wf/fanout_run.go	fanoutEnvironment	strings.HasPrefix	5	seed, unclassified
+call	wf/fanout_run.go	fanoutEnvironment	strings.HasPrefix	4	seed, unclassified
 call	wf/fork_rebase.go	markedSegments	strings.Index	1	F11 substring root detection
 call	wf/fork_rebase.go	markedSegments	strings.IndexFunc	1	F11 substring root detection
 call	wf/handout.go	BriefCommand	strings.Cut	2	F7 brief
@@ -521,7 +518,6 @@ call	wf/snapshot_paths.go	historyRecords	strings.HasPrefix	1	F11 substring root 
 call	wf/snapshot_paths.go	mentionsSnapshotRoot	strings.FieldsFunc	1	F11 substring root detection
 call	wf/snapshot_paths.go	mentionsSnapshotRoot	strings.Index	1	F11 substring root detection
 call	wf/snapshot_paths.go	relocateParamRoots	strings.HasPrefix	1	F11 substring root detection
-call	wf/snapshot_store.go	isolatedGitEnv	strings.HasPrefix	1	F12 git object store
 call	wf/snapshot_store.go	objectReader.get	strings.Fields	1	F12 git object store
 call	wf/snapshot_store.go	openSnapshotAt	strings.Split	1	F12 git object store
 call	wf/snapshot_store.go	parentPath	strings.LastIndexByte	1	F12 git object store

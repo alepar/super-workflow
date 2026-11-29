@@ -56,7 +56,6 @@
   the code spans. `wf prompt check` now validates literal typed bound values,
   including `wf.BoundPath`. Bounds with scope placeholders are validated when
   the agent unit is issued.
-
 - **An `OnFailureAs` route gives its target the cause (sw-478p).** A failure
   that took a state's Blocked route through `OnFailureAs(wf.Uncertain,
   wf.Blocked)` reached its target without the reasons as `{blockedCause}` /
@@ -65,6 +64,38 @@
   an Uncertain write as neither. The refusal now records the class whose route
   it took (`RefusedData.RoutedAs`), and a failure routed as Blocked sets the
   target's cause as a Blocked one does.
+- **One table of dropped names, one function (sw-8fdr).** The new
+  `childenv` package holds every inherited name a child does not get and
+  `childenv.For(kind, environ)`, which builds a child's environment for a
+  kind of child. The git adapter and the shell adapter each kept a list of
+  their own, with different contents; both are gone. What they drop is
+  unchanged: a workflow command (`childenv.Command`) runs without the twelve
+  selectors `shell.Run` dropped, and the git adapter's calls
+  (`childenv.RepoGit`, and `childenv.RepoProbe` for the writable probe)
+  without the names they dropped. `GIT_CONFIG_*` still reaches a shell
+  command, and `GIT_NAMESPACE` still reaches the git adapter's git.
+- **The remaining process starts drop the selectors.** A headless agent
+  child and its preflight checks, `gh`, `bd` outside a sandbox, a `dev
+  manufacture` world action and its fixture copy, and `systemctl` now run as
+  `childenv.Command`: without `GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_IMPLICIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`,
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`,
+  `GIT_PREFIX`, `GIT_GRAFT_FILE`, `GIT_SHALLOW_FILE` and
+  `GIT_REPLACE_REF_BASE`. They used to inherit all of them, so an engine
+  started from a git hook handed its agent children the hook's repository.
+  Identity, credential, transport and config variables still pass.
+- **`wf.Tool.Child`.** `wf.RunTool` builds every tool's environment with
+  `childenv.For(Tool.Child, os.Environ())`, then applies `UnsetEnv` and
+  `Env` as before. The zero value is `childenv.Command`.
+- **The engine started again keeps everything.** The detached runner, its
+  double fork and its `systemd-run` unit are `childenv.Engine`: nothing is
+  dropped, and the runner builds its command's environment itself, as
+  before.
+- **A gate on process starts.** `TestChildEnvGate` fails when non-test
+  engine code builds a process (`exec.Command`, `exec.CommandContext`, an
+  `exec.Cmd` literal, `os.StartProcess`, `syscall.Exec`, `syscall.ForkExec`,
+  `syscall.StartProcess`) in a declaration that does not call
+  `childenv.For` once per start. Its exception list is empty.
 
 ### Upgrading
 
@@ -72,9 +103,21 @@
   when zero) on a `refused` record whose route came from `OnFailureAs`. A
   journal written by v0.4.29 has none, so on replay its alias routes carry no
   `{blockedCause}`, as they did.
-Nothing to do. A program that decodes `next --json` strictly, refusing
-unknown fields, must accept `status`. The exported constants `NextNothing`,
-`NextFreed` and `NextMore` keep their names and values.
+- **A headless child, a `--headless-cmd` launch, a world action or a `gh` or
+  `bd` call that relied on an inherited `GIT_DIR`** (or another of the twelve
+  names above) now acts on the repository of the directory it runs in. Name
+  the other repository in the command's own argv, for example `git -C <dir>`
+  or `git --git-dir=<dir>`. A selector line in the state-dir env file is
+  dropped for these children too, as it already was for shell commands and
+  the git adapter.
+- **A workflow's own adapter that calls `wf.RunTool`** gets
+  `childenv.Command`'s environment unless it sets `Tool.Child`. Set
+  `Child: childenv.Engine` for a tool that must inherit everything, or pass
+  the one variable it needs in `Tool.Env`.
+- **`next --json` gains `status` (sw-1s91).** A program that decodes `next
+  --json` strictly, refusing unknown fields, must accept `status`. The
+  exported constants `NextNothing`, `NextFreed` and `NextMore` keep their
+  names and values.
 
 ## v0.4.29
 

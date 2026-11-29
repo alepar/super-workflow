@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
@@ -141,7 +142,7 @@ func (r runtime) run(workspace string, args map[string]any, sandboxBin string) (
 	defer cancel()
 	cmd := exec.CommandContext(ctx, a.Argv[0], a.Argv[1:]...)
 	cmd.Dir = dir
-	cmd.Env = commandEnv(sandboxBin)
+	cmd.Env = childenv.For(childenv.Command, inherited(sandboxBin))
 	cmd.SysProcAttr = procAttr()
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
@@ -173,36 +174,15 @@ func (r runtime) run(workspace string, args map[string]any, sandboxBin string) (
 	return nil, fmt.Errorf("shell.run %s: %w", a.Argv[0], runErr)
 }
 
-// repoSelectors are the inherited variables that would point a command's git
-// at a repository other than its workspace's: an engine started from a git
-// hook, or with GIT_DIR exported for a worktree, inherits them. The workspace
-// defines the repository; a command that wants another names it in its own
-// argv (git -C). It holds the git adapter's repository-local drops less the
-// config variables and GIT_NO_REPLACE_OBJECTS, plus GIT_NAMESPACE. Identity,
-// credential, transport and config variables
-// (GIT_AUTHOR_*, GIT_COMMITTER_*, GIT_SSH*, GIT_ASKPASS, GIT_TERMINAL_PROMPT,
-// GIT_CONFIG_*) pass through.
-var repoSelectors = map[string]bool{
-	"GIT_DIR": true, "GIT_WORK_TREE": true, "GIT_INDEX_FILE": true, "GIT_OBJECT_DIRECTORY": true,
-	"GIT_COMMON_DIR": true, "GIT_NAMESPACE": true, "GIT_PREFIX": true,
-	"GIT_ALTERNATE_OBJECT_DIRECTORIES": true, "GIT_GRAFT_FILE": true, "GIT_SHALLOW_FILE": true,
-	"GIT_REPLACE_REF_BASE": true, "GIT_IMPLICIT_WORK_TREE": true,
-}
-
-// commandEnv is the environment a workflow command runs with: this process's,
-// with the bd shim first on PATH for a sandboxed run, less repoSelectors.
-func commandEnv(sandboxBin string) []string {
-	env := os.Environ()
+// inherited is what a workflow command's environment is built from: this
+// process's, with the bd shim first on PATH for a sandboxed run. The command
+// gets childenv.Command's part of it: the workspace defines the repository,
+// and a command that wants another names it in its own argv (git -C).
+func inherited(sandboxBin string) []string {
 	if sandboxBin != "" {
-		env = wf.SandboxEnv(sandboxBin)
+		return wf.SandboxEnv(sandboxBin)
 	}
-	kept := env[:0:0]
-	for _, kv := range env {
-		if name, _, _ := strings.Cut(kv, "="); !repoSelectors[name] {
-			kept = append(kept, kv)
-		}
-	}
-	return kept
+	return os.Environ()
 }
 
 // procAttr gives an inline command its own process group, so a timeout kills

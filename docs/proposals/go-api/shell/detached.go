@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
@@ -147,6 +148,7 @@ func spawnRunner(args []string, stdout, stderr io.Writer) int {
 	}
 	defer null.Close()
 	cmd := exec.Command(exe, append([]string{DetachedVerb}, args...)...)
+	cmd.Env = childenv.For(childenv.Engine, os.Environ())
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = null, os.Stderr, os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
@@ -315,7 +317,7 @@ func runArgv(argv []string, dir, fullPath, sandboxBin string) wf.RunResult {
 	}
 	cmd := exec.Command(argv0, argv[1:]...)
 	cmd.Dir = dir
-	cmd.Env = commandEnv(sandboxBin)
+	cmd.Env = childenv.For(childenv.Command, inherited(sandboxBin))
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	// A descendant holding the pipes past the command's exit does not hold the
 	// result back.
@@ -612,14 +614,15 @@ func (d detached) startSystemd(r wf.DetachedRequest, logPath string, log io.Writ
 	// The user manager's environment is not the caller's. Names only: systemd-run
 	// takes each value from its own environment, which is this process's, so no
 	// value is on its argv (world-readable in /proc) or in an error quoting it.
-	for _, kv := range os.Environ() {
+	// The unit is this program again, so systemd-run and it get everything.
+	for _, kv := range childenv.For(childenv.Engine, os.Environ()) {
 		if k, _, _ := strings.Cut(kv, "="); k != "" {
 			cmd = append(cmd, "--setenv="+k)
 		}
 	}
 	cmd = append(cmd, "--", d.bin)
 	cmd = append(cmd, args...)
-	res, err := wf.RunTool(wf.Tool{Bin: systemdRun, Args: cmd, Timeout: startWait})
+	res, err := wf.RunTool(wf.Tool{Bin: systemdRun, Args: cmd, Timeout: startWait, Child: childenv.Engine})
 	switch {
 	case errors.Is(err, wf.ErrUnavailable):
 		// Timed out: the unit may exist with its start job queued or activating,
@@ -714,6 +717,7 @@ func (d detached) startForked(r wf.DetachedRequest, log *os.File, args []string)
 	fmt.Fprintf(log, "%sprocess: double fork\n", launchLine)
 	var out bytes.Buffer
 	cmd := exec.Command(d.bin, append([]string{DetachedVerb, "--spawn"}, args[1:]...)...)
+	cmd.Env = childenv.For(childenv.Engine, os.Environ())
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = null, &out, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {

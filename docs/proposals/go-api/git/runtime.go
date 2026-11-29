@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
@@ -100,7 +101,7 @@ func resolve(workspace, p string) string {
 // error, so callers that read exit codes as data (merge-base --is-ancestor)
 // can; the others use must.
 func (r runtime) git(dir string, argv ...string) (out string, exit int, err error) {
-	tool := wf.Tool{Bin: r.bin, Args: argv, Dir: dir, Timeout: r.timeout, UnsetEnv: append(probeUnset(), pathspecEnv...)}
+	tool := wf.Tool{Bin: r.bin, Args: argv, Dir: dir, Timeout: r.timeout, Child: childenv.RepoGit}
 	if r.snapshot {
 		tool = r.snapshotTool(dir, argv, nil)
 	}
@@ -113,12 +114,6 @@ func (r runtime) git(dir string, argv ...string) (out string, exit int, err erro
 	}
 	return res.Stdout, 0, nil
 }
-
-// pathspecEnv are the variables that change how git reads every pathspec.
-// Inherited, GIT_LITERAL_PATHSPECS=1 would make :(literal) and :(glob) part
-// of the path and GIT_GLOB_PATHSPECS=1 would glob a literal path, so the
-// adapter's calls run without them; each pathspec says how it matches.
-var pathspecEnv = []string{"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"}
 
 // must runs git and treats a non-zero exit as failure, returning trimmed stdout.
 func (r runtime) must(dir string, argv ...string) (string, error) {

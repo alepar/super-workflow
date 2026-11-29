@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
@@ -77,7 +78,7 @@ func startFanoutProcess(job fanoutJob) (fanoutProcess, error) {
 	cmd.Dir = job.Fork.Workspace
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Env = fanoutEnvironment()
+	cmd.Env = fanoutEnvironment(childenv.For(childenv.IsolatedGit, os.Environ()))
 	if err = cmd.Start(); err != nil {
 		log.Close()
 		return nil, err
@@ -86,16 +87,17 @@ func startFanoutProcess(job fanoutJob) (fanoutProcess, error) {
 }
 
 // New coordinators establish their own identities. Keep profile homes, but
-// remove inherited world routing and parent harness/Herdr identity markers.
-func fanoutEnvironment() []string {
+// remove inherited world routing and parent harness/Herdr identity markers
+// from environ, which childenv.IsolatedGit already cleared of GIT_* names.
+func fanoutEnvironment(environ []string) []string {
 	removed := map[string]bool{"HC_TERMINAL_ID": true, "CODEX_SESSION_ID": true, "HERMES_DELEGATED_CHILD_CONTEXT": true, "HERMES_KANBAN_TASK": true, "OPENCODE_PARENT_SESSION_ID": true}
 	for _, name := range harness.Markers(os.Getenv) {
 		removed[name] = true
 	}
 	env := []string{}
-	for _, entry := range os.Environ() {
+	for _, entry := range environ {
 		name, _, _ := strings.Cut(entry, "=")
-		if removed[name] || strings.HasPrefix(name, "GIT_") || strings.HasPrefix(name, "BEADS_") || strings.HasPrefix(name, "BD_") || strings.HasPrefix(name, "DOLT_") || strings.HasPrefix(name, "HERDR_") {
+		if removed[name] || strings.HasPrefix(name, "BEADS_") || strings.HasPrefix(name, "BD_") || strings.HasPrefix(name, "DOLT_") || strings.HasPrefix(name, "HERDR_") {
 			continue
 		}
 		env = append(env, entry)

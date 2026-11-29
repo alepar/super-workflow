@@ -9,6 +9,7 @@ docs/proposals/go-api/bd/bd.go
 docs/proposals/go-api/bd/config.go
 docs/proposals/go-api/bd/runtime.go
 docs/proposals/go-api/bd/snapshot.go
+docs/proposals/go-api/childenv/childenv.go
 docs/proposals/go-api/cmd/wfcheck/README.md
 docs/proposals/go-api/cmd/wfcheck/main.go
 docs/proposals/go-api/cmd/workflow/main.go

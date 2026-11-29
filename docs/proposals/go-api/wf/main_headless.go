@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 	"os"
 	"os/exec"
@@ -79,13 +80,13 @@ func (cfg HeadlessConfig) orNil() *HeadlessConfig {
 // headlessCheckTimeout bounds each program the preflight runs.
 const headlessCheckTimeout = 20 * time.Second
 
-// runCheck runs argv with env and returns its stdout and exit status (-1
+// runCheck runs argv with childenv.Command's part of env and returns its stdout and exit status (-1
 // when it did not run to an exit).
 func runCheck(argv, env []string) ([]byte, int) {
 	ctx, cancel := context.WithTimeout(context.Background(), headlessCheckTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Env = env
+	cmd.Env = childenv.For(childenv.Command, env)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	err := cmd.Run()

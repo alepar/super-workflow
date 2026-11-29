@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
@@ -31,34 +32,12 @@ func WritableCheck() wf.PreflightCheck {
 	}}
 }
 
-// repoSelectors are the variables that point git at a repository other than
-// the one -C names: the list `git rev-parse --local-env-vars` prints, plus
-// the GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n pairs GIT_CONFIG_COUNT enables.
-var repoSelectors = []string{
-	"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
-	"GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
-	"GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
-	"GIT_SHALLOW_FILE", "GIT_COMMON_DIR",
-}
-
-// probeUnset is repoSelectors plus every inherited GIT_CONFIG_KEY_/VALUE_
-// name, so the probe tests the workspace's repository and never one an
-// inherited GIT_DIR names.
-func probeUnset() []string {
-	unset := append([]string{}, repoSelectors...)
-	for _, kv := range os.Environ() {
-		if name, _, _ := strings.Cut(kv, "="); strings.HasPrefix(name, "GIT_CONFIG_KEY_") || strings.HasPrefix(name, "GIT_CONFIG_VALUE_") {
-			unset = append(unset, name)
-		}
-	}
-	return unset
-}
-
-// probeGit runs git in dir through wf.RunTool, with hooks disabled and the
-// repository selectors removed from its environment, returning stdout, and on
+// probeGit runs git in dir through wf.RunTool, with hooks disabled and
+// childenv.RepoProbe's environment, so it tests the workspace's repository
+// and never one an inherited GIT_DIR names, returning stdout, and on
 // failure an error carrying git's own message.
 func probeGit(dir string, args ...string) (string, error) {
-	res, err := wf.RunTool(wf.Tool{Bin: "git", Args: append([]string{"-C", dir, "-c", "core.hooksPath=/dev/null"}, args...), Dir: dir, UnsetEnv: probeUnset()})
+	res, err := wf.RunTool(wf.Tool{Bin: "git", Args: append([]string{"-C", dir, "-c", "core.hooksPath=/dev/null"}, args...), Dir: dir, Child: childenv.RepoProbe})
 	if err != nil {
 		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}

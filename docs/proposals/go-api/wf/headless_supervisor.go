@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
 )
 
 // HeadlessSupervisorVerb is the hidden subcommand the spawn verb re-executes
@@ -78,7 +80,9 @@ func startSupervised(argv, env []string, dir, stdin, stdout, stderr, status stri
 	defer log.Close()
 	args := append([]string{HeadlessSupervisorVerb, "--status", status, "--dir", dir, "--stdin", stdin, "--stdout", stdout, "--stderr", stderr, "--beat", headlessBeat.String(), "--"}, argv...)
 	cmd := exec.Command(exe, args...)
-	cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = env, null, log, log
+	// The supervisor passes its environment to the child unchanged, so it is
+	// started with the child's.
+	cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = childenv.For(childenv.Command, env), null, log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return 0, 0, err
@@ -257,6 +261,7 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 	defer errf.Close()
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = dir, in, out, errf
+	cmd.Env = childenv.InDir(childenv.For(childenv.Command, os.Environ()), dir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return fail(err)

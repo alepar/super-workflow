@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
@@ -301,16 +302,10 @@ func (r runtime) SnapshotPreflight(req wf.SnapshotRequest) error {
 
 // Snapshot commands select only the requested checkout. Inherited Git routing,
 // config and object-store overrides must never reconnect a fork to its source.
-// Remove all GIT_* variables, then apply only our own per-call overrides.
+// childenv.IsolatedGit removes all GIT_* variables; then only our own per-call
+// overrides apply.
 func (r runtime) snapshotTool(dir string, args, env []string) wf.Tool {
-	var unset []string
-	for _, entry := range os.Environ() {
-		name, _, _ := strings.Cut(entry, "=")
-		if strings.HasPrefix(name, "GIT_") {
-			unset = append(unset, name)
-		}
-	}
-	return wf.Tool{Bin: r.bin, Args: append([]string{"-C", dir}, args...), Dir: dir, Timeout: r.timeout, UnsetEnv: unset, Env: env}
+	return wf.Tool{Bin: r.bin, Args: append([]string{"-C", dir}, args...), Dir: dir, Timeout: r.timeout, Child: childenv.IsolatedGit, Env: env}
 }
 
 func (r runtime) snapshotGit(dir, index string, args ...string) (string, error) {

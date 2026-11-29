@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
 )
 
 // scriptFlags collects a repeated --script.
@@ -179,7 +181,9 @@ func (c *cli) manufacture(row Subcommand, args []string) int {
 	if err := os.MkdirAll(dst, 0o700); err != nil {
 		return c.failf(exitInfra, "manufacture: %v", err)
 	}
-	if res, err := exec.Command("cp", "-a", "--no-dereference", src, ws).CombinedOutput(); err != nil {
+	cp := exec.Command("cp", "-a", "--no-dereference", src, ws)
+	cp.Env = childenv.For(childenv.Command, os.Environ())
+	if res, err := cp.CombinedOutput(); err != nil {
 		return c.failf(exitInfra, "manufacture: copying the fixture: %v: %s", err, res)
 	}
 	// The copy must hold no way back out: a link leaving it, a state root
@@ -372,6 +376,7 @@ func runWorldAction(wrapper []string, ws string, argv []string, dir string) (str
 	}
 	cmd := exec.Command(full[0], full[1:]...)
 	cmd.Dir = dir
+	cmd.Env = childenv.InDir(childenv.For(childenv.Command, os.Environ()), dir)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
@@ -528,7 +533,7 @@ func confineRepository(src, ws string, onto func(string) (string, bool)) (droppe
 				return fmt.Errorf("remote %s is %s, a local repository outside the fixture", r.key, r.value)
 			}
 			rewrite := exec.Command("git", "config", "--file", filepath.Join(gitDir, "config"), r.key, to)
-			rewrite.Env = isolatedGitEnv()
+			rewrite.Env = childenv.For(childenv.OwnedGit, os.Environ())
 			if res, err := rewrite.CombinedOutput(); err != nil {
 				return fmt.Errorf("rewriting %s: %v: %s", r.key, err, res)
 			}
@@ -589,7 +594,7 @@ func sanitizeRepository(gitDir string) (remotes []gitSetting, dropped []string, 
 	file := filepath.Join(gitDir, "config")
 	config := func(args ...string) *exec.Cmd {
 		cmd := exec.Command("git", append([]string{"config", "--file", file}, args...)...)
-		cmd.Env = isolatedGitEnv()
+		cmd.Env = childenv.For(childenv.OwnedGit, os.Environ())
 		return cmd
 	}
 	out, err := config("--list", "-z").Output()

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
 )
 
 // ErrUnavailable marks an adapter call that could not run: its op has no
@@ -62,9 +64,13 @@ const ToolTimeout = 2 * time.Minute
 
 // Tool is one invocation of an adapter's CLI.
 type Tool struct {
-	// Env adds per-invocation overrides to the inherited environment.
+	// Child is the kind of child the tool is; its environment is
+	// childenv.For(Child, os.Environ()). The zero value, childenv.Command,
+	// drops git's repository selectors.
+	Child childenv.Kind
+	// Env adds per-invocation overrides to that environment.
 	Env []string
-	// UnsetEnv removes inherited names before applying Env overrides.
+	// UnsetEnv removes more inherited names before applying Env overrides.
 	UnsetEnv []string
 	Bin      string
 	Args     []string
@@ -80,7 +86,8 @@ type ToolResult struct {
 
 // RunTool runs an adapter's CLI for the Engine.
 //
-// Owns: the exec.CommandContext timeout, running the tool in its own process
+// Owns: the tool's environment (childenv.For of its Child kind), the
+// exec.CommandContext timeout, running the tool in its own process
 // group (a timeout kills the tool and its children), and reporting a missing
 // tool or a timeout as ErrUnavailable (a timeout also as ErrTimedOut).
 // Does not: decode output or treat a non-zero exit as a failure: Exit is data,
@@ -100,20 +107,26 @@ func RunTool(t Tool) (ToolResult, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, t.Bin, t.Args...)
 	cmd.Dir = t.Dir
+	env := childenv.For(t.Child, os.Environ())
 	if len(t.Env) > 0 || len(t.UnsetEnv) > 0 {
 		removed := make(map[string]bool, len(t.UnsetEnv))
 		for _, name := range t.UnsetEnv {
 			removed[name] = true
 		}
-		cmd.Env = []string{}
-		for _, entry := range os.Environ() {
+		kept := env[:0]
+		for _, entry := range env {
 			name, _, _ := strings.Cut(entry, "=")
 			if !removed[name] {
-				cmd.Env = append(cmd.Env, entry)
+				kept = append(kept, entry)
 			}
 		}
-		cmd.Env = append(cmd.Env, t.Env...)
+		env = append(kept, t.Env...)
+	} else if t.Child == childenv.Command {
+		// Such a tool used to run with a nil Env, for which os/exec sets
+		// PWD; the others never had it set.
+		env = childenv.InDir(env, t.Dir)
 	}
+	cmd.Env = env
 	// Own process group, so a timeout kills the tool's children too.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
