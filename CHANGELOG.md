@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## v0.4.25
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.4.25`. GitHub installs use the plugin tag
+`plugin-v0.4.25`. This release closes two engine loops that never ended: an
+idempotent command whose apply stops its coordinator, and a unit whose prompt
+the engine refuses to build before any child claims it. The journal gains one
+field and records refused first fetches. Read Upgrading.
 
 ### What changed
 
