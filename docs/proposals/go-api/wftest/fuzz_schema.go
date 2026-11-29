@@ -69,6 +69,7 @@ func drawSchemaValue(raw json.RawMessage, v, depth int, remaining *int) (any, er
 		// examples is an annotation (a form.Of field states its grammar's
 		// sample there); the sampler draws from the other keywords.
 		case "type", "enum", "properties", "required", "additionalProperties", "items", "pattern", "minItems", "maxItems", "minLength", "maxLength", "minimum", "maximum", "description", "title", "examples":
+		case "anyOf": // only Enum.Describe's const branches (describedConsts)
 		default:
 			return nil, fmt.Errorf("unsupported schema keyword %q", k)
 		}
@@ -76,6 +77,13 @@ func drawSchemaValue(raw json.RawMessage, v, depth int, remaining *int) (any, er
 	var s fuzzSchema
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return nil, fmt.Errorf("invalid schema: %w", err)
+	}
+	if alternatives, ok := keys["anyOf"]; ok {
+		consts, err := describedConsts(alternatives, s.Enum, keys["enum"] != nil)
+		if err != nil {
+			return nil, err
+		}
+		return consts[fuzzChoice(v, len(consts))], nil
 	}
 	if enum, ok := keys["enum"]; ok {
 		if len(s.Enum) == 0 {
@@ -344,4 +352,52 @@ func fuzzRegexp(re *syntax.Regexp, target, v int) (string, error) {
 		return strings.Repeat(s, n), nil
 	}
 	return "", fmt.Errorf("unsupported regexp operation %s", re.Op)
+}
+
+// describedConsts reads the one anyOf shape the sampler supports: the branches
+// Enum.Describe writes beside "enum", each {"const": value} with an optional
+// "description", one per enum value in the same order. Any other anyOf
+// (another keyword in a branch, a value the enum lacks or a different order)
+// is unsupported, so a sample is never drawn from a union the sampler does
+// not understand.
+func describedConsts(raw json.RawMessage, enum []json.RawMessage, hasEnum bool) ([]json.RawMessage, error) {
+	var branches []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &branches); err != nil || len(branches) == 0 {
+		return nil, fmt.Errorf("unsupported anyOf: want a non-empty list of const branches: %s", raw)
+	}
+	consts := make([]json.RawMessage, len(branches))
+	for i, b := range branches {
+		c, ok := b["const"]
+		if !ok {
+			return nil, fmt.Errorf("unsupported anyOf: branch %d has no const", i)
+		}
+		for k := range b {
+			if k != "const" && k != "description" {
+				return nil, fmt.Errorf("unsupported anyOf: branch %d has keyword %q beside const", i, k)
+			}
+		}
+		consts[i] = c
+	}
+	if hasEnum {
+		if len(enum) != len(consts) {
+			return nil, fmt.Errorf("unsupported anyOf: %d const branches for %d enum values", len(consts), len(enum))
+		}
+		for i := range consts {
+			if !jsonEqual(consts[i], enum[i]) {
+				return nil, fmt.Errorf("unsupported anyOf: branch %d const %s is not enum value %s", i, consts[i], enum[i])
+			}
+		}
+	}
+	return consts, nil
+}
+
+// jsonEqual reports whether two JSON values are equal after decoding.
+func jsonEqual(a, b json.RawMessage) bool {
+	var x, y any
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+		return false
+	}
+	xa, _ := json.Marshal(x)
+	ya, _ := json.Marshal(y)
+	return string(xa) == string(ya)
 }

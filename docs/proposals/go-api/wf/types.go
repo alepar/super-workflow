@@ -13,6 +13,7 @@ import (
 	"io"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,31 +33,32 @@ import (
 // Extend by: adding states through the typed handle constructors; a new
 // nested workflow is a new constructor returning a *Def.
 type Def struct {
-	assets     string
-	work       string // Describe: what the definition's units do, for the bootstrap and briefs
-	name       string
-	version    int
-	nodes      []*node
-	counters   []Counter
-	returns    *Budget // Returns: the bound on automatic returns (default 1)
-	enums      []*enumData
-	locks      []Lock
-	params     []Param
-	pathParams map[string]PathBase
-	aliases    map[string]string // old param name to the param that replaced it
-	runKey     []Param
-	children   []*Def
-	options    *optionsData
-	policy     AutonomyPolicy
-	artifacts  []*artifactData
-	exports    []*artifactData
-	input      reflect.Type
-	result     reflect.Type
-	migrations []Migration
-	problems   []Problem
-	defaults   []failureDefault // OnFailure, in declaration order
-	sealed     bool             // seal ran: defaults are edges of the states
-	sealOnce   sync.Once
+	assets       string
+	work         string // Describe: what the definition's units do, for the bootstrap and briefs
+	name         string
+	version      int
+	nodes        []*node
+	counters     []Counter
+	returns      *Budget // Returns: the bound on automatic returns (default 1)
+	enums        []*enumData
+	locks        []Lock
+	params       []Param
+	pathParams   map[string]PathBase
+	aliases      map[string]string // old param name to the param that replaced it
+	runKey       []Param
+	children     []*Def
+	options      *optionsData
+	policy       AutonomyPolicy
+	artifacts    []*artifactData
+	exports      []*artifactData
+	input        reflect.Type
+	result       reflect.Type
+	migrations   []Migration
+	problems     []Problem
+	defaults     []failureDefault // OnFailure, in declaration order
+	classAliases []failureAlias   // OnFailureAs, in declaration order
+	sealed       bool             // seal ran: defaults are edges of the states
+	sealOnce     sync.Once
 
 	contractForm ContractForm
 
@@ -115,6 +117,45 @@ func (d *Def) OnFailure(class OutcomeClass, target State) *Def {
 	return d
 }
 
+// failureAlias is one Def.OnFailureAs: class takes each state's route for as.
+type failureAlias struct {
+	class, as OutcomeClass
+}
+
+// OnFailureAs declares that a failure of class takes the state's own route for
+// another class as: every non-terminal state with no route of its own for
+// class (OnClass, or an OnFailure default) and a route for as (its own, or
+// the definition's OnFailure default for as) gets an edge for class with the
+// same target and effects as that route, labelled "<class> as <as>: <the as
+// route's label>". The failure's reasons reach the target as on the as route.
+// A state with no route for as gets nothing, so the lint and the checker see
+// it as before. OnFailureAs(Uncertain, Blocked) is the common use: an effect
+// whose outcome cannot be decided goes where the state sends a blocked one.
+// The edges are part of each state's graph and so of the hash. A later
+// OnFailureAs for the same class replaces the earlier one. Declare it before
+// the definition is used (rendered, linted, hashed or run).
+func (d *Def) OnFailureAs(class, as OutcomeClass) *Def {
+	switch {
+	case d.sealed:
+		d.misuse(fmt.Sprintf("OnFailureAs(%s, %s) after the definition was used", class, as))
+		return d
+	case class == Accepted || as == Accepted:
+		d.misuse(fmt.Sprintf("OnFailureAs(%s, %s): accepted is not a failure", class, as))
+		return d
+	case class == as:
+		d.misuse(fmt.Sprintf("OnFailureAs(%s, %s): a class cannot take its own route", class, as))
+		return d
+	}
+	for i, fa := range d.classAliases {
+		if fa.class == class {
+			d.classAliases[i].as = as
+			return d
+		}
+	}
+	d.classAliases = append(d.classAliases, failureAlias{class: class, as: as})
+	return d
+}
+
 // OnFailures declares the same default target for several outcome classes.
 // It is equivalent to calling OnFailure for each class in order: state-local
 // routes win, and later defaults replace earlier ones for the same class.
@@ -153,6 +194,33 @@ func (d *Def) sealDefaults() {
 				n.defaults = map[OutcomeClass]edgeUse{}
 			}
 			n.defaults[fd.class] = edgeUse{e: e}
+		}
+	}
+	// OnFailureAs, after the defaults so an as route may be one of them.
+	for _, fa := range d.classAliases {
+		for _, n := range d.nodes {
+			if n.kind.terminal() {
+				continue
+			}
+			if _, own := classRoute(n, fa.class); own {
+				continue
+			}
+			as, ok := classRoute(n, fa.as)
+			if !ok {
+				continue
+			}
+			// The copy is an edge of its own with the as route's target and
+			// edge effects; its use carries the as use's effects, and the
+			// view records it (aliased) so the effects are shown and hashed.
+			e := *as.e
+			e.from, e.class = n, fa.class
+			e.label = fa.class.String() + " as " + fa.as.String() + ": " + as.e.label
+			n.edges = append(n.edges, &e)
+			if n.defaults == nil {
+				n.defaults = map[OutcomeClass]edgeUse{}
+			}
+			n.defaults[fa.class] = edgeUse{e: &e, effects: slices.Clone(as.effects), optional: as.optional, routedBy: as.routedBy}
+			n.aliased = append(n.aliased, fa.class)
 		}
 	}
 }
@@ -286,6 +354,7 @@ type node struct {
 	route     *routeData // declared candidates, when the state routes through a Route closure
 	doneWhen  *doneWhenData
 	defaults  map[OutcomeClass]edgeUse // Def.OnFailure edges this state takes (seal)
+	aliased   []OutcomeClass           // the defaults Def.OnFailureAs added, in order (seal)
 	measure   string                   // Measure: the strict progress measure bounding its cycles
 }
 

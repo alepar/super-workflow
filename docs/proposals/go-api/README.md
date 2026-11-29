@@ -209,6 +209,16 @@ shared operational failure target. State-local routes take precedence; later
 defaults replace earlier ones for the same class. `OnFailure(class, target)`
 still declares a single default.
 
+`d.OnFailureAs(wf.Uncertain, wf.Blocked)` sends a class to each state's own
+route for another class instead of one shared target. Every state with no
+route of its own for `Uncertain` and a `Blocked` route (its own `OnClass`, or
+the `OnFailure(wf.Blocked, ...)` default) gets an `Uncertain` edge to the same
+target with the same effects, labelled `uncertain as blocked: <label>`; the
+failure's reasons reach the target as on the `Blocked` route. A state that
+routes `Uncertain` itself keeps its route, and a state with no `Blocked` route
+gets nothing, so a crashed keyed effect there still waits for manual
+verification and wftest reports it.
+
 For a command, `test.RouteExit(green, red)` selects `green` for exit 0 and
 `red` for every nonzero exit. Execution errors use failure routes and retry
 policies. Use `Route` or `RouteCases` when exit codes need more distinctions.

@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+### What changed
+
+- **`Def.OnFailureAs(class, as)` (sw-478p).** A definition can send a failure
+  class to each state's own route for another class, not to one shared target
+  as `OnFailure` does. `OnFailureAs(wf.Uncertain, wf.Blocked)` gives every
+  state with no `Uncertain` route of its own an `Uncertain` edge to its
+  `Blocked` route's target, with that route's effects, labelled `uncertain as
+  blocked: <the Blocked route's label>`. The route may be the state's own or
+  the definition's `OnFailure(wf.Blocked, ...)` default. A keyed effect that
+  crashes past the v0.4.28 bound then goes where the state sends a blocked
+  one, instead of waiting for manual verification. States that route
+  `Uncertain` themselves keep their route; a state with no `Blocked` route
+  gets none.
+- **The fuzzer draws a described enum (sw-7tuq).** `Enum.Describe` adds
+  `anyOf` const branches beside `enum`, and wftest refused any `anyOf`, so a
+  workflow that described an enum and fuzzed it failed with `unsupported schema
+  keyword "anyOf"`. The sampler now accepts exactly that shape: each branch a
+  `const` with an optional `description`, one per enum value in order. It draws
+  from those values. Any other `anyOf` stays unsupported.
+
+### Upgrading
+
+- **Opt-in, per definition.** A definition that does not call `OnFailureAs`
+  is unchanged and keeps its hash. One that does gains an edge on each state
+  it applies to, so its hash moves: declare a `Migration` for held runs.
+- **Misuse is a build problem.** `OnFailureAs` with `Accepted` on either side,
+  with the same class twice, or after the definition was used is reported by
+  `Lint` as a `RuleBuild` problem. A later call for the same class replaces
+  the earlier one.
+
 ## v0.4.28
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`

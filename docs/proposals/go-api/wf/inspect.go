@@ -367,6 +367,9 @@ func inspectStates(d *Def, path string) []StateView {
 			}
 		}
 		n.kind.view(n, &sv)
+		for _, class := range n.aliased { // Def.OnFailureAs: its edges carry the as route's effects
+			sv.useAs(n.defaults[class], failedUse)
+		}
 		if n.maxVisits != nil {
 			sv.use(n.maxVisits.over)
 		}

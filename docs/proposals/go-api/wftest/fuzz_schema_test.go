@@ -208,3 +208,31 @@ func TestFuzzSchemaShrinksNestedArraysToTheBudget(t *testing.T) {
 		t.Fatalf("minItems cut: %s", got)
 	}
 }
+
+// Enum.Describe writes "anyOf" const branches beside "enum" (sw-7tuq): the
+// sampler draws from those consts, and refuses any other anyOf rather than
+// inventing a sample from a union it does not understand.
+func TestFuzzSchemaDescribedEnum(t *testing.T) {
+	described := `{"type":"string","enum":["local","redesign"],"anyOf":[{"const":"local","description":"fix it in place"},{"const":"redesign"}]}`
+	for v, want := range []string{`"local"`, `"redesign"`, `"local"`} {
+		got, err := drawSchema(json.RawMessage(described), v)
+		if err != nil || string(got) != want {
+			t.Errorf("variant %d: %s, %v; want %s", v, got, err, want)
+		}
+	}
+	if got, err := drawSchema(json.RawMessage(`{"anyOf":[{"const":1},{"const":2}]}`), 1); err != nil || string(got) != `2` {
+		t.Errorf("const branches without enum: %s, %v; want 2", got, err)
+	}
+	for name, schema := range map[string]string{
+		"a keyword beside const": `{"enum":["a"],"anyOf":[{"const":"a","type":"string"}]}`,
+		"a branch with no const": `{"anyOf":[{"type":"string"}]}`,
+		"a const the enum lacks": `{"enum":["a","b"],"anyOf":[{"const":"a"},{"const":"c"}]}`,
+		"another order":          `{"enum":["a","b"],"anyOf":[{"const":"b"},{"const":"a"}]}`,
+		"a missing branch":       `{"enum":["a","b"],"anyOf":[{"const":"a"}]}`,
+		"empty":                  `{"anyOf":[]}`,
+	} {
+		if got, err := drawSchema(json.RawMessage(schema), 0); err == nil {
+			t.Errorf("%s: drew %s, want the anyOf refused", name, got)
+		}
+	}
+}
