@@ -141,7 +141,7 @@ func (f *fuzzRun) setupPhases(cfg FuzzConfig) {
 func (f *fuzzRun) effectFaultClass(at wf.EffectContext, class string) string {
 	if class == "effect-uncertain" && f.schemas[at.State].Detached > 0 && f.sim.runner != nil {
 		f.last = wf.Instruction{State: at.State}
-		f.find("fixture-gap", "detached effect-uncertain requires launch adoption reconciliation, which this fault generator does not provide")
+		f.find("fixture-gap", "detached effect-uncertain needs a runner that probes a detach mode and steps down to none, and a crash carried from the failed launch to the in-process apply; this fault generator provides neither")
 		return ""
 	}
 	return class

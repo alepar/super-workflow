@@ -1156,21 +1156,37 @@ type EffectIntentData struct {
 	Mode    string        `json:",omitempty"`
 }
 
-// EffectRerun is the dead launch an effect_intent re-runs: its intent seq and
-// process (from its effect_started or, when that was lost, its proc record) and
-// why it died (the tail of its .log, else a note naming the pid).
+// EffectRerun is the earlier intent an effect_intent re-runs. For a dead
+// detached launch it carries the intent seq, the process (from its
+// effect_started or, when that was lost, its proc record) and why it died (the
+// tail of its .log, else a note naming the pid).
 //
-// Inline marks the one free re-run crash recovery gives an Idempotent command
-// whose intent Of was found open: the launch ran inside a coordinator that
-// stopped before journaling its result, so there is no process to wait on.
-// An intent that is itself such a re-run is not re-run again for free.
+// Inline marks an intent applied in-process (inside the coordinator, with no
+// process to wait on) in place of the open intent Of: a command's or keyed
+// edge effect's re-apply after a crash, or a stepped-down re-run whose dead
+// group has ended. Every in-process apply after an effect's first has its own
+// such intent, so no apply repeats a seq.
+//
+// Crashed is the number of in-process applies of this Rerun chain that ended
+// with the coordinator stopped before a result was journaled, counted when
+// the intent was journaled. Recovery reads it from the open intent: at
+// crashedApplyBound nothing more is applied. A chain is one step attempt's
+// run of re-runs; an effect_result, a settlement, a failed attempt or a new
+// visit starts the next intent without a Rerun, so a new chain.
 type EffectRerun struct {
 	Of         int64
 	Pid, Pgid  int
 	StartTicks uint64 `json:",omitempty"`
 	Reason     string
 	Inline     bool `json:",omitempty"`
+	Crashed    int  `json:",omitempty"`
 }
+
+// crashedApplyBound is how many crashed in-process applies one Rerun chain may
+// carry and still be applied again: an open intent with Crashed below it gets
+// one more apply, one at it gets none. With the first apply (which has no
+// Rerun) that is one free re-run after a crash, and no more.
+const crashedApplyBound = 1
 
 // EffectResultData is the payload of effect_result: the outcome of the intent
 // with Seq Intent. A failed effect (OK false) skips the edge's remaining

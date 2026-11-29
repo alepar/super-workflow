@@ -19,7 +19,8 @@ func checkRepeatedFaultPaths(factory func() *Sim, cfg CheckConfig, record func(*
 	for key, values := range cfg.Progress {
 		valid[key] = values
 	}
-	d := factory().def
+	sim := factory()
+	d := sim.def
 	runs := 0
 	run := func(state wf.StateView, kind wf.EffectKind, class string) {
 		fault := FuzzFault{State: strings.TrimPrefix(state.Path, d.Name()+"/"), Class: class, Adapter: kind.Adapter, Op: kind.Op}
@@ -37,10 +38,14 @@ func checkRepeatedFaultPaths(factory func() *Sim, cfg CheckConfig, record func(*
 				for _, class := range []string{"effect-error", "effect-adverse", "effect-unavailable"} {
 					run(state, effect, class)
 				}
-				// An inline idempotent command re-runs an uncertain apply once
-				// for free; only a sustained fault reaches its Check and the
-				// Uncertain route.
-				if state.Idempotent && state.Detached == 0 {
+			}
+			// A keyed command or keyed edge effect is applied again after a
+			// crash, at most once more: only a sustained fault reaches the
+			// engine's bound, and from it the Uncertain route or the manual
+			// verification. A detached command under a runner is left out
+			// (the fixture gap effectFaultClass files).
+			if state.Detached == 0 || sim.runner == nil {
+				for _, effect := range state.KeyedEffectKinds() {
 					run(state, effect, "effect-uncertain")
 				}
 			}

@@ -198,3 +198,41 @@ func TestRepeatedHelperIncludesObservationFailures(t *testing.T) {
 		}
 	}
 }
+
+type repeatedKeyed struct{}
+
+// repeatedKeyedFactory has one keyed command whose edge carries a keyed and a
+// NonIdempotent effect, and an Uncertain route to a stop terminal.
+func repeatedKeyedFactory() *Sim {
+	d := wf.New("repeat-keyed")
+	work := wf.NewCommand[repeatedKeyed](d, "work").Key("work")
+	done := wf.NewTerminal[repeatedDone](d, wf.Success)
+	stop := wf.NewTerminal[repeatedStop](d, wf.Stopped)
+	work.Then(work.To(done, "done").With(
+		wf.ExternalEffect{Adapter: "git", Op: "merge", Key: wf.KeyOf("merge")},
+		wf.ExternalEffect{Adapter: "git", Op: "push", Key: wf.NonIdempotent("pushes upstream")}))
+	work.Retry(wf.Retry[repeatedKeyed](wf.Const(2), work.To(stop, "work exhausted").Ends("work failed")).
+		OnClass(wf.Uncertain, work.To(stop, "uncertain").Ends("work uncertain")))
+	return New(d)
+}
+
+// Every keyed command and keyed edge effect gets a sustained effect-uncertain
+// run, and none loops: the engine applies a crashed effect at most once more.
+func TestRepeatedUncertainCoversKeyedCommandsAndEdgeEffects(t *testing.T) {
+	var results []*FuzzResult
+	checkRepeatedFaultPaths(repeatedKeyedFactory, CheckConfig{CalibrationConfig: CalibrationConfig{MaxSteps: 12}}, func(result *FuzzResult) { results = append(results, result) })
+	seen := map[string]bool{}
+	for _, result := range results {
+		fault := result.config.PreludeFault
+		if fault.Class != "effect-uncertain" {
+			continue
+		}
+		seen[fault.Adapter+"."+fault.Op] = true
+		if !result.PreludeFaultInjected || result.Finding != nil || result.Status.Terminal != "repeatedStop" {
+			t.Fatalf("sustained effect-uncertain on %s.%s: %s", fault.Adapter, fault.Op, result)
+		}
+	}
+	if len(seen) != 2 || !seen["shell.run"] || !seen["git.merge"] {
+		t.Fatalf("sustained effect-uncertain runs = %v, want the keyed command and the keyed edge effect only", seen)
+	}
+}

@@ -116,14 +116,17 @@ func TestDetachLadderStepsDownOnDeath(t *testing.T) {
 		t.Fatalf("Start modes = %v, want %v: one launch per mode, inline last", lr.modes, want)
 	}
 	seqs, data := intentsOf(t, h, run)
-	if len(data) != 3 || data[0].Mode != wf.DetachSystemd || data[1].Mode != wf.DetachProcess || data[1].Rerun == nil || data[1].Rerun.Of != seqs[0] ||
-		data[2].Mode != wf.DetachNone || data[2].Rerun == nil || data[2].Rerun.Of != seqs[1] || data[2].Max != 0 {
-		t.Fatalf("effect_intent records = %v %+v, want systemd, process, then an inline re-run", seqs, data)
+	// The stepped-down re-run waits under its own intent and is applied
+	// in-process under a fresh Inline one, so an open one reads as waiting.
+	if len(data) != 4 || data[0].Mode != wf.DetachSystemd || data[1].Mode != wf.DetachProcess || data[1].Rerun == nil || data[1].Rerun.Of != seqs[0] ||
+		data[2].Mode != wf.DetachNone || data[2].Rerun == nil || data[2].Rerun.Inline || data[2].Rerun.Of != seqs[1] || data[2].Max != 0 ||
+		data[3].Mode != wf.DetachNone || data[3].Rerun == nil || !data[3].Rerun.Inline || data[3].Rerun.Of != seqs[2] || data[3].Rerun.Crashed != 0 {
+		t.Fatalf("effect_intent records = %v %+v, want systemd, process, a stepped-down re-run and its in-process intent", seqs, data)
 	}
 	if w.appliedCount() != 1 || len(h.kind(run, wf.JournalEffectStarted)) != 2 {
 		t.Fatalf("inline applies %d, effect_started %d, want 1 and 2", w.appliedCount(), len(h.kind(run, wf.JournalEffectStarted)))
 	}
-	if res := resultsOf(t, h, run); len(res) != 1 || res[0].Outcome == "runner failed" || res[0].Intent != seqs[2] {
+	if res := resultsOf(t, h, run); len(res) != 1 || res[0].Outcome == "runner failed" || res[0].Intent != seqs[3] {
 		t.Fatalf("effect_result = %+v, want the inline re-run's own result", res)
 	}
 	want := []wf.DegradedData{
@@ -163,8 +166,13 @@ func TestDetachLadderStepsDownWhenNothingLaunched(t *testing.T) {
 				t.Fatalf("Start modes = %v, want %v", lr.modes, c.modes)
 			}
 			seqs, data := intentsOf(t, h, run)
-			if len(data) != 2 || data[1].Mode != c.down || data[1].Rerun == nil || data[1].Rerun.Of != seqs[0] {
+			// A re-run stepped down to none is applied under a fresh Inline
+			// intent: one more record than a detached re-run.
+			if len(data) != 3-c.started || data[1].Mode != c.down || data[1].Rerun == nil || data[1].Rerun.Of != seqs[0] {
 				t.Fatalf("effect_intent records = %v %+v, want a %s re-run of %d", seqs, data, c.down, seqs[0])
+			}
+			if c.started == 0 && (data[2].Rerun == nil || !data[2].Rerun.Inline || data[2].Rerun.Of != seqs[1] || data[2].Rerun.Crashed != 0) {
+				t.Fatalf("effect_intent %d = %+v, want the in-process intent of re-run %d", seqs[2], data[2], seqs[1])
 			}
 			got := degradedOf(t, h, run)
 			if c.host == wf.DetachProcess && len(got) > 0 && got[0].Action == "detach process at preflight" {

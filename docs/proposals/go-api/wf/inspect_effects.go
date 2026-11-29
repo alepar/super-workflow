@@ -11,7 +11,25 @@ func (s StateView) EffectKinds() []EffectKind {
 	return s.effectKinds(true)
 }
 
+// KeyedEffectKinds is the part of EffectKinds that recovery may apply again:
+// shell.run for a command with a Key, and each operation an edge uses with a
+// key other than NonIdempotent. An operation used both keyed and not is
+// listed. These are the effects the crashed-apply bound governs.
+func (s StateView) KeyedEffectKinds() []EffectKind {
+	return s.kinds(len(s.CommandKey) > 0, func(e ExternalEffect) bool {
+		_, non := e.Key.(nonIdem)
+		return e.Key != nil && !non
+	})
+}
+
 func (s StateView) effectKinds(command bool) []EffectKind {
+	return s.kinds(command, func(ExternalEffect) bool { return true })
+}
+
+// kinds lists the state's operations in declaration order: shell.run when
+// command is set and the state is a command, then each edge effect keep
+// accepts.
+func (s StateView) kinds(command bool, keep func(ExternalEffect) bool) []EffectKind {
 	var out []EffectKind
 	seen := map[EffectKind]bool{}
 	add := func(kind EffectKind) {
@@ -25,7 +43,7 @@ func (s StateView) effectKinds(command bool) []EffectKind {
 	}
 	for _, use := range s.uses {
 		for _, effect := range use.effects {
-			if external, ok := effect.(ExternalEffect); ok {
+			if external, ok := effect.(ExternalEffect); ok && keep(external) {
 				add(EffectKind{Adapter: external.Adapter, Op: external.Op})
 			}
 		}
@@ -36,7 +54,7 @@ func (s StateView) effectKinds(command bool) []EffectKind {
 				continue
 			}
 			for _, effect := range edge.effects {
-				if external, ok := effect.(ExternalEffect); ok {
+				if external, ok := effect.(ExternalEffect); ok && keep(external) {
 					add(EffectKind{Adapter: external.Adapter, Op: external.Op})
 				}
 			}

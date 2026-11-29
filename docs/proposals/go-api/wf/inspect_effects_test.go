@@ -25,3 +25,27 @@ func TestStateEffectKindsListsCommandsAndDeclaredExternalUses(t *testing.T) {
 		t.Fatalf("effect kinds %v, want %v", got, want)
 	}
 }
+
+// KeyedEffectKinds keeps what recovery may apply again: a keyed command and
+// keyed edge effects, never a NonIdempotent one or an unkeyed command.
+func TestStateKeyedEffectKinds(t *testing.T) {
+	for _, keyed := range []bool{false, true} {
+		d := wf.New("effects")
+		command := wf.NewCommand[effectInspectCommand](d, "check")
+		if keyed {
+			command.Key("check")
+		}
+		end := wf.NewTerminal[effectInspectEnd](d, wf.Success)
+		command.Then(command.To(end, "done").With(
+			wf.ExternalEffect{Adapter: "git", Op: "merge", Key: wf.KeyOf("merge")},
+			wf.ExternalEffect{Adapter: "git", Op: "push", Key: wf.NonIdempotent("pushes upstream")}))
+		got := wf.Inspect(d).States[0].KeyedEffectKinds()
+		want := []wf.EffectKind{{Adapter: "git", Op: "merge"}}
+		if keyed {
+			want = []wf.EffectKind{{Adapter: "shell", Op: "run"}, {Adapter: "git", Op: "merge"}}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("keyed command %v: keyed effect kinds %v, want %v", keyed, got, want)
+		}
+	}
+}

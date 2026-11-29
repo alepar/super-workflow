@@ -18,7 +18,7 @@ import (
 // edge's remaining external effects; transit then stops the edge (edgeFailed)
 // unless it is Optional. An intent with no result (a crash between intent and
 // result) is recovered first: checked by Key and not re-applied when done,
-// re-applied when not done, Uncertain otherwise. waiting is true when an
+// re-applied when not done (once: see recoverEdgeIntent), Uncertain otherwise. waiting is true when an
 // Uncertain effect holds the instance for a settlement, or when the instance
 // took a fallback edge or halted instead. A Check error is transient: the
 // effect stays open, nothing is journaled, and the next drive checks again.
@@ -61,7 +61,7 @@ func (c *cycle) applyExternals(in *instance, ex []EffectData) (waiting bool, err
 			// reached the world although it reported no success (it failed,
 			// or its call timed out): check by its Key before applying again,
 			// exactly as for an intent a crash left without a result.
-			if resolved, err := c.checkThenApply(in, intent, idx, bound, "its last attempt in this run was "+prior); err != nil || !resolved {
+			if resolved, err := c.checkThenApply(in, intent, idx, bound, "its last attempt in this run was "+prior, nil); err != nil || !resolved {
 				return true, err
 			}
 			continue
@@ -183,20 +183,30 @@ func postDoneMutationOf(res json.RawMessage) *PostDoneMutationData {
 
 // recoverEdgeIntent settles the edge effect whose intent has no result. A
 // NonIdempotent effect is Uncertain with no check; a keyed one is checked: done
-// journals a "done" result, not done is applied, unknown is Uncertain, and a
+// journals a "done" result, not done is applied again, unknown is Uncertain, and a
 // check error is transient (the effect stays open, unjournaled, and is checked
-// again by the next drive). resolved is false when the effect is Uncertain (held, or the state
-// took its OnClass(Uncertain) route).
+// again by the next drive). The apply is a fresh Inline effect_intent naming
+// the open one and counting one more crashed apply (EffectRerun.Crashed); an
+// open intent already at crashedApplyBound is not applied again, and a check
+// that does not answer done is Uncertain. resolved is false when the effect is
+// Uncertain (held, or the state took its OnClass(Uncertain) route).
 func (c *cycle) recoverEdgeIntent(in *instance, intent int64, idx int, e EffectData) (resolved bool, err error) {
-	return c.checkThenApply(in, intent, idx, e, "it has an intent with no result")
+	crashed := 0
+	if r := in.Pending.OpenRerun; r != nil {
+		crashed = r.Crashed
+	}
+	return c.checkThenApply(in, intent, idx, e, "it has an intent with no result", &crashed)
 }
 
 // checkThenApply settles the open intent of a keyed effect whose earlier
 // application is in doubt (why says how) by its Check, as recoverEdgeIntent
 // documents. A done check journals the result the runtime found, if it
 // reports one (CheckResultRuntime). A sandboxed run's refused check is
-// unknown, never transient: it would be refused again.
-func (c *cycle) checkThenApply(in *instance, intent int64, idx int, e EffectData, why string) (resolved bool, err error) {
+// unknown, never transient: it would be refused again. crashed is nil for an
+// intent not yet applied (the doubt is an earlier intent's result): a not-done
+// check applies it under its own seq. Otherwise the intent was applied and the
+// coordinator stopped: crashed is the count its Rerun carries.
+func (c *cycle) checkThenApply(in *instance, intent int64, idx int, e EffectData, why string, crashed *int) (resolved bool, err error) {
 	if e.NonIdempotent {
 		return false, c.uncertain(in, fmt.Sprintf("effect %d (%s.%s) is not idempotent and %s", intent, e.Adapter, e.Op, why))
 	}
@@ -223,7 +233,17 @@ func (c *cycle) checkThenApply(in *instance, intent int64, idx int, e EffectData
 		if blocked {
 			return true, c.emit(in, JournalCleanupDeferred, 0, CleanupDeferredData{Index: idx, Intent: intent, Effect: e})
 		}
-		return true, c.applyEdgeEffect(in, intent, idx, e)
+		if crashed == nil {
+			return true, c.applyEdgeEffect(in, intent, idx, e)
+		}
+		if *crashed >= crashedApplyBound {
+			return false, c.uncertain(in, fmt.Sprintf("effect %d (%s.%s): the coordinator stopped during each of its last %d applies, so it is not applied again", intent, e.Adapter, e.Op, *crashed+1))
+		}
+		rerun := &EffectRerun{Of: intent, Reason: fmt.Sprintf("the coordinator stopped before effect %d journaled a result", intent), Inline: true, Crashed: *crashed + 1}
+		if err := c.emit(in, JournalEffectIntent, 0, EffectIntentData{Index: idx, Effect: e, Rerun: rerun}); err != nil {
+			return false, err
+		}
+		return true, c.applyEdgeEffect(in, c.recs[len(c.recs)-1].Seq, idx, e)
 	}
 	return false, c.uncertain(in, fmt.Sprintf("effect %d (%s.%s): %s, and its check answered %s", intent, e.Adapter, e.Op, why, EffectUnknown))
 }

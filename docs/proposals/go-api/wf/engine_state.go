@@ -290,8 +290,11 @@ type pendingEdge struct {
 	Done       int
 	Open       int64      // Seq of an effect_intent with no result yet, 0 for none
 	OpenEffect EffectData `json:",omitzero"` // the resolved effect of the open intent
-	Skip       bool
-	Results    []EdgeEffect `json:",omitempty"` // the outcome of each external effect with a result, in order
+	// OpenRerun is the open intent's Rerun: set when recovery journaled it to
+	// re-apply an earlier open intent, whose Crashed count it carries.
+	OpenRerun *EffectRerun `json:",omitempty"`
+	Skip      bool
+	Results   []EdgeEffect `json:",omitempty"` // the outcome of each external effect with a result, in order
 	// BlockedCause is set when a Blocked failure chose this edge (its
 	// OnClass(Blocked) route): the cause the target state binds as
 	// {blockedCause}.
@@ -363,9 +366,9 @@ type cmdIntent struct {
 	Effect EffectData
 	Result *EffectResultData
 	// At, Max, Rerun and Mode are the effect_intent's stamp, detached maximum
-	// duration, the dead launch it re-runs and its detach mode. Dead counts the
+	// duration, the intent it re-runs and its detach mode. Dead counts the
 	// dead detached launches of this step attempt before this one (an Inline
-	// crash re-run is not one).
+	// re-run is not one).
 	At    time.Time     `json:",omitzero"`
 	Max   time.Duration `json:",omitempty"`
 	Rerun *EffectRerun  `json:",omitempty"`
@@ -567,7 +570,7 @@ func (st *runState) apply(r JournalRecord) error {
 			return fmt.Errorf("%w: cleanup without pending edge", ErrCorruptJournal)
 		}
 		in.Pending.Results = append(in.Pending.Results, EdgeEffect{Adapter: d.Effect.Adapter, Op: d.Effect.Op, Outcome: "deferred"})
-		in.Pending.Open, in.Pending.OpenEffect = 0, EffectData{}
+		in.Pending.Open, in.Pending.OpenEffect, in.Pending.OpenRerun = 0, EffectData{}, nil
 		in.Pending.Done = d.Index + 1
 	case *CleanupAppliedData:
 		delete(st.cleanups, d.Deferred)
@@ -578,7 +581,7 @@ func (st *runState) apply(r JournalRecord) error {
 		// History only: the offer changes no state.
 	case *EffectIntentData:
 		if in.Pending != nil {
-			in.Pending.Open, in.Pending.OpenEffect = r.Seq, d.Effect
+			in.Pending.Open, in.Pending.OpenEffect, in.Pending.OpenRerun = r.Seq, d.Effect, d.Rerun
 		} else {
 			next := &cmdIntent{Seq: r.Seq, Effect: d.Effect, At: r.At, Max: d.Max, Rerun: d.Rerun, Mode: d.Mode}
 			st.detach = lowerMode(st.detach, d.Mode)
@@ -594,7 +597,7 @@ func (st *runState) apply(r JournalRecord) error {
 		if in.Pending != nil {
 			e := in.Pending.OpenEffect
 			in.Pending.Results = append(in.Pending.Results, EdgeEffect{Adapter: e.Adapter, Op: e.Op, Outcome: d.Outcome, Error: d.Error})
-			in.Pending.Open, in.Pending.OpenEffect = 0, EffectData{}
+			in.Pending.Open, in.Pending.OpenEffect, in.Pending.OpenRerun = 0, EffectData{}, nil
 			in.Pending.Done = d.Index + 1
 			in.Pending.Skip = in.Pending.Skip || !d.OK
 		} else if in.Cmd != nil {
@@ -606,7 +609,7 @@ func (st *runState) apply(r JournalRecord) error {
 			if e := in.Pending.OpenEffect; d.Applied {
 				in.Pending.Results = append(in.Pending.Results, EdgeEffect{Adapter: e.Adapter, Op: e.Op, Outcome: "settled"})
 			}
-			in.Pending.Open, in.Pending.OpenEffect = 0, EffectData{}
+			in.Pending.Open, in.Pending.OpenEffect, in.Pending.OpenRerun = 0, EffectData{}, nil
 			in.Pending.Done++
 			if !d.Applied {
 				in.settledNotApplied(st, d)

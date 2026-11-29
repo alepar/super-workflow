@@ -1043,7 +1043,8 @@ transiently; the engine checks it again on the next call, so do nothing.
 Otherwise the effect is yours to settle: check it in the world, in the
 `workspace` (the files it writes, named in its args; the git state it would
 leave; any record it would create), then settle it with the `effect` id and
-what you checked:
+what you checked. Use the id this instruction gives: an effect the engine
+applied again after a crash has a new id, and the earlier one is refused:
 
 ```
 workflow settle <run> --effect <id> --applied --evidence <evidence>

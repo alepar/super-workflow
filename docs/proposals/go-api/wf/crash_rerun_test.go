@@ -50,7 +50,7 @@ func TestIdempotentCrashRerunIsJournaledAndFree(t *testing.T) {
 		t.Fatalf("applied = %d, checks = %d, want one re-run and no Check", w.appliedCount(), w.checks)
 	}
 	recs, data := intentData(t, c, run)
-	if len(data) != 2 || data[1].Rerun == nil || !data[1].Rerun.Inline || data[1].Rerun.Of != recs[0].Seq {
+	if len(data) != 2 || data[1].Rerun == nil || !data[1].Rerun.Inline || data[1].Rerun.Of != recs[0].Seq || data[1].Rerun.Crashed != 1 {
 		t.Fatalf("effect_intent records = %+v, want a fresh inline re-run of %d", data, recs[0].Seq)
 	}
 	if recs[1].Attempt != recs[0].Attempt {
@@ -61,8 +61,9 @@ func TestIdempotentCrashRerunIsJournaledAndFree(t *testing.T) {
 	}
 }
 
-// Two crashes: the re-run's intent is found open, so recovery asks the key's
-// Check instead of re-running for free again.
+// Two crashes: the re-run's intent is found open with one crashed apply
+// counted, the bound. Recovery asks the key's Check and honours done; nothing
+// is applied again.
 func TestIdempotentSecondCrashGoesToCheck(t *testing.T) {
 	uncertainRoute := func(c *wf.Command[cRun], fail *wf.Terminal[cFail]) wf.RetryPolicy[cRun] {
 		return wf.Retry[cRun](wf.Const(2), c.To(fail, "gave up")).OnClass(wf.Uncertain, c.To(fail, "uncertain"))
@@ -92,20 +93,19 @@ func TestIdempotentSecondCrashGoesToCheck(t *testing.T) {
 			t.Fatalf("effect_result = %+v, want the re-run settled done by Check", res)
 		}
 	})
-	t.Run("not done re-applies under the existing rules", func(t *testing.T) {
+	t.Run("not done is Uncertain: the bound applies nothing", func(t *testing.T) {
 		w := newWorld()
 		w.status["build/t1"] = wf.EffectNotDone
-		c, run := crashedTwice(t, w, nil)
-		w.runs = []wf.RunResult{{Exit: 1}}
+		c, run := crashedTwice(t, w, uncertainRoute)
 		if ins := c.next(run); len(ins) != 0 {
-			t.Fatalf("instructions = %+v, want none", ins)
+			t.Fatalf("instructions = %+v, want none: the Uncertain route is taken", ins)
 		}
 		statusOf(t, c.status(run), wf.RunEnded, "cFail")
-		if w.appliedCount() != 3 || w.checks != 1 {
-			t.Fatalf("applied = %d, checks = %d, want 3 and one Check", w.appliedCount(), w.checks)
+		if w.appliedCount() != 2 || w.checks != 1 {
+			t.Fatalf("applied = %d, checks = %d, want 2 and one Check", w.appliedCount(), w.checks)
 		}
 		if recs, _ := intentData(t, c, run); len(recs) != 2 {
-			t.Fatalf("effect_intent records = %d, want 2: a not-done Check re-applies the open intent", len(recs))
+			t.Fatalf("effect_intent records = %d, want 2: nothing is journaled or applied at the bound", len(recs))
 		}
 	})
 	t.Run("unknown takes the Uncertain route", func(t *testing.T) {

@@ -266,9 +266,12 @@ const timedOutExit = 124
 // runner on the intent's mode. The launch of a re-run intent first waits until
 // the dead launch's process group is empty (a live group is terminated and
 // checked again on the next pass), but never past the intent's maximum
-// duration (an inline re-run, which carries none, by the command's). A Start
-// that launched nothing steps down one mode at once; a systemd-run that timed
-// out is left to resume after the start grace.
+// duration (an inline re-run, which carries none, by the command's). Such a
+// re-run that runs in-process is not applied under its own seq: once the wait
+// is over it journals a fresh Inline intent naming itself and applies that, so
+// an open one always reads as still waiting. A Start that launched nothing
+// steps down one mode at once; a systemd-run that timed out is left to resume
+// after the start grace.
 func (o commandOps[S]) launch(c *cycle, in *instance, intent int64, eff EffectData, reapply bool) error {
 	runner := c.e.opts.EffectRunner
 	if r := in.Cmd.Rerun; r != nil && !r.Inline && in.Cmd.Seq == intent && runner != nil {
@@ -303,6 +306,13 @@ func (o commandOps[S]) launch(c *cycle, in *instance, intent int64, eff EffectDa
 				c.noteDetached(in, detachedNote{wait: true, why: fmt.Sprintf("Waiting for process group %d of dead launch %d to end before the re-run; call next again after the retry-after.", p.Pgid, r.Of)})
 				return nil
 			}
+		}
+	}
+	if r := in.Cmd.Rerun; r != nil && !r.Inline && in.Cmd.Seq == intent && !o.detachedOn(c) {
+		why := fmt.Sprintf("re-run %d of dead launch %d runs in-process", intent, r.Of)
+		var err error
+		if intent, eff, err = o.inlineIntent(c, in, 0, why); err != nil {
+			return err
 		}
 	}
 	// Resolve into a fresh map only at the operational boundary. The journal
@@ -562,17 +572,23 @@ func (o commandOps[S]) dir(c *cycle, in *instance) (string, error) {
 }
 
 // recover handles a command intent with no result, in order: DoneWhen is
-// re-checked (met: the command completed by observation); an Idempotent command
-// is applied again once, as a fresh effect_intent naming the open one (see
-// crashRerun), and when that re-run is itself found open it goes on like any
-// keyed command; a keyed one is asked through the runtime's Check (done:
-// journaled as an exit-0 result, not done: applied again, unknown: Uncertain).
-// A Check error is transient: nothing is journaled and the check is repeated by
-// the next drive. dead, when set, is the detached launch whose death sent the
-// effect here: its reason is shown by the manual verification, and a re-run is a
-// fresh effect_intent naming it, on detach mode mode. Otherwise the effect is
-// Uncertain and never re-applied. The probe is not journaled unless it is met,
-// so a held Uncertain command appends nothing.
+// re-checked (met: the command completed by observation); then the command is
+// applied again only inside a bound. An intent applied in-process carries the
+// number of crashed applies of its Rerun chain (EffectRerun.Crashed, 0 with no
+// Rerun). Below crashedApplyBound an Idempotent command is applied again with
+// no Check and a keyed one is asked through the runtime's Check (done:
+// journaled as an exit-0 result, not done: applied again, unknown: Uncertain);
+// either apply is a fresh Inline effect_intent naming the open one and
+// counting one more crash (see crashRerun). At the bound nothing is applied:
+// Check is asked once more, done settles, anything else is Uncertain. A
+// stepped-down re-run found open is still waiting for its dead launch's group
+// (launch). A Check error is transient: nothing is journaled and the check is
+// repeated by the next drive. dead, when set, is the detached launch whose
+// death sent the effect here: its reason is shown by the manual verification,
+// and a re-run is a fresh effect_intent naming it, on detach mode mode; the
+// detach ladder bounds those, not Crashed. Otherwise the effect is Uncertain
+// and never re-applied. The probe is not journaled unless it is met, so a held
+// Uncertain command appends nothing.
 func (o commandOps[S]) recover(c *cycle, in *instance, n *node, dead *EffectRerun, mode string) error {
 	if n.doneWhen != nil {
 		d, err := c.scope(in).bindDesc(n.doneWhen.obs)
@@ -590,18 +606,24 @@ func (o commandOps[S]) recover(c *cycle, in *instance, n *node, dead *EffectReru
 			return o.completeByObservation(c, in, n)
 		}
 	}
-	k := o.c.k
+	k, cmd := o.c.k, in.Cmd
+	// waiting: a re-run of a dead detached launch, launched under its own
+	// intent once that launch's group has ended.
+	waiting := cmd.Rerun != nil && !cmd.Rerun.Inline
+	crashed := 0
+	if cmd.Rerun != nil {
+		crashed = cmd.Rerun.Crashed
+	}
+	bound := dead == nil && !waiting && crashed >= crashedApplyBound
 	switch {
 	case k.idempotent && dead != nil:
 		return o.relaunch(c, in, dead, mode)
-	case k.idempotent && in.Cmd.Rerun == nil:
-		return o.crashRerun(c, in)
-	case k.idempotent && !in.Cmd.Rerun.Inline:
-		// A re-run of a dead detached launch is launched under its own intent:
-		// it may be waiting for the dead launch's group to end.
-		return o.rerun(c, in, nil, mode)
+	case k.idempotent && waiting:
+		return o.launch(c, in, cmd.Seq, cmd.Effect, true)
+	case k.idempotent && !bound:
+		return o.crashRerun(c, in, crashed+1)
 	case len(k.key) > 0:
-		eff := c.relocateCommandEffect(in.Cmd.Seq, in.Cmd.Effect)
+		eff := c.relocateCommandEffect(cmd.Seq, cmd.Effect)
 		args, err := c.resolvePathValues(eff.Args)
 		if err != nil {
 			return c.failErr(in, n, err)
@@ -613,44 +635,53 @@ func (o commandOps[S]) recover(c *cycle, in *instance, n *node, dead *EffectReru
 			return nil
 		case st == EffectDone:
 			res, _ := json.Marshal(RunResult{})
-			return c.emit(in, JournalEffectResult, 0, EffectResultData{Intent: in.Cmd.Seq, OK: true, Outcome: "done", Result: res})
-		case st == EffectNotDone:
-			return o.rerun(c, in, dead, mode)
+			return c.emit(in, JournalEffectResult, 0, EffectResultData{Intent: cmd.Seq, OK: true, Outcome: "done", Result: res})
+		case st != EffectNotDone || bound:
+		case dead != nil:
+			return o.relaunch(c, in, dead, mode)
+		case waiting:
+			return o.launch(c, in, cmd.Seq, cmd.Effect, true)
+		default:
+			return o.crashRerun(c, in, crashed+1)
 		}
 	}
 	why := "command has an intent with no result and its DoneWhen is not met"
-	if dead != nil {
+	switch {
+	case dead != nil:
 		why = dead.Reason
+	case bound:
+		why = fmt.Sprintf("the coordinator stopped during each of the last %d in-process applies of this command (effect %d is the latest), so it is not applied again", crashed+1, cmd.Seq)
 	}
 	return c.uncertain(in, why)
 }
 
-// rerun applies the open command effect again. After a dead detached launch
-// that is a fresh effect_intent on mode (see relaunch); otherwise the same
-// intent.
-func (o commandOps[S]) rerun(c *cycle, in *instance, dead *EffectRerun, mode string) error {
-	if dead == nil {
-		return o.launch(c, in, in.Cmd.Seq, in.Cmd.Effect, true)
-	}
-	return o.relaunch(c, in, dead, mode)
-}
-
-// crashRerun is an Idempotent command's free re-run of an open intent that no
-// launch settles: the coordinator stopped while it ran. It journals a fresh
-// effect_intent on the same mode and maximum, naming the open one as an
-// Inline re-run, and launches it. The re-run spends no attempt; an Inline
-// re-run found open in turn is asked through Check instead, so a command that
-// stops its coordinator every time reaches Uncertain rather than looping.
-func (o commandOps[S]) crashRerun(c *cycle, in *instance) error {
-	cmd := in.Cmd
-	eff := c.relocateCommandEffect(cmd.Seq, cmd.Effect)
-	why := fmt.Sprintf("the coordinator stopped before effect %d journaled a result", cmd.Seq)
-	intent := EffectIntentData{Command: true, Effect: eff, Max: cmd.Max, Mode: cmd.Mode,
-		Rerun: &EffectRerun{Of: cmd.Seq, Reason: why, Inline: true}}
-	if err := c.emit(in, JournalEffectIntent, 0, intent); err != nil {
+// crashRerun applies again an open command intent that no launch settles: the
+// coordinator stopped while it ran in-process. It journals a fresh Inline
+// effect_intent naming the open one, with crashed the crashed applies of the
+// chain so far, and launches it. The re-run spends no attempt; recover stops
+// the chain at crashedApplyBound, so a command that stops its coordinator
+// every time reaches Uncertain rather than looping.
+func (o commandOps[S]) crashRerun(c *cycle, in *instance, crashed int) error {
+	why := fmt.Sprintf("the coordinator stopped before effect %d journaled a result", in.Cmd.Seq)
+	seq, eff, err := o.inlineIntent(c, in, crashed, why)
+	if err != nil {
 		return err
 	}
-	return o.launch(c, in, c.recs[len(c.recs)-1].Seq, eff, true)
+	return o.launch(c, in, seq, eff, true)
+}
+
+// inlineIntent journals a fresh effect_intent for an in-process apply in place
+// of the open command intent, on the same mode and maximum, as an Inline re-run
+// of it carrying crashed. It returns the new intent's seq and effect.
+func (o commandOps[S]) inlineIntent(c *cycle, in *instance, crashed int, why string) (int64, EffectData, error) {
+	cmd := in.Cmd
+	eff := c.relocateCommandEffect(cmd.Seq, cmd.Effect)
+	intent := EffectIntentData{Command: true, Effect: eff, Max: cmd.Max, Mode: cmd.Mode,
+		Rerun: &EffectRerun{Of: cmd.Seq, Reason: why, Inline: true, Crashed: crashed}}
+	if err := c.emit(in, JournalEffectIntent, 0, intent); err != nil {
+		return 0, EffectData{}, err
+	}
+	return c.recs[len(c.recs)-1].Seq, eff, nil
 }
 
 // relaunch journals a fresh effect_intent (new seq, so new result, proc and log

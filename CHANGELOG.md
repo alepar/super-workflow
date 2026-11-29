@@ -1,5 +1,84 @@
 # Changelog
 
+## Unreleased
+
+Crash recovery no longer re-applies an effect without limit. Three recovery
+paths still did after v0.4.25: a keyed command whose Check answers not done,
+a detached command stepped down to run in-process, and a keyed edge effect.
+The journal gains one field and more `effect_intent` records. Read Upgrading.
+
+### What changed
+
+- **Crashed applies are bounded on every recovery path (sw-m6da).** An effect
+  whose apply stops its coordinator every time used to be applied again on
+  each recovery, under the same seq and with nothing journaled, in three
+  cases: a keyed command whose Check answers not done (the shell runtime
+  answers not done for every keyed command, so this was every `.Key(...)`
+  command, and an `.Idempotent()` one after its free re-run); a detached
+  idempotent command stepped down to run in-process; and a keyed edge effect
+  whose Check answers not done. Now every apply inside the coordinator after
+  an effect's first is journaled first as a fresh `effect_intent` whose
+  `Rerun` names the open one with `Inline` set, and no apply repeats a seq.
+- **One free re-run, then Uncertain.** The new `Rerun.Crashed` counts the
+  applies of the chain that ended with the coordinator stopped. An open
+  intent with `Crashed` 0 (or no `Rerun`) is applied once more: an
+  idempotent command with no Check, a keyed command or edge effect when its
+  Check answers not done. An open intent with `Crashed` 1 is not applied
+  again: Check is asked once more, done settles it, and anything else is
+  Uncertain. The bound is an engine constant, not an option.
+- **A stepped-down re-run is no longer applied under its own seq.** Once the
+  dead launch's process group has ended it journals an Inline intent with
+  `Crashed` 0 and applies that, so an open stepped-down intent always means
+  "still waiting". It gets one free re-run like any other in-process apply.
+- **The count belongs to one chain.** An `effect_result`, a settlement, a
+  failed attempt or a new visit starts a new one, and a crash chain spends no
+  Retry attempt. The re-issue after a not-applied settlement starts fresh.
+  The detached ladder (dead launches stepping down a mode) is unchanged.
+- **`wftest.Check` covers the bound.** The sustained `effect-uncertain` run
+  now covers every keyed command and every keyed edge effect (it covered
+  inline idempotent commands only), through the new
+  `StateView.KeyedEffectKinds`. A detached command under an effect runner is
+  still left out and still reported as `fixture-gap` when targeted.
+
+### Upgrading
+
+- **New journal field.** `EffectRerun.Crashed` (an integer, omitted when
+  zero) on the `Rerun` of an `effect_intent`. No record kind is added.
+- **More `effect_intent` records, and effect ids move.** A recovery re-apply
+  of a keyed command or keyed edge effect now appends an `effect_intent`
+  (`Rerun: {Of, Reason, Inline: true, Crashed: 1}`) where it used to reuse
+  the open one; an edge effect's keeps the open intent's `Index`. A re-run
+  stepped down to `none` appends two: its own waiting intent, then the
+  Inline one (`Crashed` omitted) it is applied under. The `effect_result`,
+  the `effects/<seq>.*` files and the manual verification name the newest
+  seq.
+- **What a workflow sees at the bound.** The state's `OnClass(Uncertain)`
+  route (its own or the definition default), with no attempt spent; a state
+  with neither waits for manual verification until `settle`. A keyed shell
+  command used to re-run until it got through, so a state that relied on
+  that now needs a route or a person. In the superpowers-wf workflow: status
+  snapshots, scope usage and coverage-precheck continue; scope-grade-workspace,
+  sweep-intent, roast-write-findings and roast-write-report re-check; the
+  suite step at four sites is not-measured (tracked there as sw-y1sf).
+- **A route back to the same state is the workflow's loop.** Each visit is a
+  new chain with its own free re-run, so an Uncertain route that returns to
+  the state it left repeats for as long as the command keeps stopping its
+  coordinator. `wftest.Check` reports it as `loops-unbounded` at that state
+  unless a visit cap or another route ends it, and it now looks at every
+  keyed command and keyed edge effect.
+- **Held runs.** No hand migration. A run held with an open Inline re-run
+  written by v0.4.25 to v0.4.27 has no `Crashed`: it reads 0 and gets one
+  more free re-run. An open stepped-down re-run is applied once more, under
+  a fresh Inline intent with `Crashed` 0. An open keyed command or edge
+  effect intent with no `Rerun` is applied once more when its Check answers
+  not done. A run that is looping today stops within two recoveries (a
+  looping stepped-down re-run within three: the journal cannot tell it from
+  one still waiting, so its new Inline intent keeps the free re-run) and
+  then takes its Uncertain route or waits for a settlement. `settle` takes
+  the newest seq, so an operator holding an older seq is refused; take the
+  id from the current manual verification. An older engine ignores `Crashed`
+  and would re-apply such an intent, so do not downgrade a run that has one.
+
 ## v0.4.27
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`

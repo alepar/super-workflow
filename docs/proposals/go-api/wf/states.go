@@ -339,7 +339,15 @@ func (c *Command[S]) In(dir string) *Command[S] {
 
 // Key gives the command an idempotency key, built from parts ({name}
 // placeholders bound at run time) like wf.KeyOf. Recovery then asks the shell
-// runtime's Check instead of falling back to manual verification. It returns c.
+// runtime's Check instead of falling back to manual verification: done
+// settles the open intent, unknown is Uncertain, and not done applies the
+// command once more, journaled as a fresh effect_intent and spending no
+// attempt. If the coordinator stops during that apply too, the command is not
+// applied again: Check is asked once more, and unless it answers done the
+// step is Uncertain (the state's OnClass(Uncertain) route, else manual
+// verification). The shell runtime answers not done for every keyed command,
+// so the bound, not the check, is what ends a command that stops its
+// coordinator on every apply. It returns c.
 func (c *Command[S]) Key(parts ...string) *Command[S] {
 	c.k.key = parts
 	return c
@@ -347,9 +355,11 @@ func (c *Command[S]) Key(parts ...string) *Command[S] {
 
 // Idempotent declares the command safe to run again: recovery re-runs an open
 // intent once with no Check, journaled as a fresh effect_intent and spending
-// no attempt. A re-run found open in turn is asked through the Key's Check like
-// any keyed command, so it may become Uncertain. It needs a Key (lint
-// command-key). It returns c.
+// no attempt. A re-run found open in turn is not applied again: the Key's
+// Check is asked, done settles it and anything else is Uncertain (the
+// state's OnClass(Uncertain) route, else manual verification). A detached
+// command stepped down to run in-process gets the same one free re-run. It
+// needs a Key (lint command-key). It returns c.
 func (c *Command[S]) Idempotent() *Command[S] {
 	c.k.idempotent = true
 	return c

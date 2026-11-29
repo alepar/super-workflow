@@ -102,7 +102,7 @@ func TestExplicitFailureEdgeRemainsCoverageObligation(t *testing.T) {
 }
 
 // An idempotent command's crash re-run is free only once; a re-run found open
-// again goes to its Check, which may answer unknown, so Uncertain applies to
+// again is Uncertain unless its Check answers done, so Uncertain applies to
 // every command form.
 func TestUncertainApplicabilityDistinguishesRerunAndEdgeEffects(t *testing.T) {
 	for _, tc := range []struct {

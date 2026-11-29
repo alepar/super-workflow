@@ -128,11 +128,28 @@ answers done is not applied again. Implement `wf.CheckResultRuntime` to return
 what the check found, such as the created issue; it is journaled on the
 `done` result, so later states read it as they would an applied result. A
 NonIdempotent effect has no check, so an effect in doubt goes to manual
-verification instead. A Command declared `.Idempotent()` is re-run once after
-a crash with no check and no attempt spent, journaled as a fresh
-`effect_intent` whose `Rerun` names the open one with `Inline` set. If that
-re-run is found open in turn, its Key's check decides as above, so a command
-that kills its coordinator every time ends Uncertain instead of looping. An Apply that finds the world neither done nor not done
+verification instead.
+
+A crash never re-applies an effect without limit. Every apply inside the
+coordinator after an effect's first is journaled first, as a fresh
+`effect_intent` whose `Rerun` names the open one with `Inline` set and
+carries `Crashed`, the number of applies of that chain that ended with the
+coordinator stopped. A keyed Command or keyed edge effect whose check answers
+not done is applied once more (`Crashed` 1), and a Command declared
+`.Idempotent()` is re-run once with no check; neither spends an attempt. An
+intent found open with `Crashed` 1 is not applied again: its check is asked
+once more, done settles it, and anything else is Uncertain, which takes the
+state's `OnClass(Uncertain)` route with no attempt spent, or waits for manual
+verification when the state has none. A detached command stepped down to run
+in-process journals such an intent (`Crashed` 0) before it applies, and gets
+the same one free re-run. So an effect that kills its coordinator every time
+ends Uncertain within two recoveries, whatever its check answers. The count
+belongs to one chain: a result, a settlement, a failed attempt or a new visit
+starts a new one, and so does the re-issue after a not-applied settlement.
+Settle the effect id the manual verification names; an earlier intent of the
+chain is no longer open and is refused.
+
+An Apply that finds the world neither done nor not done
 for its effect returns `wf.ErrUncertain`: nothing is applied, and the effect
 is journaled `uncertain`, like a timed-out call.
 
