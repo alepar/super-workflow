@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## v0.4.27
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.4.27`. GitHub installs use the plugin tag
+`plugin-v0.4.27`.
 
 Paged prompts become one flat feed. The page-one manifest, reference pages,
 the `read` verb and per-page codes are gone; the child repeats one command.
