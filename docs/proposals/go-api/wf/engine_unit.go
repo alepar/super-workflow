@@ -702,10 +702,10 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		if !ok || !u.State.live() {
 			return true, corrupt(r, "attempt_lost: no live unit %q", d.Name)
 		}
-		if in.Lost == nil {
-			in.Lost = map[string]int{}
-		}
 		if d.Cause != LostCauseFork { // a fork's orphan is not this run's loss
+			if in.Lost == nil {
+				in.Lost = map[string]int{}
+			}
 			in.Lost[u.State.String()]++
 		}
 		u.Recovery, u.RecoveryAnswer, u.RecoveryRecorded = nil, "", false

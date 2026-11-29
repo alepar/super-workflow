@@ -62,11 +62,7 @@ func TestHermesSiblingNeedsTheUnitsToken(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					journal := filepath.Join(state, "runs", "r1", "journal.jsonl")
-					before, err := os.ReadFile(journal)
-					if err != nil {
-						t.Fatal(err)
-					}
+					before := readJournalJSONL(t, state, "r1")
 					t.Setenv("HERMES_SESSION_ID", "fixture-first")
 					args := []string{"wf", verb, b.Name, "--state-dir", state}
 					if tokened {
@@ -79,10 +75,7 @@ func TestHermesSiblingNeedsTheUnitsToken(t *testing.T) {
 					if want := map[bool]int{false: 4, true: 0}[tokened]; code != want {
 						t.Fatalf("sibling: exit %d, want %d: %s%s", code, want, out, stderr)
 					}
-					after, err := os.ReadFile(journal)
-					if err != nil {
-						t.Fatal(err)
-					}
+					after := readJournalJSONL(t, state, "r1")
 					if tokened && verb != "validate" {
 						if !bytes.Contains(after[len(before):], []byte("child caller mismatch")) || bytes.Contains(after[len(before):], []byte("child refused")) {
 							t.Fatalf("want a caller mismatch note and no refusal: %s", after[len(before):])

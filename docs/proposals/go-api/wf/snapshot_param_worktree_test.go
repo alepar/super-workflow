@@ -50,10 +50,11 @@ func TestSnapshotCheckpointResolvesPathParamOwnedWorktree(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := &cycle{
-		e:    &Engine{reg: reg, opts: EngineOptions{Workspace: workspace, StateRoot: state, RunDir: func(RunID) string { return runDir }}},
-		run:  "r",
-		st:   &runState{started: &RunStartedData{Workspace: workspace, Params: map[string]string{"tree": "worktrees/task"}, ParamPaths: map[string]PathBase{"tree": RunRelative}}, insts: map[string]*instance{}},
-		recs: []JournalRecord{{Seq: 1, Kind: JournalEffectIntent, Data: intent}, {Seq: 2, Kind: JournalEffectResult, Data: result}},
+		e:          &Engine{reg: reg, opts: EngineOptions{Workspace: workspace, StateRoot: state, RunDir: func(RunID) string { return runDir }}},
+		run:        "r",
+		st:         &runState{started: &RunStartedData{Workspace: workspace, Params: map[string]string{"tree": "worktrees/task"}, ParamPaths: map[string]PathBase{"tree": RunRelative}}, insts: map[string]*instance{}},
+		loadedRecs: []JournalRecord{{Seq: 1, Kind: JournalEffectIntent, Data: intent}, {Seq: 2, Kind: JournalEffectResult, Data: result}},
+		lastSeq:    2,
 	}
 	if err := c.capture("root", "review", 1, JournalInstructionIssued, true); !errors.Is(err, probe.stop) {
 		t.Fatalf("checkpoint: %v", err)
@@ -85,10 +86,11 @@ func TestSnapshotDropsAppliedDeferredWorktree(t *testing.T) {
 	recs := []JournalRecord{{Seq: 1, Kind: JournalEffectIntent, Data: encode(EffectIntentData{Effect: effect})}, {Seq: 2, Kind: JournalEffectResult, Data: encode(EffectResultData{Intent: 1, OK: true})}}
 	effect.Op = "worktree_remove"
 	recs = append(recs, JournalRecord{Seq: 3, Kind: JournalCleanupDeferred, Data: encode(CleanupDeferredData{Effect: effect})})
-	c := &cycle{e: &Engine{reg: reg, opts: EngineOptions{StateRoot: state, RunDir: func(RunID) string { return filepath.Join(state, "runs", "r") }}}, run: "r", st: &runState{started: &RunStartedData{Workspace: workspace}}, recs: recs}
+	c := &cycle{e: &Engine{reg: reg, opts: EngineOptions{StateRoot: state, RunDir: func(RunID) string { return filepath.Join(state, "runs", "r") }}}, run: "r", st: &runState{started: &RunStartedData{Workspace: workspace}}, loadedRecs: recs, lastSeq: int64(len(recs))}
 	for _, applied := range []bool{false, true} {
 		if applied {
-			c.recs = append(c.recs, JournalRecord{Seq: 4, Kind: JournalCleanupApplied, Data: encode(CleanupAppliedData{Deferred: 3})})
+			c.loadedRecs = append(c.loadedRecs, JournalRecord{Seq: 4, Kind: JournalCleanupApplied, Data: encode(CleanupAppliedData{Deferred: 3})})
+			c.lastSeq = 4
 		}
 		if err := c.capture("", "review", 1, JournalInstructionIssued, true); !errors.Is(err, probe.stop) {
 			t.Fatal(err)

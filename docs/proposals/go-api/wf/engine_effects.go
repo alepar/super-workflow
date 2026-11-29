@@ -61,7 +61,7 @@ func (c *cycle) applyExternals(in *instance, ex []EffectData) (waiting bool, err
 		if err := c.emit(in, JournalEffectIntent, 0, EffectIntentData{Index: idx, Effect: bound}); err != nil {
 			return true, err
 		}
-		intent := c.recs[len(c.recs)-1].Seq
+		intent := c.lastSeq
 		if mayHaveLanded(prior) {
 			// The same effect ran before in this run and may have
 			// reached the world although it reported no success (it failed,
@@ -134,7 +134,10 @@ func (c *cycle) applyAs(in *instance, intent int64, idx int, e EffectData, edge 
 		if releaseIntent, lerr := acquireIntentLock(c.resultDir(), intent); lerr == nil {
 			removeLock := false
 			defer func() { releaseIntent(removeLock) }()
-			beforeLen := len(c.recs)
+			if err := c.flushCache(nil); err != nil {
+				return err
+			}
+			beforeSeq := c.lastSeq
 			instID := in.ID
 			resume, serr := s.suspendLock(c.run)
 			if serr != nil {
@@ -142,32 +145,57 @@ func (c *cycle) applyAs(in *instance, intent int64, idx int, e EffectData, edge 
 			}
 			if resume != nil {
 				res, aerr := c.e.reg.ApplyAt(ws, at, ext)
-				// Warm the read cache outside the run lock so re-acquiring the
-				// lock parses 0 bytes under the lock when uncontended, and
-				// pre-fold if another caller appended while suspended.
+				stStore := c.store()
+				isSQLite := stStore != nil && stStore.isSQLiteRun(c.run)
 				var pre *prefolded
-				if ur, ok := c.e.j.(unlockedReader); ok {
-					if uRecs, uerr := ur.ReadUnlocked(c.run); uerr == nil && len(uRecs) > beforeLen {
-						pre = c.e.preFold(c.run)
+				if !isSQLite {
+					// Legacy JSONL: warm the read cache outside the run lock so
+					// re-acquiring the lock parses 0 bytes when uncontended, and
+					// pre-fold if another caller appended while suspended.
+					if ur, ok := c.e.j.(unlockedReader); ok {
+						if uRecs, uerr := ur.ReadUnlocked(c.run); uerr == nil && int64(len(uRecs)) > beforeSeq {
+							pre = c.e.preFold(c.run)
+						}
 					}
 				}
 				if rerr := resume(); rerr != nil {
 					return rerr
 				}
-				recs, rerr := c.e.j.Records(c.run)
-				if rerr != nil {
-					return rerr
-				}
-				if len(recs) < beforeLen {
-					return fmt.Errorf("%w: run %s has %d records after effect %d, %d before", ErrCorruptJournal, c.run, len(recs), intent, beforeLen)
-				}
 				reloaded := false
-				if len(recs) > beforeLen {
-					if rerr := c.reloadWith(pre, recs); rerr != nil {
+				if isSQLite {
+					maxSeq, merr := stStore.maxEventSeq(c.run, true)
+					if merr != nil {
+						return merr
+					}
+					if maxSeq < beforeSeq {
+						return fmt.Errorf("%w: run %s has %d records after effect %d, %d before", ErrCorruptJournal, c.run, maxSeq, intent, beforeSeq)
+					}
+					if maxSeq > beforeSeq {
+						recs, rerr := c.e.j.Records(c.run)
+						if rerr != nil {
+							return rerr
+						}
+						if rerr := c.reload(recs); rerr != nil {
+							return rerr
+						}
+						reloaded = true
+						in = c.st.insts[instID]
+					}
+				} else {
+					recs, rerr := c.e.j.Records(c.run)
+					if rerr != nil {
 						return rerr
 					}
-					reloaded = true
-					in = c.st.insts[instID]
+					if int64(len(recs)) < beforeSeq {
+						return fmt.Errorf("%w: run %s has %d records after effect %d, %d before", ErrCorruptJournal, c.run, len(recs), intent, beforeSeq)
+					}
+					if int64(len(recs)) > beforeSeq {
+						if rerr := c.reloadWith(pre, recs); rerr != nil {
+							return rerr
+						}
+						reloaded = true
+						in = c.st.insts[instID]
+					}
 				}
 				stillOpen := in != nil && !in.Settled && ((edge && in.Pending != nil && in.Pending.Open == intent) || (!edge && in.Cmd != nil && in.Cmd.Seq == intent && in.Cmd.Result == nil))
 				if stillOpen {
@@ -178,7 +206,7 @@ func (c *cycle) applyAs(in *instance, intent int64, idx int, e EffectData, edge 
 				removeLock = true
 				if reloaded {
 					if c.coordinatorNext {
-						if ferr := turnFence(c.recs, c.caller); ferr != nil {
+						if ferr := turnFence(c.allRecords(), c.caller); ferr != nil {
 							return ferr
 						}
 					}
@@ -316,7 +344,7 @@ func (c *cycle) checkThenApply(in *instance, intent int64, idx int, e EffectData
 		if err := c.emit(in, JournalEffectIntent, 0, EffectIntentData{Index: idx, Effect: e, Rerun: rerun}); err != nil {
 			return false, err
 		}
-		return true, c.applyEdgeEffect(in, c.recs[len(c.recs)-1].Seq, idx, e)
+		return true, c.applyEdgeEffect(in, c.lastSeq, idx, e)
 	}
 	return false, c.uncertain(in, fmt.Sprintf("effect %d (%s.%s): %s, and its check answered %s", intent, e.Adapter, e.Op, why, EffectUnknown))
 }
@@ -345,19 +373,25 @@ func (c *cycle) lastKeyedOutcome(in *instance, e EffectData) string {
 	if e.Key == "" && !e.NonIdempotent {
 		return ""
 	}
+	if !e.NonIdempotent && c.sqliteActive() && len(c.dryRecs) == 0 {
+		if outcome, err := c.store().lastKeyedEffectOutcome(c.run, e.Adapter, e.Op, keySpellings(e), !c.lockFree); err == nil {
+			return outcome
+		}
+	}
 	var args []byte
 	if e.NonIdempotent {
 		args, _ = json.Marshal(e.Args)
 	}
-	for i := len(c.recs) - 1; i >= 0; i-- {
-		if c.recs[i].Kind != JournalEffectResult {
+	recs := c.allRecords()
+	for i := len(recs) - 1; i >= 0; i-- {
+		if recs[i].Kind != JournalEffectResult {
 			continue
 		}
 		var rd EffectResultData
-		if json.Unmarshal(c.recs[i].Data, &rd) != nil || rd.Intent < 1 || rd.Intent > int64(len(c.recs)) {
+		if json.Unmarshal(recs[i].Data, &rd) != nil || rd.Intent < 1 || rd.Intent > int64(len(recs)) {
 			continue
 		}
-		ir := c.recs[rd.Intent-1]
+		ir := recs[rd.Intent-1]
 		var id EffectIntentData
 		if ir.Kind != JournalEffectIntent || json.Unmarshal(ir.Data, &id) != nil {
 			continue
@@ -495,7 +529,7 @@ func (c *cycle) settle(seq int64, applied bool, rr *RunResult, evidence string, 
 		}
 	}
 	if in == nil {
-		for _, r := range c.recs {
+		for _, r := range c.allRecords() {
 			if r.Kind == JournalEffectIntent && r.Seq == seq {
 				if ch := c.st.insts[r.Instance]; ch != nil && ch.Settled {
 					return fmt.Errorf("%w: effect %d: the child is settled", ErrRejected, seq)
@@ -525,7 +559,7 @@ func (c *cycle) settle(seq int64, applied bool, rr *RunResult, evidence string, 
 		}
 		_, open, _ := openIntent(in)
 		if c.declaredOutside(in, open) {
-			if err := by.refusal("settle", c.run, coordinatorIdentities(c.recs), settlingOutside); err != nil {
+			if err := by.refusal("settle", c.run, coordinatorIdentities(c.allRecords()), settlingOutside); err != nil {
 				return err
 			}
 		}

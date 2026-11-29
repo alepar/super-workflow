@@ -404,7 +404,13 @@ func (e *Engine) dryAdopt(run RunID, kept []JournalRecord, def *Def) error {
 	if st.ended {
 		return errors.New("the prefix ends the run")
 	}
-	c := &cycle{e: e, run: run, recs: kept, st: st, dry: true}
+	var firstRec JournalRecord
+	var lastSeq int64
+	if len(kept) > 0 {
+		firstRec = kept[0]
+		lastSeq = kept[len(kept)-1].Seq
+	}
+	c := &cycle{e: e, run: run, loadedRecs: kept, firstRec: firstRec, lastSeq: lastSeq, defHash: def.Hash(), st: st, dry: true}
 	return c.migrateAdopting(def)
 }
 

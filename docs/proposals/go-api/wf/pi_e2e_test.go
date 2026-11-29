@@ -103,19 +103,12 @@ func piFixtureRecords(t *testing.T) []map[string]any {
 // journal is the run's journal records of kind.
 func (e *piE2E) journal(kind wf.JournalKind) []wf.JournalRecord {
 	e.t.Helper()
-	f, err := os.Open(filepath.Join(e.state, "runs", "e2e-run", "journal.jsonl"))
+	recs, err := wf.ReadJournal(e.state, "e2e-run")
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	defer f.Close()
 	var out []wf.JournalRecord
-	sc := bufio.NewScanner(f)
-	sc.Buffer(nil, 1<<24)
-	for sc.Scan() {
-		var r wf.JournalRecord
-		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
-			e.t.Fatal(err)
-		}
+	for _, r := range recs {
 		if r.Kind == kind {
 			out = append(out, r)
 		}

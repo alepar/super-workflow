@@ -124,19 +124,20 @@ func TestBriefLinesNameTheirRun(t *testing.T) {
 // run leaves it with a unit still handed out.
 func endRun(t *testing.T, state, run string) {
 	t.Helper()
-	path := filepath.Join(state, "runs", run, "journal.jsonl")
-	data, err := os.ReadFile(path)
+	j := wf.FileJournal(state)
+	id := wf.RunID(run)
+	unlock, err := j.Lock(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
-	var last wf.JournalRecord
-	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &last); err != nil {
+	defer unlock()
+	recs, err := j.Records(id)
+	if err != nil {
 		t.Fatal(err)
 	}
+	last := recs[len(recs)-1]
 	ended, _ := json.Marshal(wf.RunEndedData{Outcome: wf.Stopped, Cause: "test"})
-	rec, _ := json.Marshal(wf.JournalRecord{Seq: last.Seq + 1, Kind: wf.JournalRunEnded, Run: wf.RunID(run), DefHash: last.DefHash, Data: ended})
-	if err := os.WriteFile(path, append(data, append(rec, '\n')...), 0o644); err != nil {
+	if err := j.Append(wf.JournalRecord{Kind: wf.JournalRunEnded, Run: id, DefHash: last.DefHash, Data: ended}); err != nil {
 		t.Fatal(err)
 	}
 }

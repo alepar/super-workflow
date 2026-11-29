@@ -175,7 +175,7 @@ func (c *cycle) capture(instance, state string, attempt int, before JournalKind,
 	if err != nil {
 		return err
 	}
-	if err := c.collectWorktrees(c.recs, trees); err != nil {
+	if err := c.collectWorktrees(c.allRecords(), trees); err != nil {
 		return err
 	}
 	var worktrees, stateWorktrees, exclude []string
@@ -1120,7 +1120,7 @@ func (c *cycle) seedWorktrees(seen map[RunID]bool) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	return trees, pc.collectWorktrees(pc.recs, trees)
+	return trees, pc.collectWorktrees(pc.allRecords(), trees)
 }
 
 // endedCycle is a read-only cycle over run's committed records, read
@@ -1159,7 +1159,13 @@ func endedRunCycle(e *Engine, run RunID, recs []JournalRecord) (*cycle, error) {
 	if started == nil {
 		return nil, fmt.Errorf("%w: run %s has no run_started", ErrUnavailable, run)
 	}
-	return &cycle{e: e, run: run, recs: recs, st: &runState{started: started, insts: map[string]*instance{}}, dry: true, lockFree: true}, nil
+	var firstRec JournalRecord
+	var lastSeq int64
+	if len(recs) > 0 {
+		firstRec = recs[0]
+		lastSeq = recs[len(recs)-1].Seq
+	}
+	return &cycle{e: e, run: run, loadedRecs: recs, firstRec: firstRec, lastSeq: lastSeq, st: &runState{started: started, insts: map[string]*instance{}}, dry: true, lockFree: true}, nil
 }
 
 // inheritedWorktrees is the worktree set a successor of the ended run (its

@@ -411,20 +411,22 @@ func TestWorkBudget(t *testing.T) {
 		}
 	}
 
-	// Verify the fixture actually produced a substantial, medium-record journal.
-	jPath := filepath.Join(stateDir, "runs", string(runID), journalFile)
-	fi, err := os.Stat(jPath)
-	if err != nil {
-		t.Fatal(err)
+	// Verify the fixture actually produced a substantial, medium-record run store.
+	runDir := filepath.Join(stateDir, "runs", string(runID))
+	var storeBytes int64
+	for _, name := range []string{sqliteFile, sqliteFile + "-wal", journalFile} {
+		if fi, err := os.Stat(filepath.Join(runDir, name)); err == nil {
+			storeBytes += fi.Size()
+		}
 	}
 	recs, err := ReadJournal(stateDir, runID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(recs) < 200 || fi.Size() < 1<<20 {
-		t.Fatalf("fixture journal too small: %d records, %d bytes; want >=200 records and >=1 MiB", len(recs), fi.Size())
+	if len(recs) < 200 || storeBytes < 1<<20 {
+		t.Fatalf("fixture store too small: %d records, %d bytes; want >=200 records and >=1 MiB", len(recs), storeBytes)
 	}
-	t.Logf("fixture journal before measured verbs: %d records, %.2f MiB", len(recs), float64(fi.Size())/(1<<20))
+	t.Logf("fixture store before measured verbs: %d records, %.2f MiB", len(recs), float64(storeBytes)/(1<<20))
 
 	probe := installWBProbe(t, rt)
 	measure := func(label string, args []string) (string, wbSnapshot) {
@@ -445,8 +447,8 @@ func TestWorkBudget(t *testing.T) {
 	if stSnap.lockAcqs != 0 {
 		t.Errorf("status acquired run lock %d times; want 0 (lock-free read)", stSnap.lockAcqs)
 	}
-	if stSnap.recordsFoldedUnderLock != 0 || stSnap.bytesParsedUnderLock != 0 {
-		t.Errorf("status folded %d records / parsed %d bytes under lock; want 0", stSnap.recordsFoldedUnderLock, stSnap.bytesParsedUnderLock)
+	if stSnap.recordsFoldedTotal != 0 || stSnap.bytesParsedTotal != 0 {
+		t.Errorf("status folded %d records / scanned %d event bytes; want 0 (run.db cache hit)", stSnap.recordsFoldedTotal, stSnap.bytesParsedTotal)
 	}
 
 	// 2. next: hands out the final child unit (paged mode with explicit count 1).
@@ -462,17 +464,17 @@ func TestWorkBudget(t *testing.T) {
 	if nextSnap.lockAcqs > 2 {
 		t.Errorf("next acquired run lock %d times; want <= 2", nextSnap.lockAcqs)
 	}
-	if nextSnap.recordsFoldedUnderLock != 0 || nextSnap.bytesParsedUnderLock != 0 {
-		t.Errorf("next folded %d records / parsed %d bytes under lock; want 0 (preFold)", nextSnap.recordsFoldedUnderLock, nextSnap.bytesParsedUnderLock)
+	if nextSnap.recordsFoldedTotal != 0 || nextSnap.bytesParsedTotal != 0 {
+		t.Errorf("next folded %d records / scanned %d event bytes; want 0 (run.db cache hit)", nextSnap.recordsFoldedTotal, nextSnap.bytesParsedTotal)
 	}
 
 	// 3. prompt: child fetches its instructions by --claim.
 	_, promptSnap := measure("prompt", []string{"prompt", string(runID), "--claim", claim, "--state-dir", stateDir, "--workspace", ws, "--json"})
-	if promptSnap.lockAcqs > 6 {
-		t.Errorf("prompt acquired run lock %d times; want <= 6", promptSnap.lockAcqs)
+	if promptSnap.lockAcqs > 4 {
+		t.Errorf("prompt acquired run lock %d times; want <= 4", promptSnap.lockAcqs)
 	}
-	if promptSnap.recordsFoldedUnderLock != 0 || promptSnap.bytesParsedUnderLock != 0 {
-		t.Errorf("prompt folded %d records / parsed %d bytes under lock; want 0 (preFold)", promptSnap.recordsFoldedUnderLock, promptSnap.bytesParsedUnderLock)
+	if promptSnap.recordsFoldedTotal != 0 || promptSnap.bytesParsedTotal != 0 {
+		t.Errorf("prompt folded %d records / scanned %d event bytes; want 0 (run.db cache hit)", promptSnap.recordsFoldedTotal, promptSnap.bytesParsedTotal)
 	}
 
 	// 4. heartbeat: coordinator reports child liveness.
@@ -480,8 +482,8 @@ func TestWorkBudget(t *testing.T) {
 	if hbSnap.lockAcqs > 2 {
 		t.Errorf("heartbeat acquired run lock %d times; want <= 2", hbSnap.lockAcqs)
 	}
-	if hbSnap.recordsFoldedUnderLock != 0 || hbSnap.bytesParsedUnderLock != 0 {
-		t.Errorf("heartbeat folded %d records / parsed %d bytes under lock; want 0 (preFold)", hbSnap.recordsFoldedUnderLock, hbSnap.bytesParsedUnderLock)
+	if hbSnap.recordsFoldedTotal != 0 || hbSnap.bytesParsedTotal != 0 {
+		t.Errorf("heartbeat folded %d records / scanned %d event bytes; want 0 (run.db cache hit)", hbSnap.recordsFoldedTotal, hbSnap.bytesParsedTotal)
 	}
 
 	// Write the child's allocated output file before validate & done.
@@ -501,8 +503,8 @@ func TestWorkBudget(t *testing.T) {
 	if valSnap.lockAcqs > 6 {
 		t.Errorf("validate acquired run lock %d times; want <= 6", valSnap.lockAcqs)
 	}
-	if valSnap.recordsFoldedUnderLock != 0 || valSnap.bytesParsedUnderLock != 0 {
-		t.Errorf("validate folded %d records / parsed %d bytes under lock; want 0 (preFold)", valSnap.recordsFoldedUnderLock, valSnap.bytesParsedUnderLock)
+	if valSnap.recordsFoldedTotal != 0 || valSnap.bytesParsedTotal != 0 {
+		t.Errorf("validate folded %d records / scanned %d event bytes; want 0 (run.db cache hit)", valSnap.recordsFoldedTotal, valSnap.bytesParsedTotal)
 	}
 
 	// 6. done: accepts the final child, runs its 4 external edge effects, joins
@@ -514,13 +516,10 @@ func TestWorkBudget(t *testing.T) {
 	if doneSnap.lockAcqs > 13 {
 		t.Errorf("done acquired run lock %d times; want <= 13", doneSnap.lockAcqs)
 	}
-	if doneSnap.recordsFoldedUnderLock != 0 || doneSnap.bytesParsedUnderLock != 0 {
-		t.Errorf("done folded %d records / parsed %d bytes under lock; want 0 (preFold)", doneSnap.recordsFoldedUnderLock, doneSnap.bytesParsedUnderLock)
-	}
-	// Baseline cold fold bound before sw-pmvy (run.db): at most one full fold
-	// per lock acquisition, never more; sw-pmvy tightens this to O(delta).
-	if maxCold := doneSnap.lockAcqs * (len(recs) + 32); doneSnap.recordsFoldedTotal > maxCold {
-		t.Errorf("done cold-folded %d records across %d locks; want <= %d", doneSnap.recordsFoldedTotal, doneSnap.lockAcqs, maxCold)
+	// sw-pmvy (run.db): every cold lock acquisition hits the materialized state
+	// cache and folds 0 historical records / scans 0 full-log bytes.
+	if doneSnap.recordsFoldedTotal != 0 || doneSnap.bytesParsedTotal != 0 {
+		t.Errorf("done folded %d records / scanned %d event bytes; want 0 (run.db cache hit)", doneSnap.recordsFoldedTotal, doneSnap.bytesParsedTotal)
 	}
 	if doneSnap.effectsApplied != 4 {
 		t.Errorf("done applied %d external edge effects; want 4", doneSnap.effectsApplied)

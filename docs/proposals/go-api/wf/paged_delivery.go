@@ -77,6 +77,17 @@ func feedOf(u *unit) *PromptPacket {
 func (e *Engine) pagedPrompts(run RunID) (bool, error) {
 	// The choice is made at the run's start and never changes: its first
 	// record says it, with no fold.
+	if s, ok := e.j.(stateStore); ok && s.isSQLiteRun(run) {
+		first, err := s.firstEvent(run, false)
+		if err != nil {
+			return false, err
+		}
+		var started RunStartedData
+		if err := json.Unmarshal(first.Data, &started); err != nil {
+			return false, fmt.Errorf("%w: run_started: %v", ErrCorruptJournal, err)
+		}
+		return started.PagedPrompts, nil
+	}
 	var started RunStartedData
 	var decodeErr error
 	err := e.withRecords(run, func(recs []JournalRecord) { decodeErr = json.Unmarshal(recs[0].Data, &started) })
@@ -525,7 +536,7 @@ type PromptDeliveryStatus struct{ Unit, Digest, Coverage string }
 func (c *cycle) promptDeliveryStatus() []PromptDeliveryStatus {
 	units := map[string]*unit{}
 	var order []string
-	for _, rec := range c.recs {
+	for _, rec := range c.queryEventsByKinds(JournalPromptFetched) {
 		if rec.Kind != JournalPromptFetched {
 			continue
 		}

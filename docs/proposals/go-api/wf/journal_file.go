@@ -3,6 +3,7 @@ package wf
 import (
 	"bufio"
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,7 +43,8 @@ var fileWatchPoll = 500 * time.Millisecond
 const journalFile = "journal.jsonl"
 
 type fileJournal struct {
-	dir string
+	dir         string
+	legacyJSONL bool
 	// until, when set, is when every lock wait of this value gives up,
 	// however many locks it takes (setLockDeadline); zero waits
 	// fileLockWait per lock.
@@ -89,6 +91,8 @@ var readCaches = struct {
 type fileRunLock struct {
 	next    int64
 	f       *os.File
+	db      *sql.DB
+	roDB    *sql.DB
 	claimed bool
 	torn    int64 // -1: none
 	// recorded is whether this lease wrote its holder record at
@@ -105,6 +109,14 @@ type fileRunLock struct {
 // it still holds the lock, so the record left behind is never read as a live
 // holder; a lease that only read puts the file back as it found it.
 func (l *fileRunLock) release() {
+	if l.roDB != nil {
+		_ = l.roDB.Close()
+		l.roDB = nil
+	}
+	if l.db != nil {
+		_ = l.db.Close()
+		l.db = nil
+	}
 	if l.f != nil {
 		switch {
 		case l.claimed:
@@ -135,12 +147,68 @@ func restoreLockFile(f *os.File, orig []byte, mod time.Time) {
 	}
 }
 
-// FileJournal is a Journal with one JSON Lines file per run at
-// <dir>/runs/<run-id>/journal.jsonl, fsynced on every append. The lock is a
-// flock on <dir>/runs/<run-id>/lock, so it excludes other processes and other
-// FileJournal values alike.
+// FileJournal is a Journal backed by a per-run SQLite database at
+// <dir>/runs/<run-id>/run.db (WAL mode, fsynced commits) for new runs, while
+// continuing to read and append legacy <dir>/runs/<run-id>/journal.jsonl runs.
+// The lock is a flock on <dir>/runs/<run-id>/lock, so it excludes other
+// processes and other FileJournal values alike.
 func FileJournal(dir string) Journal {
 	return &fileJournal{dir: dir, held: map[RunID]*fileRunLock{}, prev: map[RunID]LockHolder{}}
+}
+
+// LegacyJSONLJournal is a FileJournal that creates new runs in the legacy
+// journal.jsonl format instead of run.db (used by JSONL format tests).
+func LegacyJSONLJournal(dir string) Journal {
+	return &fileJournal{dir: dir, legacyJSONL: true, held: map[RunID]*fileRunLock{}, prev: map[RunID]LockHolder{}}
+}
+
+func (j *fileJournal) useSQLite(run RunID) bool {
+	rd := j.runDir(run)
+	if runHasSQLite(rd) {
+		return true
+	}
+	if j.legacyJSONL {
+		return false
+	}
+	return !runHasLegacyJSONL(rd)
+}
+
+func (j *fileJournal) openLockedDB(run RunID, l *fileRunLock) (*sql.DB, error) {
+	if l.db != nil {
+		return l.db, nil
+	}
+	if l.roDB != nil {
+		_ = l.roDB.Close()
+		l.roDB = nil
+	}
+	db, err := openSQLiteRun(filepath.Join(j.runDir(run), sqliteFile), false)
+	if err != nil {
+		return nil, err
+	}
+	l.db = db
+	return db, nil
+}
+
+// openLockedReadDB opens run.db read-only while holding the run lock so a
+// locked read or refused call never creates WAL sidecars or changes the run
+// directory's mtime. If a read-write handle is already open on this lease, it
+// is reused so earlier appends on this lease are visible.
+func (j *fileJournal) openLockedReadDB(run RunID, l *fileRunLock) (*sql.DB, error) {
+	if l.db != nil {
+		return l.db, nil
+	}
+	if l.roDB != nil {
+		return l.roDB, nil
+	}
+	p := filepath.Join(j.runDir(run), sqliteFile)
+	_, walErr := os.Stat(p + "-wal")
+	immutable := errors.Is(walErr, fs.ErrNotExist)
+	db, err := openSQLiteRunMode(p, true, immutable)
+	if err != nil {
+		return nil, err
+	}
+	l.roDB = db
+	return db, nil
 }
 
 func (j *fileJournal) runDir(run RunID) string { return filepath.Join(j.dir, "runs", string(run)) }
@@ -494,6 +562,32 @@ func (j *fileJournal) Append(r JournalRecord) error {
 	if err != nil {
 		return err
 	}
+	if j.useSQLite(r.Run) {
+		db, err := j.openLockedDB(r.Run, l)
+		if err != nil {
+			return err
+		}
+		if l.next == 0 {
+			maxSeq, err := sqliteMaxSeq(db)
+			if err != nil {
+				return err
+			}
+			l.next = maxSeq + 1
+		}
+		if err := j.claim(r.Run, l); err != nil {
+			return err
+		}
+		r.Seq = l.next
+		if err := sqliteInsertEvent(db, r); err != nil {
+			l.next = 0
+			return err
+		}
+		l.next++
+		if j.committed != nil {
+			*j.committed = append(*j.committed, committedRecord{Run: r.Run, Kind: r.Kind})
+		}
+		return nil
+	}
 	if l.next == 0 {
 		if _, err := j.load(r.Run, l); err != nil {
 			return err
@@ -553,6 +647,24 @@ func (j *fileJournal) Records(run RunID) ([]JournalRecord, error) {
 	l, err := j.lockOf(run)
 	if err != nil {
 		return nil, err
+	}
+	if j.useSQLite(run) {
+		if !runHasSQLite(j.runDir(run)) {
+			return nil, fmt.Errorf("%w: %s", ErrUnknownRun, run)
+		}
+		db, err := j.openLockedReadDB(run, l)
+		if err != nil {
+			return nil, err
+		}
+		recs, err := sqliteReadAfter(db, 0)
+		if err != nil {
+			return nil, err
+		}
+		if len(recs) == 0 {
+			return nil, fmt.Errorf("%w: %s", ErrUnknownRun, run)
+		}
+		l.next = int64(len(recs) + 1)
+		return recs, nil
 	}
 	recs, err := j.load(run, l)
 	if err != nil {
@@ -731,7 +843,11 @@ func (j *fileJournal) Runs() ([]RunID, error) {
 	var out []RunID
 	for _, e := range entries { // os.ReadDir sorts by name
 		run, err := ParseRunID(e.Name())
-		if err == nil && committedFirst(filepath.Join(j.dir, "runs", e.Name(), journalFile)) {
+		if err != nil {
+			continue
+		}
+		rd := filepath.Join(j.dir, "runs", e.Name())
+		if sqliteHasCommittedEvent(filepath.Join(rd, sqliteFile)) || committedFirst(filepath.Join(rd, journalFile)) {
 			out = append(out, run)
 		}
 	}
@@ -767,17 +883,20 @@ func committedFirst(path string) bool {
 // sees appends by other processes too. The state at the call is the baseline.
 func (j *fileJournal) Watch(run RunID, stop <-chan struct{}) <-chan struct{} {
 	ch := make(chan struct{}, 1)
-	path := filepath.Join(j.runDir(run), journalFile)
+	rd := j.runDir(run)
+	path := filepath.Join(rd, journalFile)
 	type stamp struct {
-		size int64
-		mod  time.Time
+		size   int64
+		mod    time.Time
+		sqlite string
 	}
 	read := func() stamp {
+		sq := sqliteStamp(rd)
 		fi, err := os.Stat(path)
 		if err != nil {
-			return stamp{size: -1}
+			return stamp{size: -1, sqlite: sq}
 		}
-		return stamp{fi.Size(), fi.ModTime()}
+		return stamp{fi.Size(), fi.ModTime(), sq}
 	}
 	last := read()
 	go func() {
@@ -1081,6 +1200,25 @@ func (j *fileJournal) ReadCommitted(run RunID) ([]JournalRecord, error) {
 	if err := validRunID(run); err != nil {
 		return nil, err
 	}
+	if j.useSQLite(run) {
+		p := filepath.Join(j.runDir(run), sqliteFile)
+		var recs []JournalRecord
+		err := withSQLiteReadOnly(p, func(db *sql.DB) error {
+			var rerr error
+			recs, rerr = sqliteReadAfter(db, 0)
+			return rerr
+		})
+		if isNotExist(err) {
+			return nil, fmt.Errorf("%w: %s", ErrUnknownRun, run)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(recs) == 0 {
+			return nil, fmt.Errorf("%w: %s", ErrUnknownRun, run)
+		}
+		return recs, nil
+	}
 	path := filepath.Join(j.runDir(run), journalFile)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -1107,6 +1245,19 @@ func (j *fileJournal) ReadCommitted(run RunID) ([]JournalRecord, error) {
 func (j *fileJournal) ReadUnlocked(run RunID) ([]JournalRecord, error) {
 	if err := validRunID(run); err != nil {
 		return nil, err
+	}
+	if j.useSQLite(run) {
+		p := filepath.Join(j.runDir(run), sqliteFile)
+		var recs []JournalRecord
+		err := withSQLiteReadOnly(p, func(db *sql.DB) error {
+			var rerr error
+			recs, rerr = sqliteReadAfter(db, 0)
+			return rerr
+		})
+		if err != nil {
+			return nil, err
+		}
+		return recs, nil
 	}
 	path := filepath.Join(j.runDir(run), journalFile)
 	data, err := os.ReadFile(path)

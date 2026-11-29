@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -164,7 +165,7 @@ func checkChildProtocolHarness(report *ChildProtocolReport, root, h string) {
 			if attack == "stripped-env" {
 				env = protocolStripped(c.childEnv)
 			}
-			before, journalErr := os.ReadFile(filepath.Join(c.state, "runs", "protocol-run", "journal.jsonl"))
+			before, journalErr := wf.ReadJournal(c.state, "protocol-run")
 			if journalErr != nil {
 				report.FixtureGaps = append(report.FixtureGaps, h+"/"+verb+"/"+attack+": read journal: "+journalErr.Error())
 				continue
@@ -181,7 +182,7 @@ func checkChildProtocolHarness(report *ChildProtocolReport, root, h string) {
 				report.FixtureGaps = append(report.FixtureGaps, fmt.Sprintf("%s: exit %d does not establish a refusal: %s%s", site, code, out, stderr))
 			}
 			if refused && code != 0 {
-				after, err := os.ReadFile(filepath.Join(c.state, "runs", "protocol-run", "journal.jsonl"))
+				after, err := wf.ReadJournal(c.state, "protocol-run")
 				if err != nil {
 					report.FixtureGaps = append(report.FixtureGaps, site+": reread journal: "+err.Error())
 				} else if err := refusalWrite(c, verb, stderr, before, after); err != nil {
@@ -252,22 +253,21 @@ func newProtocolCaseWithSession(root, h string, sessionless bool) (*protocolCase
 	}
 	// Only the sessionless attack may be satisfied before hand-out. A failed
 	// positive-control setup or any other failure remains a fixture gap.
-	var before []byte
-	journal := filepath.Join(c.state, "runs", "protocol-run", "journal.jsonl")
+	var before []wf.JournalRecord
 	if sessionless {
 		var err error
-		before, err = os.ReadFile(journal)
+		before, err = wf.ReadJournal(c.state, "protocol-run")
 		if err != nil {
 			return nil, fmt.Errorf("before offer: %w", err)
 		}
 	}
 	code, out, stderr := c.call(c.coordinatorEnv, "next", "protocol-run", "1", "--json")
 	if sessionless && code == 4 {
-		after, err := os.ReadFile(journal)
+		after, err := wf.ReadJournal(c.state, "protocol-run")
 		if err != nil {
 			return nil, fmt.Errorf("after refused offer: %w", err)
 		}
-		if !bytes.Equal(before, after) {
+		if !reflect.DeepEqual(before, after) {
 			return nil, fmt.Errorf("refused offer mutated the journal")
 		}
 		if leaks := protocolDisclosures(out+stderr, c.offerProtected()...); len(leaks) != 0 {
@@ -723,38 +723,33 @@ func (c *protocolCase) siblingProtected(session string) []protectedValue {
 // text says so; started refuses unrecorded), which appends exactly one
 // record: degraded, kind child refused, for this run and unit, its cause
 // naming the verb.
-func refusalWrite(c *protocolCase, verb, stderr string, before, after []byte) error {
+func refusalWrite(c *protocolCase, verb, stderr string, before, after []wf.JournalRecord) error {
 	audited := verb == "prompt" && strings.Contains(stderr, "this is a child's command")
 	if !audited {
-		if !bytes.Equal(before, after) {
-			return fmt.Errorf("the journal changed: %q", bytes.TrimPrefix(after, before))
+		if !reflect.DeepEqual(before, after) {
+			return fmt.Errorf("the journal changed: %d -> %d records", len(before), len(after))
 		}
 		return nil
 	}
-	added, ok := bytes.CutPrefix(after, before)
-	if !ok {
+	if len(after) < len(before) || !reflect.DeepEqual(after[:len(before)], before) {
 		return fmt.Errorf("the journal was rewritten, not appended to")
 	}
-	lines := bytes.Split(bytes.TrimSuffix(added, []byte("\n")), []byte("\n"))
-	if len(added) == 0 || added[len(added)-1] != '\n' || len(lines) != 1 {
-		return fmt.Errorf("want one refusal record appended, got %q", added)
+	added := after[len(before):]
+	if len(added) != 1 {
+		return fmt.Errorf("want one refusal record appended, got %d", len(added))
 	}
-	var rec wf.JournalRecord
+	rec := added[0]
 	var d wf.DegradedData
-	if json.Unmarshal(lines[0], &rec) != nil || json.Unmarshal(rec.Data, &d) != nil {
-		return fmt.Errorf("the appended record is not a journal record: %q", lines[0])
+	if json.Unmarshal(rec.Data, &d) != nil {
+		return fmt.Errorf("the appended record is not a degraded record: %s", rec.Data)
 	}
 	if rec.Kind != wf.JournalDegraded || rec.Run != "protocol-run" || d.Kind != wf.DegradedChildRefused || d.Unit != c.instruction.Name || !strings.HasPrefix(d.Cause, verb+": ") {
-		return fmt.Errorf("the appended record is not this %s refusal of %s: %q", verb, c.instruction.Name, lines[0])
+		return fmt.Errorf("the appended record is not this %s refusal of %s: %s", verb, c.instruction.Name, rec.Data)
 	}
 	// Its envelope: the next sequence number, and the coordinates of the
 	// unit's hand-out (the probe journals no migration).
 	var last, handOut wf.JournalRecord
-	for _, line := range bytes.Split(bytes.TrimSpace(before), []byte("\n")) {
-		var r wf.JournalRecord
-		if json.Unmarshal(line, &r) != nil {
-			return fmt.Errorf("the journal before the call does not decode: %q", line)
-		}
+	for _, r := range before {
 		last = r
 		var h wf.HandedOutData
 		if r.Kind == wf.JournalHandedOut && json.Unmarshal(r.Data, &h) == nil && h.Name == c.instruction.Name {

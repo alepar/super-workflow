@@ -8,9 +8,30 @@ import (
 )
 
 func (c *cycle) lastPromptFetch(in *instance) PromptFetchedData {
-	for i := len(c.recs) - 1; i >= 0; i-- {
-		r := c.recs[i]
-		if r.Instance != in.ID || r.State != in.node().name || r.Attempt != in.Attempt {
+	state := in.node().name
+	if c.sqliteActive() {
+		for i := len(c.dryRecs) - 1; i >= 0; i-- {
+			r := c.dryRecs[i]
+			if r.Kind == JournalPromptFetched && r.Instance == in.ID && r.State == state && r.Attempt == in.Attempt {
+				var d PromptFetchedData
+				_ = json.Unmarshal(r.Data, &d)
+				return d
+			}
+		}
+		rec, ok, err := c.store().lastPromptFetchRecord(c.run, in.ID, state, in.Attempt, c.firstRec, !c.lockFree)
+		if err == nil {
+			if !ok {
+				return PromptFetchedData{}
+			}
+			var d PromptFetchedData
+			_ = json.Unmarshal(rec.Data, &d)
+			return d
+		}
+	}
+	recs := c.allRecords()
+	for i := len(recs) - 1; i >= 0; i-- {
+		r := recs[i]
+		if r.Instance != in.ID || r.State != state || r.Attempt != in.Attempt {
 			continue
 		}
 		if r.Kind == JournalPromptFetched {

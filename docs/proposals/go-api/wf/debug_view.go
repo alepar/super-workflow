@@ -30,8 +30,9 @@ func (e *Engine) Explain(run RunID, name string) (string, error) {
 		if !ok {
 			return fmt.Errorf("%w: explain: no unit %q", ErrRejected, name)
 		}
+		recs := c.allRecords()
 		start := -1
-		for i, r := range c.recs {
+		for i, r := range recs {
 			if r.Kind == JournalHandedOut {
 				var d HandedOutData
 				if json.Unmarshal(r.Data, &d) == nil && d.Name == name {
@@ -48,13 +49,13 @@ func (e *Engine) Explain(run RunID, name string) (string, error) {
 		lo := start
 		for lo > 0 {
 			lo--
-			if r := c.recs[lo]; r.Instance == ref.Instance && r.Kind == JournalInstructionIssued {
+			if r := recs[lo]; r.Instance == ref.Instance && r.Kind == JournalInstructionIssued {
 				break
 			}
 		}
-		hi := len(c.recs)
-		for i := start + 1; i < len(c.recs); i++ {
-			r := c.recs[i]
+		hi := len(recs)
+		for i := start + 1; i < len(recs); i++ {
+			r := recs[i]
 			if r.Instance == ref.Instance && r.Kind == JournalInstructionIssued {
 				hi = i
 				break
@@ -69,7 +70,7 @@ func (e *Engine) Explain(run RunID, name string) (string, error) {
 			}
 		}
 		for i := lo - 1; i >= 0; i-- {
-			r := c.recs[i]
+			r := recs[i]
 			if r.Instance != ref.Instance || r.Kind != JournalTransition {
 				continue
 			}
@@ -81,13 +82,13 @@ func (e *Engine) Explain(run RunID, name string) (string, error) {
 			// transition, bounded by its source visit.
 			from := i
 			for from > 0 {
-				previous := c.recs[from-1]
+				previous := recs[from-1]
 				if previous.Instance == ref.Instance && (previous.Kind == JournalTransition || previous.Kind == JournalInstructionIssued) {
 					break
 				}
 				from--
 			}
-			for _, incoming := range c.recs[from:i] {
+			for _, incoming := range recs[from:i] {
 				if incoming.Instance == ref.Instance && incoming.State == r.State {
 					if err := explainRecord(&b, incoming); err != nil {
 						return err
@@ -96,7 +97,7 @@ func (e *Engine) Explain(run RunID, name string) (string, error) {
 			}
 			break
 		}
-		for _, r := range c.recs[lo:hi] {
+		for _, r := range recs[lo:hi] {
 			if r.Instance != ref.Instance || r.State != ref.State {
 				continue
 			}

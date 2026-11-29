@@ -56,7 +56,7 @@ func (c *cycle) arrivedAt(in *instance) time.Time {
 	if !in.arrived.IsZero() {
 		return in.arrived
 	}
-	return c.recs[0].At
+	return c.firstRec.At
 }
 
 // expireTimers journals what the clock alone decides, once at the top of each
@@ -157,8 +157,9 @@ func (c *cycle) mapLeaseOf(in *instance) time.Duration {
 // journaled on this visit of its state and since its last retry.
 func (c *cycle) backoffCount(in *instance, class OutcomeClass) int {
 	n := 0
-	for i := len(c.recs) - 1; i >= 0; i-- {
-		r := c.recs[i]
+	recs := c.queryInstanceKinds(in.ID, JournalTransition, JournalRetried, JournalBackoffScheduled)
+	for i := len(recs) - 1; i >= 0; i-- {
+		r := recs[i]
 		if r.Instance != in.ID {
 			continue
 		}
@@ -322,8 +323,9 @@ func (c *cycle) offerGate(in *instance) error {
 		return nil
 	}
 	visit := in.Visits[in.Cur]
-	for i := len(c.recs) - 1; i >= 0; i-- {
-		r := c.recs[i]
+	recs := c.queryInstanceKinds(in.ID, JournalTransition, JournalGateOffered)
+	for i := len(recs) - 1; i >= 0; i-- {
+		r := recs[i]
 		if r.Instance != in.ID {
 			continue
 		}

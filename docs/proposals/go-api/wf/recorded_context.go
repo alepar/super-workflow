@@ -170,8 +170,25 @@ func (x *recordingCtx) value(k ctxKey) (any, error) {
 		x.incomplete("absent producer for " + k.kind + " read")
 		return v, err
 	}
-	for i := len(x.live.c.recs) - 1; i >= 0; i-- {
-		j := x.live.c.recs[i]
+	var prodKinds []JournalKind
+	switch r.Kind {
+	case "gateInt":
+		prodKinds = []JournalKind{JournalGateAnswered}
+	case "output", "computed", "joined":
+		prodKinds = []JournalKind{JournalAccepted, JournalCompletedByObservation}
+	case "child", "childOutcome":
+		prodKinds = []JournalKind{JournalChildSettled}
+	case "observed":
+		prodKinds = []JournalKind{JournalObserved}
+	}
+	var candRecs []JournalRecord
+	if len(prodKinds) > 0 {
+		candRecs = x.live.c.queryInstanceKinds(r.Instance, prodKinds...)
+	} else {
+		candRecs = x.live.c.allRecords()
+	}
+	for i := len(candRecs) - 1; i >= 0; i-- {
+		j := candRecs[i]
 		if j.Run != x.live.c.run || j.Instance != r.Instance || (r.Kind != "observed" && j.State != r.State) {
 			continue
 		}
@@ -236,7 +253,7 @@ func (x *recordingCtx) value(k ctxKey) (any, error) {
 	// Even a malformed answer record prevents this fallback.
 	if r.Kind == "gateInt" && err == nil && bytes.Equal(raw, []byte("null")) {
 		answered := false
-		for _, j := range x.live.c.recs {
+		for _, j := range x.live.c.queryInstanceKinds(r.Instance, JournalGateAnswered) {
 			if j.Run == x.live.c.run && j.Instance == r.Instance && j.State == r.State && j.Kind == JournalGateAnswered {
 				answered = true
 				break

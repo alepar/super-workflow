@@ -89,7 +89,7 @@ func (o commandOps[S]) execute(c *cycle, in *instance, n *node) error {
 	if err := c.emit(in, JournalEffectIntent, 0, intent); err != nil {
 		return err
 	}
-	return o.launch(c, in, c.recs[len(c.recs)-1].Seq, eff, false)
+	return o.launch(c, in, c.lastSeq, eff, false)
 }
 
 // detachedNote is what a command's open detached effect told this cycle: wait
@@ -389,13 +389,13 @@ func (o commandOps[S]) launch(c *cycle, in *instance, intent int64, eff EffectDa
 // identified the intent as a Command, never an arbitrary shell edge effect.
 func (c *cycle) relocateCommandEffect(intent int64, eff EffectData) EffectData {
 	var saved EffectIntentData
-	if intent > 0 && intent <= int64(len(c.recs)) {
-		_ = json.Unmarshal(c.recs[intent-1].Data, &saved)
+	if rec, ok := c.queryEventBySeq(intent); ok {
+		_ = json.Unmarshal(rec.Data, &saved)
 	}
-	if !saved.Command && len(c.recs) > 0 && c.recs[0].Roots != nil && c.e.opts.StateRoot != "" {
+	if !saved.Command && c.firstRec.Roots != nil && c.e.opts.StateRoot != "" {
 		dir, _ := eff.Args["dir"].(string)
 		eff.Args = maps.Clone(eff.Args)
-		eff.Args["dir"] = relocateString(dir, *c.recs[0].Roots, PathRoots{Workspace: c.workspace(), State: c.e.opts.StateRoot})
+		eff.Args["dir"] = relocateString(dir, *c.firstRec.Roots, PathRoots{Workspace: c.workspace(), State: c.e.opts.StateRoot})
 	}
 	return eff
 }
@@ -685,7 +685,7 @@ func (o commandOps[S]) inlineIntent(c *cycle, in *instance, crashed int, why str
 	if err := c.emit(in, JournalEffectIntent, 0, intent); err != nil {
 		return 0, EffectData{}, err
 	}
-	return c.recs[len(c.recs)-1].Seq, eff, nil
+	return c.lastSeq, eff, nil
 }
 
 // relaunch journals a fresh effect_intent (new seq, so new result, proc and log
@@ -704,7 +704,7 @@ func (o commandOps[S]) relaunch(c *cycle, in *instance, dead *EffectRerun, mode 
 	if err := c.emit(in, JournalEffectIntent, 0, intent); err != nil {
 		return err
 	}
-	seq := c.recs[len(c.recs)-1].Seq
+	seq := c.lastSeq
 	if mode != from {
 		d := DegradedData{Unit: c.st.qualified(in), Kind: DegradedDetach, Cause: lastLine(dead.Reason), Action: "stepped down " + from + " -> " + mode}
 		if err := c.emit(in, JournalDegraded, 0, d); err != nil {

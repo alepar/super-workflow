@@ -211,7 +211,7 @@ func noHarnessEnv(t *testing.T) {
 // not the one it read: replaced, shortened or rewritten in place.
 func TestJournalCacheFollowsTheFile(t *testing.T) {
 	dir := t.TempDir()
-	reader, writer := FileJournal(dir), FileJournal(dir)
+	reader, writer := LegacyJSONLJournal(dir), LegacyJSONLJournal(dir)
 	appendOne := func(j Journal, note string) {
 		t.Helper()
 		unlock, err := j.Lock("r")

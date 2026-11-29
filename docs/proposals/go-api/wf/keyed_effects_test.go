@@ -178,7 +178,7 @@ func TestKeyedEffectFoundUnderItsSpellingBeforeEscaping(t *testing.T) {
 	w := newWorld()
 	w.failOp["git.merge"] = true
 	h := newHarness(t, d, w)
-	h.j = wf.FileJournal(dir)
+	h.j = wf.LegacyJSONLJournal(dir)
 	h.e = wf.NewEngine(h.j, h.reg, wf.EngineOptions{Clock: func() time.Time { return h.now }, Defs: []*wf.Def{d}})
 	run := h.run(d, map[string]string{"branch": "super-auto/x"})
 	h.submit(run, h.next(run)[0], `{}`)

@@ -35,7 +35,7 @@ func prefoldDef() *Def {
 // first agent: the instruction a second process submits.
 func prefoldRun(t *testing.T, dir string) (*Engine, RunID, Instruction) {
 	t.Helper()
-	e := NewEngine(FileJournal(dir), NewAdapters(), EngineOptions{Defs: []*Def{prefoldDef()}}).(*Engine)
+	e := NewEngine(LegacyJSONLJournal(dir), NewAdapters(), EngineOptions{Defs: []*Def{prefoldDef()}}).(*Engine)
 	id, err := e.Run(prefoldDef(), nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -50,7 +50,7 @@ func prefoldRun(t *testing.T, dir string) (*Engine, RunID, Instruction) {
 // other is a second process's engine on the same state dir: its own journal
 // value, so what it appends reaches e only through the file.
 func other(dir string) *Engine {
-	return NewEngine(FileJournal(dir), NewAdapters(), EngineOptions{Defs: []*Def{prefoldDef()}}).(*Engine)
+	return NewEngine(LegacyJSONLJournal(dir), NewAdapters(), EngineOptions{Defs: []*Def{prefoldDef()}}).(*Engine)
 }
 
 func submitOK(t *testing.T, e *Engine, id RunID, in Instruction) {

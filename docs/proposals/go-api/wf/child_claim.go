@@ -311,8 +311,9 @@ func (e *Engine) journalRefusal(run RunID, r *identityRefusal) error {
 // definition the run has not migrated to yet, so a refusal's record is
 // attributed as the run's other records are.
 func (c *cycle) handOutEnvelope(unit string) (instance, state string, attempt int, ok bool) {
+	recs := c.queryEventsByKinds(JournalHandedOut, JournalMigrated)
 	at := -1
-	for i, r := range c.recs {
+	for i, r := range recs {
 		if r.Kind != JournalHandedOut {
 			continue
 		}
@@ -324,10 +325,10 @@ func (c *cycle) handOutEnvelope(unit string) (instance, state string, attempt in
 	if at < 0 {
 		return "", "", 0, false
 	}
-	r := c.recs[at]
+	r := recs[at]
 	state = r.State
 	in := c.st.insts[r.Instance]
-	for _, m := range c.recs[at+1:] {
+	for _, m := range recs[at+1:] {
 		if m.Kind != JournalMigrated || in == nil {
 			continue
 		}

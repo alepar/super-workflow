@@ -2050,16 +2050,9 @@ func TestCodexV2RecordedChildThroughCLI(t *testing.T) {
 				t.Fatal(err)
 			}
 			unit := agentsOf(ins)[0]
-			journal, err := os.ReadFile(filepath.Join(state, "runs", "r1", "journal.jsonl"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			recs := readRawJournalRecords(t, state, "r1")
 			pinned := 0
-			for _, line := range strings.Split(strings.TrimSpace(string(journal)), "\n") {
-				var rec wf.JournalRecord
-				if err := json.Unmarshal([]byte(line), &rec); err != nil {
-					t.Fatal(err)
-				}
+			for _, rec := range recs {
 				if !rec.RelativePaths {
 					t.Fatal("current CLI wrote a non-relative journal record")
 				}

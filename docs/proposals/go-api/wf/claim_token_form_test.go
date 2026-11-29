@@ -3,7 +3,6 @@ package wf_test
 import (
 	"encoding/json"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -36,11 +35,7 @@ func TestATokenMustBeItsUnitsFromAnyCaller(t *testing.T) {
 	}
 	journal := func() string {
 		t.Helper()
-		data, err := os.ReadFile(filepath.Join(state, "runs", "r1", "journal.jsonl"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(data)
+		return string(readJournalJSONL(t, state, "r1"))
 	}
 	out := writeAllocated(t, b.Output, `{"OK":true}`)
 	refused := func(when string) {
@@ -149,11 +144,7 @@ func TestATokenBoundAwayBetweenCheckAndSettleIsRefused(t *testing.T) {
 func TestRetryAfterALostReplyFromAnotherCaller(t *testing.T) {
 	journal := func(t *testing.T, d *drCLI) string {
 		t.Helper()
-		data, err := os.ReadFile(filepath.Join(d.state, "runs", "r1", "journal.jsonl"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(data)
+		return string(readJournalJSONL(t, d.state, "r1"))
 	}
 	t.Run("done", func(t *testing.T) {
 		d := newDrCLI(t, fanDef("retry-other-done", chItems(1), 1, wf.AllSettled()))

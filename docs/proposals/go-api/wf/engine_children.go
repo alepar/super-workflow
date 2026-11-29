@@ -769,7 +769,7 @@ func (o mapOps[S, I, K, R]) leftSince(c *cycle, in *instance, n *node, kids []*i
 		}
 	}
 	out := map[string]bool{}
-	for i, r := range c.recs {
+	for i, r := range c.queryInstanceKinds(in.ID, JournalChildSettled, JournalObserved) {
 		if r.Instance != in.ID {
 			continue
 		}
@@ -874,7 +874,7 @@ func (o mapOps[S, I, K, R]) withdraw(c *cycle, in *instance, kids []*instance, i
 // ranAUnit reports whether ch, or a child of it, has run a unit: a unit of it
 // was started, fetched its prompt or submitted a result.
 func (c *cycle) ranAUnit(ch *instance) bool {
-	for _, r := range c.recs {
+	for _, r := range c.queryEventsByKinds(JournalAttemptStarted, JournalPromptFetched, JournalSubmitted) {
 		if !c.st.within(r.Instance, ch.ID) {
 			continue
 		}

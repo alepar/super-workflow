@@ -39,7 +39,7 @@ func TestRecoveredEffectKeepsOwningInstanceContext(t *testing.T) {
 	child.Cur = "Work"
 	effect := EffectData{Adapter: "test", Op: "write", Key: "work"}
 	child.Pending = &pendingEdge{Open: 1, OpenEffect: effect}
-	c := &cycle{run: "run", dry: true, e: &Engine{reg: reg, opts: EngineOptions{Clock: func() time.Time { return time.Time{} }}}, st: &runState{started: &RunStartedData{}, insts: map[string]*instance{"": root, "p#1": parent, "child#2": child}}, recs: []JournalRecord{{Kind: JournalNote, Instance: "p#1", State: "Unrelated"}}}
+	c := &cycle{run: "run", dry: true, e: &Engine{reg: reg, opts: EngineOptions{Clock: func() time.Time { return time.Time{} }}}, st: &runState{started: &RunStartedData{}, insts: map[string]*instance{"": root, "p#1": parent, "child#2": child}}, loadedRecs: []JournalRecord{{Kind: JournalNote, Instance: "p#1", State: "Unrelated"}}, lastSeq: 1}
 	resolved, err := c.recoverEdgeIntent(child, 1, 0, effect)
 	if err != nil || !resolved {
 		t.Fatalf("recover effect: %v %v", resolved, err)

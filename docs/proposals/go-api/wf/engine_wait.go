@@ -62,7 +62,15 @@ func (e *Engine) Wait(run RunID, since int64, timeout time.Duration) (WaitResult
 		err := e.withRun(run, func(c *cycle) error {
 			now = c.now()
 			if baseline < 0 {
-				baseline = lastHandOut(c.recs)
+				if c.sqliteActive() && len(c.dryRecs) == 0 {
+					if seq, err := c.store().lastHandOutSeq(c.run, !c.lockFree); err == nil {
+						baseline = seq
+					} else {
+						baseline = lastHandOut(c.allRecords())
+					}
+				} else {
+					baseline = lastHandOut(c.allRecords())
+				}
 			}
 			due := c.dueDeadlines(now)
 			if err := c.drive(); err != nil {
@@ -90,7 +98,7 @@ func (e *Engine) Wait(run RunID, since int64, timeout time.Duration) (WaitResult
 			first = false
 			res = c.waitCounts()
 			res.Events = evs
-			res.Seq = int64(len(c.recs))
+			res.Seq = c.lastSeq
 			for _, d := range c.deadlines(now) {
 				if d.Due.After(now) && (next.IsZero() || d.Due.Before(next)) {
 					next = d.Due

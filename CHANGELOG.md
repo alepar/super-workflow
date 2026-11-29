@@ -4,8 +4,14 @@
 
 ### What changed
 
+- **Per-run SQLite store (`run.db`) with disposable materialized state cache (sw-pmvy).** New runs created by `FileJournal` now store their append-only event log, indexed lookup columns, and a disposable materialized fold cache (`store_meta` + per-instance `instances` table) in `<dir>/runs/<run-id>/run.db` using embedded pure-Go SQLite (`modernc.org/sqlite`, WAL mode, `synchronous=FULL`, zero CGO). Writer serialization remains on `<dir>/runs/<run-id>/lock` and `lock.gate`, while WAL gives lock-free snapshot reads and atomic multi-instance cache updates. On steady-state `status`, `next`, `prompt`, `heartbeat`, `validate`, `done`, and `may-end-turn` calls, the engine loads only the cached state plus any tail events beyond `cached_seq` and updates only dirty instance rows, replacing $O(N)$ full-journal reads and folds with $O(\Delta)$. Hot lookups (effect deduplication, liveness stats, unit history, prompt fetch hash, artifact paths, and recorded provenance) query SQLite indexes directly instead of scanning all records. Bumping the cache schema version or changing the definition or path roots automatically discards and rebuilds the cache from `events`; opening a `run.db` with a higher `format_version` refuses with `NewerFormat`. Legacy `<dir>/runs/<run-id>/journal.jsonl` runs remain readable and appendable in place.
 - **`bd.DepAddBatch` wires multiple blocking dependencies in one bulk `bd` call (sw-50q).** `bd.DepAddBatch(key, dependent, blockers)` adds all missing `blocks` edges in a single `bd dep add --file - --no-cycle-check` invocation (which still runs one whole-graph cycle check before commit) and appends all missing reason lines in at most one `bd update --description` call, instead of four `bd` invocations per edge. `Check` reads `dependent` once and reports `EffectDone` only when every blocker and non-empty reason line is present.
 - **`wf.Tool.Stdin`.** `wf.Tool` gains an optional `Stdin []byte` field so adapter CLI calls can pipe structured payloads to subprocesses without temporary files.
+
+### Upgrading
+
+- **External tools that read `<run dir>/journal.jsonl` directly (sw-pmvy).** New runs write `<run dir>/run.db` (plus SQLite WAL sidecars `run.db-wal` / `run.db-shm` while open) rather than `journal.jsonl`. Go callers should read runs through `wf.ReadJournal` / `wf.ReadJournalWithRoots` (which handle both `run.db` and legacy `journal.jsonl` transparently); scripts and CLI consumers should use the `journal <run>` subcommand to stream JSONL records. Existing `journal.jsonl` runs continue working unchanged without migration.
+- **New pure-Go module dependency.** `docs/proposals/go-api/go.mod` now depends on `modernc.org/sqlite` (pure Go, no CGO, cross-compiles to `darwin/arm64` and `linux/amd64` with `CGO_ENABLED=0`). Workflow repositories importing the engine module should run `go mod tidy` on upgrade.
 
 ## v0.4.32
 

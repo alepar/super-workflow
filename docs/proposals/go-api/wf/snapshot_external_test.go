@@ -294,7 +294,7 @@ func featureTaskCheckpointRoundtrip(t *testing.T, def *wf.Def, adapters *wf.Adap
 	if !filepath.IsAbs(taskGitDir) {
 		taskGitDir = filepath.Join(task.Workspace, taskGitDir)
 	}
-	paths := []string{filepath.Join(source.StateDir, "runs", string(run), "journal.jsonl"), spec, marker, filepath.Join(source.Workspace, ".git", "HEAD"), filepath.Join(source.Workspace, ".git", "index")}
+	paths := []string{filepath.Join(source.StateDir, "runs", string(run), "run.db"), spec, marker, filepath.Join(source.Workspace, ".git", "HEAD"), filepath.Join(source.Workspace, ".git", "index")}
 	paths = append(paths, taskGitFile, filepath.Join(taskGitDir, "HEAD"), filepath.Join(taskGitDir, "index"))
 	before := map[string]string{}
 	for _, path := range paths {

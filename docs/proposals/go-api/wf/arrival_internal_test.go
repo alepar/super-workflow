@@ -200,7 +200,7 @@ func TestArrivedAtMatchesScanEveryPrefix(t *testing.T) {
 				if err != nil {
 					t.Fatalf("fold of %d records: %v", k, err)
 				}
-				c := &cycle{st: st, recs: tc.recs[:k]}
+				c := &cycle{st: st, loadedRecs: tc.recs[:k], firstRec: tc.recs[0], lastSeq: tc.recs[k-1].Seq}
 				for _, id := range st.order {
 					in := st.insts[id]
 					if got, want := c.arrivedAt(in), arrivedAtScan(tc.recs[:k], in); !got.Equal(want) {
@@ -235,7 +235,7 @@ func arWide(t testing.TB, n int) *cycle {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &cycle{e: e, st: st, recs: recs}
+	c := &cycle{e: e, st: st, loadedRecs: recs, firstRec: recs[0], lastSeq: recs[len(recs)-1].Seq}
 	if got := len(c.pendingUnits()); got != n {
 		t.Fatalf("pending units = %d, want %d", got, n)
 	}

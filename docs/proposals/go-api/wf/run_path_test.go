@@ -108,7 +108,7 @@ func TestRunPathRecoveredIntentUsesCurrentRunDirectory(t *testing.T) {
 	in := newInstance("", "", New("runpath-recovery"))
 	in.Cur = "Write"
 	in.Pending = &pendingEdge{Open: 1, OpenEffect: intent}
-	c := &cycle{run: "run", dry: true, e: &Engine{reg: reg, opts: EngineOptions{RunDir: func(RunID) string { return fork }, Clock: func() time.Time { return time.Time{} }}}, st: &runState{started: &RunStartedData{}, insts: map[string]*instance{"": in}}, recs: []JournalRecord{{Kind: JournalEffectIntent, Seq: 1}}}
+	c := &cycle{run: "run", dry: true, e: &Engine{reg: reg, opts: EngineOptions{RunDir: func(RunID) string { return fork }, Clock: func() time.Time { return time.Time{} }}}, st: &runState{started: &RunStartedData{}, insts: map[string]*instance{"": in}}, loadedRecs: []JournalRecord{{Kind: JournalEffectIntent, Seq: 1}}, lastSeq: 1}
 	resolved, err := c.recoverEdgeIntent(in, 1, 0, intent)
 	if err != nil || !resolved {
 		t.Fatalf("recover: %v %v", resolved, err)

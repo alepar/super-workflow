@@ -23,13 +23,15 @@ func (c *cycle) forkSources() []ForkSource {
 		return *c.forkRoots
 	}
 	var out []ForkSource
-	for _, r := range c.recs {
-		if r.Kind != JournalRewound {
-			continue
-		}
-		var d RewoundData
-		if json.Unmarshal(r.Data, &d) == nil && d.Source != nil {
-			out = append(out, *d.Source)
+	if c.st == nil || c.st.forked {
+		for _, r := range c.queryEventsByKinds(JournalRewound) {
+			if r.Kind != JournalRewound {
+				continue
+			}
+			var d RewoundData
+			if json.Unmarshal(r.Data, &d) == nil && d.Source != nil {
+				out = append(out, *d.Source)
+			}
 		}
 	}
 	c.forkRoots = &out

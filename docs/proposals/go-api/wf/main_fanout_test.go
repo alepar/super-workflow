@@ -35,11 +35,7 @@ func TestFanoutCLIDryRunAndFakeCoordinator(t *testing.T) {
 	if _, err = e.Next(run, ""); err != nil {
 		t.Fatal(err)
 	}
-	sourceJournal := filepath.Join(state, "runs", string(run), "journal.jsonl")
-	before, err := os.ReadFile(sourceJournal)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := readJournalJSONL(t, state, run)
 	cfg := wf.MainConfig{Defs: []wf.Registration{{Def: d}}, Adapters: reg}
 	out := filepath.Join(t.TempDir(), "batch")
 	args := []string{"dev", "fanout", string(run), "--state-dir", state, "--workspace", ws, "--out", out, "--parallel", "2", "--coordinator-cmd", `["sh","-c","printf 'done'"]`}
@@ -73,8 +69,8 @@ func TestFanoutCLIDryRunAndFakeCoordinator(t *testing.T) {
 	if err != nil || !bound.Bound {
 		t.Fatalf("not durably bound: %+v %v", bound, err)
 	}
-	after, err := os.ReadFile(sourceJournal)
-	if err != nil || string(after) != string(before) {
+	after := readJournalJSONL(t, state, run)
+	if string(after) != string(before) {
 		t.Fatal("source journal changed")
 	}
 	if got, _ := os.ReadFile(filepath.Join(ws, "data")); string(got) != "source" {

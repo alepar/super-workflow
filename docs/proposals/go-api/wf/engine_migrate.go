@@ -119,7 +119,7 @@ func (c *cycle) adoptWith(def *Def, have, want string, roots map[string]string, 
 	// record; none or several is a refusal naming them.
 	// Historic names are read as of now: the renames earlier adoptions and
 	// migrations journaled apply, so only names still unresolved are inferred.
-	recs := namesNow(c.recs, c.st)
+	recs := namesNow(c.allRecords(), c.st)
 	renames, ambiguous := c.legacyRenames(def, shape, recs)
 	if len(ambiguous) > 0 {
 		slices.Sort(ambiguous)

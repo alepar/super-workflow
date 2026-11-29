@@ -52,7 +52,7 @@ func TestMissingOutputFromAnotherCallerIsNotedNotRefused(t *testing.T) {
 	}
 	if err := e.withDryRun(run, func(c *cycle) error {
 		refused, notes := 0, 0
-		for _, r := range c.recs {
+		for _, r := range c.allRecords() {
 			switch r.Kind {
 			case JournalRefused:
 				refused++

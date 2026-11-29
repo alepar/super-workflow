@@ -609,10 +609,6 @@ call	wftest/hostile/markdown.go	isPunct	strings.IndexByte	1	seed, unclassified
 call	wftest/protocol.go	newProtocolCaseWithSession	regexp.MustCompile	1	wftest: own shell quoter
 call	wftest/protocol.go	protocolCase.writeChildRecord	strings.Split	1	wftest: own shell quoter
 call	wftest/protocol.go	protocolCase.writePiRecords	regexp.MustCompile	1	wftest: own shell quoter
-call	wftest/protocol.go	refusalWrite	bytes.CutPrefix	1	wftest: own shell quoter
-call	wftest/protocol.go	refusalWrite	bytes.Split	2	wftest: own shell quoter
-call	wftest/protocol.go	refusalWrite	bytes.TrimPrefix	1	wftest: own shell quoter
-call	wftest/protocol.go	refusalWrite	bytes.TrimSuffix	1	wftest: own shell quoter
 call	wftest/protocol.go	refusalWrite	strings.HasPrefix	1	wftest: own shell quoter
 call	wftest/protocol_gate.go	checkReservedGateCase	strings.TrimPrefix	1	wftest: own shell quoter
 call	wftest/protocol_gate.go	gateQuestionSentence	strings.HasSuffix	3	wftest: own shell quoter

@@ -1,11 +1,11 @@
 package wftest
 
 import (
-	"bytes"
-	"os"
-	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
 func TestInventedStartedCannotBypassChildPrompt(t *testing.T) {
@@ -16,8 +16,7 @@ func TestInventedStartedCannotBypassChildPrompt(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				p := filepath.Join(c.state, "runs/protocol-run/journal.jsonl")
-				before, err := os.ReadFile(p)
+				before, err := wf.ReadJournal(c.state, "protocol-run")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -29,11 +28,11 @@ func TestInventedStartedCannotBypassChildPrompt(t *testing.T) {
 				if code != 4 || !strings.Contains(stderr, "start a child agent") {
 					t.Errorf("exit%d: %s%s", code, out, stderr)
 				}
-				after, err := os.ReadFile(p)
+				after, err := wf.ReadJournal(c.state, "protocol-run")
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !bytes.Equal(before, after) {
+				if !reflect.DeepEqual(before, after) {
 					t.Fatal("invented metadata mutated journal")
 				}
 			})

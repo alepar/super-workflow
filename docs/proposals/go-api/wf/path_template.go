@@ -178,8 +178,8 @@ func (c *cycle) ownedPath(absolute string) (ownedPath, error) {
 	}
 	p := ownedPath{Base: externalPathBase, Path: absolute}
 	state := c.e.opts.StateRoot
-	if state == "" && len(c.recs) > 0 && c.recs[0].Roots != nil {
-		state = c.recs[0].Roots.State
+	if state == "" && c.firstRec.Roots != nil {
+		state = c.firstRec.Roots.State
 	}
 	if relative, inside := pathParamRelative(c.resultDir(), absolute); inside {
 		p.Base, p.Path = RunRelative, relative

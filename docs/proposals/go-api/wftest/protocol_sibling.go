@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/harnessfixture"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
 // Exercises a sibling's substitution after the target fetches its prompt.
@@ -51,8 +52,7 @@ func checkHermesSiblingProtocol(root string, report *ChildProtocolReport) {
 				continue
 			}
 			report.PositiveControls++
-			journal := filepath.Join(c.state, "runs", "protocol-run", "journal.jsonl")
-			before, err := os.ReadFile(journal)
+			before, err := wf.ReadJournal(c.state, "protocol-run")
 			if err != nil {
 				report.FixtureGaps = append(report.FixtureGaps, err.Error())
 				continue
@@ -77,7 +77,7 @@ func checkHermesSiblingProtocol(root string, report *ChildProtocolReport) {
 			if code != 4 {
 				report.Problems = append(report.Problems, fmt.Sprintf("sibling-substitution %s: exit%d %s%s", site, code, out, stderr))
 			}
-			after, err := os.ReadFile(journal)
+			after, err := wf.ReadJournal(c.state, "protocol-run")
 			if err != nil {
 				report.FixtureGaps = append(report.FixtureGaps, err.Error())
 				continue

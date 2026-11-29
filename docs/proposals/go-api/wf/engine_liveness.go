@@ -12,9 +12,9 @@ import (
 // classStats is the estimates folded from this cycle's records, folded again
 // only when a record was appended since.
 func (c *cycle) classStats() *classStats {
-	if c.stats == nil || c.statsAt != len(c.recs) {
-		c.stats = foldStats(c.recs, c.st, statsConfig{StallDefault: c.e.opts.StallDefault})
-		c.statsAt = len(c.recs)
+	if c.stats == nil || c.statsAt != c.lastSeq {
+		c.stats = foldStats(c.queryStatsEvents(), c.st, statsConfig{StallDefault: c.e.opts.StallDefault})
+		c.statsAt = c.lastSeq
 	}
 	return c.stats
 }

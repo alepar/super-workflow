@@ -2,6 +2,7 @@ package wf
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 )
@@ -245,16 +246,14 @@ func (e *Engine) detachCoordinator(run RunID, co Coordinator, generation int64, 
 // MayEndTurn reads committed records without the lock or recovery machinery.
 func (e *Engine) MayEndTurn(run RunID, co Coordinator) (TurnEndDecision, error) {
 	result := TurnEndDecision{Decision: "unavailable", Reason: "journal_unavailable"}
-	reader, ok := e.j.(committedReader)
-	if !ok {
+	c, _, err := e.loadReadOnlyCycle(run)
+	if errors.Is(err, errNoLockFreeRead) {
 		return result, errNotLockFree
 	}
-	recs, err := reader.ReadCommitted(run)
 	if err != nil {
 		return result, err
 	}
-	c, err := e.turnCycle(run, recs)
-	if err != nil {
+	if err := c.checkTurnDefinition(); err != nil {
 		return result, err
 	}
 	return c.mayEndTurn(co), nil
@@ -272,7 +271,7 @@ func (e *Engine) turnCycle(run RunID, recs []JournalRecord) (*cycle, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &cycle{e: e, run: run, recs: recs, st: st}
+	c := &cycle{e: e, run: run, loadedRecs: recs, firstRec: recs[0], lastSeq: recs[len(recs)-1].Seq, defHash: def.Hash(), st: st}
 	if err := c.checkTurnDefinition(); err != nil {
 		return nil, err
 	}
@@ -372,12 +371,23 @@ func (d *TurnEndDecision) command(bin, stateDir string, run RunID, assets string
 }
 
 func (e *Engine) withCoordinatorNext(run RunID, co Coordinator, f func(*cycle) error) error {
-	return e.withRunChecked(run, func(recs []JournalRecord) error {
-		return turnFence(recs, co)
-	}, func(c *cycle) error {
-		c.coordinatorNext = true
-		return f(c)
-	})
+	return e.withRunMode(run, false,
+		func(recs []JournalRecord) error { return turnFence(recs, co) },
+		func(s stateStore, first JournalRecord) error {
+			recs, err := s.eventsByKinds(run, first, true,
+				JournalPaused, JournalBreakpointHalted, JournalResumed,
+				JournalRewound, JournalCoordinatorDetached, JournalCoordinatorAttached,
+			)
+			if err != nil {
+				return err
+			}
+			return turnFence(recs, co)
+		},
+		func(c *cycle) error {
+			c.coordinatorNext = true
+			return f(c)
+		},
+	)
 }
 
 // turnProgress checks the prospective mutation and then its narrow state

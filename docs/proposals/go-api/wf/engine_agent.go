@@ -261,7 +261,7 @@ func previousBlocked(in *instance) []string {
 // fetched reports whether a prompt_fetched record names the unit: it ran, so a
 // reissue may find partial work.
 func (c *cycle) fetched(name string) bool {
-	for _, r := range c.recs {
+	for _, r := range c.queryEventsByKinds(JournalPromptFetched) {
 		if r.Kind != JournalPromptFetched {
 			continue
 		}
@@ -760,8 +760,9 @@ func (c *cycle) tokenRead(in *instance, token, purpose, canon string) (ObservedD
 	if token == "" {
 		return ObservedData{}, false
 	}
-	for i := len(c.recs) - 1; i >= 0; i-- {
-		r := c.recs[i]
+	recs := c.queryInstanceKinds(in.ID, JournalObserved)
+	for i := len(recs) - 1; i >= 0; i-- {
+		r := recs[i]
 		if r.Kind != JournalObserved || r.Instance != in.ID {
 			continue
 		}

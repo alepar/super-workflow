@@ -25,7 +25,12 @@ func dlCycle(t *testing.T, recs []JournalRecord, d *Def) *cycle {
 		t.Fatal(err)
 	}
 	e := &Engine{opts: EngineOptions{SpawnWindow: 3 * time.Minute, EffectPoll: 2 * time.Second, UnstartedGrace: 5 * time.Minute}}
-	return &cycle{e: e, st: st, recs: recs}
+	var firstRec JournalRecord
+	var lastSeq int64
+	if len(recs) > 0 {
+		firstRec, lastSeq = recs[0], recs[len(recs)-1].Seq
+	}
+	return &cycle{e: e, st: st, loadedRecs: recs, firstRec: firstRec, lastSeq: lastSeq}
 }
 
 // dlStarted is the run_started record of d, journaled at unitT0.

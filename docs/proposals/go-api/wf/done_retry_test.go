@@ -80,11 +80,7 @@ func TestApprovalHoldPreservesRetriesAndClaimOwnership(t *testing.T) {
 	}
 	journal := func() string {
 		t.Helper()
-		data, err := os.ReadFile(filepath.Join(d.state, "runs", "r1", "journal.jsonl"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(data)
+		return string(readJournalJSONL(t, d.state, "r1"))
 	}
 	before := journal()
 	if code, msg := report("kid", action); code != 0 || !strings.Contains(msg, "already recorded") || journal() != before {
@@ -451,11 +447,7 @@ func TestFailedRepeatAfterRecordSaysRecorded(t *testing.T) {
 			unit := d.hand()
 			claim := claimToken(t, unit)
 			d.fail("kid-a", unit)
-			journal := filepath.Join(d.state, "runs", "r1", "journal.jsonl")
-			before, err := os.ReadFile(journal)
-			if err != nil {
-				t.Fatal(err)
-			}
+			before := readJournalJSONL(t, d.state, "r1")
 			// Only the child's own failed is marked; the fold counts nothing else.
 			if !strings.Contains(string(before), `"ChildFailed":true`) {
 				t.Fatal("the child's failed was not journaled as ChildFailed")
@@ -467,7 +459,7 @@ func TestFailedRepeatAfterRecordSaysRecorded(t *testing.T) {
 			if code, msg := d.as("kid-a", claim, "failed", "--reason", "x"); code != 0 || !strings.Contains(msg, "already recorded") {
 				t.Errorf("repeat with the default class: exit %d, %q", code, msg)
 			}
-			if after, _ := os.ReadFile(journal); len(after) != len(before) {
+			if after := readJournalJSONL(t, d.state, "r1"); len(after) != len(before) {
 				t.Errorf("an identical repeat appended %d journal bytes", len(after)-len(before))
 			}
 			for _, r := range []struct {

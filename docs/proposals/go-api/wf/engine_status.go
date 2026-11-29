@@ -14,12 +14,9 @@ import (
 func (c *cycle) statusUnits(rs *RunStatus, now time.Time) {
 	rs.PromptDelivery = c.promptDeliveryStatus()
 	stats := c.classStats()
-	rs.Started, rs.Now = c.recs[0].At, now
+	rs.Started, rs.Now = c.firstRec.At, now
 
-	lastAt := map[string]time.Time{}
-	for _, r := range c.recs {
-		lastAt[r.Instance] = r.At
-	}
+	lastAt := c.queryInstanceLastAt()
 	type row struct {
 		UnitStatus
 		view unitView
@@ -397,7 +394,7 @@ func (c *cycle) settledUnits(lastAt map[string]time.Time) []settledUnit {
 		}
 		delete(cur, inst)
 	}
-	for _, r := range c.recs {
+	for _, r := range c.queryUnitHistoryEvents() {
 		switch r.Kind {
 		case JournalHandedOut, JournalAttemptStarted, JournalMetadataAttached, JournalAttemptLost, JournalWithdrawn, JournalLateVote:
 			d, err := decodeData(r)

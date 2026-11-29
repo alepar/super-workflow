@@ -42,8 +42,9 @@ func (c *cycle) worktreeRemovalBlocked(effect EffectData) (bool, error) {
 		if live && in.Issued == nil {
 			// A quorum can settle the child for its join while its claimed
 			// agent is still running. Recover that attempt's issued directory.
-			for i := len(c.recs) - 1; i >= 0; i-- {
-				r := c.recs[i]
+			recs := c.queryInstanceKinds(id, JournalInstructionIssued)
+			for i := len(recs) - 1; i >= 0; i-- {
+				r := recs[i]
 				if r.Instance != id || r.Kind != JournalInstructionIssued {
 					continue
 				}
@@ -86,7 +87,7 @@ func (c *cycle) drainCleanups() error {
 	if len(c.st.cleanups) == 0 {
 		return nil
 	}
-	for _, rec := range c.recs {
+	for _, rec := range c.allRecords() {
 		pending, ok := c.st.cleanups[rec.Seq]
 		if !ok {
 			continue
@@ -124,8 +125,11 @@ func (c *cycle) drainCleanups() error {
 }
 
 func (c *cycle) pendingCleanups() []PendingCleanup {
+	if len(c.st.cleanups) == 0 {
+		return nil
+	}
 	var out []PendingCleanup
-	for _, rec := range c.recs {
+	for _, rec := range c.allRecords() {
 		if pending, ok := c.st.cleanups[rec.Seq]; ok {
 			out = append(out, PendingCleanup{Deferred: pending.Deferred, Instance: pending.Instance, Effect: pending.Effect.Adapter + "." + pending.Effect.Op})
 		}

@@ -27,14 +27,15 @@ import (
 // Next (the ended instruction) and Status both read it; neither computes a
 // cause itself.
 func (c *cycle) runCause() string {
-	end := len(c.recs)
+	recs := c.allRecords()
+	end := len(recs)
 	term, outcome := c.st.term, c.st.outcome
-	for i := len(c.recs) - 1; i >= 0; i-- {
-		if c.recs[i].Kind != JournalRunEnded {
+	for i := len(recs) - 1; i >= 0; i-- {
+		if recs[i].Kind != JournalRunEnded {
 			continue
 		}
 		end = i
-		if d, err := decodeData(c.recs[i]); err == nil {
+		if d, err := decodeData(recs[i]); err == nil {
 			ended := d.(*RunEndedData)
 			if ended.Cause != "" {
 				return ended.Cause
@@ -55,7 +56,7 @@ func (c *cycle) runCause() string {
 	onPath := map[string]bool{"": true}
 	recovered := map[string]bool{} // "<kind>|<instance>|<state>": a later success of that state
 	intents := map[int64]EffectData{}
-	for _, r := range c.recs[:end] {
+	for _, r := range recs[:end] {
 		if r.Kind == JournalEffectIntent {
 			if d, err := decodeData(r); err == nil {
 				intents[r.Seq] = d.(*EffectIntentData).Effect
@@ -64,7 +65,7 @@ func (c *cycle) runCause() string {
 	}
 	var childFallback string
 	for i := end - 1; i > lo; i-- {
-		r := c.recs[i]
+		r := recs[i]
 		if r.Kind == JournalChildSettled {
 			// The parent's record names the child: a failed settlement puts
 			// the child's own records on the path.
@@ -151,15 +152,16 @@ func (c *cycle) deciding(inst, term string, end int) string {
 		where = c.instanceName(inst) + "/" + from
 	}
 	out := where + ": " + label
-	if d, err := decodeData(c.recs[idx]); err == nil {
+	recs := c.allRecords()
+	if d, err := decodeData(recs[idx]); err == nil {
 		if rt, ok := d.(*RetriedData); ok && rt.Answer == RetryStop {
 			// A stop or recovery give-up took the edge: the halt it answered
 			// holds the deciding refusal.
 			for j := idx - 1; j >= 0; j-- {
-				if c.recs[j].Instance != c.recs[idx].Instance || c.recs[j].Kind != JournalRefused {
+				if recs[j].Instance != recs[idx].Instance || recs[j].Kind != JournalRefused {
 					continue
 				}
-				if hd, err := decodeData(c.recs[j]); err == nil {
+				if hd, err := decodeData(recs[j]); err == nil {
 					if hr, ok := hd.(*RefusedData); ok && hr.Halt {
 						d = hr
 					}
@@ -210,8 +212,9 @@ func (c *cycle) finalEdge(term string, end int) (idx int, from, label string) {
 
 // finalEdgeIn is finalEdge for instance inst.
 func (c *cycle) finalEdgeIn(inst, term string, end int) (idx int, from, label string) {
+	recs := c.allRecords()
 	for i := end - 1; i >= 0; i-- {
-		r := c.recs[i]
+		r := recs[i]
 		if r.Instance != inst {
 			continue
 		}
@@ -263,9 +266,10 @@ func recordPlan(r JournalRecord) *EdgePlan {
 // it whose edge ends there. That edge's effects lie between the two. It is -1
 // when the run started there.
 func (c *cycle) lastEntry(state string, before int) int {
+	recs := c.allRecords()
 	t := -1
 	for i := before - 1; i >= 0; i-- {
-		r := c.recs[i]
+		r := recs[i]
 		if r.Instance != "" || r.Kind != JournalTransition {
 			continue
 		}
@@ -275,7 +279,7 @@ func (c *cycle) lastEntry(state string, before int) int {
 		}
 	}
 	for i := t - 1; i >= 0; i-- {
-		r := c.recs[i]
+		r := recs[i]
 		if r.Instance != "" {
 			continue
 		}

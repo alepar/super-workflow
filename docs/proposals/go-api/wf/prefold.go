@@ -19,17 +19,29 @@ type unlockedReader interface {
 // prefolded is a run folded from the records read with no lock: what an
 // acquisition of the lock builds on (foldUnder), so that the fold of the
 // whole journal, the largest part of a lock acquisition on a long run, runs
-// outside the lock.
+// outside the lock. On SQLite-backed runs, preFold loads the disposable
+// materialized state cache plus only tail events beyond cached_seq.
 type prefolded struct {
-	recs []JournalRecord
-	def  *Def
-	st   *runState
+	recs      []JournalRecord
+	def       *Def
+	st        *runState
+	fromCache bool
+	first     JournalRecord
+	lastSeq   int64
+	defHash   string
+	dirtyIDs  map[string]bool
+	allDirty  bool
 }
 
 // preFold folds run from its committed records read with no lock; nil when
 // the journal cannot read so, or the read or the fold fails (the fold under
 // the lock then reports it).
 func (e *Engine) preFold(run RunID) *prefolded {
+	if s, ok := e.j.(stateStore); ok && s.isSQLiteRun(run) {
+		if p := e.preFoldSQLite(s, run); p != nil {
+			return p
+		}
+	}
 	ur, ok := e.j.(unlockedReader)
 	if !ok {
 		return nil
@@ -53,6 +65,90 @@ func (e *Engine) preFold(run RunID) *prefolded {
 		return nil
 	}
 	return &prefolded{recs: recs, def: def, st: st}
+}
+
+func (e *Engine) preFoldSQLite(s stateStore, run RunID) *prefolded {
+	first, err := s.firstEvent(run, false)
+	if err != nil {
+		return nil
+	}
+	def, err := e.defFor(first)
+	if err != nil {
+		return nil
+	}
+	defHash := def.Hash()
+	st, cachedFirst, cachedSeq, tail, hit, err := s.loadCachedState(run, def, defHash, first, PathRoots{}, false)
+	if err != nil || !hit {
+		return nil
+	}
+	var dirtyIDs map[string]bool
+	allDirty := false
+	if h := foldHistoryHook; h != nil && len(tail) > 0 {
+		h(len(tail))
+	}
+	for _, r := range tail {
+		if err := st.apply(r); err != nil {
+			return nil
+		}
+		ids, all := dirtyInstancesForRecord(r)
+		if all {
+			allDirty = true
+		} else {
+			for _, id := range ids {
+				if dirtyIDs == nil {
+					dirtyIDs = map[string]bool{}
+				}
+				dirtyIDs[id] = true
+			}
+		}
+	}
+	lastSeq := cachedSeq
+	if len(tail) > 0 {
+		lastSeq = tail[len(tail)-1].Seq
+	}
+	return &prefolded{
+		def:       def,
+		st:        st,
+		fromCache: true,
+		first:     cachedFirst,
+		lastSeq:   lastSeq,
+		defHash:   defHash,
+		dirtyIDs:  dirtyIDs,
+		allDirty:  allDirty,
+	}
+}
+
+// verifyCachedFold compares a cache-derived runState against a fresh full fold
+// of all committed events when foldcheck is enabled.
+func verifyCachedFold(recs []JournalRecord, def *Def, st *runState, label string) {
+	if !foldcheck.On() {
+		return
+	}
+	full, err := foldRun(recs, def)
+	if err != nil {
+		panic(fmt.Sprintf("wf: fold check: %s cache fold succeeded on %d records, full fold failed: %v", label, len(recs), err))
+	}
+	if !reflect.DeepEqual(st, full) {
+		var detail string
+		if !reflect.DeepEqual(st.started, full.started) {
+			detail += fmt.Sprintf("\nstarted: cache=%+v full=%+v", st.started, full.started)
+		}
+		if !reflect.DeepEqual(st.untilUnit, full.untilUnit) {
+			detail += fmt.Sprintf("\nuntilUnit: cache=%+v full=%+v", st.untilUnit, full.untilUnit)
+		}
+		if !reflect.DeepEqual(st.segments, full.segments) {
+			detail += fmt.Sprintf("\nsegments: cache=%+v full=%+v", st.segments, full.segments)
+		}
+		for _, id := range full.order {
+			if !reflect.DeepEqual(st.insts[id], full.insts[id]) {
+				detail += fmt.Sprintf("\ninst[%q]:\n  cache=%#v\n  full =%#v", id, st.insts[id], full.insts[id])
+				if st.insts[id] != nil && full.insts[id] != nil && !reflect.DeepEqual(st.insts[id].Unit, full.insts[id].Unit) {
+					detail += fmt.Sprintf("\n  unit cache=%#v\n  unit full =%#v", st.insts[id].Unit, full.insts[id].Unit)
+				}
+			}
+		}
+		panic(fmt.Sprintf("wf: fold check: %s cache fold of %d records differs from full fold:%s\ncache %s\nfull  %s", label, len(recs), detail, st.digest(), full.digest()))
+	}
 }
 
 // foldUnder is foldRun(recs, def) for recs read under the run's lock. When

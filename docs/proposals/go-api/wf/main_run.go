@@ -1686,7 +1686,8 @@ func (c *cli) unitOwners(stateDir, name string) []RunID {
 		if !e.IsDir() || err != nil {
 			continue
 		}
-		recs := peekRecords(filepath.Join(stateDir, "runs", string(run), journalFile))
+		rd := filepath.Join(stateDir, "runs", string(run))
+		recs := peekRunRecords(rd)
 		if len(recs) == 0 || recs[0].Kind != JournalRunStarted {
 			continue
 		}
@@ -1703,6 +1704,25 @@ func (c *cli) unitOwners(stateDir, name string) []RunID {
 		}
 	}
 	return owners
+}
+
+// peekRunRecords reads the committed records of a run directory without its
+// lock, supporting both run.db (SQLite) and legacy journal.jsonl. Any parse
+// failure reads as no records.
+func peekRunRecords(runDir string) []JournalRecord {
+	if runHasSQLite(runDir) {
+		db, err := openSQLiteRun(filepath.Join(runDir, sqliteFile), true)
+		if err != nil {
+			return nil
+		}
+		defer db.Close()
+		recs, err := sqliteReadAfter(db, 0)
+		if err != nil {
+			return nil
+		}
+		return recs
+	}
+	return peekRecords(filepath.Join(runDir, journalFile))
 }
 
 // peekRecords reads the committed records of a journal file without its lock:
@@ -1976,7 +1996,11 @@ func (c *cli) journal(stateDir string, run RunID) int {
 // Engine.Run (ErrUnknownRun): it agrees with fileJournal.load, which drops a
 // final line with no newline, or a malformed final line, as a torn write.
 func journalExists(stateDir string, run RunID) bool {
-	f, err := os.Open(filepath.Join(stateDir, "runs", string(run), journalFile))
+	rd := filepath.Join(stateDir, "runs", string(run))
+	if runHasSQLite(rd) {
+		return sqliteHasCommittedEvent(filepath.Join(rd, sqliteFile))
+	}
+	f, err := os.Open(filepath.Join(rd, journalFile))
 	if err != nil {
 		return false
 	}

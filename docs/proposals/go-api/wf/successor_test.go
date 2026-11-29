@@ -126,10 +126,7 @@ func TestSuccessorAfterADefinitionChange(t *testing.T) {
 	ws := t.TempDir()
 	first := strings.TrimSpace(mustSingle(t, def, "run", "--state-dir", state, "--workspace", ws, "--param", "topic=x"))
 	finishOne(t, def, state)
-	before, err := os.ReadFile(filepath.Join(state, "runs", first, "journal.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := readJournalJSONL(t, state, wf.RunID(first))
 	changed := keyedAgentDefSaying("succ-def", "Say goodbye about {{topic}}.") // another hash
 	if changed.Hash() == def.Hash() {
 		t.Fatal("the changed definition hashes the same")
@@ -138,7 +135,7 @@ func TestSuccessorAfterADefinitionChange(t *testing.T) {
 	if code != 0 || strings.TrimSpace(out) != first+".2" {
 		t.Fatalf("run after a definition change = %d %q %s, want the successor %s.2", code, out, er, first)
 	}
-	after, _ := os.ReadFile(filepath.Join(state, "runs", first, "journal.jsonl"))
+	after := readJournalJSONL(t, state, wf.RunID(first))
 	if string(after) != string(before) {
 		t.Errorf("the ended run's journal was written to")
 	}

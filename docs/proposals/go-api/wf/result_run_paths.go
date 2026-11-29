@@ -104,8 +104,8 @@ func (c *cycle) resultRunPaths(raw json.RawMessage) error {
 // artifacts it may cite.
 func (c *cycle) citationWalk() (resultPathWalk, error) {
 	state := c.e.opts.StateRoot
-	if state == "" && len(c.recs) > 0 && c.recs[0].Roots != nil {
-		state = c.recs[0].Roots.State
+	if state == "" && c.firstRec.Roots != nil {
+		state = c.firstRec.Roots.State
 	}
 	var roots []string
 	for _, root := range []string{state, c.workspace()} {
@@ -131,7 +131,7 @@ func (c *cycle) citationWalk() (resultPathWalk, error) {
 func (c *cycle) recordedArtifacts(state string) []string {
 	var out []string
 	pending := map[string]JournalRecord{} // instance -> its latest submitted record
-	for _, r := range c.recs {
+	for _, r := range c.queryArtifactEvents() {
 		switch r.Kind {
 		case JournalSubmitted:
 			pending[r.Instance] = r

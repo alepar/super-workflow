@@ -66,16 +66,12 @@ func agyNextJSON(t *testing.T, def *wf.Def, state string, n int) []wf.Instructio
 // agyJournal is the run's journal records of kind k.
 func agyJournal(t *testing.T, state string, k wf.JournalKind) []wf.JournalRecord {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(state, "runs", "r1", "journal.jsonl"))
+	recs, err := wf.ReadJournal(state, "r1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var out []wf.JournalRecord
-	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
-		var r wf.JournalRecord
-		if err := json.Unmarshal([]byte(l), &r); err != nil {
-			t.Fatalf("journal line %q: %v", l, err)
-		}
+	for _, r := range recs {
 		if r.Kind == k {
 			out = append(out, r)
 		}
@@ -349,11 +345,7 @@ func TestAgyChildCannotRunOrDriveTheRun(t *testing.T) {
 	tr.Start(agytest.Launch{Coordinator: agyCoordinator, Child: agyChildID(1), Brief: in.Brief, At: time.Now().UTC()})
 	agyAs(t, agyChildID(1))
 
-	journal := filepath.Join(state, "runs", "r1", "journal.jsonl")
-	before, err := os.ReadFile(journal)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := readJournalJSONL(t, state, "r1")
 	ws := t.TempDir()
 	for _, args := range [][]string{
 		{"wf", "next", "1"},
@@ -366,10 +358,7 @@ func TestAgyChildCannotRunOrDriveTheRun(t *testing.T) {
 			t.Errorf("%v from an agy child: exit %d, %q", args, code, er)
 		}
 	}
-	after, err := os.ReadFile(journal)
-	if err != nil {
-		t.Fatal(err)
-	}
+	after := readJournalJSONL(t, state, "r1")
 	if string(after) != string(before) {
 		t.Errorf("a refused verb wrote to the journal:\n%s", after[len(before):])
 	}

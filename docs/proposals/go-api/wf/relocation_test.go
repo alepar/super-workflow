@@ -84,20 +84,10 @@ func TestMovedRunUsesSuppliedWorkspaceAndStateRoots(t *testing.T) {
 	if _, err := os.Stat(oldRoot); !os.IsNotExist(err) {
 		t.Fatalf("resume recreated original root: %v", err)
 	}
-	journal, err := os.ReadFile(filepath.Join(newRoot, "state", "runs", string(run), "journal.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	rawRecs := readRawJournalRecords(t, filepath.Join(newRoot, "state"), run)
 	// Historical prompt text may contain its original roots. Only known path
 	// fields use root tokens; free strings are never guessed to be paths.
-	for _, line := range strings.Split(string(journal), "\n") {
-		if line == "" {
-			continue
-		}
-		var rec wf.JournalRecord
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			t.Fatal(err)
-		}
+	for _, rec := range rawRecs {
 		if rec.Kind == wf.JournalPromptFetched {
 			var fetched wf.PromptFetchedData
 			if err := json.Unmarshal(rec.Data, &fetched); err != nil {

@@ -59,11 +59,7 @@ func opencodeNextJSON(t *testing.T, def *wf.Def, state string, n int) []wf.Instr
 
 func opencodeJournal(t *testing.T, state string) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(state, "runs", "r1", "journal.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
+	return string(readJournalJSONL(t, state, "r1"))
 }
 
 // Two units handed out, each claimed by its child session and settled by the

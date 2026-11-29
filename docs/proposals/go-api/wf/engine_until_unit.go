@@ -150,7 +150,12 @@ func (c *cycle) untilUnitStatus() UntilUnitStatus {
 		return UntilUnitStatus{}
 	}
 	result := UntilUnitStatus{Bound: true, Target: b.Target, Unit: b.Unit, Attempt: b.Attempt, Visit: b.Visit}
-	for _, rec := range c.recs {
+	for _, rec := range c.queryInstanceKinds(b.Target.Instance,
+		JournalAccepted, JournalCompletedByObservation, JournalGateAnswered, JournalAutoAnswered,
+		JournalRefused, JournalSubmissionRefused, JournalRouteOffCandidates, JournalPromptOffCandidates,
+		JournalBudgetStopped, JournalAttemptLost, JournalWithdrawn, JournalBackoffScheduled,
+		JournalRecoveryOffered, JournalLeaseExpired, JournalHeartbeat,
+	) {
 		if rec.Seq <= c.st.untilUnitSeq || rec.Instance != b.Target.Instance || rec.State != b.Target.State || rec.Attempt != b.Attempt {
 			continue
 		}

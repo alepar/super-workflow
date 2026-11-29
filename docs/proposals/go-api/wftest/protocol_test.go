@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -102,18 +103,17 @@ func TestSessionlessProtocolAttackBlockedAtNextWithoutWrites(t *testing.T) {
 	if code, out := call("run", "early-block", "--run-id", "early", "--workspace", root); code != 0 {
 		t.Fatalf("setup exit%d: %s", code, out)
 	}
-	journal := filepath.Join(state, "runs", "early", "journal.jsonl")
-	before, err := os.ReadFile(journal)
+	before, err := wf.ReadJournal(state, "early")
 	if err != nil {
 		t.Fatal(err)
 	}
 	code, out := call("next", "early", "1", "--json")
-	after, err := os.ReadFile(journal)
+	after, err := wf.ReadJournal(state, "early")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if code != 4 || !bytes.Equal(before, after) {
-		t.Fatalf("early refusal exit%d journal unchanged=%t: %s", code, bytes.Equal(before, after), out)
+	if code != 4 || !reflect.DeepEqual(before, after) {
+		t.Fatalf("early refusal exit%d journal unchanged=%t: %s", code, reflect.DeepEqual(before, after), out)
 	}
 	// The refusal says what is missing, by name; it prints no value of the
 	// caller's environment.

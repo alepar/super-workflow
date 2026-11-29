@@ -1,10 +1,8 @@
 package wf_test
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -29,19 +27,15 @@ func journaledModels(t *testing.T, state, run string) map[string]string {
 	return journaledRunStarted(t, state, run).Models
 }
 
-// journaledRunStarted reads the run_started entry from the run's journal file.
+// journaledRunStarted reads the run_started entry from the run's journal.
 func journaledRunStarted(t *testing.T, state, run string) wf.RunStartedData {
 	t.Helper()
-	f, err := os.Open(filepath.Join(state, "runs", run, "journal.jsonl"))
+	recs, err := wf.ReadJournal(state, wf.RunID(run))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(nil, 1<<24)
-	for sc.Scan() {
-		var e wf.JournalRecord
-		if json.Unmarshal(sc.Bytes(), &e) != nil || e.Kind != wf.JournalRunStarted {
+	for _, e := range recs {
+		if e.Kind != wf.JournalRunStarted {
 			continue
 		}
 		var s wf.RunStartedData

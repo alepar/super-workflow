@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/foldcheck"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 	"io"
@@ -301,6 +302,9 @@ func NewEngine(j Journal, reg *Adapters, opts EngineOptions) Executor {
 		if state, err := realPath(opts.StateRoot); err == nil {
 			opts.StateRoot = state
 		}
+		if rj, ok := j.(*rootedJournal); ok {
+			j = rj.Journal
+		}
 		j = &rootedJournal{Journal: j, workspace: opts.Workspace, state: opts.StateRoot, active: map[RunID]PathRoots{}}
 	}
 	e := &Engine{j: j, opts: opts, defs: map[string]*Def{}}
@@ -334,7 +338,14 @@ type cycle struct {
 	promptPresentation func(string, string) (string, error)
 	e                  *Engine
 	run                RunID
-	recs               []JournalRecord
+	loadedRecs         []JournalRecord
+	firstRec           JournalRecord
+	lastSeq            int64
+	dryRecs            []JournalRecord
+	defHash            string
+	dirtyInsts         map[string]bool
+	allDirty           bool
+	appended           bool
 	st                 *runState
 	// dry folds records into st without appending them (validate): the
 	// journal and the after-append hook never see them.
@@ -380,7 +391,7 @@ type cycle struct {
 	captured      *WorldSnapshotData
 	capturedStamp string // runDataStamp when captured was taken
 
-	statsAt int         // len(recs) when stats was folded
+	statsAt int64       // lastSeq when stats was folded
 	stats   *classStats // the estimates, folded lazily
 
 	// caller is the coordinator whose next runs this cycle (HandOutAs); zero
@@ -408,26 +419,334 @@ func (c *cycle) markTransient(in *instance, err error) {
 
 func (c *cycle) workspace() string { return c.st.started.Workspace }
 
+func (e *Engine) isSQLiteRun(run RunID) bool {
+	s, ok := e.j.(stateStore)
+	return ok && s.isSQLiteRun(run)
+}
+
+func (c *cycle) store() stateStore {
+	if c.e == nil || c.e.j == nil {
+		return nil
+	}
+	s, _ := c.e.j.(stateStore)
+	return s
+}
+
+func (c *cycle) sqliteActive() bool {
+	if c.loadedRecs != nil {
+		return false
+	}
+	s := c.store()
+	return s != nil && s.isSQLiteRun(c.run)
+}
+
+func (c *cycle) committedBaseSeq() int64 {
+	return c.lastSeq - int64(len(c.dryRecs))
+}
+
+func (c *cycle) allRecords() []JournalRecord {
+	if c.loadedRecs != nil {
+		return c.loadedRecs
+	}
+	if c.e == nil || c.e.j == nil {
+		return c.dryRecs
+	}
+	var recs []JournalRecord
+	var err error
+	if c.lockFree {
+		if cr, ok := c.e.j.(committedReader); ok {
+			recs, err = cr.ReadCommitted(c.run)
+		}
+	} else {
+		recs, err = c.e.j.Records(c.run)
+	}
+	if err != nil {
+		return c.dryRecs
+	}
+	if c.lockFree {
+		if base := int(c.committedBaseSeq()); base >= 0 && len(recs) > base {
+			recs = recs[:base]
+		}
+	}
+	if len(c.dryRecs) > 0 {
+		recs = append(recs, c.dryRecs...)
+	}
+	c.loadedRecs = recs
+	return c.loadedRecs
+}
+
+func (c *cycle) markDirtyFor(r JournalRecord) {
+	if c.allDirty {
+		return
+	}
+	ids, all := dirtyInstancesForRecord(r)
+	if all {
+		c.allDirty = true
+		c.dirtyInsts = nil
+		return
+	}
+	for _, id := range ids {
+		if c.dirtyInsts == nil {
+			c.dirtyInsts = map[string]bool{}
+		}
+		c.dirtyInsts[id] = true
+	}
+}
+
+func (c *cycle) flushCache(verbErr error) error {
+	if c.dry || c.st == nil || c.lastSeq <= 0 {
+		return nil
+	}
+	if !c.appended && !c.allDirty && len(c.dirtyInsts) == 0 {
+		return nil
+	}
+	if !c.appended && verbErr != nil {
+		return nil
+	}
+	s := c.store()
+	if s == nil || !s.isSQLiteRun(c.run) {
+		return nil
+	}
+	defHash := c.defHash
+	if defHash == "" && c.st.def != nil {
+		defHash = c.st.def.Hash()
+	}
+	err := s.saveCachedState(c.run, c.st, c.firstRec, c.lastSeq, defHash, PathRoots{}, c.dirtyInsts, c.allDirty)
+	if err != nil {
+		if !c.appended || errors.Is(err, ErrJournalNotLocked) {
+			// Disposable cache warm-up (or a lock lost during yield/suspend)
+			// never fails the verb: committed events remain intact and the next
+			// caller replays any uncached tail from events.
+			return nil
+		}
+		return err
+	}
+	c.dirtyInsts = nil
+	c.allDirty = false
+	c.appended = false
+	return nil
+}
+
+// loadLockedCycle builds a cycle under the run's lock, using the SQLite
+// materialized state cache + tail delta when available.
+func (e *Engine) loadLockedCycle(run RunID, dry bool, check func([]JournalRecord) error, storeCheck func(stateStore, JournalRecord) error, pre *prefolded) (*cycle, *Def, error) {
+	s, hasStore := e.j.(stateStore)
+	if hasStore && (check == nil || storeCheck != nil) && pre != nil && pre.fromCache && s.isSQLiteRun(run) {
+		if c, def, ok, err := e.loadLockedFromCache(s, run, dry, storeCheck, pre); err != nil {
+			return nil, nil, err
+		} else if ok {
+			return c, def, nil
+		}
+	}
+	recs, err := e.j.Records(run)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(recs) == 0 {
+		return nil, nil, ErrUnknownRun
+	}
+	if check != nil {
+		if err := check(recs); err != nil {
+			return nil, nil, err
+		}
+	}
+	def, err := e.defFor(recs[0])
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := foldUnder(pre, recs, def)
+	if err != nil {
+		return nil, nil, err
+	}
+	c := &cycle{
+		e:          e,
+		run:        run,
+		loadedRecs: recs,
+		firstRec:   recs[0],
+		lastSeq:    recs[len(recs)-1].Seq,
+		defHash:    def.Hash(),
+		st:         st,
+		dry:        dry,
+		allDirty:   hasStore && s.isSQLiteRun(run),
+	}
+	return c, def, nil
+}
+
+func (e *Engine) loadLockedFromCache(s stateStore, run RunID, dry bool, storeCheck func(stateStore, JournalRecord) error, pre *prefolded) (*cycle, *Def, bool, error) {
+	first, err := s.firstEvent(run, true)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if storeCheck != nil {
+		if err := storeCheck(s, first); err != nil {
+			return nil, nil, false, err
+		}
+	}
+	def, err := e.defFor(first)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if def != pre.def || def.Hash() != pre.defHash {
+		return nil, nil, false, nil
+	}
+	maxSeq, err := s.maxEventSeq(run, true)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if maxSeq < pre.lastSeq {
+		return nil, nil, false, nil
+	}
+	st := pre.st
+	lastSeq := pre.lastSeq
+	dirtyIDs := pre.dirtyIDs
+	allDirty := pre.allDirty
+	pre.st, pre.dirtyIDs = nil, nil
+	if maxSeq > lastSeq {
+		tail, err := s.readEventsAfter(run, lastSeq, first, true)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if h := foldHistoryHook; h != nil && len(tail) > 0 {
+			h(len(tail))
+		}
+		for _, r := range tail {
+			if err := st.apply(r); err != nil {
+				return nil, nil, false, err
+			}
+			ids, all := dirtyInstancesForRecord(r)
+			if all {
+				allDirty = true
+				dirtyIDs = nil
+			} else if !allDirty {
+				for _, id := range ids {
+					if dirtyIDs == nil {
+						dirtyIDs = map[string]bool{}
+					}
+					dirtyIDs[id] = true
+				}
+			}
+			lastSeq = r.Seq
+		}
+	}
+	if foldcheck.On() {
+		if recs, err := e.j.Records(run); err == nil {
+			verifyCachedFold(recs, def, st, "locked")
+		}
+	}
+	c := &cycle{
+		e:          e,
+		run:        run,
+		firstRec:   first,
+		lastSeq:    lastSeq,
+		defHash:    def.Hash(),
+		dirtyInsts: dirtyIDs,
+		allDirty:   allDirty,
+		st:         st,
+		dry:        dry,
+	}
+	return c, def, true, nil
+}
+
+// loadReadOnlyCycle builds a lock-free read-only cycle, using the SQLite
+// materialized state cache when available.
+func (e *Engine) loadReadOnlyCycle(run RunID) (*cycle, *Def, error) {
+	if s, ok := e.j.(stateStore); ok && s.isSQLiteRun(run) {
+		first, err := s.firstEvent(run, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		def, err := e.defFor(first)
+		if err != nil {
+			return nil, nil, err
+		}
+		defHash := def.Hash()
+		st, cachedFirst, cachedSeq, tail, hit, err := s.loadCachedState(run, def, defHash, first, PathRoots{}, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		if hit {
+			if h := foldHistoryHook; h != nil && len(tail) > 0 {
+				h(len(tail))
+			}
+			for _, r := range tail {
+				if err := st.apply(r); err != nil {
+					return nil, nil, err
+				}
+			}
+			lastSeq := cachedSeq
+			if len(tail) > 0 {
+				lastSeq = tail[len(tail)-1].Seq
+			}
+			if foldcheck.On() {
+				if cr, ok := e.j.(committedReader); ok {
+					if allRecs, err := cr.ReadCommitted(run); err == nil && int64(len(allRecs)) >= lastSeq {
+						verifyCachedFold(allRecs[:lastSeq], def, st, "readonly")
+					}
+				}
+			}
+			c := &cycle{
+				e:        e,
+				run:      run,
+				firstRec: cachedFirst,
+				lastSeq:  lastSeq,
+				defHash:  defHash,
+				st:       st,
+				dry:      true,
+				lockFree: true,
+			}
+			return c, def, nil
+		}
+	}
+	cr, ok := e.j.(committedReader)
+	if !ok {
+		return nil, nil, errNoLockFreeRead
+	}
+	recs, err := cr.ReadCommitted(run)
+	if err != nil {
+		return nil, nil, err
+	}
+	def, err := e.defFor(recs[0])
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := foldRun(recs, def)
+	if err != nil {
+		return nil, nil, err
+	}
+	c := &cycle{
+		e:          e,
+		run:        run,
+		loadedRecs: recs,
+		firstRec:   recs[0],
+		lastSeq:    recs[len(recs)-1].Seq,
+		defHash:    def.Hash(),
+		st:         st,
+		dry:        true,
+		lockFree:   true,
+	}
+	return c, def, nil
+}
+
 // withRun takes the run's lock, folds its journal and runs f.
 func (e *Engine) withRun(run RunID, f func(c *cycle) error) error {
-	return e.withRunMode(run, false, nil, f)
+	return e.withRunMode(run, false, nil, nil, f)
 }
 
 // withDryRun is withRun on a dry cycle from the start: the migration, the
 // transcript resolution and every record the verb would write fold into
 // memory and none is appended (validate).
 func (e *Engine) withDryRun(run RunID, f func(c *cycle) error) error {
-	return e.withRunMode(run, true, nil, f)
+	return e.withRunMode(run, true, nil, nil, f)
 }
 
 // withRunChecked is withRun with check run on the raw records under the lock,
 // before the fold and before any migration or adoption is journaled: a
 // refusal there leaves the journal as it was.
 func (e *Engine) withRunChecked(run RunID, check func([]JournalRecord) error, f func(c *cycle) error) error {
-	return e.withRunMode(run, false, check, f)
+	return e.withRunMode(run, false, check, nil, f)
 }
 
-func (e *Engine) withRunMode(run RunID, dry bool, check func([]JournalRecord) error, f func(c *cycle) error) error {
+func (e *Engine) withRunMode(run RunID, dry bool, check func([]JournalRecord) error, storeCheck func(stateStore, JournalRecord) error, f func(c *cycle) error) error {
 	// The fold of the records committed so far runs before the lock is
 	// taken; under it only the records appended since are folded (foldUnder).
 	pre := e.preFold(run)
@@ -439,43 +758,36 @@ func (e *Engine) withRunMode(run RunID, dry bool, check func([]JournalRecord) er
 		return err
 	}
 	defer unlock()
-	recs, err := e.j.Records(run)
+	c, def, err := e.loadLockedCycle(run, dry, check, storeCheck, pre)
 	if err != nil {
 		return err
 	}
-	if check != nil {
-		if err := check(recs); err != nil {
-			return err
-		}
-	}
-	def, err := e.defFor(recs[0])
-	if err != nil {
-		return err
-	}
-	st, err := foldUnder(pre, recs, def)
-	if err != nil {
-		return err
-	}
-	c := &cycle{e: e, run: run, recs: recs, st: st, dry: dry}
 	// An ended run is read, never migrated: nothing is written to a terminal
 	// journal, and a rebuilt binary can still show its cause and resume line.
-	if !st.ended {
+	if !c.st.ended {
 		if err := c.migrate(def); err != nil {
+			_ = c.flushCache(err)
 			return err
 		}
 		if err := c.loseForkOrphans(); err != nil {
+			_ = c.flushCache(err)
 			return err
 		}
 	}
-	if !dry && len(recs) > 0 && recs[0].Roots != nil {
-		from, to := recs[0].Roots.Workspace, e.opts.Workspace
+	if !dry && c.firstRec.Roots != nil {
+		from, to := c.firstRec.Roots.Workspace, e.opts.Workspace
 		if from != "" && to != "" && !sameRealPath(from, to) {
 			if err := e.reg.relocateWorkspace(from, to); err != nil {
+				_ = c.flushCache(err)
 				return err
 			}
 		}
 	}
-	return f(c)
+	runErr := f(c)
+	if ferr := c.flushCache(runErr); ferr != nil && runErr == nil {
+		return ferr
+	}
+	return runErr
 }
 
 // withReadOnly runs f on a dry cycle over the run's committed records read
@@ -495,14 +807,7 @@ var errNotLockFree = fmt.Errorf("%w: the journal has no lock-free read", ErrUnav
 // readOnly is withReadOnly; strict refuses the fallback to the lock
 // (errNotLockFree) for a caller that already holds it (StatusSnapshot).
 func (e *Engine) readOnly(run RunID, strict bool, f func(c *cycle) error) error {
-	cr, ok := e.j.(committedReader)
-	if !ok {
-		if strict {
-			return errNotLockFree
-		}
-		return e.withDryRun(run, f)
-	}
-	recs, err := cr.ReadCommitted(run)
+	c, def, err := e.loadReadOnlyCycle(run)
 	if errors.Is(err, errNoLockFreeRead) {
 		if strict {
 			return errNotLockFree
@@ -512,16 +817,7 @@ func (e *Engine) readOnly(run RunID, strict bool, f func(c *cycle) error) error 
 	if err != nil {
 		return err
 	}
-	def, err := e.defFor(recs[0])
-	if err != nil {
-		return err
-	}
-	st, err := foldRun(recs, def)
-	if err != nil {
-		return err
-	}
-	c := &cycle{e: e, run: run, recs: recs, st: st, dry: true, lockFree: true}
-	if !st.ended {
+	if !c.st.ended {
 		if err := c.migrate(def); err != nil {
 			return err
 		}
@@ -542,22 +838,15 @@ func (e *Engine) withTelemetry(run RunID, f func(c *cycle) error) error {
 		return err
 	}
 	defer unlock()
-	recs, err := e.j.Records(run)
+	c, _, err := e.loadLockedCycle(run, false, nil, nil, pre)
 	if err != nil {
 		return err
 	}
-	if len(recs) == 0 {
-		return ErrUnknownRun
+	runErr := f(c)
+	if ferr := c.flushCache(runErr); ferr != nil && runErr == nil {
+		return ferr
 	}
-	def, err := e.defFor(recs[0])
-	if err != nil {
-		return err
-	}
-	st, err := foldUnder(pre, recs, def)
-	if err != nil {
-		return err
-	}
-	return f(&cycle{e: e, run: run, recs: recs, st: st})
+	return runErr
 }
 
 func (e *Engine) defFor(first JournalRecord) (*Def, error) {
@@ -601,8 +890,20 @@ func (c *cycle) emitAs(instance, state string, attempt int, kind JournalKind, cl
 			return err
 		}
 	}
-	rec.Seq = int64(len(c.recs) + 1)
-	c.recs = append(c.recs, rec)
+	rec.Seq = c.lastSeq + 1
+	c.lastSeq = rec.Seq
+	if rec.Seq == 1 {
+		c.firstRec = rec
+	}
+	if c.loadedRecs != nil {
+		c.loadedRecs = append(c.loadedRecs, rec)
+	}
+	if c.dry {
+		c.dryRecs = append(c.dryRecs, rec)
+	} else {
+		c.appended = true
+		c.markDirtyFor(rec)
+	}
 	if !worldUnchanged[kind] {
 		c.captured = nil
 	}
@@ -616,7 +917,7 @@ func (c *cycle) emitAs(instance, state string, attempt int, kind JournalKind, cl
 }
 
 // nextSeq is the Seq the next appended record will get.
-func (c *cycle) nextSeq() int64 { return int64(len(c.recs) + 1) }
+func (c *cycle) nextSeq() int64 { return c.lastSeq + 1 }
 
 // ---------------------------------------------------------------- Run
 
@@ -762,8 +1063,12 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		if err := resumeMatches(id, *st.started, opts, e.opts.Delegations); err != nil {
 			return "", nil, err
 		}
-		c := &cycle{e: e, run: id, recs: recs, st: st}
+		c := &cycle{e: e, run: id, loadedRecs: recs, firstRec: recs[0], lastSeq: recs[len(recs)-1].Seq, defHash: def.Hash(), st: st, allDirty: e.isSQLiteRun(id)}
 		if err := c.migrate(d); err != nil {
+			_ = c.flushCache(err)
+			return "", nil, err
+		}
+		if err := c.flushCache(nil); err != nil {
 			return "", nil, err
 		}
 		return id, nil, nil
@@ -868,7 +1173,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 			}
 		}
 	}
-	c := &cycle{e: e, run: id, st: &runState{def: d, insts: map[string]*instance{}}}
+	c := &cycle{e: e, run: id, defHash: d.Hash(), st: &runState{def: d, insts: map[string]*instance{}}}
 	c.st.hash = e.definitionHash(d)
 	assets, roots := effectiveAssets(d, e.opts.Assets), assetRoots(d, e.opts.Assets)
 	if pred != nil && e.opts.Assets == "" && (pred.Assets != "" || len(pred.AssetRoots) > 0) {
@@ -922,7 +1227,14 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 			return "", nil, err
 		}
 	}
-	return id, nil, c.haltAtBreakpoint("")
+	if err := c.haltAtBreakpoint(""); err != nil {
+		_ = c.flushCache(err)
+		return "", nil, err
+	}
+	if err := c.flushCache(nil); err != nil {
+		return "", nil, err
+	}
+	return id, nil, nil
 }
 
 // given is the sorted subset of names that params holds.
@@ -1257,15 +1569,19 @@ func (e *Engine) AdoptOnly(run RunID) (adopted bool, next string, err error) {
 	if err != nil {
 		return false, "", err
 	}
-	c := &cycle{e: e, run: run, recs: recs, st: st}
+	c := &cycle{e: e, run: run, loadedRecs: recs, firstRec: recs[0], lastSeq: recs[len(recs)-1].Seq, defHash: def.Hash(), st: st, allDirty: e.isSQLiteRun(run)}
 	if st.ended {
 		return false, "", fmt.Errorf("%w: adopt: run %s has ended, and an ended run is never adopted: rewind it (wf dev rewind --to died) and adopt the fork", ErrRejected, run)
 	}
-	before := len(c.recs)
+	before := c.lastSeq
 	if err := c.migrate(def); err != nil {
+		_ = c.flushCache(err)
 		return false, "", err
 	}
-	return len(c.recs) > before, c.verbLine("next"), nil
+	if err := c.flushCache(nil); err != nil {
+		return false, "", err
+	}
+	return c.lastSeq > before, c.verbLine("next"), nil
 }
 
 // knownCoordinator reports whether session's next has already taken run as
@@ -1762,7 +2078,7 @@ func (c *cycle) driveOnce() error {
 			if in.Settled {
 				continue // a settled child never runs again
 			}
-			before, instances := len(c.recs), len(c.st.order)
+			before, instances := c.lastSeq, len(c.st.order)
 			var err error
 			switch in.Phase {
 			case phaseReady:
@@ -1802,8 +2118,8 @@ func (c *cycle) driveOnce() error {
 			if err != nil {
 				return err
 			}
-			if len(c.recs) > before {
-				if in.arrivalSeq > int64(before) {
+			if c.lastSeq > before {
+				if in.arrivalSeq > before {
 					if err := c.haltAtBreakpoint(id); err != nil || c.st.breakpoint != nil {
 						return err
 					}
@@ -1856,21 +2172,36 @@ func (c *cycle) yieldTurn() error {
 	if c.dry || !ok || !y.othersWaiting(c.run) {
 		return nil
 	}
-	before := len(c.recs)
+	if err := c.flushCache(nil); err != nil {
+		return err
+	}
+	before := c.lastSeq
 	if err := y.yieldLock(c.run); err != nil {
 		return err
 	}
 	if h := yieldedHook; h != nil {
 		h(c.run)
 	}
+	if s := c.store(); s != nil && s.isSQLiteRun(c.run) {
+		maxSeq, err := s.maxEventSeq(c.run, true)
+		if err != nil {
+			return err
+		}
+		switch {
+		case maxSeq < before:
+			return fmt.Errorf("%w: run %s has %d records after a yield, %d before", ErrCorruptJournal, c.run, maxSeq, before)
+		case maxSeq == before:
+			return nil
+		}
+	}
 	recs, err := c.e.j.Records(c.run)
 	if err != nil {
 		return err
 	}
 	switch {
-	case len(recs) < before:
+	case int64(len(recs)) < before:
 		return fmt.Errorf("%w: run %s has %d records after a yield, %d before", ErrCorruptJournal, c.run, len(recs), before)
-	case len(recs) == before:
+	case int64(len(recs)) == before:
 		return nil
 	}
 	if c.coordinatorNext {
@@ -1902,7 +2233,9 @@ func (c *cycle) reloadWith(pre *prefolded, recs []JournalRecord) error {
 	if err != nil {
 		return err
 	}
-	c.recs, c.st = recs, st
+	c.loadedRecs, c.firstRec, c.lastSeq, c.defHash, c.st = recs, recs[0], recs[len(recs)-1].Seq, def.Hash(), st
+	c.dryRecs, c.dirtyInsts = nil, nil
+	c.allDirty = c.e.isSQLiteRun(c.run)
 	c.issuing = nil
 	c.polled, c.transient, c.detached = nil, nil, nil
 	c.requeried, c.unstatable, c.turnWaitingMaps = nil, nil, nil

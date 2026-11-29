@@ -16,7 +16,12 @@ func causeRun(term string, outcome Outcome, children map[string]*instance, recs 
 	for i := range recs {
 		recs[i].Seq = int64(i + 1)
 	}
-	return &cycle{recs: recs, st: &runState{ended: true, term: term, outcome: outcome, insts: insts}}
+	var firstRec JournalRecord
+	var lastSeq int64
+	if len(recs) > 0 {
+		firstRec, lastSeq = recs[0], recs[len(recs)-1].Seq
+	}
+	return &cycle{loadedRecs: recs, firstRec: firstRec, lastSeq: lastSeq, st: &runState{ended: true, term: term, outcome: outcome, insts: insts}}
 }
 
 func causeRec(kind JournalKind, inst, state string, data any) JournalRecord {

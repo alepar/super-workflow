@@ -603,7 +603,7 @@ func (c *cycle) bindManufacture(s *ManufactureScript, co Coordinator) error {
 	case m.Hash != s.Hash || m.Edge != s.Edge || m.Until != s.Until || m.Script != ScriptDigest(s) || s.Hash != c.st.def.Hash():
 		return fmt.Errorf("%w: manufacture: run %s was started for another script", ErrRejected, c.run)
 	}
-	for _, r := range c.recs {
+	for _, r := range c.allRecords() {
 		if r.Kind == JournalCoordinator || r.Kind == JournalHandedOut || r.Kind == JournalSubmitted || r.Kind == JournalAttemptStarted {
 			return fmt.Errorf("%w: manufacture: run %s is not fresh (%s at seq %d)", ErrRejected, c.run, r.Kind, r.Seq)
 		}

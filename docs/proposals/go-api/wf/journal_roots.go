@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 // PathRoots records origin anchors once, for callers that resume in place.
@@ -166,6 +167,31 @@ func (j *rootedJournal) rooted(recs []JournalRecord) (_ []JournalRecord, roots P
 	if len(out) > 0 && out[0].Roots == nil {
 		out[0].Roots = &origin
 	}
+	out, err = j.rootRecords(origin, roots, out)
+	return out, roots, err
+}
+
+func (j *rootedJournal) rootsFromFirst(first JournalRecord) (origin, roots PathRoots) {
+	roots = PathRoots{Workspace: j.workspace, State: j.state}
+	if first.Roots != nil {
+		origin = *first.Roots
+	} else {
+		var started RunStartedData
+		_ = json.Unmarshal(first.Data, &started)
+		origin.Workspace = started.Workspace
+	}
+	if roots.Workspace == "" {
+		roots.Workspace = origin.Workspace
+	}
+	return origin, roots
+}
+
+func (j *rootedJournal) rootRecords(origin, roots PathRoots, recs []JournalRecord) ([]JournalRecord, error) {
+	if len(recs) == 0 {
+		return recs, nil
+	}
+	out := append([]JournalRecord(nil), recs...)
+	var err error
 	for i := range out {
 		// Every token holds a NUL, which JSON can only spell as an escape:
 		// a relative record with no \u0000 has nothing to convert back.
@@ -186,11 +212,11 @@ func (j *rootedJournal) rooted(recs []JournalRecord) (_ []JournalRecord, roots P
 		in := out[i].Data
 		out[i].Data, err = mapJournalPaths(out[i].Kind, in, convert)
 		if err != nil {
-			return nil, roots, err
+			return nil, err
 		}
 		j.remember(out[i].Run, out[i].Seq, rootedEntry{out[i].Kind, out[i].RelativePaths, origin, roots, in, out[i].Data})
 	}
-	return out, roots, nil
+	return out, nil
 }
 
 func (j *rootedJournal) memo(run RunID, seq int64) (rootedEntry, bool) {
@@ -446,4 +472,209 @@ func (j *rootedJournal) heldNow(run RunID) (held, known bool) {
 		return false, true
 	}
 	return h.heldNow(run)
+}
+
+func (j *rootedJournal) store() stateStore {
+	s, _ := j.Journal.(stateStore)
+	return s
+}
+
+func (j *rootedJournal) isSQLiteRun(run RunID) bool {
+	s := j.store()
+	return s != nil && s.isSQLiteRun(run)
+}
+
+func (j *rootedJournal) firstEvent(run RunID, locked bool) (JournalRecord, error) {
+	s := j.store()
+	if s == nil {
+		return JournalRecord{}, errNoLockFreeRead
+	}
+	rec, err := s.firstEvent(run, locked)
+	if err != nil {
+		return JournalRecord{}, err
+	}
+	origin, roots := j.rootsFromFirst(rec)
+	if rec.Roots == nil {
+		rec.Roots = &origin
+	}
+	out, err := j.rootRecords(origin, roots, []JournalRecord{rec})
+	if err != nil {
+		return JournalRecord{}, err
+	}
+	if locked {
+		j.set(run, roots)
+	}
+	return out[0], nil
+}
+
+func (j *rootedJournal) maxEventSeq(run RunID, locked bool) (int64, error) {
+	s := j.store()
+	if s == nil {
+		return 0, errNoLockFreeRead
+	}
+	return s.maxEventSeq(run, locked)
+}
+
+func (j *rootedJournal) eventBySeq(run RunID, seq int64, first JournalRecord, locked bool) (JournalRecord, bool, error) {
+	s := j.store()
+	if s == nil {
+		return JournalRecord{}, false, errNoLockFreeRead
+	}
+	rec, ok, err := s.eventBySeq(run, seq, first, locked)
+	if err != nil || !ok {
+		return rec, ok, err
+	}
+	origin, roots := j.rootsFromFirst(first)
+	out, err := j.rootRecords(origin, roots, []JournalRecord{rec})
+	if err != nil {
+		return JournalRecord{}, false, err
+	}
+	return out[0], true, nil
+}
+
+func (j *rootedJournal) readEventsAfter(run RunID, afterSeq int64, first JournalRecord, locked bool) ([]JournalRecord, error) {
+	s := j.store()
+	if s == nil {
+		return nil, errNoLockFreeRead
+	}
+	recs, err := s.readEventsAfter(run, afterSeq, first, locked)
+	if err != nil {
+		return nil, err
+	}
+	origin, roots := j.rootsFromFirst(first)
+	return j.rootRecords(origin, roots, recs)
+}
+
+func (j *rootedJournal) loadCachedState(run RunID, def *Def, defHash string, first JournalRecord, _ PathRoots, locked bool) (st *runState, cachedFirst JournalRecord, cachedSeq int64, tail []JournalRecord, ok bool, err error) {
+	s := j.store()
+	if s == nil {
+		return nil, JournalRecord{}, 0, nil, false, nil
+	}
+	origin, roots := j.rootsFromFirst(first)
+	st, cachedFirst, cachedSeq, tail, ok, err = s.loadCachedState(run, def, defHash, first, roots, locked)
+	if err != nil || !ok {
+		return st, cachedFirst, cachedSeq, tail, ok, err
+	}
+	if locked {
+		j.set(run, roots)
+	}
+	tail, err = j.rootRecords(origin, roots, tail)
+	if err != nil {
+		return nil, JournalRecord{}, 0, nil, false, err
+	}
+	return st, cachedFirst, cachedSeq, tail, true, nil
+}
+
+func (j *rootedJournal) saveCachedState(run RunID, st *runState, first JournalRecord, lastSeq int64, defHash string, _ PathRoots, dirtyIDs map[string]bool, allDirty bool) error {
+	s := j.store()
+	if s == nil {
+		return nil
+	}
+	j.mu.Lock()
+	roots, ok := j.active[run]
+	j.mu.Unlock()
+	if !ok {
+		_, roots = j.rootsFromFirst(first)
+	}
+	if first.Roots == nil {
+		r := roots
+		first.Roots = &r
+	}
+	return s.saveCachedState(run, st, first, lastSeq, defHash, roots, dirtyIDs, allDirty)
+}
+
+func (j *rootedJournal) lastKeyedEffectOutcome(run RunID, adapter, op string, keys []string, locked bool) (string, error) {
+	s := j.store()
+	if s == nil {
+		return "", errNoLockFreeRead
+	}
+	return s.lastKeyedEffectOutcome(run, adapter, op, keys, locked)
+}
+
+func (j *rootedJournal) statsEvents(run RunID, locked bool) ([]JournalRecord, error) {
+	s := j.store()
+	if s == nil {
+		return nil, errNoLockFreeRead
+	}
+	return s.statsEvents(run, locked)
+}
+
+func (j *rootedJournal) instanceLastAt(run RunID, maxSeq int64, locked bool) (map[string]time.Time, error) {
+	s := j.store()
+	if s == nil {
+		return nil, errNoLockFreeRead
+	}
+	return s.instanceLastAt(run, maxSeq, locked)
+}
+
+func (j *rootedJournal) unitHistoryEvents(run RunID, locked bool) ([]JournalRecord, error) {
+	s := j.store()
+	if s == nil {
+		return nil, errNoLockFreeRead
+	}
+	return s.unitHistoryEvents(run, locked)
+}
+
+func (j *rootedJournal) lastPromptFetchRecord(run RunID, inst, state string, attempt int, first JournalRecord, locked bool) (JournalRecord, bool, error) {
+	s := j.store()
+	if s == nil {
+		return JournalRecord{}, false, errNoLockFreeRead
+	}
+	rec, ok, err := s.lastPromptFetchRecord(run, inst, state, attempt, first, locked)
+	if err != nil || !ok {
+		return rec, ok, err
+	}
+	origin, roots := j.rootsFromFirst(first)
+	out, err := j.rootRecords(origin, roots, []JournalRecord{rec})
+	if err != nil {
+		return JournalRecord{}, false, err
+	}
+	return out[0], true, nil
+}
+
+func (j *rootedJournal) lastHandOutSeq(run RunID, locked bool) (int64, error) {
+	s := j.store()
+	if s == nil {
+		return 0, errNoLockFreeRead
+	}
+	return s.lastHandOutSeq(run, locked)
+}
+
+func (j *rootedJournal) eventsByKinds(run RunID, first JournalRecord, locked bool, kinds ...JournalKind) ([]JournalRecord, error) {
+	s := j.store()
+	if s == nil {
+		return nil, errNoLockFreeRead
+	}
+	recs, err := s.eventsByKinds(run, first, locked, kinds...)
+	if err != nil {
+		return nil, err
+	}
+	origin, roots := j.rootsFromFirst(first)
+	return j.rootRecords(origin, roots, recs)
+}
+
+func (j *rootedJournal) instanceKindEvents(run RunID, inst string, first JournalRecord, locked bool, kinds ...JournalKind) ([]JournalRecord, error) {
+	s := j.store()
+	if s == nil {
+		return nil, errNoLockFreeRead
+	}
+	recs, err := s.instanceKindEvents(run, inst, first, locked, kinds...)
+	if err != nil {
+		return nil, err
+	}
+	origin, roots := j.rootsFromFirst(first)
+	return j.rootRecords(origin, roots, recs)
+}
+
+func (j *rootedJournal) artifactEvents(run RunID, first JournalRecord, locked bool) ([]JournalRecord, error) {
+	s := j.store()
+	if s == nil {
+		return nil, errNoLockFreeRead
+	}
+	recs, err := s.artifactEvents(run, first, locked)
+	if err != nil {
+		return nil, err
+	}
+	origin, roots := j.rootsFromFirst(first)
+	return j.rootRecords(origin, roots, recs)
 }

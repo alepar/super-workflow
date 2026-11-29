@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/harnessfixture"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
 // The old coordinator override accepted invented metadata without a child
@@ -33,8 +34,7 @@ func checkInventedStarted(root string, report *ChildProtocolReport) {
 }
 
 func checkProtocolRefusal(c *protocolCase, site string, args []string, env map[string]string, report *ChildProtocolReport, protected ...protectedValue) {
-	p := filepath.Join(c.state, "runs/protocol-run/journal.jsonl")
-	before, err := os.ReadFile(p)
+	before, err := wf.ReadJournal(c.state, "protocol-run")
 	if err != nil {
 		report.FixtureGaps = append(report.FixtureGaps, site+": "+err.Error())
 		return
@@ -44,7 +44,7 @@ func checkProtocolRefusal(c *protocolCase, site string, args []string, env map[s
 	if code != 4 {
 		report.Problems = append(report.Problems, fmt.Sprintf("refusal-required %s: exit%d: %s%s", site, code, out, stderr))
 	}
-	after, err := os.ReadFile(p)
+	after, err := wf.ReadJournal(c.state, "protocol-run")
 	if err != nil {
 		report.FixtureGaps = append(report.FixtureGaps, site+": "+err.Error())
 	} else if err := refusalWrite(c, protocolVerb(args), stderr, before, after); err != nil {

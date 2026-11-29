@@ -59,6 +59,7 @@ docs/proposals/go-api/git/runtime.go
 docs/proposals/go-api/git/snapshot.go
 docs/proposals/go-api/git/writable.go
 docs/proposals/go-api/go.mod
+docs/proposals/go-api/go.sum
 docs/proposals/go-api/harness/agy.go
 docs/proposals/go-api/harness/agy_identity.go
 docs/proposals/go-api/harness/agy_transcript.go
@@ -189,6 +190,7 @@ docs/proposals/go-api/wf/journal.go
 docs/proposals/go-api/wf/journal_file.go
 docs/proposals/go-api/wf/journal_mem.go
 docs/proposals/go-api/wf/journal_roots.go
+docs/proposals/go-api/wf/journal_sqlite.go
 docs/proposals/go-api/wf/json_fields.go
 docs/proposals/go-api/wf/lint.go
 docs/proposals/go-api/wf/lint_checks.go
@@ -259,6 +261,7 @@ docs/proposals/go-api/wf/snapshot_paths.go
 docs/proposals/go-api/wf/snapshot_store.go
 docs/proposals/go-api/wf/snapshot_trust.go
 docs/proposals/go-api/wf/spawn.go
+docs/proposals/go-api/wf/state_cache.go
 docs/proposals/go-api/wf/states.go
 docs/proposals/go-api/wf/stats.go
 docs/proposals/go-api/wf/status_snapshot.go

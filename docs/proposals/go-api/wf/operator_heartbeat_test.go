@@ -2,7 +2,6 @@ package wf_test
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -51,14 +50,13 @@ func TestAnOperatorReleasesAGoneChildsClaimAsAnOrphan(t *testing.T) {
 	for i, in := range ins {
 		start(in, "a"+string(rune('1'+i)))
 	}
-	journal := filepath.Join(state, "runs", "r1", "journal.jsonl")
 	unchanged := func(why string, args ...string) {
 		t.Helper()
-		before, _ := os.ReadFile(journal)
+		before := readJournalJSONL(t, state, "r1")
 		if code, out, er := singleCLI(def, append(args, "--state-dir", state)...); code == 0 {
 			t.Fatalf("%s: exit 0: %s%s", why, out, er)
 		}
-		if after, _ := os.ReadFile(journal); string(after) != string(before) {
+		if after := readJournalJSONL(t, state, "r1"); string(after) != string(before) {
 			t.Fatalf("%s: the refused call changed the journal", why)
 		}
 	}
@@ -73,15 +71,12 @@ func TestAnOperatorReleasesAGoneChildsClaimAsAnOrphan(t *testing.T) {
 	if st := runStatus(t, def, state); st.Running != 0 {
 		t.Fatalf("running after the releases = %d, want 0", st.Running)
 	}
-	lost := lostCauses(t, journal)
+	lost := lostCauses(t, state, "r1")
 	if len(lost) != 3 || strings.Count(strings.Join(lost, ","), wf.LostCauseOrphan) != 3 {
 		t.Fatalf("attempt_lost causes = %v, want three %q", lost, wf.LostCauseOrphan)
 	}
 	// The degraded records say an operator released them, for an audit.
-	data, err := os.ReadFile(journal)
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := readJournalJSONL(t, state, "r1")
 	if got := strings.Count(string(data), "an operator reported its child gone"); got != 1 {
 		t.Fatalf("by-name operator releases journaled = %d, want 1", got)
 	}
@@ -120,24 +115,22 @@ func runStatus(t *testing.T, def *wf.Def, state string) wf.RunStatus {
 }
 
 // lostCauses lists each attempt_lost record's cause, in journal order.
-func lostCauses(t *testing.T, journal string) []string {
+func lostCauses(t *testing.T, state string, run wf.RunID) []string {
 	t.Helper()
-	data, err := os.ReadFile(journal)
+	recs, err := wf.ReadJournal(state, run)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var out []string
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		var rec struct {
-			Kind wf.JournalKind
-			Data struct{ Cause string }
+	for _, r := range recs {
+		if r.Kind != wf.JournalAttemptLost {
+			continue
 		}
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+		var d wf.AttemptLostData
+		if err := json.Unmarshal(r.Data, &d); err != nil {
 			t.Fatal(err)
 		}
-		if rec.Kind == wf.JournalAttemptLost {
-			out = append(out, rec.Data.Cause)
-		}
+		out = append(out, d.Cause)
 	}
 	return out
 }

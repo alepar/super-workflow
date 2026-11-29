@@ -119,8 +119,9 @@ func (c *cycle) dueDeadlines(now time.Time) []dueDeadline {
 // cursor says the caller carried baseline from its previous wait: an expired
 // hand-out it was already shown (handed out at or before baseline) is skipped.
 func (c *cycle) events(baseline int64, cursor bool, due []dueDeadline) []Event {
+	recs := c.allRecords()
 	detached := map[int64]bool{} // intents run by the detached runner
-	for _, r := range c.recs {
+	for _, r := range recs {
 		switch r.Kind {
 		case JournalEffectStarted:
 			if d, err := decodeData(r); err == nil {
@@ -138,7 +139,7 @@ func (c *cycle) events(baseline int64, cursor bool, due []dueDeadline) []Event {
 	type heldUnit struct{ name, state string }
 	held := map[string]heldUnit{}
 	var out []Event
-	for _, r := range c.recs {
+	for _, r := range recs {
 		if r.Kind == JournalHandedOut {
 			if d, err := decodeData(r); err == nil {
 				held[r.Instance] = heldUnit{d.(*HandedOutData).Name, r.State}
@@ -283,8 +284,9 @@ func (c *cycle) events(baseline int64, cursor bool, due []dueDeadline) []Event {
 
 // handedOutSeq is the seq of the latest handed_out record of the named unit.
 func (c *cycle) handedOutSeq(name string) int64 {
-	for i := len(c.recs) - 1; i >= 0; i-- {
-		if r := c.recs[i]; r.Kind == JournalHandedOut {
+	recs := c.queryEventsByKinds(JournalHandedOut)
+	for i := len(recs) - 1; i >= 0; i-- {
+		if r := recs[i]; r.Kind == JournalHandedOut {
 			if d, err := decodeData(r); err == nil && d.(*HandedOutData).Name == name {
 				return r.Seq
 			}

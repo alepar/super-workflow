@@ -58,7 +58,7 @@ func TestReadVerbsNeverWaitOnTheLock(t *testing.T) {
 // final line) is never read, and the records it reads are always 1..n.
 func TestReadCommittedNeverSeesATornRecord(t *testing.T) {
 	dir := t.TempDir()
-	j := FileJournal(dir).(*fileJournal)
+	j := LegacyJSONLJournal(dir).(*fileJournal)
 	unlock, err := j.Lock("r")
 	if err != nil {
 		t.Fatal(err)

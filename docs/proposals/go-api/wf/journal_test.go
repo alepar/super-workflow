@@ -252,11 +252,11 @@ func journalPath(dir string, run wf.RunID) string {
 	return filepath.Join(dir, "runs", string(run), "journal.jsonl")
 }
 
-// seeded writes n good records and returns the file journal and the path.
+// seeded writes n good records and returns the legacy JSONL file journal and the path.
 func seeded(t *testing.T, n int) (wf.Journal, string) {
 	t.Helper()
 	dir := t.TempDir()
-	j := wf.FileJournal(dir)
+	j := wf.LegacyJSONLJournal(dir)
 	defer lock(t, j, "r")()
 	for range n {
 		if err := j.Append(wf.JournalRecord{Kind: wf.JournalNote, Run: "r"}); err != nil {
