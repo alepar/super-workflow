@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## v0.4.32
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.4.32`. GitHub installs use the plugin tag
+`plugin-v0.4.32`. This release runs edge effects and inline commands outside
+the run lock, under a per-intent lock, and adds a deterministic test of the
+work each verb does under the lock. Read Upgrading.
 
 ### What changed
 
