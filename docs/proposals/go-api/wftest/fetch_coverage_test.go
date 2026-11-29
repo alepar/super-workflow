@@ -16,8 +16,7 @@ type (
 	fcOut    struct{ OK bool }
 )
 
-// coverageDef is a review agent with a required and an optional reference
-// input, large enough to be paged. Its route reads the attempt it decides; a
+// coverageDef is a review agent whose prompt takes several pages. Its route reads the attempt it decides; a
 // compute after it reads the settled record into *seen.
 func coverageDef(name string, seen *[]coverageRead) (*wf.Def, *wf.Agent[fcReview, fcOut]) {
 	d := wf.New(name)
@@ -27,12 +26,12 @@ func coverageDef(name string, seen *[]coverageRead) (*wf.Def, *wf.Agent[fcReview
 	tally := wf.NewCompute[fcTally](d, func(c wf.Ctx) (bool, error) {
 		f, ok := wf.FetchCoverageOf(c, review)
 		*seen = append(*seen, coverageRead{f, ok})
-		return ok && f.RequiredComplete(), nil
+		return ok && f.Prompt.Complete(), nil
 	})
 	toTally := review.To(tally, "tally")
 	review.Spec(wf.PromptText("Review {{spec}} with {{notes}}.",
-		wf.Reference(wf.Bound("spec", strings.Repeat("spec constraint. ", 600)), true),
-		wf.Reference(wf.Bound("notes", strings.Repeat("background note. ", 600)), false),
+		wf.Bound("spec", strings.Repeat("spec constraint. ", 300)),
+		wf.Bound("notes", strings.Repeat("background note. ", 300)),
 	), wf.Retry(wf.Const(3), toTally).OnClass(wf.Blocked, review.To(short, "blocked")))
 	review.Route(func(_ fcOut, c wf.Ctx) wf.Edge[fcReview] {
 		f, ok := wf.FetchCoverageOf(c, review)
@@ -65,20 +64,9 @@ func lastRead(t *testing.T, seen []coverageRead) coverageRead {
 	return seen[len(seen)-1]
 }
 
-func reference(t *testing.T, f wf.FetchCoverage, name string) wf.ReferenceCoverage {
-	t.Helper()
-	for _, r := range f.References {
-		if r.Name == name {
-			return r
-		}
-	}
-	t.Fatalf("no reference %q in %+v", name, f)
-	return wf.ReferenceCoverage{}
-}
-
-// By default the paged subagent fetches every required page: the prompt and
-// the required reference are complete, the optional one is untouched.
-func TestFetchCoverageRequiredAndOptional(t *testing.T) {
+// By default the paged subagent fetches the feed to its end, as a child
+// repeating its prompt command does.
+func TestFetchCoverageFeedServedToItsEnd(t *testing.T) {
 	var seen []coverageRead
 	routed = nil
 	d, _ := coverageDef("coverage-default", &seen)
@@ -92,38 +80,30 @@ func TestFetchCoverageRequiredAndOptional(t *testing.T) {
 	if !got.ok {
 		t.Fatal("a paged run's coverage reads as unknown")
 	}
-	spec, notes := reference(t, got.f, "spec"), reference(t, got.f, "notes")
-	if !got.f.Prompt.Complete() || got.f.Prompt.Pages == 0 {
-		t.Errorf("prompt %+v, want every page fetched", got.f.Prompt)
-	}
-	if !spec.Required || spec.Pages < 2 || !spec.Complete() {
-		t.Errorf("spec %+v, want a required paged reference fetched in full", spec)
-	}
-	if notes.Required || notes.Pages < 2 || notes.Fetched != 0 {
-		t.Errorf("notes %+v, want an optional paged reference not fetched", notes)
+	if !got.f.Prompt.Complete() || got.f.Prompt.Pages < 3 {
+		t.Errorf("prompt %+v, want a feed of several pages served to its end", got.f.Prompt)
 	}
 	if !strings.HasPrefix(got.f.Unit, "fcReview") {
 		t.Errorf("unit %q, want the review unit", got.f.Unit)
 	}
-	if len(routed) == 0 || !routed[len(routed)-1].ok || routed[len(routed)-1].f.Unit != got.f.Unit || !routed[len(routed)-1].f.RequiredComplete() {
+	if len(routed) == 0 || !routed[len(routed)-1].ok || routed[len(routed)-1].f.Unit != got.f.Unit || !routed[len(routed)-1].f.Prompt.Complete() {
 		t.Errorf("route read %+v, want the attempt it decided", routed)
 	}
 }
 
-// A page fetched twice counts once, and a short fetch routes short.
+// A page read twice counts once, and a done with the feed unfinished is
+// accepted: the definition's route sends the short coverage where it likes.
 func TestFetchCoverageRefetchCountsOnce(t *testing.T) {
 	var seen []coverageRead
 	d, _ := coverageDef("coverage-refetch", &seen)
 	tr := wftest.New(d, wftest.Cap(1), wftest.PagedPrompts(), wftest.WithTB(t)).Run(
-		wftest.SubmitAt("fcReview", fcOut{OK: true}).Fetching(wftest.Pages(""), wftest.Pages("spec", 1, 1), wftest.Pages("notes", 2)),
+		wftest.SubmitAt("fcReview", fcOut{OK: true}).Fetching(2, 2, 1),
 	)
 	if tr.Terminal() != "fcShort" {
 		t.Fatalf("terminal %q, want fcShort", tr.Terminal())
 	}
-	got := lastRead(t, seen)
-	spec, notes := reference(t, got.f, "spec"), reference(t, got.f, "notes")
-	if spec.Fetched != 1 || notes.Fetched != 1 || got.f.RequiredComplete() {
-		t.Errorf("spec %+v notes %+v, want one page of each counted once and the required set short", spec, notes)
+	if got := lastRead(t, seen); got.f.Prompt.Fetched != 2 || got.f.Prompt.Complete() {
+		t.Errorf("prompt %+v, want two pages counted once each and the feed short", got.f.Prompt)
 	}
 }
 
@@ -140,9 +120,8 @@ func TestFetchCoverageRetriedAttempt(t *testing.T) {
 		t.Fatalf("terminal %q, want fcShort", tr.Terminal())
 	}
 	got := lastRead(t, seen)
-	spec := reference(t, got.f, "spec")
-	if got.f.Prompt.Fetched != 1 || spec.Fetched != 0 {
-		t.Errorf("prompt %+v spec %+v, want only the retried attempt's first prompt page", got.f.Prompt, spec)
+	if got.f.Prompt.Fetched != 1 {
+		t.Errorf("prompt %+v, want only the retried attempt's first page", got.f.Prompt)
 	}
 	if !strings.HasSuffix(got.f.Unit, "#2") {
 		t.Errorf("unit %q, want the second attempt's", got.f.Unit)
@@ -159,7 +138,7 @@ func TestFetchCoverageUnpagedIsUnknown(t *testing.T) {
 	if tr.Terminal() != "fcShort" {
 		t.Fatalf("terminal %q, want fcShort", tr.Terminal())
 	}
-	if got := lastRead(t, seen); got.ok || got.f.Prompt.Pages != 0 || len(got.f.References) != 0 {
+	if got := lastRead(t, seen); got.ok || got.f.Prompt.Pages != 0 {
 		t.Errorf("unpaged read = %+v, want unknown", got)
 	}
 }
@@ -225,5 +204,20 @@ func TestFetchingNeedsPagedPrompts(t *testing.T) {
 	}
 	if len(rec2.msgs) != 1 || !strings.Contains(rec2.msgs[0], "PagedPrompts needs Cap") {
 		t.Errorf("PagedPrompts without Cap: %q", rec2.msgs)
+	}
+}
+
+// A fuzzed, and so a checked, paged Sim fetches each feed to its end as a
+// child does, through the engine code the CLI serves pages with.
+func TestFuzzFollowsThePagedFeed(t *testing.T) {
+	var seen []coverageRead
+	d, _ := coverageDef("coverage-fuzz", &seen)
+	got := wftest.Fuzz(func() *wftest.Sim { return wftest.New(d, wftest.Cap(1), wftest.PagedPrompts()) },
+		wftest.FuzzConfig{MaxSteps: 20, FailPercent: -1, SchemaPercent: -1})
+	if got.Status.Terminal != "fcFull" {
+		t.Fatalf("fuzz ended at %q (%s), want fcFull: the feed served to its end\n%s", got.Status.Terminal, got.Status.Phase, got)
+	}
+	if read := lastRead(t, seen); !read.ok || !read.f.Prompt.Complete() || read.f.Prompt.Pages < 3 {
+		t.Fatalf("coverage %+v, want a feed of several pages served to its end", read)
 	}
 }

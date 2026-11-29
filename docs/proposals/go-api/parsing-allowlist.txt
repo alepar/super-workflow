@@ -449,14 +449,8 @@ call	wf/manufacture.go	shellCall	strings.HasPrefix	1	dev synthetic-run tool (aud
 call	wf/mermaid.go	mermaidBody	strings.TrimSuffix	1	display (F10)
 call	wf/observed_blob.go	-	regexp.MustCompile	1	observed blob name: hex SHA-256 file name (sw-ta9r)
 call	wf/options.go	Pred.String	strings.Join	1	seed, unclassified
-call	wf/paged_delivery.go	cycle.buildPromptPacket	strings.Cut	1	seed, unclassified
-call	wf/paged_delivery.go	cycle.buildPromptPacket	strings.Join	1	seed, unclassified
-call	wf/paged_delivery.go	cycle.buildPromptPacket	strings.TrimPrefix	1	seed, unclassified
 call	wf/paged_delivery.go	isCommandLine	strings.HasPrefix	3	F7 model text prefix-tested
-call	wf/paged_delivery.go	pageExcess	strings.Split	1	seed, unclassified
-call	wf/paged_delivery.go	pageText	strings.Join	3	seed, unclassified
 call	wf/paged_delivery.go	readableLines	strings.Split	1	seed, unclassified
-call	wf/paged_delivery.go	referenceSections	strings.Split	1	seed, unclassified
 call	wf/path_encoding.go	cycle.annotateReferencePaths	strings.Cut	1	F5 artifact ref fragment
 call	wf/path_params.go	pathParamRelative	strings.HasPrefix	1	seed, unclassified
 call	wf/path_params.go	validatePathParam	strings.HasPrefix	1	seed, unclassified

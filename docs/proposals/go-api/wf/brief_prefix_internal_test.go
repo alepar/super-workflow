@@ -36,23 +36,3 @@ func TestBriefClaimSurvivesKickoffPrefix(t *testing.T) {
 		})
 	}
 }
-
-func TestPagedClaimSurvivesKickoffPrefix(t *testing.T) {
-	const root = "/example/projects/workflow-demo/runs/example"
-	const token = "006f2384be64557c"
-	command := workspaceCommand("", root, wfLine(root+"/.superpowers/bin/super", root+"/.superpowers/state/examplewf", "examplewf-102030405060", "prompt", "--claim", token))
-	pages, _, err := pageText("instruction", "contract", harness.PromptEnvelope{Bytes: 3072, Lines: 150, Columns: 100}, func(int, string) string { return command }, "nonce", "", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(pages[0], command+"\n") {
-		t.Fatal("first page must start with prompt command")
-	}
-	end := strings.Index(pages[0], token) + len(token)
-	if end < len(token) || end > 300 {
-		t.Fatalf("claim ends at byte %d, want <=300", end)
-	}
-	if strings.Index(pages[0], "--state-dir") < end {
-		t.Fatal("state path precedes claim")
-	}
-}

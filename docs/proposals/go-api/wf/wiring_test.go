@@ -182,12 +182,7 @@ func (w *wiEnv) file(content string) string {
 // Scenarios: each makes a fresh run and fills the placeholders.
 var wiScenarios = map[string]func(w *wiEnv){
 	"paged": wiPagedScenario,
-	"paged-ref": func(w *wiEnv) {
-		wiPagedScenario(w)
-		w.must("read", "w1", w.vars["{ref}"], "--claim", w.vars["{claim}"])
-		time.Sleep(510 * time.Millisecond)
-	},
-	"none": func(w *wiEnv) {},
+	"none":  func(w *wiEnv) {},
 	"agent": func(w *wiEnv) {
 		w.start("agent-cli")
 		w.vars["{name}"] = w.instructions("next", "w1", "1", "--json")[0].Name
@@ -343,12 +338,7 @@ var wiProbes = map[string]wiProbe{
 
 	"run --halt-before":    {"none", "run agent-cli --run-id w1 --halt-before clAsk", "run agent-cli --run-id w1"},
 	"run --paged-prompts":  {"none", "run agent-cli --run-id w1 --paged-prompts", "run agent-cli --run-id w1"},
-	"prompt --page":        {"paged", "prompt w1 --claim {claim} --page 2 --code {code}", "prompt w1 --claim {claim} --page 1 --code {code}"},
-	"prompt --code":        {"paged", "prompt w1 --claim {claim} --page 2 --code {code}", "prompt w1 --claim {claim} --page 2"},
-	"read --claim":         {"paged", "read w1 {ref} --claim {claim}", "read w1 {ref} --claim invalid"},
-	"read --ref":           {"paged", "read w1 {name} --claim {claim} --ref {ref}", "read w1 {name} --claim {claim} --ref invalid"},
-	"read --page":          {"paged-ref", "read w1 {ref} --claim {claim} --page 2 --code {refcode}", "read w1 {ref} --claim {claim} --page 1 --code {refcode}"},
-	"read --code":          {"paged-ref", "read w1 {ref} --claim {claim} --page 2 --code {refcode}", "read w1 {ref} --claim {claim} --page 2"},
+	"prompt --page":        {"paged", "prompt w1 --claim {claim} --page 1", "prompt w1 --claim {claim}"},
 	"next --until-unit":    {"fresh", "next w1 1 --until-unit clAsk#1 --json", "next w1 1 --until-unit missing#1 --json"},
 	"run --snapshots":      {"none", "run agent-cli --run-id w1 --snapshots", "run agent-cli --run-id w1"},
 	"run --param":          {"none", "run gatedchain --param topic=a", "run gatedchain --param topic=b"},
@@ -1070,40 +1060,14 @@ func TestEveryEventKindIsEmitted(t *testing.T) {
 	}
 }
 
-// wiPagedScenario exercises real CLI transport and exposes its continuation codes.
+// wiPagedScenario exercises real CLI transport: a paged run whose unit has
+// fetched the first page of its feed.
 func wiPagedScenario(w *wiEnv) {
-	d, _ := simple("paged-wiring", wf.PromptText(strings.Repeat("task instruction ", 900)+"\n{{spec}}", wf.Reference(wf.Bound("spec", strings.Repeat("reference body ", 900)), true)))
+	d, _ := simple("paged-wiring", wf.PromptText(strings.Repeat("task instruction ", 900)+"\n{{spec}}", wf.Bound("spec", strings.Repeat("input body ", 90))))
 	d.OnFailure(wf.Blocked, wf.NewTerminal[eOther](d, wf.Stopped))
 	w.cfg.Defs = append(w.cfg.Defs, wf.Registration{Def: d})
 	w.must("run", d.Name(), "--workspace", w.ws, "--run-id", "w1", "--paged-prompts")
 	in := w.instructions("next", "w1", "1", "--json")[0]
 	w.vars["{name}"], w.vars["{claim}"] = in.Name, claimToken(w.t, in)
 	w.must("prompt", "w1", "--claim", w.vars["{claim}"])
-	j := wf.FileJournal(w.state)
-	unlock := lock(w.t, j, "w1")
-	records, err := j.Records("w1")
-	unlock()
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	for _, r := range records {
-		if r.Kind != wf.JournalPromptFetched {
-			continue
-		}
-		var d wf.PromptFetchedData
-		if err = json.Unmarshal(r.Data, &d); err != nil {
-			w.t.Fatal(err)
-		}
-		if d.Packet == nil {
-			continue
-		}
-		w.vars["{code}"] = d.Packet.Codes[0]
-		for id, ref := range d.Packet.References {
-			w.vars["{ref}"], w.vars["{refcode}"] = id, ref.Codes[0]
-		}
-	}
-	if w.vars["{ref}"] == "" {
-		w.t.Fatal("paged scenario has no reference")
-	}
-	time.Sleep(510 * time.Millisecond)
 }

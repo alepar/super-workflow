@@ -372,12 +372,18 @@ You are a child agent for one unit of work. Run the command above, then do what 
 ```
 
 For a run started with `--paged-prompts`, or by a registration that pages by
-default, the child's `prompt` response is page one of an immutable packet. The child fetches each printed continuation in a
-separate command, and required indexed references through `wf read`. The engine
-tells the child to read every required page and trusts its `done`: neither
-`validate` nor `done` counts the pages fetched, and pages have no rate limit or
-required order. Status shows fetch coverage, which is not a claim that the
-model read the text.
+default, the child's `prompt` command prints one page of its prompt. The child
+runs the same command again for each further page, until a page says the text
+is complete. The engine holds the cursor. Every page ends with that command
+and the unit's `failed` command, and nothing else the child must carry. To
+read a page again the child runs that command with `--page N` added
+(`<the repeat command above> --page N` on the page). The page flag is the one
+sanctioned addition to a printed command. A data value too large
+for a page is a file under the run's directory, and the page gives its
+absolute path for the child's own file tools. The engine trusts the child's
+`done`: neither `validate` nor `done` looks at how far the feed was served,
+and pages have no rate limit. Status shows fetch coverage, which is not a
+claim that the model read the text.
 The coordinator still passes the brief unchanged.
 
 A unit whose state a downstream step sent back (`SendBack`, or a compute or
@@ -459,7 +465,7 @@ what it names and run the same command again. If the same refusal comes back
 twice, run your failed command with --reason saying what blocked you and what
 you need, so the run can route it". Any other error a child cannot
 resolve ends the same way: it runs `failed --reason`, and the run routes the
-unit. A `prompt` or `read` that fails after an earlier fetch bound the child's
+unit. A `prompt` that fails after an earlier fetch bound the child's
 claim (a later page that cannot be delivered) ends with "run failed with the
 same --claim and --reason ...": the child holds the unit. Only a child with
 no `failed` to run (its `failed` was itself refused, its attempt is spent and
@@ -585,9 +591,9 @@ fetched is offered again only in two cases:
 
 Absence before the claim costs nothing, but a refusal of the engine's own is
 an outcome. When the engine refuses to build a unit's prompt at its first
-fetch, so that any child would be refused the same way (page one of a paged
-prompt does not fit the child's output envelope, or the prompt does not
-render), that fetch records the attempt as failed `blocked` with the refusal
+fetch, so that any child would be refused the same way (a paged prompt
+cannot be cut into pages that fit the child's output envelope, or the prompt
+does not render), that fetch records the attempt as failed `blocked` with the refusal
 as its reason, skipping any backoff: waiting would build the same prompt. The
 state's Blocked route (or, with none, the recovery offer of section 7a)
 decides what comes next, and the child is told its attempt is spent and to

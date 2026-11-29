@@ -345,7 +345,7 @@ var Subcommands = []Subcommand{
 				f.haltBefore = append(f.haltBefore, strings.Split(v, ",")...)
 				return nil
 			})
-			fs.BoolVar(&f.pagedPrompts, "paged-prompts", false, "deliver prompts in bounded pages and gate completion on fetch coverage")
+			fs.BoolVar(&f.pagedPrompts, "paged-prompts", false, "deliver each prompt as pages the child gets by repeating its prompt command")
 			fs.BoolVar(&f.snapshots, "snapshots", false, "record portable world checkpoints for rewind and fanout")
 			fs.Var(&f.params, "param", "run parameter k=v (repeatable)")
 			fs.StringVar(&f.options, "options", "", "JSON file holding the definition's options")
@@ -529,8 +529,8 @@ var Subcommands = []Subcommand{
 
 	{
 		Name:    "prompt",
-		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--claim token", "--page N", "--code code", "--json"},
-		Summary: "claim a handed unit by --claim token and print its prompt (--json: full prompt and inputs)",
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--claim token", "--page N", "--json"},
+		Summary: "claim a handed unit by --claim token and print its prompt; in a paged run, each call prints the next page (--json: full prompt and inputs)",
 		handle:  (*cli).drive,
 		subject: "run id",
 		Args:    []string{"name?"},
@@ -564,8 +564,8 @@ var Subcommands = []Subcommand{
 				if on {
 					return c.promptPage(x.(*Engine), row.Name, run, name, f)
 				}
-				if f.page != 1 || f.pageCode != "" {
-					return c.failf(exitUsage, "page options require a run started with --paged-prompts")
+				if f.page != 0 {
+					return c.failf(exitUsage, "--page requires a run started with --paged-prompts")
 				}
 				fetch, err := promptFromEnv(x.(*Engine), run, name, f.claim, c.env, f.json)
 				if err != nil {
@@ -579,28 +579,6 @@ var Subcommands = []Subcommand{
 			})
 		},
 	},
-	{Name: "read", Flags: []string{"--state-dir dir", "--assets dir", "--workspace dir", "--claim token", "--ref id", "--page N", "--code code"}, Summary: "fetch one bounded prompt reference page", handle: (*cli).drive, subject: "run id", Args: []string{"name?"},
-		define: func(fs *flag.FlagSet, f *flags) {
-			fs.StringVar(&f.claim, "claim", "", "the claim token of the owning unit")
-			fs.IntVar(&f.page, "page", 1, "one-based reference page")
-			fs.StringVar(&f.pageCode, "code", "", "continuation code from the preceding page")
-			fs.StringVar(&f.reference, "ref", "", "reference ID listed in the prompt packet")
-		},
-		act: func(c *cli, row Subcommand, stateDir string, run RunID, f *flags) int {
-			name := ""
-			if len(f.args) > 0 {
-				name = f.args[0]
-			}
-			if f.reference == "" {
-				f.reference = name
-				name = ""
-				if f.reference == "" {
-					return c.failf(exitUsage, "read: pass the reference ID from the prompt packet")
-				}
-			}
-			return c.withEngine(row, stateDir, func(x Executor) int { return c.promptPage(x.(*Engine), row.Name, run, name, f) })
-		}},
-
 	{
 		Name:    "done",
 		Flags:   []string{"--state-dir dir", "--claim token", "--assets dir", "--workspace dir", "--output allocated-file", "--usage tokens=N", "--escalated 'command: reason: outcome'"},
@@ -1120,7 +1098,7 @@ func childBlocked(verb string, spent, held bool) string {
 	switch {
 	case spent || verb == "failed" || !childUnitVerbs[verb]:
 		return childExitInstruction
-	case verb == "prompt" || verb == "read":
+	case verb == "prompt":
 		if held {
 			return childHeldInstruction
 		}
@@ -1453,7 +1431,6 @@ type flags struct {
 	pagedPromptsSet                                                   bool // --paged-prompts was given, true or false
 	haltBefore                                                        []string
 	page                                                              int
-	pageCode, reference                                               string
 	number                                                            *int
 	fanoutStates, coordinatorCmd, untilUnit                           string
 	parallel                                                          int
@@ -1617,7 +1594,7 @@ func (c *cli) drive(row Subcommand, args []string) int {
 		}
 	}
 	code := row.act(c, row, stateDir, run, &f)
-	if code != exitOK && (cmd == "prompt" || cmd == "read") && c.disposition != nil {
+	if code != exitOK && cmd == "prompt" && c.disposition != nil {
 		c.disposition.held = c.claimHeld(stateDir, run, f.claim)
 	}
 	return code
@@ -3412,8 +3389,7 @@ func (c *cli) recordedPromptClaim(args []string, named bool) (string, bool) {
 }
 
 func promptFlagDefinitions(fs *flag.FlagSet, f *flags) {
-	fs.IntVar(&f.page, "page", 1, "one-based prompt page")
-	fs.StringVar(&f.pageCode, "code", "", "continuation code from the preceding page")
+	fs.IntVar(&f.page, "page", 0, "in a paged run, the page to read again; the default is the next page")
 	fs.StringVar(&f.claim, "claim", "", "the claim token of the hand-out this child was spawned from")
 	fs.BoolVar(&f.json, "json", false, "print {delivered, prompt, inputs} as JSON: the full rendered prompt and its input values")
 }

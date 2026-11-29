@@ -50,6 +50,7 @@ const (
 	EnumCoverage      Code = "enum-coverage"
 	InvalidPlacement  Code = "invalid-placement"
 	FenceState        Code = "fence-state"
+	FenceTooLarge     Code = "fence-too-large"
 	UnusedInput       Code = "unused-input"
 	InvalidSchema     Code = "invalid-schema"
 	MissingValue      Code = "missing-value"

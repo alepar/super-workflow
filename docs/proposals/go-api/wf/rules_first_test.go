@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	ha "github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
@@ -41,34 +40,21 @@ func TestEveryIssuedAgentPromptStartsWithTheRules(t *testing.T) {
 	}
 }
 
-// A paged prompt carries the rules on its first body page, wrapped to the
-// width like any other text, and its contract's goal stays the task's first
-// line, not the rules.
-func TestAPagedPromptStartsWithTheRulesAndKeepsItsGoal(t *testing.T) {
+// A paged prompt starts with the rules, wrapped to the width like any other
+// text, ahead of the task, and carries them once.
+func TestAPagedPromptStartsWithTheRules(t *testing.T) {
 	d, _ := simple("rules-paged", wf.PromptText("First constraint.\n"+strings.Repeat("long instruction. ", 1400)+"\nLast constraint."))
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{PagedPrompts: true})
 	run, ins := handOneUnit(t, h, d)
 	if err := h.e.Started(run, ins.Name, claim("child")); err != nil {
 		t.Fatal(err)
 	}
-	e := h.e.(*wf.Engine)
-	page, err := e.PromptPage(run, ins.Name, "", ha.Caller{}, wf.PromptPageRequest{Page: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(page.Delivered, "Goal: First constraint.") {
-		t.Fatalf("page 1 = %q, want the goal to be the task's first line", page.Delivered)
-	}
-	all := page.Delivered
-	for n := 2; n <= page.Pages; n++ {
-		h.now = h.now.Add(time.Second)
-		if page, err = e.PromptPage(run, ins.Name, "", ha.Caller{}, wf.PromptPageRequest{Page: n, Code: page.NextCode}); err != nil {
-			t.Fatal(err)
-		}
+	all := ""
+	for _, page := range feedOf(t, h.e.(*wf.Engine), run, ins.Name, "", ha.Caller{}) {
 		all += page.Delivered
 	}
-	// Paged lines are cut at the width, mid-word, so the text is compared
-	// without its whitespace.
+	// Paged lines wrap between words, so the text is compared without its
+	// white space.
 	flat := strings.Join(strings.Fields(all), "")
 	rules := strings.Join(strings.Fields(trackerFreeAgentRules), "")
 	r, task := strings.Index(flat, rules), strings.Index(flat, "Firstconstraint.longinstruction.")

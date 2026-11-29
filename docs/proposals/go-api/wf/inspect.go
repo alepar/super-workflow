@@ -584,9 +584,6 @@ func obsString(o ObservationDesc) string {
 
 func inputString(i inputDesc) string {
 	s := i.kind + " " + i.name
-	if i.reference != "" {
-		s += " (" + i.reference + " reference)"
-	}
 	if i.kind == "bound" {
 		if i.shell != "" {
 			s += " (shell " + i.shell + ")"

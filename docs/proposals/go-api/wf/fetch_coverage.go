@@ -3,52 +3,34 @@ package wf
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
 )
 
-// FetchCoverage is what paged delivery recorded of one agent attempt: per
-// page set, how many pages it has and how many the child fetched. A page
-// fetched twice counts once. It records fetches, never reading: a fetched
-// page says the engine delivered it, not that the child read or used it.
+// FetchCoverage is what paged delivery recorded of one agent attempt: how
+// many pages its prompt feed has and how many the engine served. A page
+// served twice counts once. It records service, never reading: a served page
+// says the engine delivered it, not that the child read or used it.
 //
 // Owns: the data a route or compute reads with FetchCoverageOf.
 // Does not: judge coverage. What enough coverage is, and where a short one
-// routes, is the definition's policy.
+// routes, is the definition's policy. The engine accepts a done whatever the
+// coverage.
 type FetchCoverage struct {
 	Unit string // the attempt's unit name
-	// Prompt is the prompt's own pages. They are always required.
+	// Prompt is the prompt feed's pages.
 	Prompt PageCoverage
-	// References are the prompt inputs delivered as reference pages, by name.
-	References []ReferenceCoverage `json:",omitempty"`
 }
 
 // PageCoverage counts one page set.
 type PageCoverage struct{ Pages, Fetched int }
 
-// Complete reports whether every page was fetched.
+// Complete reports whether every page was fetched: the feed was served to
+// its end.
 func (p PageCoverage) Complete() bool { return p.Fetched == p.Pages }
 
-// ReferenceCoverage is one reference input's pages: Name is the input's name
-// (its As alias if it has one), ID the reference id the read command takes.
-type ReferenceCoverage struct {
-	Name, ID string
-	Required bool
-	PageCoverage
-}
-
-// RequiredComplete reports whether the prompt and every required reference
-// were fetched in full.
-func (f FetchCoverage) RequiredComplete() bool {
-	if !f.Prompt.Complete() {
-		return false
-	}
-	for _, r := range f.References {
-		if r.Required && !r.Complete() {
-			return false
-		}
-	}
-	return true
-}
+// RequiredComplete reports whether the feed was served to its end.
+//
+// Deprecated: a prompt has no reference pages; read Prompt.Complete.
+func (f FetchCoverage) RequiredComplete() bool { return f.Prompt.Complete() }
 
 // ReadsFetchCoverage declares that the definition reads this state's fetch
 // coverage with FetchCoverageOf. Lint notes it, because coverage is known
@@ -78,32 +60,13 @@ func FetchCoverageOf[S, O any](c Ctx, a *Agent[S, O]) (FetchCoverage, bool) {
 	return *f, true
 }
 
-// unitCoverage counts what u fetched of its packet; nil without a packet.
+// unitCoverage counts what was served of u's feed; nil without one.
 func unitCoverage(u *unit) *FetchCoverage {
-	if u == nil || u.Packet == nil {
+	p := feedOf(u)
+	if p == nil {
 		return nil
 	}
-	count := func(ref string, pages []string) PageCoverage {
-		p := PageCoverage{Pages: len(pages)}
-		for i := range pages {
-			if u.PagesFetched[pageKey(ref, i+1)] {
-				p.Fetched++
-			}
-		}
-		return p
-	}
-	f := &FetchCoverage{Unit: u.Name, Prompt: count("", u.Packet.Pages)}
-	for id, r := range u.Packet.References {
-		f.References = append(f.References, ReferenceCoverage{Name: r.Name, ID: id, Required: r.Required, PageCoverage: count(id, r.Pages)})
-	}
-	sort.Slice(f.References, func(i, j int) bool {
-		a, b := f.References[i], f.References[j]
-		if a.Name != b.Name {
-			return a.Name < b.Name
-		}
-		return a.ID < b.ID
-	})
-	return f
+	return &FetchCoverage{Unit: u.Name, Prompt: PageCoverage{Pages: len(p.Pages), Fetched: len(u.Served)}}
 }
 
 // fetchCoverageValue serves the fetchCoverage read: the accepted attempt's

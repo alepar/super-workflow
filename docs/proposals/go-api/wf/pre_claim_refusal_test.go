@@ -32,10 +32,10 @@ func preClaimDef(name string, prompt wf.Prompt, backoff ...time.Duration) *wf.De
 	return d
 }
 
-// tinyEnvelope cannot hold page one's contract and continuation.
+// tinyEnvelope cannot hold the framing every page carries.
 var tinyEnvelope = ha.PromptEnvelope{Bytes: 400, Lines: 12, Columns: 80}
 
-// A paged unit whose page one cannot fit its child's envelope is not handed
+// A paged unit whose pages cannot fit its child's envelope is not handed
 // out forever: the failed fetch claims the attempt and fails it Blocked with
 // the typed overflow as its reason, so the run takes the Blocked route.
 func TestPagedOverflowSettlesBlocked(t *testing.T) {
@@ -175,15 +175,11 @@ func TestTransientBuildErrorLeavesUnitHanded(t *testing.T) {
 
 // Through the CLI the child that hit the refusal is told its attempt is
 // spent and to end its task: there is no failed left for it to run. The
-// state directory's long path makes page one's commands overflow the
-// default envelope, the shape of the defect in the field.
+// prompt holds a code span longer than a page, a piece that is never cut and
+// cannot go to a file.
 func TestPagedOverflowCLIGuidance(t *testing.T) {
-	d := preClaimDef("pre-claim-cli", wf.PromptText("Do the work."))
-	state := t.TempDir()
-	for i := 0; i < 8; i++ {
-		state = filepath.Join(state, strings.Repeat("d", 200))
-	}
-	sd := []string{"--state-dir", state}
+	d := preClaimDef("pre-claim-cli", wf.PromptText("Do the work on `"+strings.Repeat("unbroken ", 900)+"`."))
+	sd := []string{"--state-dir", t.TempDir()}
 	mustSingle(t, d, append([]string{"run", "--workspace", t.TempDir(), "--paged-prompts", "--run-id", "r1"}, sd...)...)
 	var ins []wf.Instruction
 	if err := json.Unmarshal([]byte(mustSingle(t, d, append([]string{"wf", "next", "1", "--json"}, sd...)...)), &ins); err != nil || len(agentsOf(ins)) != 1 {

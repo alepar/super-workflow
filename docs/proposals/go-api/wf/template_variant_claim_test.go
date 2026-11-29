@@ -106,21 +106,20 @@ func fetchClaimVariant(t *testing.T, e *wf.Engine, run wf.RunID, token string, w
 		}
 		return fetched.Prompt
 	}
+	// From page one, whatever an earlier fetch of this unit served.
 	var body strings.Builder
-	var code string
-	for index := 1; ; index++ {
-		page, err := e.PromptPage(run, "", token, who, wf.PromptPageRequest{Page: index, Code: code})
+	for request := 1; ; request = 0 {
+		page, err := e.PromptPage(run, "", token, who, wf.PromptPageRequest{Page: request})
 		if err != nil {
 			t.Fatal(err)
 		}
 		body.WriteString(page.Delivered)
-		if index == page.Pages {
+		if page.Page == page.Pages {
 			if page.Pages < 2 {
 				t.Fatal("expected a multi-page template prompt")
 			}
 			return body.String()
 		}
-		code = page.NextCode
 	}
 }
 

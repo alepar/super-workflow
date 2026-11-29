@@ -1,5 +1,118 @@
 # Changelog
 
+## Unreleased
+
+Paged prompts become one flat feed. The page-one manifest, reference pages,
+the `read` verb and per-page codes are gone; the child repeats one command.
+The journal's prompt packet changes shape and public API is removed. Read
+Upgrading.
+
+### What changed
+
+- **A paged prompt is one flat feed (sw-lo47).** The engine renders the whole
+  prompt (inputs in place, then the finishing rules and commands) and cuts it
+  into pages. The child runs its `prompt` command again for each page; the
+  engine holds the cursor, and the last page says the text is complete. A
+  request after the end prints the last page again.
+- **Page framing is constant.** Every page ends with the command to repeat and
+  the unit's `failed` command. Page one used to carry a contract with one
+  command line per reference input and four more, so whether it fit depended
+  on the number of inputs and the length of every path. Fit now depends on
+  those two commands alone.
+- **Pages end at the largest boundary that fits.** A page ends before a
+  heading, else at a blank line, a line break, a sentence end or between
+  words, searched in the back half of the page. Prose wraps between words.
+  Only a prose word that alone exceeds a page is cut inside. A command line,
+  a code span, a single-quoted shell word and a fenced block are never
+  wrapped or cut.
+- **A data value that fits no page is a file.** A labelled data block (an
+  untrusted template value or `@json`) and a text prompt's bound value that
+  fit no page are written raw under the run's directory, at
+  `prompt-files/<unit>/attempt-<n>/<nnn>.txt` (`.json` for `@json`), and the
+  page names the file by its absolute path on one line. The name is minted,
+  the packet records the file, and a re-read or a resumed run serves the same
+  path and bytes. A data block is no longer cut across pages with its fence
+  repeated on each. Nothing else goes to a file.
+- **An author's fenced block that fits no page is refused, and noted ahead.**
+  The refusal is a `wf.PromptOverflowError` that names the block, settled
+  `blocked` at the unit's first fetch. Lint has a new note, `author-fence`,
+  for a closed fenced block larger than a page in inline prompt text or a
+  typed template's sources, and `wf prompt check` prints it for a template
+  with file and line (diagnostic code `fence-too-large`). The note fails
+  neither.
+- **A value cannot fence the finishing commands.** What the engine writes
+  after the rendered prompt is read apart from it, a fence that is never
+  closed is not a block, and the finishing commands close the last page as
+  lines of their own.
+- **Re-reading a page.** `prompt --page N` serves page N again and moves the
+  cursor there. It replaces fetching pages in any order. Every page prints
+  the form as `<the repeat command above> --page N`; the page flag is the one
+  addition to a printed command the engine asks for.
+- **Coverage is recorded, and `done` is accepted.** The engine records how
+  far each attempt's feed was served. `validate` and `done` do not look at
+  it, as before.
+- **A paged run warns about its framing when it starts.** A run whose page
+  framing or finishing commands cannot fit a page of the 3 KiB fallback
+  envelope journals one `degraded` record, kind `paged framing`, and goes
+  on. The refusal at a unit's first fetch stays the guard, for that run and
+  for a prompt holding a piece that must stay whole and fits no page.
+- **`wftest` fetches the feed as a child does.** Before a `Submit` or `Fail`
+  in a `PagedPrompts()` simulation the subagent repeats the fetch until the
+  last page, through the engine code the CLI uses. `wftest.Fuzz` and
+  `wftest.Check` now run a `PagedPrompts()` simulation paged and do the
+  same; they used to ignore the option.
+
+### Upgrading
+
+- **The `read` verb is removed**, with `prompt --code` and `read`'s `--ref`,
+  `--page` and `--code`. `prompt --page N` remains and now moves the feed's
+  cursor; without it `prompt` serves the next page, not page one.
+- **Journal: the prompt packet changes shape.** In `prompt_fetched`, `Packet`
+  gains `Feed` (1 for a flat feed) and `Files` (the files its pages name:
+  run-relative path, bytes, digest), and loses `Codes` and `References`. The
+  record loses `Reference`. `Page` is now written on every fetch that moves
+  the cursor, including a page already served, and the cursor is the `Page`
+  of the unit's latest record. A run's directory gains `prompt-files/` and no
+  longer gets `prompt-inputs/`.
+- **A run held under the earlier shape resumes.** The fold accepts an earlier
+  packet and counts none of its pages. The unit's next `prompt` builds a flat
+  feed and serves page one; the unit keeps its claim and attempt. A child
+  that was in the middle of the earlier pages holds continuation commands
+  that no longer parse (`--code`, `read`): they exit 2, and the plain
+  `prompt` command of its brief starts the feed. A unit that had fetched
+  everything and only has `validate` or `done` left is unaffected. Status
+  shows no coverage for a unit whose packet is of the earlier shape.
+- **`wf.Reference` is deprecated and does nothing.** It returns its input
+  unchanged and ignores `required`: the value is carried in the prompt, or
+  in a file when it fits no page. Pass the input itself. A typed template
+  refuses an input wrapped in it, as since v0.4.26.
+- **Go API removed:** `PromptPageRequest.Code` and `.Reference`,
+  `PromptPage.NextCode`, `PromptPacket.Codes` and `.References`,
+  `PromptReference`, `PromptFetchedData.Reference`,
+  `PromptOverflowError.Reference`, `FetchCoverage.References` and
+  `ReferenceCoverage`. `FetchCoverage.RequiredComplete` is deprecated; read
+  `Prompt.Complete`. `PromptPageRequest.Page` 0 now means the next page.
+  `PromptOverflowError` gains `Block` and `BlockLine`. New: the degraded
+  kind `DegradedPagedFraming`, the lint rule `RuleAuthorFence` and the
+  template diagnostic code `prompttmpl.FenceTooLarge`.
+- **`wftest`:** `Fetching` takes page numbers (`Fetching(2, 2)`), and
+  `wftest.Pages` and `wftest.Fetch` are removed.
+- **Status text:** a unit's coverage reads "N of M prompt pages fetched"
+  (it was "required pages fetched").
+- **An engine with no `RunDir` refuses large fenced values it used to
+  page.** It has nowhere to write a file, so a data block, or a bound value
+  the prompt fences, that fits no page is a `PromptOverflowError` settled
+  `blocked`. Remedy: set `EngineOptions.RunDir` so the value goes to a file,
+  or make the value smaller than a page. The CLI and `wftest` always have a
+  run directory. A large bound value that stands in a sentence is still
+  carried in the feed as text.
+- **A large fenced block in a prompt blocks a paged unit.** The earlier
+  pager cut it at line breaks. Shorten the block, or put its content in a
+  file and give the path. `lint` and `wf prompt check` note such blocks.
+- **A definition that routes on `FetchCoverageOf`** reads one page set, the
+  feed. A value that moved to a file is not counted: the engine does not see
+  the child read it.
+
 ## v0.4.26
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`

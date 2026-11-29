@@ -1075,6 +1075,11 @@ const (
 	// plugin); the harness adapter's sentence says what to do. Journaled once
 	// at the run's start; the run goes on.
 	DegradedHarnessHint DegradedKind = "harness hint"
+	// DegradedPagedFraming: a paged run's page framing or finishing commands
+	// cannot fit a page of the default envelope (PromptOverflowError).
+	// Journaled once at the run's start; the run goes on, and a unit whose
+	// child has no larger envelope fails blocked at its first fetch.
+	DegradedPagedFraming DegradedKind = "paged framing"
 	// DegradedEnded: a claimed child's transcript ended on its harness's end
 	// marker with no done or failed; the attempt is lost as died and the unit
 	// offered again (E2).
@@ -1604,11 +1609,13 @@ type MetadataAttachedData struct {
 // PromptFetchedData is the payload of prompt_fetched.
 type PromptFetchedData struct {
 	// Caller binds the first tokened fetch independently of resolved transcript metadata.
-	Caller       *Claim        `json:",omitempty"`
+	Caller *Claim `json:",omitempty"`
+	// Packet is the unit's prompt feed, on the fetch that built it. Page is
+	// the page of the packet PacketDigest names that this fetch served: the
+	// feed's cursor is the Page of the unit's latest record.
 	Packet       *PromptPacket `json:",omitempty"`
 	PacketDigest string        `json:",omitempty"`
 	Page         int           `json:",omitempty"`
-	Reference    string        `json:",omitempty"`
 	// PromptHash hashes the delivered body; PromptShapeHash ignores run-local identity.
 	PromptHash      string `json:",omitempty"`
 	PromptShapeHash string `json:",omitempty"`

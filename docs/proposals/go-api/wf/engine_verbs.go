@@ -378,7 +378,7 @@ func (e *Engine) promptFetch(run RunID, name, claim string, who harness.Caller, 
 	if on, err := e.pagedPrompts(run); err != nil {
 		return PromptFetch{}, err
 	} else if on {
-		page, err := e.PromptPage(run, name, claim, who, PromptPageRequest{Page: 1})
+		page, err := e.PromptPage(run, name, claim, who, PromptPageRequest{})
 		return PromptFetch{Delivered: page.Delivered}, err
 	}
 

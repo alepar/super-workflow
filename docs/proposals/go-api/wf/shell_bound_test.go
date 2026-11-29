@@ -175,8 +175,8 @@ func TestShellBoundShowsItsModeInTheView(t *testing.T) {
 	}
 }
 
-// Paged delivery presents a shell word as bound: no note after it, no
-// reference in its place, so the command line it completes stays whole.
+// Paged delivery presents a shell word as bound: no note after it and no
+// file in its place, so the command line it completes stays whole.
 func TestPagedDeliveryPresentsAShellWordAsBound(t *testing.T) {
 	d, _ := simple("paged-shell", wf.PromptText("Then run cd [W] && git status now.", wf.ShellBound("W", "/ws/a b")))
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{PagedPrompts: true})
@@ -184,7 +184,7 @@ func TestPagedDeliveryPresentsAShellWordAsBound(t *testing.T) {
 	if err := h.e.Started(run, ins.Name, claim("child")); err != nil {
 		t.Fatal(err)
 	}
-	page, err := h.e.(*wf.Engine).PromptPage(run, ins.Name, "", ha.Caller{}, wf.PromptPageRequest{Page: 1})
+	page, err := h.e.(*wf.Engine).PromptPage(run, ins.Name, "", ha.Caller{}, wf.PromptPageRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -12,9 +12,9 @@ func TestShellWordRefusesInvalidUTF8(t *testing.T) {
 	}
 }
 
-// Reference has no effect on a shell input: it is presented as bound.
+// The deprecated Reference leaves an input as it is.
 func TestReferenceLeavesAShellInputAsBound(t *testing.T) {
-	if d := Reference(ShellBound("W", "{dir}"), true).inputRef(); d.reference != "" || d.shell != shellWord {
-		t.Errorf("reference %q, shell %q", d.reference, d.shell)
+	if d := Reference(ShellBound("W", "{dir}"), true).inputRef(); !d.referenceDeclared || d.shell != shellWord {
+		t.Errorf("declared %v, shell %q", d.referenceDeclared, d.shell)
 	}
 }

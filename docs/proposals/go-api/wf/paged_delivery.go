@@ -9,50 +9,70 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"unicode"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 )
 
-// PromptPageRequest selects one page. Code is printed on its predecessor only.
+// PromptPageRequest asks for one page of a unit's prompt feed. Page 0 is the
+// next page: the engine holds the cursor, and after the last page it serves
+// the last page again. A Page of 1 or more moves the cursor there, to read a
+// page again.
 type PromptPageRequest struct {
-	Envelope  harness.PromptEnvelope
-	Page      int
-	Code      string
-	Reference string
+	Envelope harness.PromptEnvelope
+	Page     int
 }
+
+// PromptPage is one served page: Page of Pages.
 type PromptPage struct {
 	Delivered   string
 	Page, Pages int
-	NextCode    string
 }
 
-// PromptPacket is immutable once the first fetch binds it to a unit and child.
-// Original inputs are retained separately from their readable presentation.
+// promptFeed marks a packet in the flat feed shape. A packet without it was
+// recorded by an engine that paged with a manifest and reference pages.
+const promptFeed = 1
+
+// PromptPacket is a unit's whole prompt cut into pages, immutable once the
+// first fetch binds it to a unit and child. Original inputs are retained
+// separately from their readable presentation.
 type PromptPacket struct {
+	Feed                        int `json:",omitempty"`
 	Run                         RunID
 	Unit                        string
 	Attempt                     int
 	Child                       string
 	PromptHash, PromptShapeHash string
 	Digest                      string
-	Pages                       []string
-	Codes                       []string
-	Originals                   map[string]string
-	References                  map[string]PromptReference
+	// Pages are the pages as delivered, each with its framing.
+	Pages     []string
+	Originals map[string]string
+	// Files are the values the pages name by path instead of carrying, in
+	// the order they were written.
+	Files []PromptDataFile `json:",omitempty"`
 	// CommandPrefix recognizes the executable as printed when the packet was built.
 	CommandPrefix string `json:",omitempty"`
 }
-type PromptReference struct {
-	Sections     []string
-	Name         string
-	Required     bool
-	Pages, Codes []string
+
+// PromptDataFile is one value a prompt names by path: a data block or a fenced
+// block that fits no page. Path is minted from the unit, its attempt and a
+// sequence number.
+type PromptDataFile struct {
+	Path   RunPath
+	Bytes  int
+	Digest string
 }
 
-func pageKey(ref string, page int) string { return fmt.Sprintf("%s:%d", ref, page) }
+// feedOf is u's flat feed, or nil: a packet in the earlier paged shape is
+// not served again, and the next fetch builds the feed.
+func feedOf(u *unit) *PromptPacket {
+	if u == nil || u.Packet == nil || u.Packet.Feed != promptFeed {
+		return nil
+	}
+	return u.Packet
+}
 
 func (e *Engine) pagedPrompts(run RunID) (bool, error) {
 	// The choice is made at the run's start and never changes: its first
@@ -66,12 +86,14 @@ func (e *Engine) pagedPrompts(run RunID) (bool, error) {
 	return started.PagedPrompts, err
 }
 
+// PromptPage serves one page of the unit's prompt feed (PromptPageRequest).
 func (e *Engine) PromptPage(run RunID, name, claim string, who harness.Caller, req PromptPageRequest) (PromptPage, error) {
 	return e.deliverPage(run, name, claim, who, req, nil)
 }
 
-// deliverPage writes through deliver before recording credit. A failed output or
-// flush leaves the page uncredited; a crash after output is repaired by re-fetch.
+// deliverPage writes through deliver before recording the page. A failed
+// output or flush leaves the cursor where it was, so the same command gets
+// the same page; a crash after output serves that page once more.
 func (e *Engine) deliverPage(run RunID, name, claim string, who harness.Caller, req PromptPageRequest, deliver func(string) error) (PromptPage, error) {
 	if err := e.ChildVerbCheck(run, "prompt", name, claim, who); err != nil {
 		return PromptPage{}, e.childClaimError(run, "prompt", err)
@@ -86,7 +108,7 @@ func (e *Engine) deliverPage(run RunID, name, claim string, who harness.Caller, 
 			return err
 		}
 		name = resolved
-		packet := u.Packet
+		packet := feedOf(u)
 		fresh := packet == nil
 		if fresh {
 			packet, err = c.buildPromptPacket(in, u, claim, who, req.Envelope)
@@ -94,35 +116,29 @@ func (e *Engine) deliverPage(run RunID, name, claim string, who harness.Caller, 
 				return c.refuseUnbuilt(in, u, name, who, err)
 			}
 		}
-		pages, codes := packet.Pages, packet.Codes
-		if req.Reference != "" {
-			ref, ok := packet.References[req.Reference]
-			if !ok {
-				return fmt.Errorf("%w: unknown prompt reference", ErrRejected)
-			}
-			pages, codes = ref.Pages, ref.Codes
+		page := req.Page
+		switch {
+		case page < 0 || page > len(packet.Pages):
+			return fmt.Errorf("%w: page must be between 1 and %d", ErrRejected, len(packet.Pages))
+		case page == 0 && fresh:
+			page = 1
+		case page == 0:
+			page = min(u.Cursor+1, len(packet.Pages))
 		}
-		if req.Page == 0 {
-			req.Page = 1
-		}
-		if req.Page < 1 || req.Page > len(pages) {
-			return fmt.Errorf("%w: page must be between 1 and %d", ErrRejected, len(pages))
-		}
-		key := pageKey(req.Reference, req.Page)
-		if req.Envelope.Bytes > 0 && !pageFits(pages[req.Page-1], req.Envelope, packet.CommandPrefix) {
+		if req.Envelope.Bytes > 0 && !pageFits(packet.Pages[page-1], req.Envelope) {
 			return fmt.Errorf("%w: immutable page exceeds the current harness envelope; report this delivery failure", ErrRejected)
 		}
-		result = PromptPage{Delivered: pages[req.Page-1], Page: req.Page, Pages: len(pages)}
-		if req.Page < len(pages) {
-			result.NextCode = codes[req.Page-1]
-		}
+		result = PromptPage{Delivered: packet.Pages[page-1], Page: page, Pages: len(packet.Pages)}
 		if deliver != nil {
 			if err = deliver(result.Delivered); err != nil {
 				return err
 			}
 		}
+		// The page the cursor is on, served again, moves nothing. A fetch
+		// that carries the unit's first claim token is still recorded: the
+		// record is what binds the token to the unit.
 		binds := u.Bound == "" && claim != ""
-		if u.PagesFetched[key] && (!binds || u.Origins[claim].Spawn == nil) {
+		if !fresh && page == u.Cursor && !binds {
 			return nil
 		}
 		startedFirst := u.State.claimed()
@@ -155,7 +171,7 @@ func (e *Engine) deliverPage(run RunID, name, claim string, who harness.Caller, 
 				return err
 			}
 		}
-		d := PromptFetchedData{Name: name, Caller: callerClaim(who), PacketDigest: packet.Digest, Page: req.Page, Reference: req.Reference, PromptHash: packet.PromptHash, PromptShapeHash: packet.PromptShapeHash}
+		d := PromptFetchedData{Name: name, Caller: callerClaim(who), PacketDigest: packet.Digest, Page: page, PromptHash: packet.PromptHash, PromptShapeHash: packet.PromptShapeHash}
 		if fresh {
 			d.Packet = packet
 		}
@@ -167,10 +183,78 @@ func (e *Engine) deliverPage(run RunID, name, claim string, who harness.Caller, 
 	return result, e.childClaimError(run, "prompt", err)
 }
 
+// feedFrame is the framing every page of a feed ends with: the command that
+// gets the next page and the command that fails the unit. Its size does not
+// depend on the prompt.
+type feedFrame struct{ prompt, failed string }
+
+// footer is the framing of page of pages. The child repeats one command and
+// the engine holds the cursor, so the numbers are information only. The
+// re-read form is the one addition to a printed command the engine asks for.
+func (f feedFrame) footer(page, pages int) string {
+	const reread = "If a page was lost or cut off, get page N again with: <the repeat command above> --page N."
+	if page < pages {
+		return fmt.Sprintf("\n[Page %d of %d] Your task text continues. Run this same command again for the next page, and repeat it until a page says the text is complete:\n%s\n%s If you cannot go on, run:\n%s\n",
+			page, pages, f.prompt, reread, f.failed)
+	}
+	return fmt.Sprintf("\n[Page %d of %d] Your task text is complete. Do the work and finish as it says. The repeat command that got this page:\n%s\n%s If you cannot do the work, run:\n%s\n",
+		page, pages, f.prompt, reread, f.failed)
+}
+
+// room is what a page body may hold in env beside the framing. A frame that
+// leaves less than one full line of text is a PromptOverflowError.
+func (f feedFrame) room(env harness.PromptEnvelope) (harness.PromptEnvelope, error) {
+	if env.Bytes <= 0 || env.Lines <= 0 || env.Columns < 8 {
+		return env, fmt.Errorf("invalid prompt envelope")
+	}
+	const most = 999999 // the widest page numbers a footer is sized for
+	size, lines := 0, 0
+	for _, footer := range []string{f.footer(most, most+1), f.footer(most, most)} {
+		size, lines = max(size, len(footer)), max(lines, strings.Count(footer, "\n"))
+	}
+	room := harness.PromptEnvelope{Bytes: env.Bytes - size, Lines: env.Lines - lines, Columns: env.Columns}
+	// One full line of any text: a rune of two columns takes up to four bytes.
+	if short := (harness.PromptEnvelope{Bytes: max(0, 2*env.Columns-room.Bytes), Lines: max(0, 1-room.Lines)}); short != (harness.PromptEnvelope{}) {
+		return room, &PromptOverflowError{Page: 1, Framing: size, Envelope: env, Overflow: short}
+	}
+	return room, nil
+}
+
+// feedStartCheck is the PromptOverflowError a paged run's units would meet
+// in the default envelope whatever their prompts hold: its page framing, or
+// one of the finishing commands every prompt carries whole, cannot fit a
+// page. The run's start journals it as a warning and goes on: a child's own
+// envelope may be larger, and the refusal at a unit's first fetch is the
+// guard.
+func (e *Engine) feedStartCheck(run RunID, workspace string) error {
+	const claim = "0000000000000000" // as long as a minted claim token
+	line := func(verb string, args ...string) string {
+		return e.workspaceCommand(workspace, e.opts.VerbLine(run, verb, append([]string{"--claim", claim}, args...)...))
+	}
+	env := harness.PromptEnvelopeFor("", nil)
+	room, err := feedFrame{prompt: line("prompt"), failed: line("failed", "--reason", "<text>")}.room(env)
+	if err != nil {
+		return err
+	}
+	longest := max(len(line("validate", "--output", "<file>")), len(line("failed", "--class", "blocked", "--reason", "<cause>")))
+	if over := len("  \n") + longest - room.Bytes; over > 0 {
+		return &PromptOverflowError{Page: 1, Framing: env.Bytes - room.Bytes, Block: longest, BlockLine: "a finishing command", Envelope: env, Overflow: harness.PromptEnvelope{Bytes: over}}
+	}
+	return nil
+}
+
 func (c *cycle) buildPromptPacket(in *instance, u *unit, claim string, who harness.Caller, envelope harness.PromptEnvelope) (_ *PromptPacket, err error) {
+	env := envelope
+	if env.Bytes == 0 {
+		env = harness.PromptEnvelopeFor(who.Harness, nil)
+	}
+	framing := 0
 	defer func() {
 		if overflow := (*PromptOverflowError)(nil); errors.As(err, &overflow) {
-			overflow.Unit = u.Name
+			overflow.Unit, overflow.Envelope = u.Name, env
+			if overflow.Framing == 0 {
+				overflow.Framing = framing
+			}
 		}
 	}()
 	n := in.node()
@@ -186,76 +270,38 @@ func (c *cycle) buildPromptPacket(in *instance, u *unit, claim string, who harne
 	if claim != "" {
 		args = []string{"--claim", claim}
 	}
+	frame := feedFrame{prompt: c.verbLine("prompt", args...), failed: c.verbLine("failed", append(append([]string{}, args...), "--reason", "<text>")...)}
+	room, err := frame.room(env)
+	if err != nil {
+		return nil, err
+	}
+	framing = env.Bytes - room.Bytes
 	if output == "" {
 		args = append(args, "--output", "<file>")
 	}
 
-	env := envelope
-	if env.Bytes == 0 {
-		env = harness.PromptEnvelopeFor(who.Harness, nil)
-	}
 	commandPrefix := c.e.pagedCommandPrefix()
 	packet := &PromptPacket{
-		Run: c.run, Unit: u.Name, Attempt: in.Attempt, Child: who.Agent,
-		References: map[string]PromptReference{}, CommandPrefix: commandPrefix,
+		Feed: promptFeed, Run: c.run, Unit: u.Name, Attempt: in.Attempt, Child: who.Agent, CommandPrefix: commandPrefix,
 	}
 	if packet.Child == "" && u.Claim != nil {
 		packet.Child = u.Claim.Agent
 	}
-	nonce := c.e.opts.Nonce()
-	agent, isAgent := n.kind.(*agentKind)
-	manifest := ""
-	if !isAgent || agent.prompt.template == nil {
-		policies := map[string]string{}
-		if isAgent {
-			for _, input := range agent.prompt.inputs {
-				d := input.inputRef()
-				key := d.name
-				if d.alias != "" {
-					key = d.alias
-				}
-				policies[key] = d.reference
-			}
-		}
-		c.promptPresentation = func(key, value string) (string, error) {
+	split := feedSplit{commandPrefix: commandPrefix, wholeLines: map[string]bool{}, spill: c.promptSpill(u, in.Attempt, packet)}
+	if agent, isAgent := n.kind.(*agentKind); !isAgent || agent.prompt.template == nil {
+		// A bound value that fits one page is carried in the prompt; a larger
+		// one is a file, and the prompt carries the line that names it.
+		c.promptPresentation = func(_, value string) (string, error) {
 			rendered := readableInput(value)
-			refID := hashBytes([]byte(u.Name + "/" + key))[:16]
-			original := filepath.ToSlash(filepath.Join("prompt-inputs", hashBytes([]byte(u.Name))[:16], hashBytes([]byte(key))[:16]+".original"))
-			originalNote := "Original retained in the packet journal artifact."
-			if c.e.opts.RunDir != nil && c.e.opts.RunDir(c.run) != "" {
-				originalNote = "Original artifact relative to run directory: " + original
+			if split.spill == nil {
+				return rendered, nil
 			}
-			header := "Input: " + key + "\n" + originalNote + "\n"
-			pages, codes, e := pageText(rendered, header, env, func(page int, code string) string {
-				return c.pageFetchLine("read", refID, claim, page, code)
-			}, nonce+refID, commandPrefix, false)
-			if overflow := (*PromptOverflowError)(nil); errors.As(e, &overflow) {
-				overflow.Reference = key
+			if pages, err := splitFeed([]string{rendered}, room, feedSplit{commandPrefix: commandPrefix}); err == nil && len(pages) == 1 {
+				return rendered, nil
 			}
-			if e != nil {
-				return "", e
-			}
-			if len(pages) > 4 || policies[key] != "" {
-				policy := policies[key]
-				if policy == "" {
-					policy = "required"
-				}
-				if policy == "optional" {
-					for i := range pages {
-						pages[i] = strings.Replace(pages[i], "Required prompt page", "Optional input page", 1)
-						pages[i] = strings.Replace(pages[i], "End of required pages.", "End of optional pages.", 1)
-					}
-				}
-				sections := referenceSections(pages, header, env.Columns, commandPrefix)
-				packet.References[refID] = PromptReference{Name: key, Required: policy == "required", Pages: pages, Codes: codes, Sections: sections}
-				cmd := c.pageFetchLine("read", refID, claim, 1, "")
-				rendered = fmt.Sprintf("%s reference %s (%s), sections/pages 1-%d.\n%s", policy, key, refID, len(pages), cmd)
-				manifest += "\n" + rendered + "\n"
-				rendered += "\nSection index:\n" + strings.Join(sections, "\n")
-			} else {
-				rendered += "\n" + originalNote
-			}
-			return rendered, nil
+			line, err := split.spill(feedBlock{Payload: value})
+			split.wholeLines[line] = true
+			return line, err
 		}
 		defer func() { c.promptPresentation = nil }()
 	}
@@ -264,321 +310,141 @@ func (c *cycle) buildPromptPacket(in *instance, u *unit, claim string, who harne
 		return nil, err
 	}
 	packet.Originals = inputs
-	goal, _, _ := strings.Cut(strings.TrimPrefix(text, c.rulesHead()), "\n")
-	if len([]rune(goal)) > 240 {
-		goal = string([]rune(goal)[:240]) + " (continued below)"
-	}
-	contract := "Unit: " + u.Name + "\nGoal: " + goal + "\nFetch every required page before finishing. Coverage means fetched, not read.\n"
-	for _, verb := range []string{"validate", "done", "failed"} {
-		argv := args
-		if verb == "failed" {
-			argv = []string{u.Name, "--reason", "<text>"}
-			if claim != "" {
-				argv = []string{"--claim", claim, "--reason", "<text>"}
-			}
-		}
-		cmd := c.verbLine(verb, argv...)
-		contract += verb + ":\n" + cmd + "\n"
-	}
-	contract += manifest
-	text += "\n\n" + c.childRules(u.Name, output, claim)
-	// Semantic hashes exclude pagination nonces; input bytes remain significant.
+	// What the engine writes after the rendered prompt is read apart from
+	// it, so nothing a value holds can take it into a block.
+	rules, finish := c.childRules(u.Name, output, claim), c.finishLine(u.Name, output, claim)+"\n"
+	// The hashes cover the document, not how it was cut into pages.
+	whole := text + "\n\n" + rules + "\n\n" + finish
 	semantic, _ := json.Marshal(struct {
 		Text   string
 		Inputs map[string]string
-	}{text, inputs})
+	}{whole, inputs})
 	packet.PromptHash = "sha256:" + hashBytes(semantic)
 	inputBytes, _ := json.Marshal(inputs)
-	shapeText := text
-	for refID, ref := range packet.References {
-		command := c.pageFetchLine("read", refID, claim, 1, "")
-		shapeText = strings.ReplaceAll(shapeText, command, "{command:read "+ref.Name+"}")
-	}
-	packet.PromptShapeHash = "sha256:" + hashBytes([]byte(c.promptShapeHash(in, shapeText)+c.promptShapeHash(in, string(inputBytes))))
-	packet.Pages, packet.Codes, err = pageText(text, contract, env, func(page int, code string) string {
-		return c.pageFetchLine("prompt", u.Name, claim, page, code)
-	}, nonce, commandPrefix, true)
+	packet.PromptShapeHash = "sha256:" + hashBytes([]byte(c.promptShapeHash(in, whole)+c.promptShapeHash(in, string(inputBytes))))
+	bodies, err := splitFeed([]string{text, rules}, room, split)
 	if err != nil {
 		return nil, err
 	}
-	raw, _ := json.Marshal(packet)
-	packet.Digest = "sha256:" + hashBytes(raw)
-
-	if c.e.opts.RunDir != nil && c.e.opts.RunDir(c.run) != "" {
-		dir := filepath.Join(c.e.opts.RunDir(c.run), "prompt-inputs", hashBytes([]byte(u.Name))[:16])
-		if err = os.MkdirAll(dir, 0700); err != nil {
-			return nil, err
-		}
-		for key, value := range inputs {
-			if err = os.WriteFile(filepath.Join(dir, hashBytes([]byte(key))[:16]+".original"), []byte(value), 0600); err != nil {
-				return nil, err
-			}
-		}
+	// The finishing commands close the last page, as written: its own page
+	// when the last body has no room for them.
+	if last := bodies[len(bodies)-1] + "\n" + finish; pageFits(last, room) {
+		bodies[len(bodies)-1] = last
+	} else if pageFits(finish, room) {
+		bodies = append(bodies, finish)
+	} else {
+		return nil, &PromptOverflowError{Page: len(bodies) + 1, Block: len(finish), BlockLine: pieceStart(finish)}
 	}
+	for i, body := range bodies {
+		page := body + frame.footer(i+1, len(bodies))
+		if !pageFits(page, env) {
+			return nil, &PromptOverflowError{Page: i + 1, Overflow: pageExcess(page, env)}
+		}
+		packet.Pages = append(packet.Pages, page)
+	}
+	raw, err := json.Marshal(packet)
+	if err != nil {
+		return nil, err
+	}
+	packet.Digest = "sha256:" + hashBytes(raw)
 	return packet, nil
 }
 
-type pageBody struct {
-	lines []string
-	cuts  map[int]pageCut // a boundary after lines[:i]; absent means an ordinary cut
-}
+// promptFilesDir holds, under the run's directory, the values prompts name
+// by path. It is in the state directory, never in a workspace: a file left
+// in a task's worktree would keep the worktree from being removed.
+const promptFilesDir = "prompt-files"
 
-type pageCut struct {
-	blocked bool
-	fence   *pageFence
-}
-
-type pageFence struct {
-	open     string // starts a continued data block on the next page
-	openRows int
-	close    string // ends the data block before the continuation command
-}
-
-// readableLines is a presentation only. Originals retain byte-exact values.
-// Non-ASCII runes conservatively cost two columns; control codes are escaped.
-// In a prompt body, the cuts also keep each rendered data fence self-contained.
-func readableLines(text string, width int, commandPrefix string, framedData bool) pageBody {
-	source := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
-	var data []prompttmpl.DataFenceRange
-	if framedData {
-		data = prompttmpl.DataFences(source)
+// promptSpill writes a data value that fits no page to a file of the run and
+// returns the line the page carries in its place; nil when the engine has
+// no run directory. The file's name is minted: the unit, the attempt and
+// the block's number in the packet. The packet records it, and the packet is
+// built once per attempt, so a later fetch, a re-read and a resumed run all
+// serve the same path and bytes. A build that is repeated because its first
+// page was never recorded writes the same names again.
+func (c *cycle) promptSpill(u *unit, attempt int, packet *PromptPacket) func(feedBlock) (string, error) {
+	runDir := c.resultDir()
+	if runDir == "" {
+		return nil
 	}
-	var body pageBody
-	for i := 0; i < len(source); i++ {
-		if len(data) > 0 && i == data[0].Label {
-			block := data[0]
-			body.appendData(source, block, width)
-			i, data = block.Close, data[1:]
-			continue
+	return func(b feedBlock) (string, error) {
+		ext := ".txt"
+		if b.Info == "json" {
+			ext = ".json"
 		}
-		line := source[i]
-		if isCommandLine(line, commandPrefix) {
-			body.lines = append(body.lines, line)
-		} else {
-			body.lines = appendReadableLine(body.lines, line, width)
+		rel, err := runPathUnder(promptFilesDir, slugName(u.Name), "attempt-"+itoa(attempt), fmt.Sprintf("%03d%s", len(packet.Files)+1, ext))
+		if err != nil {
+			return "", err
 		}
-	}
-	return body
-}
-
-func appendReadableLine(lines []string, line string, width int) []string {
-	var b strings.Builder
-	cols := 0
-	for _, r := range line {
-		value := string(r)
-		cost := 1
-		if r > 127 {
-			cost = 2
+		root, err := filepath.Abs(runDir)
+		if err != nil {
+			return "", err
 		}
-		if unicode.IsControl(r) {
-			value = fmt.Sprintf("\\u%04x", r)
-			cost = len(value)
+		file, err := confinedRunPath(root, rel)
+		if err != nil {
+			return "", err
 		}
-		if cols+cost > width {
-			lines = append(lines, b.String())
-			b.Reset()
-			cols = 0
+		path, err := form.Parse[form.AbsPath](filepath.ToSlash(file))
+		if err != nil {
+			return "", err
 		}
-		b.WriteString(value)
-		cols += cost
-	}
-	return append(lines, b.String())
-}
-
-func (b *pageBody) appendData(source []string, block prompttmpl.DataFenceRange, width int) {
-	payload := source[block.Payload:block.Close]
-	size := block.Width
-	for _, line := range payload {
-		size = max(size, longestRun(line, '`')+1)
-	}
-	payloadWidth := width
-	if size+len(block.Info) > width {
-		size = width - len(block.Info)
-		// Wrapped payload lines are shorter than the delimiter, even if a
-		// data value contains a backtick run longer than the page's width.
-		payloadWidth = size - 1
-	}
-	close := strings.Repeat("`", size)
-	opening := append(appendReadableLine(nil, source[block.Label], width), "", close+block.Info)
-	var continued strings.Builder
-	for _, line := range opening {
-		continued.WriteString(line)
-		continued.WriteByte('\n')
-	}
-	fence := &pageFence{open: continued.String(), openRows: len(opening), close: close + "\n"}
-	if b.cuts == nil {
-		b.cuts = map[int]pageCut{}
-	}
-	start := len(b.lines)
-	b.lines = append(b.lines, opening...)
-	for i := start + 1; i <= len(b.lines); i++ {
-		b.cuts[i] = pageCut{blocked: true}
-	}
-	start = len(b.lines)
-	for _, line := range payload {
-		b.lines = appendReadableLine(b.lines, line, payloadWidth)
-	}
-	for i := start + 1; i < len(b.lines); i++ {
-		b.cuts[i] = pageCut{fence: fence}
-	}
-	// The last payload line and the closer belong to the same page. This
-	// also avoids reopening a data block just to close it on the next page.
-	b.cuts[len(b.lines)] = pageCut{blocked: true}
-	b.lines = append(b.lines, close)
-}
-
-func (b pageBody) fit(start, limit int, fixed string, env harness.PromptEnvelope) int {
-	size, rows := len(fixed), strings.Count(fixed, "\n")
-	if fence := b.cuts[start].fence; fence != nil {
-		size += len(fence.open)
-		rows += fence.openRows
-	}
-	fit := start
-	for i := start; i < limit; i++ {
-		size += len(b.lines[i]) + 1
-		rows++
-		if size > env.Bytes || rows > env.Lines {
-			break
+		if fi, err := os.Stat(file); err != nil || fi.Size() != int64(len(b.Payload)) {
+			if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+				return "", err
+			}
+			if err := os.WriteFile(file+".tmp", []byte(b.Payload), 0o644); err != nil {
+				return "", err
+			}
+			if err := os.Rename(file+".tmp", file); err != nil {
+				return "", err
+			}
 		}
-		cut := b.cuts[i+1]
-		if cut.blocked {
-			continue
-		}
-		if cut.fence == nil || size+len(cut.fence.close) <= env.Bytes && rows+1 <= env.Lines {
-			fit = i + 1
-		}
+		packet.Files = append(packet.Files, PromptDataFile{Path: rel, Bytes: len(b.Payload), Digest: "sha256:" + hashBytes([]byte(b.Payload))})
+		return prompttmpl.FormatDataFile(path), nil
 	}
-	return fit
 }
 
 // PromptOverflowError is a paged prompt the engine cannot deliver within its
-// fetcher's envelope: a page's framing (its header, the contract on page one,
-// the continuation command) leaves no room for one line of the body, or a
-// finished page exceeds the envelope. Nothing a re-offer changes makes it fit.
+// fetcher's envelope: the framing every page carries leaves no room for a
+// line of text, or a piece that must stay whole fits no page (a command
+// line, a code span, a fenced block the author wrote, a data block when the
+// engine has no run directory). Nothing a re-offer changes makes it fit.
 type PromptOverflowError struct {
-	Unit string
-	// Reference is the prompt input whose reference pages overflowed; "" for
-	// the unit's own prompt pages.
-	Reference string
-	Page      int
-	Framing   int // bytes of the page's framing
+	Unit string // "" for the warning a run's start journals
+	Page int
+	// Framing is the bytes of framing every page carries.
+	Framing int
+	// Block is the bytes of the piece that fits no page, and BlockLine the
+	// start of its first line; zero when the framing alone overflows.
+	Block     int
+	BlockLine string
 	Envelope  harness.PromptEnvelope
 	// Overflow is by how much the smallest page exceeds Envelope in each of
-	// its bounds; zero where it fits.
+	// its bounds; zero where it fits or is not known.
 	Overflow harness.PromptEnvelope
 }
 
 func (e *PromptOverflowError) Error() string {
-	what := "prompt"
-	if e.Reference != "" {
-		what = "reference " + e.Reference
+	what := fmt.Sprintf("every page carries %d bytes of framing", e.Framing)
+	if e.Block > 0 {
+		what += fmt.Sprintf(", and page %d has a piece of %d bytes that must stay whole (a command line, a code span or a fenced block), starting %q", e.Page, e.Block, e.BlockLine)
 	}
-	return fmt.Sprintf("prompt envelope cannot fit contract, payload and continuation: unit %s, %s page %d has %d bytes of framing; the envelope is %d bytes, %d lines, %d columns; the page is over by %d bytes, %d lines, %d columns",
-		e.Unit, what, e.Page, e.Framing, e.Envelope.Bytes, e.Envelope.Lines, e.Envelope.Columns, e.Overflow.Bytes, e.Overflow.Lines, e.Overflow.Columns)
+	who := "the run"
+	if e.Unit != "" {
+		who = "unit " + e.Unit
+	}
+	return fmt.Sprintf("prompt envelope cannot fit a page: %s: %s; the envelope is %d bytes, %d lines, %d columns; the page is over by %d bytes, %d lines",
+		who, what, e.Envelope.Bytes, e.Envelope.Lines, e.Envelope.Columns, e.Overflow.Bytes, e.Overflow.Lines)
 }
 
-// smallest is the size of the smallest page fit could cut from start: fixed,
-// a continued data block's reopening, and body lines up to the first cut it
-// may take.
-func (b pageBody) smallest(start, limit int, fixed string) (size, rows int) {
-	size, rows = len(fixed), strings.Count(fixed, "\n")
-	if fence := b.cuts[start].fence; fence != nil {
-		size += len(fence.open)
-		rows += fence.openRows
-	}
-	for i := start; i < max(limit, start+1) && i < len(b.lines); i++ {
-		size += len(b.lines[i]) + 1
-		rows++
-		cut := b.cuts[i+1]
-		if cut.blocked {
-			continue
-		}
-		if cut.fence != nil {
-			size += len(cut.fence.close)
-			rows++
-		}
-		break
-	}
-	return size, rows
+// pageExcess is by how much page exceeds env's bytes and lines. Columns
+// bound how prose wraps, not a page: a piece that stays whole may be wider.
+func pageExcess(page string, env harness.PromptEnvelope) harness.PromptEnvelope {
+	return harness.PromptEnvelope{Bytes: max(0, len(page)-env.Bytes), Lines: max(0, strings.Count(page, "\n")-env.Lines)}
 }
 
-// pageExcess is by how much page exceeds env in each bound (pageFits).
-func pageExcess(page string, env harness.PromptEnvelope, commandPrefix string) harness.PromptEnvelope {
-	over := harness.PromptEnvelope{Bytes: max(0, len(page)-env.Bytes), Lines: max(0, strings.Count(page, "\n")-env.Lines)}
-	for _, line := range strings.Split(page, "\n") {
-		if isCommandLine(line, commandPrefix) {
-			continue
-		}
-		columns := 0
-		for _, r := range line {
-			if r > 127 {
-				columns += 2
-			} else {
-				columns++
-			}
-		}
-		over.Columns = max(over.Columns, columns-env.Columns)
-	}
-	return over
-}
-
-func pageText(text, contract string, env harness.PromptEnvelope, next func(int, string) string, nonce, commandPrefix string, commandFirst bool) ([]string, []string, error) {
-	if env.Bytes <= 0 || env.Lines <= 0 || env.Columns < 8 {
-		return nil, nil, fmt.Errorf("invalid prompt envelope")
-	}
-	// The main prompt can contain rendered data fences. A read reference
-	// contains the original input, so its own text does not declare framing.
-	body := readableLines(text, env.Columns, commandPrefix, commandFirst)
-	rules := strings.Join(readableLines(contract, env.Columns, commandPrefix, false).lines, "\n") + "\n"
-	var pages, codes []string
-	var framings []int // each page's framing bytes, for an overflow's report
-	for start := 0; start < len(body.lines); {
-		index := len(pages) + 1
-		header := fmt.Sprintf("Required prompt page %06d of 999999\n", index)
-		if index == 1 && commandFirst {
-			command := next(1, "")
-			header = command + "\n" + header
-		}
-		code := hashBytes([]byte(nonce + ":" + itoa(index)))[:12]
-		ending := "\nEnd of required pages.\n"
-		reopen := ""
-		if fence := body.cuts[start].fence; fence != nil {
-			reopen = fence.open
-		}
-		if body.fit(start, len(body.lines), header+rules+ending, env) == len(body.lines) {
-			pages = append(pages, header+rules+reopen+strings.Join(body.lines[start:], "\n")+"\n"+ending)
-			codes = append(codes, code)
-			framings = append(framings, len(header+rules+ending))
-			break
-		}
-		command := next(index+1, code)
-		footer := "\nNext (one page per command):\n" + command + "\n"
-		framing := header
-		if index == 1 {
-			framing += rules
-		}
-		// Keep at least one payload line for a last page carrying the contract.
-		take := body.fit(start, len(body.lines)-1, framing+footer, env)
-		if take == start {
-			bytes, lines := body.smallest(start, len(body.lines)-1, framing+footer)
-			return nil, nil, &PromptOverflowError{Page: index, Framing: len(framing + footer), Envelope: env,
-				Overflow: harness.PromptEnvelope{Bytes: max(0, bytes-env.Bytes), Lines: max(0, lines-env.Lines)}}
-		}
-		if fence := body.cuts[take].fence; fence != nil {
-			footer = fence.close + footer
-		}
-		pages = append(pages, framing+reopen+strings.Join(body.lines[start:take], "\n")+"\n"+footer)
-		codes = append(codes, code)
-		framings = append(framings, len(framing+footer))
-		start = take
-	}
-	for i := range pages {
-		pages[i] = strings.Replace(pages[i], "of 999999", fmt.Sprintf("of %06d", len(pages)), 1)
-		if !pageFits(pages[i], env, commandPrefix) {
-			return nil, nil, &PromptOverflowError{Page: i + 1, Framing: framings[i], Envelope: env, Overflow: pageExcess(pages[i], env, commandPrefix)}
-		}
-	}
-	return pages, codes, nil
+func pageFits(page string, env harness.PromptEnvelope) bool {
+	return pageExcess(page, env) == harness.PromptEnvelope{}
 }
 
 func readableInput(value string) string {
@@ -587,6 +453,11 @@ func readableInput(value string) string {
 		return out.String()
 	}
 	return value
+}
+
+// readableLines is text's lines, a CRLF read as one line break.
+func readableLines(text string) []string {
+	return strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 }
 
 // A command stays on one line, even if it is wider than the page's prose.
@@ -607,24 +478,6 @@ func (e *Engine) pagedCommandPrefix() string {
 
 // promptPage is the only model-facing transport for an opted-in run.
 func (c *cli) promptPage(e *Engine, verb string, run RunID, name string, f *flags) int {
-	if verb == "read" && name == "" {
-		err := e.withDryRun(run, func(c *cycle) error {
-			for _, id := range c.st.order {
-				in := c.st.insts[id]
-				if in.Unit != nil && in.Unit.Packet != nil {
-					if _, ok := in.Unit.Packet.References[f.reference]; ok {
-						name = in.Unit.Name
-						return nil
-					}
-				}
-			}
-			return fmt.Errorf("%w: unknown reference; fetch its unit prompt first", ErrRejected)
-		})
-		if err != nil {
-			return c.fromError(verb, err)
-		}
-	}
-
 	e.opts.operatorChild = c.operatorChild
 	f.args = []string{name}
 	if err := e.prepareChild(run, verb, f); err != nil {
@@ -632,14 +485,14 @@ func (c *cli) promptPage(e *Engine, verb string, run RunID, name string, f *flag
 	}
 	name = f.args[0]
 	if f.json {
-		return c.failf(exitUsage, "paged prompt delivery uses plain text; omit --json and fetch one page per command")
+		return c.failf(exitUsage, "paged prompt delivery uses plain text; omit --json and run the same command again for each page")
 	}
-	if f.page < 1 {
+	if f.page < 0 {
 		return c.failf(exitUsage, "page must be at least 1")
 	}
 	h := envHarness(c.env)
 	who := harness.For(h).Caller(c.env)
-	_, err := e.deliverPage(run, name, f.claim, who, PromptPageRequest{Page: f.page, Code: f.pageCode, Reference: f.reference, Envelope: harness.PromptEnvelopeFor(h, c.env)}, func(text string) error {
+	_, err := e.deliverPage(run, name, f.claim, who, PromptPageRequest{Page: f.page, Envelope: harness.PromptEnvelopeFor(h, c.env)}, func(text string) error {
 		if n, err := io.WriteString(c.stdout, text); err != nil {
 			return err
 		} else if n != len(text) {
@@ -656,26 +509,14 @@ func (c *cli) promptPage(e *Engine, verb string, run RunID, name string, f *flag
 	return exitOK
 }
 
+// promptCoverage says how much of u's feed was served. It records service,
+// never model-visible receipt.
 func promptCoverage(u *unit) string {
-	if u.Packet == nil {
+	p := feedOf(u)
+	if p == nil {
 		return ""
 	}
-	fetched, total := 0, 0
-	count := func(ref string, pages []string) {
-		for i := range pages {
-			total++
-			if u.PagesFetched[pageKey(ref, i+1)] {
-				fetched++
-			}
-		}
-	}
-	count("", u.Packet.Pages)
-	for id, r := range u.Packet.References {
-		if r.Required {
-			count(id, r.Pages)
-		}
-	}
-	return fmt.Sprintf("%d of %d required pages fetched", fetched, total)
+	return fmt.Sprintf("%d of %d prompt pages fetched", len(u.Served), len(p.Pages))
 }
 
 // PromptDeliveryStatus records service coverage, never model-visible receipt.
@@ -692,14 +533,14 @@ func (c *cycle) promptDeliveryStatus() []PromptDeliveryStatus {
 		if json.Unmarshal(rec.Data, &d) != nil || d.Page == 0 {
 			continue
 		}
-		u := units[d.Name]
-		if d.Packet != nil {
-			u = &unit{Packet: d.Packet, PagesFetched: map[string]bool{}}
-			units[d.Name] = u
-			order = append(order, d.Name)
+		if d.Packet != nil && d.Packet.Feed == promptFeed {
+			if units[d.Name] == nil {
+				order = append(order, d.Name)
+			}
+			units[d.Name] = &unit{Packet: d.Packet, Served: map[int]bool{}}
 		}
-		if u != nil && u.Packet.Digest == d.PacketDigest {
-			u.PagesFetched[pageKey(d.Reference, d.Page)] = true
+		if u := units[d.Name]; u != nil && u.Packet.Digest == d.PacketDigest {
+			u.Served[d.Page] = true
 		}
 	}
 	var out []PromptDeliveryStatus
@@ -708,45 +549,4 @@ func (c *cycle) promptDeliveryStatus() []PromptDeliveryStatus {
 		out = append(out, PromptDeliveryStatus{Unit: name, Digest: u.Packet.Digest, Coverage: promptCoverage(u)})
 	}
 	return out
-}
-
-func referenceSections(pages []string, header string, width int, commandPrefix string) []string {
-	contractOffset := 1 + len(readableLines(header, width, commandPrefix, false).lines)
-	var sections []string
-	for i, page := range pages {
-		offset := 1
-		if i == 0 || i == len(pages)-1 {
-			offset = contractOffset
-		}
-		lines := strings.Split(page, "\n")
-		title := ""
-		if offset < len(lines) {
-			title = strings.TrimSpace(lines[offset])
-		}
-		r := []rune(title)
-		if len(r) > 32 {
-			title = string(r[:32]) + "…"
-		}
-		sections = append(sections, fmt.Sprintf("Page %d: %s", i+1, title))
-	}
-	return sections
-}
-
-func pageFits(page string, env harness.PromptEnvelope, commandPrefix string) bool {
-	return pageExcess(page, env, commandPrefix) == harness.PromptEnvelope{}
-}
-
-func (c *cycle) pageFetchLine(verb, target, claim string, page int, code string) string {
-	args := []string{target}
-	if claim != "" {
-		if verb == "prompt" {
-			args = nil
-		}
-		args = append(args, "--claim", claim)
-	}
-	args = append(args, "--page", itoa(page))
-	if code != "" {
-		args = append(args, "--code", code)
-	}
-	return c.verbLine(verb, args...)
 }

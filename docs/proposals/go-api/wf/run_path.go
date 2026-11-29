@@ -7,6 +7,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 )
 
 // RunPath identifies a path relative to the current run's directory. Its explicit
@@ -145,6 +147,17 @@ func RunPathOf(c Ctx, absolute string) (RunPath, error) {
 		return "", err
 	}
 	return p, nil
+}
+
+// runPathUnder is the RunPath of name below dir, each exactly one path
+// component: a path the engine mints, never one read from a value.
+func runPathUnder(dir string, names ...string) (RunPath, error) {
+	joined, err := sink.Under(dir, names...)
+	if err != nil {
+		return "", err
+	}
+	p := RunPath(filepath.ToSlash(joined))
+	return p, p.validate()
 }
 
 // confinedRunPath rejects existing escape links before handing a path to an

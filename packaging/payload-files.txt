@@ -107,6 +107,7 @@ docs/proposals/go-api/wf/artifact_alloc.go
 docs/proposals/go-api/wf/artifacts.go
 docs/proposals/go-api/wf/assets.go
 docs/proposals/go-api/wf/assets_resolve.go
+docs/proposals/go-api/wf/author_fence.go
 docs/proposals/go-api/wf/authoring.go
 docs/proposals/go-api/wf/bootstrap.go
 docs/proposals/go-api/wf/breakpoint.go
@@ -166,6 +167,7 @@ docs/proposals/go-api/wf/failure_class.go
 docs/proposals/go-api/wf/family.go
 docs/proposals/go-api/wf/fanout_plan.go
 docs/proposals/go-api/wf/fanout_run.go
+docs/proposals/go-api/wf/feed_split.go
 docs/proposals/go-api/wf/fetch_coverage.go
 docs/proposals/go-api/wf/fork_rebase.go
 docs/proposals/go-api/wf/gate_int.go

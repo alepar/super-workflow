@@ -169,7 +169,7 @@ type Step struct {
 	jk      wf.JournalKind // CrashAt: the record kind
 	// Fetching: the pages the subagent fetches before a Submit or Fail in a
 	// paged Sim; fetchSet with no fetches fetches nothing more.
-	fetches  []Fetch
+	fetches  []int
 	fetchSet bool
 }
 

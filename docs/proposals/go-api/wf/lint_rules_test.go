@@ -38,7 +38,7 @@ var allRules = []wf.RuleID{
 	wf.RuleSubResultType, wf.RuleSubRecursive, wf.RuleChildNameDuplicate, wf.RuleChildNotExported,
 	wf.RuleHoldEffectOutside, wf.RuleComputeUnavailable, wf.RuleRouteNoCandidates,
 	wf.RuleCounterScope, wf.RuleCounterScopeDef, wf.RulePromptCandidates, wf.RulePromptTemplate, wf.RuleMapParallelReview, wf.RuleArtifactName, wf.RuleArtifactTemplated, wf.RuleCommandKey, wf.RuleLiteralModel, wf.RuleAgentSelfEdge, wf.RuleSendBackTarget, wf.RuleSendBackFallback,
-	wf.RuleAgentBlockedRoute, wf.RuleAgentOutputPath, wf.RuleMaxlenTag, wf.RuleFetchCoverage, wf.RuleResultDescription,
+	wf.RuleAgentBlockedRoute, wf.RuleAgentOutputPath, wf.RuleMaxlenTag, wf.RuleFetchCoverage, wf.RuleResultDescription, wf.RuleAuthorFence,
 }
 
 // okDef is a valid agent -> terminal definition; fixtures break one thing in it.
@@ -369,6 +369,16 @@ var ruleCases = []struct {
 	{wf.RuleFetchCoverage, func() *wf.Def {
 		d, a, _, _ := okDef("fetchcoverage")
 		a.ReadsFetchCoverage()
+		return d
+	}},
+	{wf.RuleAuthorFence, func() *wf.Def {
+		d := wf.New("authorfence")
+		a := wf.NewAgent[rA, string](d)
+		end := wf.NewTerminal[rEnd](d, wf.Success)
+		done := a.To(end, "done")
+		a.Spec(wf.PromptText("Follow it.\n\n```\n"+strings.Repeat("a line of a block too long for a page\n", 100)+"```"),
+			wf.Retry(wf.Const(1), done).OnClass(wf.Blocked, a.To(end, "blocked")))
+		a.Route(func(string, wf.Ctx) wf.Edge[rA] { return done }, done)
 		return d
 	}},
 	{wf.RuleSubExitUnmapped, func() *wf.Def {

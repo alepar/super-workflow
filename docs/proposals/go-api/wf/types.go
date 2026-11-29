@@ -373,6 +373,7 @@ const (
 	RuleResultDescription   RuleID = "result-description"
 	RuleArtifactTemplated   RuleID = "artifact-templated" // staged (LintStaged): a note until every client allocates
 	RuleFetchCoverage       RuleID = "fetch-coverage"     // a note: coverage is known only in a paged run
+	RuleAuthorFence         RuleID = "author-fence"       // a note: a fenced block larger than a page blocks a paged run's unit
 )
 
 // Severity says whether a finding fails lint or prints as advice.

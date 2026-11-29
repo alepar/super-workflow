@@ -999,7 +999,11 @@ const slugMax = 200
 // [A-Za-z0-9._-] becomes '-', and a short hash of the full name follows, so
 // names that slug alike stay distinct. It holds no '/', so it cannot leave the
 // out directory.
-func slugOutput(name string) string {
+func slugOutput(name string) string { return slugName(name) + ".md" }
+
+// slugName is slugOutput's name without its suffix: one path component that
+// stands for the unit called name.
+func slugName(name string) string {
 	b := []byte(name)
 	for i, ch := range b {
 		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '.' || ch == '_' || ch == '-') {
@@ -1010,7 +1014,7 @@ func slugOutput(name string) string {
 		b = b[:slugMax]
 	}
 	sum := sha256.Sum256([]byte(name))
-	return string(b) + "-" + hex.EncodeToString(sum[:6]) + ".md"
+	return string(b) + "-" + hex.EncodeToString(sum[:6])
 }
 
 // legacyOutputPath is the spelling hand-outs used before they recorded one:

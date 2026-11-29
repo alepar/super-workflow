@@ -119,7 +119,10 @@ func (c *cli) promptTemplateCommand(verb string, args []string) int {
 			Checked  int       `json:"checked"`
 			Problems []Problem `json:"problems"`
 		}{len(states), problems})
-		if len(problems) > 0 && code == exitOK {
+		// A note (an author fence larger than a page) prints and does not
+		// fail the check: only a paged run is affected.
+		failed := slices.ContainsFunc(problems, func(p Problem) bool { return p.Severity != SeverityNote })
+		if failed && code == exitOK {
 			return exitCheckFailed
 		}
 		return code

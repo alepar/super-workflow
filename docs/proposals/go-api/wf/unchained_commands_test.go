@@ -90,17 +90,26 @@ func TestCLIPrintsCommandsForTheCallingHarness(t *testing.T) {
 			}
 			prompt := check(out, "prompt")
 			code, out, er = runProc(t, "/bin/sh", other, env, "-c", prompt)
-			if code != 0 || !strings.Contains(out, "Required prompt page") {
+			if code != 0 || !strings.Contains(out, "[Page 1 of ") {
 				t.Fatalf("prompt from an unrelated cwd: exit %d\n%s\n%s", code, out, er)
 			}
+			// The child repeats that one command until the text is complete.
+			feed := out
+			for fetches := 1; !strings.Contains(feed, "Your task text is complete."); fetches++ {
+				code, page, er := runProc(t, "/bin/sh", other, env, "-c", prompt)
+				if code != 0 || fetches > 50 {
+					t.Fatalf("fetch %d of the feed: exit %d\n%s\n%s", fetches+1, code, page, er)
+				}
+				feed += page
+			}
 			for _, verb := range []string{"prompt", "validate", "done", "failed"} {
-				check(out, verb)
+				check(feed, verb)
 			}
 			alias := filepath.Join(dir, "another client name")
 			if err := os.Link(bin, alias); err != nil {
 				t.Fatal(err)
 			}
-			viaAlias := strings.Replace(prompt, "'"+bin+"'", "'"+alias+"'", 1)
+			viaAlias := strings.Replace(prompt, "'"+bin+"'", "'"+alias+"'", 1) + " --page 1"
 			if code, refetched, er := runProc(t, "/bin/sh", other, env, "-c", viaAlias); code != 0 || refetched != out {
 				t.Fatalf("refetch through a second executable path: exit %d\n%s\n%s", code, refetched, er)
 			}

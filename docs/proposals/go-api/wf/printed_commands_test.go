@@ -172,23 +172,24 @@ func TestEveryPrintedCommandIsAWholeLine(t *testing.T) {
 			t.Fatal(err)
 		}
 		e := h.e.(*wf.Engine)
-		page, err := e.PromptPage(run, ins.Name, "", hn.Caller{}, wf.PromptPageRequest{Page: 1})
-		if err != nil {
-			t.Fatal(err)
-		}
-		seen := r.check(t, "page 1", page.Delivered)
-		for n := 2; n <= page.Pages; n++ {
+		seen, pages := 0, 0
+		for {
 			h.now = h.now.Add(time.Second)
-			if page, err = e.PromptPage(run, ins.Name, "", hn.Caller{}, wf.PromptPageRequest{Page: n, Code: page.NextCode}); err != nil {
+			page, err := e.PromptPage(run, ins.Name, "", hn.Caller{}, wf.PromptPageRequest{})
+			if err != nil {
 				t.Fatal(err)
 			}
-			seen += r.check(t, fmt.Sprintf("page %d", n), page.Delivered)
+			pages = page.Pages
+			seen += r.check(t, fmt.Sprintf("page %d", page.Page), page.Delivered)
 			if strings.Contains(page.Delivered, " \\\n") {
-				t.Errorf("page %d continues a command with a backslash", n)
+				t.Errorf("page %d continues a command with a backslash", page.Page)
+			}
+			if page.Page == page.Pages {
+				break
 			}
 		}
 		if seen < 4 {
-			t.Fatalf("only %d command lines checked across %d pages", seen, page.Pages)
+			t.Fatalf("only %d command lines checked across %d pages", seen, pages)
 		}
 	})
 	t.Run("recovery", func(t *testing.T) {

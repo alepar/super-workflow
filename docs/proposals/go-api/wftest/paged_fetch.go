@@ -10,31 +10,31 @@ import (
 // PagedPrompts starts the Sim's run with paged prompt delivery, as
 // --paged-prompts or a Registration with PagedPrompts does. It needs Cap: the
 // paged coordinator fetches each unit's first prompt page when it starts the
-// unit. Before a Submit or Fail its subagent fetches every required page (the
-// prompt and the required references) unless the step says otherwise with
-// Fetching.
+// unit. Before a Submit or Fail its subagent fetches the rest of the feed the
+// way a child does, repeating the fetch until the last page, unless the step
+// says otherwise with Fetching.
 func PagedPrompts() Option { return Option{func(s *Sim) { s.paged = true }} }
 
-// Fetch is the pages one input's reference, or the prompt itself, is fetched
-// at: build one with Pages.
-type Fetch struct {
-	input string
-	pages []int
-}
-
-// Pages fetches pages of the reference input called input (its As alias if it
-// has one), or of the prompt when input is "". No pages fetches every page; a
-// page listed twice is fetched twice, which coverage counts once.
-func Pages(input string, pages ...int) Fetch { return Fetch{input: input, pages: pages} }
-
-// Fetching scripts exactly which pages the subagent fetches before this
-// Submit or Fail, in a Sim with PagedPrompts, in place of every required
-// page. The first prompt page is always fetched: the coordinator fetches it
-// when it starts the unit. No fetches leaves it at that.
-func (s Step) Fetching(fetches ...Fetch) Step {
-	s.fetches = append([]Fetch{}, fetches...)
+// Fetching scripts exactly which pages the subagent reads again before this
+// Submit or Fail, in a Sim with PagedPrompts, in place of the rest of the
+// feed. The first page is always fetched: the coordinator fetches it when it
+// starts the unit. No pages leaves it at that; a page listed twice is served
+// twice, which coverage counts once.
+func (s Step) Fetching(pages ...int) Step {
+	s.fetches = append([]int{}, pages...)
 	s.fetchSet = true
 	return s
+}
+
+// feedToEnd fetches the rest of a unit's feed as its child does: the same
+// request until the page that ends it.
+func feedToEnd(e *wf.Engine, run wf.RunID, name string) error {
+	for {
+		p, err := e.PromptPage(run, name, "", harness.Caller{}, wf.PromptPageRequest{})
+		if err != nil || p.Page >= p.Pages {
+			return err
+		}
+	}
 }
 
 // fetchPages plays the subagent's page fetches before st's Done or Failed.
@@ -43,56 +43,23 @@ func (c *coordinator) fetchPages(i int, st Step, name string) bool {
 		return true
 	}
 	e := c.r.e.(*wf.Engine)
-	var cov wf.FetchCoverage
-	if !c.call("coverage "+name, func() (err error) {
-		var ok bool
-		cov, ok, err = e.UnitCoverage(c.r.id, name)
-		if err == nil && !ok {
-			err = fmt.Errorf("unit %s fetched no prompt page", name)
-		}
-		return err
-	}) {
-		return false
+	fetch := func(page int) (wf.PromptPage, bool) {
+		var p wf.PromptPage
+		ok := c.call(fmt.Sprintf("script step %d (%s): fetch %s page %d", i+1, st.desc, name, page), func() (err error) {
+			p, err = e.PromptPage(c.r.id, name, "", harness.Caller{}, wf.PromptPageRequest{Page: page})
+			return err
+		})
+		return p, ok
 	}
-	plan := st.fetches
-	if !st.fetchSet {
-		plan = []Fetch{Pages("")}
-		for _, r := range cov.References {
-			if r.Required {
-				plan = append(plan, Pages(r.Name))
-			}
-		}
-	}
-	for _, f := range plan {
-		ref, total := "", cov.Prompt.Pages
-		if f.input != "" {
-			found := false
-			for _, r := range cov.References {
-				if r.Name == f.input {
-					ref, total, found = r.ID, r.Pages, true
-					break
-				}
-			}
-			if !found {
-				c.r.fail("script step %d (%s): unit %s has no reference input %q", i+1, st.desc, name, f.input)
+	if st.fetchSet {
+		for _, page := range st.fetches {
+			if _, ok := fetch(page); !ok {
 				return false
 			}
 		}
-		pages := f.pages
-		if len(pages) == 0 {
-			for p := 1; p <= total; p++ {
-				pages = append(pages, p)
-			}
-		}
-		for _, p := range pages {
-			req := wf.PromptPageRequest{Page: p, Reference: ref}
-			if !c.call(fmt.Sprintf("fetch %s page %d of %q", name, p, f.input), func() error {
-				_, err := e.PromptPage(c.r.id, name, "", harness.Caller{}, req)
-				return err
-			}) {
-				return false
-			}
-		}
+		return true
 	}
-	return true
+	return c.call(fmt.Sprintf("script step %d (%s): fetch the feed of %s", i+1, st.desc, name), func() error {
+		return feedToEnd(e, c.r.id, name)
+	})
 }

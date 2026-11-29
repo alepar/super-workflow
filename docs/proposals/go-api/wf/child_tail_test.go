@@ -42,14 +42,9 @@ func TestAPageFailureOnAHeldClaimIsRoutedWithFailed(t *testing.T) {
 		t.Fatalf("page 1: exit %d, %s", code, er)
 	}
 	// Page 1 bound the claim: an out-of-range page failure is routed.
-	for _, verb := range [][]string{
-		{"wf", "prompt", "--claim", claim, "--page", "999", "--state-dir", state},
-		{"wf", "read", "nosuchref", "--claim", claim, "--state-dir", state},
-	} {
-		code, _, er = singleCLI(def, verb...)
-		if code != 4 || !strings.Contains(er, failedTail) || strings.Contains(er, exitTail) {
-			t.Errorf("%s on a held claim: exit %d, %q, want the failed tail", verb[1], code, er)
-		}
+	code, _, er = singleCLI(def, "wf", "prompt", "--claim", claim, "--page", "999", "--state-dir", state)
+	if code != 4 || !strings.Contains(er, failedTail) || strings.Contains(er, exitTail) {
+		t.Errorf("prompt on a held claim: exit %d, %q, want the failed tail", code, er)
 	}
 	if code, _, er := singleCLI(def, "wf", "failed", "--claim", claim, "--reason", "requested page is out of range", "--state-dir", state); code != 0 {
 		t.Errorf("failed on the held claim: exit %d, %s", code, er)

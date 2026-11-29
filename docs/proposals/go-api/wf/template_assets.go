@@ -288,6 +288,7 @@ func checkTemplatesAt(d *Def, roots map[string]string) []Problem {
 			}
 			_, err := loadTemplateAt(s.node, roots[key])
 			out = append(out, templateProblems(s.Path, err)...)
+			out = append(out, templateFenceNotes(s.node, s.Path, roots[key])...)
 		}
 		for _, child := range v.Children {
 			walk(child, key+"/")

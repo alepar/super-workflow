@@ -910,6 +910,13 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 			return "", nil, err
 		}
 	}
+	if pagedPrompts && !e.recordedReplay {
+		if warn := e.feedStartCheck(id, workspace); warn != nil {
+			if err := c.emitAs("", "", 0, JournalDegraded, 0, DegradedData{Kind: DegradedPagedFraming, Cause: warn.Error(), Action: "the run goes on; a unit whose child has no larger envelope fails blocked at its first fetch"}); err != nil {
+				return "", nil, err
+			}
+		}
+	}
 	for _, hint := range e.opts.HarnessHints {
 		if err := c.emitAs("", "", 0, JournalDegraded, 0, DegradedData{Kind: DegradedHarnessHint, Cause: hint, Action: "the run goes on"}); err != nil {
 			return "", nil, err

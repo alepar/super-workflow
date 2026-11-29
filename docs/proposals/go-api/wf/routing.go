@@ -400,9 +400,8 @@ func Joined[S, I any, K comparable, R any](c Ctx, m *Map[S, I, K, R]) MapResult[
 
 type inputDesc struct {
 	templateOnly      bool
-	referenceDeclared bool // Reference explicitly requested, including legacy shell no-ops
+	referenceDeclared bool // wrapped in the deprecated Reference
 	typed             templateInputSpec
-	reference         string
 	kind              string
 	name              string
 	node              *node
@@ -695,24 +694,18 @@ func (k Check[O]) fromDescs(out O) []ObservationDesc {
 	return ds
 }
 
-// Reference declares a prompt input as required or optional reference
-// material. It has no effect on a ShellBound or ShellWords input.
-func Reference(in Input, required bool) Input { return referenceInput{in, required} }
+// Reference returns in unchanged.
+//
+// Deprecated: a prompt has no reference pages. Pass the input itself: a
+// paged run carries its value in the prompt, or in a file the prompt names
+// when it is too large for one page. required is ignored. A typed template
+// refuses an input wrapped in Reference.
+func Reference(in Input, required bool) Input { return referenceInput{in} }
 
-type referenceInput struct {
-	in       Input
-	required bool
-}
+type referenceInput struct{ in Input }
 
 func (r referenceInput) inputRef() inputDesc {
 	d := r.in.inputRef()
 	d.referenceDeclared = true
-	if d.shell != "" {
-		return d // presented as bound, never as reference pages
-	}
-	d.reference = "optional"
-	if r.required {
-		d.reference = "required"
-	}
 	return d
 }
