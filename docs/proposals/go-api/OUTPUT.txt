@@ -3,6 +3,7 @@ lint agentless: ok
   warning result-description agentless/Localize: result field Sites has no description tag (path: Localize)
   warning result-description agentless/Localize: result field Sites[].File has no description tag (path: Localize)
   warning result-description agentless/Localize: result field Sites[].Symbol has no description tag (path: Localize)
+  note late-refusal agentless/Validate: command can refuse work after the turn of Localize has ended, and its refusal only ends the run ("no candidate is green" -> NoFix): declare a Validate.SendBack to the agent whose work it judges, or move the judgement to a wf.Check on that agent's submission (path: Localize -[suspects found]-> Repair -[candidates ready]-> Validate)
   warning result-description agentless/agentless-repair/Patch: result field Diff has no description tag (path: Localize -[suspects found]-> Repair > Patch)
 lint approval: ok
   warning result-description approval/Draft: result field Path has no description tag (path: Draft)
@@ -58,6 +59,7 @@ lint feature: ok
 lint gatedchain: ok
   warning result-description gatedchain/Draft: result field Path has no description tag (path: Draft)
   warning result-description gatedchain/Expand: result field Path has no description tag (path: Draft -[outline accepted]-> Vet -[vet passed]-> Expand)
+  note late-refusal gatedchain/Vet: command can refuse work after the turn of Draft has ended, and its refusal only ends the run ("vet failed" -> VetRejected): declare a Vet.SendBack to the agent whose work it judges, or move the judgement to a wf.Check on that agent's submission (path: Draft -[outline accepted]-> Vet)
 lint noprogress: ok
   warning result-description noprogress/Fix: result field FailingIDs has no description tag (path: Fix)
   warning result-description noprogress/Fix: result field Summary has no description tag (path: Fix)

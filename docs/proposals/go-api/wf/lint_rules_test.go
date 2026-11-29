@@ -38,7 +38,7 @@ var allRules = []wf.RuleID{
 	wf.RuleSubResultType, wf.RuleSubRecursive, wf.RuleChildNameDuplicate, wf.RuleChildNotExported,
 	wf.RuleHoldEffectOutside, wf.RuleComputeUnavailable, wf.RuleRouteNoCandidates,
 	wf.RuleCounterScope, wf.RuleCounterScopeDef, wf.RulePromptCandidates, wf.RulePromptTemplate, wf.RuleMapParallelReview, wf.RuleArtifactName, wf.RuleArtifactTemplated, wf.RuleCommandKey, wf.RuleLiteralModel, wf.RuleAgentSelfEdge, wf.RuleSendBackTarget, wf.RuleSendBackFallback,
-	wf.RuleAgentBlockedRoute, wf.RuleAgentOutputPath, wf.RuleMaxlenTag, wf.RuleFetchCoverage, wf.RuleResultDescription, wf.RuleAuthorFence,
+	wf.RuleAgentBlockedRoute, wf.RuleAgentOutputPath, wf.RuleMaxlenTag, wf.RuleFetchCoverage, wf.RuleResultDescription, wf.RuleAuthorFence, wf.RuleLateRefusal,
 }
 
 // okDef is a valid agent -> terminal definition; fixtures break one thing in it.
@@ -116,6 +116,7 @@ var ruleCases = []struct {
 		a.Route(func(string, wf.Ctx) wf.Edge[rA] { return done }, done)
 		return d
 	}},
+	{wf.RuleLateRefusal, func() *wf.Def { return lateRefusalDef("stop", false, -1) }},
 	{wf.RuleLiteralModel, func() *wf.Def {
 		d, a, _, _ := okDef("literal-model")
 		a.Dispatch(wf.Model("opus"))

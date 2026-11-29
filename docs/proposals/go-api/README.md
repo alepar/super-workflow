@@ -358,6 +358,27 @@ a judgement needs exists when the agent submits, prefer a `wf.Check` on that
 submission over a later Reject: the agent repairs within its own turn, at no
 extra visit.
 
+`lint` prints a `late-refusal` note for the shape this replaces: a command
+that runs after an agent state, has more than one next state, and sends one
+of its results into a stopped or stalled terminal, when no path from the
+command leads back to an agent it is downstream of. A command cannot raise
+Reject, so nothing returns that work. A compute is noted the same way for its
+exhausted, stalled and routed edges, but only in a definition that set
+`d.Returns(wf.Const(0))`: elsewhere its body may raise Reject, which lint
+does not read. The note names the state, the agents whose turns ended last
+before it and the edges, and it goes away with a `SendBack` edge, a loop
+through a repairing agent, a `wf.Check` on the producer's submission in place
+of the late command, or `Unreachable(reason)` on an edge that cannot be
+taken. Class routes (`Blocked`, `Unavailable`, `Uncertain`) are not counted:
+they say the step could not run, not that the work was refused. It is a note:
+it fails nothing, and a stop you keep is still listed by `dead-ends`.
+
+An agent that cannot do its work because a precondition was not met reports
+it with `failed --class blocked`, which every child page offers, and the
+state's `Blocked` route takes it. Lint rule `agent-blocked-route` already
+fails a definition whose agent state has no such route, its own `OnClass`,
+the `OnFailure` default or an `OnFailureAs` alias.
+
 `NewMap[State, Item, Key, Result]` takes the key type third (it must be
 comparable), and the child's yielded result type fourth. Read joined results
 in a Compute with `wf.Joined(c, build)`, then feed that compute's output to a

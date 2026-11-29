@@ -194,6 +194,7 @@ var notes = []rule{
 	ruleFetchCoverage,
 	ruleResultDescription,
 	ruleAuthorFence,
+	ruleLateRefusal,
 }
 
 // Notes runs the note rules over the definition and its children. Notes print

@@ -39,6 +39,17 @@
 - **`next --json` carries the status.** Each element of the array has a new
   `status` field, the status of the whole hand-out, the same on every
   element; an empty array is `idle`. The field is additive.
+- **Lint notes a late refusal that only ends the run (sw-xtwp).** `lint`
+  prints a `late-refusal` note for a command state that runs after an agent
+  state, decides between next states, and sends one of its results into a
+  stopped or stalled terminal with no path back to an agent it is downstream
+  of: no `SendBack` edge and no loop through a repairing agent. The agent's
+  turn has ended, a command cannot raise `wf.Reject`, and so the refusal can
+  only stop the run. A compute is noted for its exhausted, stalled and routed
+  edges only where the definition set `Returns(wf.Const(0))`. The note names
+  the state, the nearest upstream agents and the edges. It is advisory: `Lint`
+  and `LintServed` are unchanged, and no definition fails on it. It appears in
+  `Def.Notes()` and in `lint` output after `ok`.
 
 ### Upgrading
 

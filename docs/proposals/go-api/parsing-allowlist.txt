@@ -360,6 +360,7 @@ call	wf/lint.go	ruleSubRecursive	strings.Join	1	lint of author names
 call	wf/lint_exec.go	ruleExecArgv	strings.HasPrefix	1	F14 dotted lookup
 call	wf/lint_exec.go	ruleExecArgv	strings.Join	1	F14 dotted lookup
 call	wf/lint_exec.go	ruleExecArgv	strings.Split	1	F14 dotted lookup
+call	wf/lint_late_refusal.go	ruleLateRefusal	strings.Join	2	a lint message is prose shown to a reader, never parsed
 call	wf/lint_loud.go	typeBinds	strings.Split	1	seed, unclassified
 call	wf/lint_output_path.go	ruleAgentOutputPath	strings.HasPrefix	1	seed, unclassified
 call	wf/lint_sound.go	-	regexp.MustCompile	1	F14 author-script shell lexer

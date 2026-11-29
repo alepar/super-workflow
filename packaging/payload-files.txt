@@ -191,6 +191,7 @@ docs/proposals/go-api/wf/json_fields.go
 docs/proposals/go-api/wf/lint.go
 docs/proposals/go-api/wf/lint_checks.go
 docs/proposals/go-api/wf/lint_exec.go
+docs/proposals/go-api/wf/lint_late_refusal.go
 docs/proposals/go-api/wf/lint_loud.go
 docs/proposals/go-api/wf/lint_maxlen.go
 docs/proposals/go-api/wf/lint_outcomes.go

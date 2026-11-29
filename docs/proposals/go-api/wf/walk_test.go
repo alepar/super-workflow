@@ -298,11 +298,13 @@ func TestMainSubcommands(t *testing.T) {
 		c := run(args, defs, &o, &e)
 		return c, o.String(), e.String()
 	}
-	// Lint passes and prints the Map note and the result description warning.
+	// Lint passes and prints the Map note, the result description warning and
+	// the late-refusal note (wRun's "fail" stops the run after wWrite's turn).
 	if c, o, _ := call([]string{"lint"}, validDef()); c != 0 ||
 		!strings.HasPrefix(o, "lint valid: ok\n  note map-parallel-review valid/wFan: Parallel(2) caps this Map") ||
 		!strings.Contains(o, "warning result-description valid/wWrite: result field V has no description tag") ||
-		strings.Count(o, "\n") != 3 {
+		!strings.Contains(o, "note late-refusal valid/wRun: command can refuse work after the turn of wWrite has ended") ||
+		strings.Count(o, "\n") != 4 {
 		t.Errorf("lint valid = %d %q", c, o)
 	}
 	nd := New("noted")

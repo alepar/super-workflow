@@ -443,6 +443,7 @@ const (
 	RuleArtifactTemplated   RuleID = "artifact-templated" // staged (LintStaged): a note until every client allocates
 	RuleFetchCoverage       RuleID = "fetch-coverage"     // a note: coverage is known only in a paged run
 	RuleAuthorFence         RuleID = "author-fence"       // a note: a fenced block larger than a page blocks a paged run's unit
+	RuleLateRefusal         RuleID = "late-refusal"       // a note: a command or compute refuses after an agent's turn and the refusal only ends the run
 )
 
 // Severity says whether a finding fails lint or prints as advice.
