@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## v0.4.26
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.4.26`. GitHub installs use the plugin tag
+`plugin-v0.4.26`. This release pins a typed prompt's model variant to the
+offer a child claimed (sw-e5xn slice 2b). Typed instruction and hand-out
+records gain optional target facts; definitions without typed templates are
+unaffected. Read Upgrading.
 
 ### What changed
 
