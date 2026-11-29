@@ -613,6 +613,12 @@ refuses a `maxlen` that is not a positive whole number or that
 sits on a field of another type. A recursive type shows its caps only at its
 first level, though every level is checked.
 
+For consumers of rendered contracts, `minlen:"N"` emits `minLength` on a
+string or each item of a string array. Use a nonnegative integer for N.
+`minimum:"N"` emits an inclusive `minimum` on a numeric field. Use a JSON
+number for N. Both tags appear in JSON Schema and compact type contracts.
+Use a submission check to enforce a lower bound on a live engine result.
+
 A field whose text has a format (an id, a word from a closed set) can be a
 `form.Of[G]`: a string that only `form.Parse[G]` makes, so it cannot be built
 by concatenation or recovered by splitting. G is a registered `form.Grammar`

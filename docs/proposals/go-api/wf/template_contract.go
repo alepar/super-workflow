@@ -228,6 +228,9 @@ func (c *compactContract) annotationLines(s map[string]any) []string {
 	if limit, ok := s["maxLength"].(int); ok {
 		comments = append(comments, fmt.Sprintf("Maximum length %d.", limit))
 	}
+	if limit, ok := s["minimum"].(json.Number); ok {
+		comments = append(comments, "Minimum "+string(limit)+".")
+	}
 	if examples, ok := s["examples"].([]string); ok {
 		for _, example := range examples {
 			comments = append(comments, "Example "+c.literal(example)+".")

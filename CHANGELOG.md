@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Result schema exports and rendered contracts support `minlen` on strings
+  and string-array items and `minimum` on numeric fields. Numeric bounds
+  retain their JSON precision. Use a submission check to enforce lower
+  bounds on live agent results.
+
 ## v0.4.30
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`

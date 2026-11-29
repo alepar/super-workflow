@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
@@ -205,8 +206,9 @@ func (w *schemaWalk) object(t reflect.Type) map[string]any {
 // fields follows encoding/json: "-" skips a field, an untagged embedded struct
 // flattens, unexported fields are skipped, and omitempty or omitzero means not
 // required. A pattern:"..." tag on a string field becomes its "pattern", and
-// a maxlen:"N" tag its "maxLength" (on a list of strings, its items').
-// The description tag documents the field's purpose.
+// minlen:"N" and maxlen:"N" tags become "minLength" and "maxLength" on a
+// string or each item of a string array. A minimum tag on a numeric field
+// becomes "minimum". The description tag documents the field's purpose.
 func (w *schemaWalk) fields(t reflect.Type, props map[string]any, required *[]string) {
 	for _, f := range jsonFields(t) {
 		fs := w.of(f.field.Type)
@@ -216,11 +218,24 @@ func (w *schemaWalk) fields(t reflect.Type, props map[string]any, required *[]st
 		if p, ok := f.field.Tag.Lookup("pattern"); ok && fs["type"] == "string" {
 			fs["pattern"] = p
 		}
-		if n, ok, err := maxlenOf(f.field.Tag); ok && err == nil {
-			if fs["type"] == "string" {
-				fs["maxLength"] = n
-			} else if items, _ := fs["items"].(map[string]any); fs["type"] == "array" && items["type"] == "string" {
-				items["maxLength"] = n
+		text := fs
+		if fs["type"] == "array" {
+			text, _ = fs["items"].(map[string]any)
+		}
+		if text["type"] == "string" {
+			if n, ok, err := maxlenOf(f.field.Tag); ok && err == nil {
+				text["maxLength"] = n
+			}
+			if raw, ok := f.field.Tag.Lookup("minlen"); ok {
+				if n, err := strconv.Atoi(raw); err == nil && n >= 0 && strconv.Itoa(n) == raw {
+					text["minLength"] = n
+				}
+			}
+		}
+		if raw, ok := f.field.Tag.Lookup("minimum"); ok && (fs["type"] == "integer" || fs["type"] == "number") {
+			var n json.Number
+			if json.Unmarshal([]byte(raw), &n) == nil && string(n) == raw {
+				fs["minimum"] = n
 			}
 		}
 		props[f.name] = fs
