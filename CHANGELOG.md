@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## v0.4.29
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.4.29`. GitHub installs use the plugin tag
+`plugin-v0.4.29`. This release lets a definition send one failure class
+through each state's route for another (`Def.OnFailureAs`), and lets
+`wftest`'s fuzzer draw values from an enum described with `Enum.Describe`.
+A definition that uses neither is unchanged, hash included.
 
 ### What changed
 
