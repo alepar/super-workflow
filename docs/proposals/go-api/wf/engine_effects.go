@@ -26,9 +26,15 @@ func (c *cycle) applyExternals(in *instance, ex []EffectData) (waiting bool, err
 	p := in.Pending
 	for idx := p.Done; idx < len(ex) && !p.Skip; idx = p.Done {
 		if p.Open != 0 {
-			if resolved, err := c.recoverEdgeIntent(in, p.Open, idx, p.OpenEffect); err != nil || !resolved {
+			openSeq := p.Open
+			if c.intentInFlight(openSeq) {
+				c.noteDetached(in, detachedNote{wait: true, why: fmt.Sprintf("Waiting for effect %d running in another process; "+NextWaitAgain, openSeq)})
+				return true, nil
+			}
+			if resolved, err := c.recoverEdgeIntent(in, openSeq, idx, p.OpenEffect); err != nil || !resolved {
 				return true, err
 			}
+			removeStaleIntentLock(c.resultDir(), openSeq)
 			if in.Pending != p {
 				return true, nil
 			}
@@ -120,7 +126,74 @@ func (c *cycle) applyAs(in *instance, intent int64, idx int, e EffectData, edge 
 	if err != nil {
 		return err
 	}
-	res, aerr := c.e.reg.ApplyAt(c.workspace(), EffectContext{Run: c.run, Instance: in.ID, State: c.st.qualified(in), Sandboxed: c.st.forked, SandboxBin: c.sandboxBin()}, externalOf(e, args.(map[string]any)))
+	ws := c.workspace()
+	at := EffectContext{Run: c.run, Instance: in.ID, State: c.st.qualified(in), Sandboxed: c.st.forked, SandboxBin: c.sandboxBin()}
+	ext := externalOf(e, args.(map[string]any))
+
+	if s, ok := c.e.j.(lockSuspender); ok && !c.dry && c.resultDir() != "" {
+		if releaseIntent, lerr := acquireIntentLock(c.resultDir(), intent); lerr == nil {
+			removeLock := false
+			defer func() { releaseIntent(removeLock) }()
+			beforeLen := len(c.recs)
+			instID := in.ID
+			resume, serr := s.suspendLock(c.run)
+			if serr != nil {
+				return serr
+			}
+			if resume != nil {
+				res, aerr := c.e.reg.ApplyAt(ws, at, ext)
+				// Warm the read cache outside the run lock so re-acquiring the
+				// lock parses 0 bytes under the lock when uncontended, and
+				// pre-fold if another caller appended while suspended.
+				var pre *prefolded
+				if ur, ok := c.e.j.(unlockedReader); ok {
+					if uRecs, uerr := ur.ReadUnlocked(c.run); uerr == nil && len(uRecs) > beforeLen {
+						pre = c.e.preFold(c.run)
+					}
+				}
+				if rerr := resume(); rerr != nil {
+					return rerr
+				}
+				recs, rerr := c.e.j.Records(c.run)
+				if rerr != nil {
+					return rerr
+				}
+				if len(recs) < beforeLen {
+					return fmt.Errorf("%w: run %s has %d records after effect %d, %d before", ErrCorruptJournal, c.run, len(recs), intent, beforeLen)
+				}
+				reloaded := false
+				if len(recs) > beforeLen {
+					if rerr := c.reloadWith(pre, recs); rerr != nil {
+						return rerr
+					}
+					reloaded = true
+					in = c.st.insts[instID]
+				}
+				stillOpen := in != nil && !in.Settled && ((edge && in.Pending != nil && in.Pending.Open == intent) || (!edge && in.Cmd != nil && in.Cmd.Seq == intent && in.Cmd.Result == nil))
+				if stillOpen {
+					if err := c.emitEffectResult(in, intent, idx, e, edge, res, aerr); err != nil {
+						return err
+					}
+				}
+				removeLock = true
+				if reloaded {
+					if c.coordinatorNext {
+						if ferr := turnFence(c.recs, c.caller); ferr != nil {
+							return ferr
+						}
+					}
+					return errRedrive
+				}
+				return nil
+			}
+			removeLock = true
+		}
+	}
+	res, aerr := c.e.reg.ApplyAt(ws, at, ext)
+	return c.emitEffectResult(in, intent, idx, e, edge, res, aerr)
+}
+
+func (c *cycle) emitEffectResult(in *instance, intent int64, idx int, e EffectData, edge bool, res json.RawMessage, aerr error) error {
 	rd := EffectResultData{Intent: intent, Index: idx, OK: aerr == nil, Outcome: "applied"}
 	switch {
 	case errors.Is(aerr, ErrSandboxRefused):
@@ -440,6 +513,9 @@ func (c *cycle) settle(seq int64, applied bool, rr *RunResult, evidence string, 
 	if err := c.checkUntilUnitMutation(in); err != nil {
 		return err
 	}
+	if c.intentInFlight(seq) {
+		return fmt.Errorf("%w: effect %d is still running in another process", ErrRejected, seq)
+	}
 	if by != nil {
 		// SettleAs: what was checked comes with the settlement, and an effect
 		// outside the run is an operator's to settle, never a coordinator
@@ -487,6 +563,7 @@ func (c *cycle) settle(seq int64, applied bool, rr *RunResult, evidence string, 
 	if err := c.emit(in, JournalEffectSettled, 0, d); err != nil {
 		return err
 	}
+	removeStaleIntentLock(c.resultDir(), seq)
 	if d.Refused != nil {
 		if err := c.noteExhausted(in, from, *d.Refused); err != nil {
 			return err

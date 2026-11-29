@@ -1890,11 +1890,15 @@ func (c *cycle) yieldTurn() error {
 // bound again, and every note of what this cycle saw before dropped. The
 // verb's own parameters (its caller, what it hands out) stay.
 func (c *cycle) reload(recs []JournalRecord) error {
+	return c.reloadWith(nil, recs)
+}
+
+func (c *cycle) reloadWith(pre *prefolded, recs []JournalRecord) error {
 	def, err := c.e.defFor(recs[0])
 	if err != nil {
 		return err
 	}
-	st, err := foldRun(recs, def)
+	st, err := foldUnder(pre, recs, def)
 	if err != nil {
 		return err
 	}

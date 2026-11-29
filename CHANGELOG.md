@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### What changed
+
+- **Edge effects and inline `DetachNone` commands run outside the per-run lock (sw-sojf).** Previously, `Apply` for every external edge effect and every `DetachNone` `Command` state ran while the caller held the run's exclusive `flock`, blocking concurrent `prompt`, `validate`, `heartbeat`, `next` and unrelated `done` calls for the duration of the external command. The engine now records `effect_intent`, acquires a per-intent exclusive `flock` on `<run dir>/effects/<seq>.lock`, releases the per-run lock for `Apply`, and re-acquires the run lock to record `effect_result`. While an intent lock is held by a live process, other callers driving the same intent wait on it rather than running crash recovery, `settle` refuses to resolve a live intent, `status` reports the intent as in flight, and a concurrent world snapshot reports unavailable. If the owning process dies, the OS releases the intent lock and normal crash recovery runs on the next call.
+
+### Upgrading
+
+- **Adapters can no longer assume the per-run lock is held during `Apply` (sw-sojf).** Because the run lock is released around edge-effect and `DetachNone` command `Apply` calls, unrelated instances in the same run can advance or run their own effects concurrently while an `Apply` is in flight. A third-party adapter or tool that mutates shared per-run or external state and relied on the engine's run lock for mutual exclusion must synchronize that resource itself.
+- **Transient `effects/<seq>.lock` files in the run directory.** The engine creates `<run dir>/effects/<seq>.lock` while an effect or inline command is in flight and removes it when the intent settles. Tools that inspect, diff, or archive a run directory should treat `effects/` as transient lock state alongside `lock`, not durable journal history.
+
 ## v0.4.31
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`

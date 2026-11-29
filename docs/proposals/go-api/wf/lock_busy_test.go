@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alepar/super-workflow/docs/proposals/go-api/shell"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
@@ -26,23 +25,37 @@ func (w slowWorld) Apply(op string, x wf.ExternalEffect) (json.RawMessage, error
 	return w.clWorld.Apply(op, x)
 }
 
-// busyDef fans out two agent units; the first unit's accepted result takes
-// an edge whose effect runs for the given seconds, under its done's lock.
+type chHold struct{}
+
+// busyDef fans out two agent units; the first unit's accepted result enters a
+// Compute step that holds the run lock for the given seconds. (External edge
+// effects run outside the run lock via per-intent flock; a Compute step still
+// executes under the run lock.)
 func busyDef(seconds string) *wf.Def {
+	hold, err := time.ParseDuration(seconds + "s")
+	if err != nil {
+		panic(err)
+	}
 	child := wf.New("busy-item")
 	w := wf.NewAgent[chWork, chOut](child)
+	c := wf.NewCompute[chHold, chOut](child, func(wf.Ctx) (chOut, error) {
+		time.Sleep(hold)
+		return chOut{OK: true}, nil
+	})
 	ok := wf.NewTerminal[chOK](child, wf.Success)
 	bad := wf.NewTerminal[chBad](child, wf.Stopped)
 	child.OnFailure(wf.Blocked, bad)
 	w.Spec(wf.PromptText("do {{item}}", wf.ChildInput()), wf.Retry[chWork](wf.Const(1), w.To(bad, "gave up")))
-	toOK := w.To(ok, "ok").With(shell.Effect(wf.KeyOf("post-chain"), shell.Run("sleep", seconds)))
+	toHold := w.To(c, "ok")
 	toBad := w.To(bad, "bad")
 	w.Route(func(o chOut, _ wf.Ctx) wf.Edge[chWork] {
 		if o.OK {
-			return toOK
+			return toHold
 		}
 		return toBad
-	}, toOK, toBad)
+	}, toHold, toBad)
+	toOK := c.To(ok, "held")
+	c.Route(func(chOut, wf.Ctx) wf.Edge[chHold] { return toOK }, toOK)
 	res := func(wf.Ctx) chRes { return chRes{} }
 	wf.Yield(ok, res)
 	wf.Yield(bad, res)

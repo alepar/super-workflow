@@ -164,13 +164,16 @@ func (j *fileJournal) Lock(run RunID) (func(), error) {
 	}
 	return func() {
 		j.mu.Lock()
-		if j.held[run] == l {
+		held := j.held[run] == l
+		if held {
 			delete(j.held, run)
 		}
 		j.mu.Unlock()
 		l.release()
-		if h := lockReleaseHook; h != nil {
-			h(run)
+		if held {
+			if h := lockReleaseHook; h != nil {
+				h(run)
+			}
 		}
 	}, nil
 }
@@ -270,6 +273,20 @@ func (j *fileJournal) othersWaiting(run RunID) bool {
 // time, run is no longer held and the error says so: the caller stops
 // appending, and the run's next driver goes on from the journal.
 func (j *fileJournal) yieldLock(run RunID) error {
+	resume, err := j.suspendLock(run)
+	if err != nil {
+		return err
+	}
+	if err := resume(); err != nil {
+		return fmt.Errorf("yielded the run lock to a waiting call and could not take it back: %w", err)
+	}
+	return nil
+}
+
+// suspendLock lets run's held lock go and returns resume to take it back into
+// the same lease through the turnstile. While suspended, other calls can take
+// the run lock without waiting; if resume fails, run is no longer held.
+func (j *fileJournal) suspendLock(run RunID) (func() error, error) {
 	j.mu.Lock()
 	l, ok := j.held[run]
 	if ok {
@@ -277,13 +294,21 @@ func (j *fileJournal) yieldLock(run RunID) error {
 	}
 	j.mu.Unlock()
 	if !ok {
-		return fmt.Errorf("%w: %s", ErrJournalNotLocked, run)
+		return nil, fmt.Errorf("%w: %s", ErrJournalNotLocked, run)
 	}
 	l.release()
-	if err := j.acquire(run, l); err != nil {
-		return fmt.Errorf("yielded the run lock to a waiting call and could not take it back: %w", err)
+	if h := lockReleaseHook; h != nil {
+		h(run)
 	}
-	return nil
+	return func() error {
+		if err := j.acquire(run, l); err != nil {
+			return fmt.Errorf("released the run lock and could not take it back: %w", err)
+		}
+		if h := lockAcquireHook; h != nil {
+			h(run)
+		}
+		return nil
+	}, nil
 }
 
 // flockWait takes the flock without blocking, polling until deadline has

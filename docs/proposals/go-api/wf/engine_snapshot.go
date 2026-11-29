@@ -87,6 +87,9 @@ func (c *cycle) checkpoint(instance, state string, attempt int, before JournalKi
 		if in.Cmd != nil && in.Cmd.Result == nil {
 			return c.emitAs(instance, state, attempt, JournalWorldSnapshot, 0, WorldSnapshotData{Version: 1, Before: before, Unavailable: "world has a command in flight"})
 		}
+		if in.Pending != nil && in.Pending.Open != 0 && c.intentInFlight(in.Pending.Open) {
+			return c.emitAs(instance, state, attempt, JournalWorldSnapshot, 0, WorldSnapshotData{Version: 1, Before: before, Unavailable: "world has an effect in flight"})
+		}
 		live = live || (in.Unit != nil && in.Unit.State.live())
 	}
 	if !live {

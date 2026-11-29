@@ -508,10 +508,11 @@ func TestWorkBudget(t *testing.T) {
 	// 6. done: accepts the final child, runs its 4 external edge effects, joins
 	// the Map, and runs the DetachNone inline Command to reach the terminal.
 	_, doneSnap := measure("done", []string{"done", string(runID), "--claim", claim, "--state-dir", stateDir, "--workspace", ws})
-	// Baseline budget for done's lock acquisitions (sw-w8gh tracks trimming the
-	// dry preflight acquisitions; tighten here when sw-w8gh lands).
-	if doneSnap.lockAcqs > 8 {
-		t.Errorf("done acquired run lock %d times; want <= 8", doneSnap.lockAcqs)
+	// Budget for done's lock acquisitions: 8 baseline (sw-w8gh tracks trimming
+	// the dry preflight acquisitions) + 5 re-acquisitions after releasing the
+	// run lock around the 4 external edge effects and 1 DetachNone command.
+	if doneSnap.lockAcqs > 13 {
+		t.Errorf("done acquired run lock %d times; want <= 13", doneSnap.lockAcqs)
 	}
 	if doneSnap.recordsFoldedUnderLock != 0 || doneSnap.bytesParsedUnderLock != 0 {
 		t.Errorf("done folded %d records / parsed %d bytes under lock; want 0 (preFold)", doneSnap.recordsFoldedUnderLock, doneSnap.bytesParsedUnderLock)
@@ -527,13 +528,12 @@ func TestWorkBudget(t *testing.T) {
 	if doneSnap.commandsApplied != 1 {
 		t.Errorf("done ran %d DetachNone inline command; want 1", doneSnap.commandsApplied)
 	}
-	// Baseline before sw-sojf (unlocked effects/commands via per-intent flock):
-	// all 4 edge effects and the DetachNone command currently execute under the
-	// run lock. sw-sojf tightens both bounds to 0.
-	if doneSnap.effectsUnderLock > 4 || doneSnap.maxEffectsPerHold > 4 {
-		t.Errorf("done ran %d effects under lock (max %d in one hold); baseline bound <= 4", doneSnap.effectsUnderLock, doneSnap.maxEffectsPerHold)
+	// sw-sojf: edge effects and DetachNone inline commands run outside the run
+	// lock, guarded by a per-intent flock on <run dir>/effects/<seq>.lock.
+	if doneSnap.effectsUnderLock != 0 || doneSnap.maxEffectsPerHold != 0 {
+		t.Errorf("done ran %d effects under lock (max %d in one hold); want 0", doneSnap.effectsUnderLock, doneSnap.maxEffectsPerHold)
 	}
-	if doneSnap.commandsUnderLock > 1 {
-		t.Errorf("done ran %d commands under lock; baseline bound <= 1", doneSnap.commandsUnderLock)
+	if doneSnap.commandsUnderLock != 0 {
+		t.Errorf("done ran %d commands under lock; want 0", doneSnap.commandsUnderLock)
 	}
 }

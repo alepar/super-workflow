@@ -184,6 +184,7 @@ docs/proposals/go-api/wf/headless_proc_other.go
 docs/proposals/go-api/wf/headless_supervisor.go
 docs/proposals/go-api/wf/inspect.go
 docs/proposals/go-api/wf/inspect_effects.go
+docs/proposals/go-api/wf/intent_lock.go
 docs/proposals/go-api/wf/journal.go
 docs/proposals/go-api/wf/journal_file.go
 docs/proposals/go-api/wf/journal_mem.go

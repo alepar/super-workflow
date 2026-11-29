@@ -23,6 +23,10 @@ func (o commandOps[S]) execute(c *cycle, in *instance, n *node) error {
 		if cmd.Result != nil {
 			return o.finish(c, in, n, cmd.Result)
 		}
+		if c.intentInFlight(cmd.Seq) {
+			c.noteDetached(in, detachedNote{wait: true, why: fmt.Sprintf("Waiting for effect %d running in another process; "+NextWaitAgain, cmd.Seq)})
+			return nil
+		}
 		// An intent already launched detached settles through the runner,
 		// whatever this process's mode: rerunning it inline while its runner
 		// lives would run the command twice. The mode decides new launches only.

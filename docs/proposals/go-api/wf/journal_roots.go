@@ -82,6 +82,14 @@ func (j *rootedJournal) yieldLock(run RunID) error {
 	return y.yieldLock(run)
 }
 
+func (j *rootedJournal) suspendLock(run RunID) (func() error, error) {
+	s, ok := j.Journal.(lockSuspender)
+	if !ok {
+		return nil, nil
+	}
+	return s.suspendLock(run)
+}
+
 func (j *rootedJournal) set(run RunID, roots PathRoots) {
 	j.mu.Lock()
 	j.active[run] = roots

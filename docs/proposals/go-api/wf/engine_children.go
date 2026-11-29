@@ -142,7 +142,7 @@ func (c *cycle) settleChild(parent, ch *instance, class OutcomeClass) error {
 // idempotent, a failed check) is left as it is, and nothing is applied.
 func (c *cycle) checkOpen(ch *instance) (resolved bool, err error) {
 	seq, e, ok := openIntent(ch)
-	if !ok || e.NonIdempotent {
+	if !ok || e.NonIdempotent || c.intentInFlight(seq) {
 		return false, nil
 	}
 	st, cerr := c.e.reg.CheckAt(c.workspace(), EffectContext{Run: c.run, Instance: ch.ID, Sandboxed: c.st.forked, SandboxBin: c.sandboxBin()}, externalOf(e, e.Args))

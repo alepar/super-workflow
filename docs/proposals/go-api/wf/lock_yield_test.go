@@ -342,15 +342,21 @@ func TestYieldBetweenTwoChainsRunsEachStepOnce(t *testing.T) {
 	r.finish("0.3")
 }
 
-// A step's effects are one step: a waiter gets in before or after both of
-// them, never between them.
-func TestYieldNeverSplitsAStepsEffects(t *testing.T) {
+// External edge effects release the run lock during ApplyAt (sw-sojf), so a
+// waiting prompt proceeds while an effect is in flight (between the edge's
+// first intent and last result) without blocking for the whole step, and both
+// effects still execute exactly once.
+func TestUnlockedEffectsAllowWaiterBetweenEffects(t *testing.T) {
 	r := newChainRun(t, "1", true)
 	r.ready(0)
 	wait := r.doneAsync(0)
 	r.midChain()
+	start := time.Now()
 	if code, _, er := r.call("prompt", r.run, r.units[1].Name, "--state-dir", r.e.state); code != 0 {
 		t.Fatalf("prompt: exit %d: %s", code, er)
+	}
+	if took := time.Since(start); took >= 800*time.Millisecond {
+		t.Errorf("prompt waited %v behind an unlocked edge effect; want immediate completion", took)
 	}
 	if code, er := wait(); code != 0 {
 		t.Fatalf("done: exit %d: %s", code, er)
@@ -369,16 +375,20 @@ func TestYieldNeverSplitsAStepsEffects(t *testing.T) {
 	if first == 0 || last == 0 || fetched == 0 {
 		t.Fatalf("journal lacks the step (%d..%d) or the fetch (%d)", first, last, fetched)
 	}
-	if fetched > first && fetched < last {
-		t.Errorf("the other unit's prompt (seq %d) got in between one step's effects (seq %d..%d)", fetched, first, last)
+	if fetched <= first || fetched >= last {
+		t.Errorf("prompt (seq %d) did not run while step's first effect was unlocked (step effects seq %d..%d)", fetched, first, last)
 	}
+	writeAllocated(t, r.units[1].Output, `{"OK":true}`)
+	r.must("done", r.run, r.units[1].Name, "--state-dir", r.e.state)
+	r.finish("1")
 }
 
 // A done that dies right after it took the lock back from a waiter leaves a
 // journal the run goes on from: the coordinator's next drives the rest of
-// the chain, and each step runs once.
+// the chain, and each step runs once. The compute steps sleep under the run
+// lock so prompt queues on the turnstile and exercises yieldTurn.
 func TestYieldCrashLeavesAJournalTheRunGoesOnFrom(t *testing.T) {
-	r := newChainRun(t, "1", false)
+	r := newComputeHoldChainRun(t, 600*time.Millisecond)
 	r.ready(0)
 	type crash struct{}
 	defer wf.SetYieldedHook(func(wf.RunID) { panic(crash{}) })()
@@ -401,7 +411,76 @@ func TestYieldCrashLeavesAJournalTheRunGoesOnFrom(t *testing.T) {
 	}
 	writeAllocated(t, r.units[1].Output, `{"OK":true}`)
 	r.must("done", r.run, r.units[1].Name, "--state-dir", r.e.state)
-	r.finish("1")
+	r.finish("0")
+}
+
+// newComputeHoldChainRun is newChainRun whose compute steps hold the run lock
+// for hold each, so a concurrent verb queues on the turnstile and triggers
+// yieldTurn between steps.
+func newComputeHoldChainRun(t *testing.T, hold time.Duration) *chainRun {
+	t.Helper()
+	for _, k := range []string{"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "BASH_DEFAULT_TIMEOUT_MS", "HERMES_SESSION_ID", "TERMINAL_TIMEOUT", "CODEX_THREAD_ID", "CODEX_SESSION_ID"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv(wf.NextWaitCapEnv, "")
+	e := newCLIEnv(t)
+	child := wf.New("yield-hold-item")
+	w := wf.NewAgent[chWork, chOut](child)
+	ok := wf.NewTerminal[chOK](child, wf.Success)
+	bad := wf.NewTerminal[chBad](child, wf.Stopped)
+	child.OnFailure(wf.Blocked, bad)
+	w.Spec(wf.PromptText("do {{item}}", wf.ChildInput()), wf.Retry[chWork](wf.Const(1), w.To(bad, "gave up")))
+	holdFn := func(wf.Ctx) (ycOut, error) { time.Sleep(hold); return ycOut{}, nil }
+	c1 := wf.NewCompute[yc1, ycOut](child, holdFn)
+	c2 := wf.NewCompute[yc2, ycOut](child, holdFn)
+	c3 := wf.NewCompute[yc3, ycOut](child, holdFn)
+	c4 := wf.NewCompute[yc4, ycOut](child, holdFn)
+	c5 := wf.NewCompute[yc5, ycOut](child, holdFn)
+	stepEff := func(i int) wf.Effect {
+		return shell.Effect(wf.KeyOf("step", fmt.Sprint(i)), shell.Run("sleep", "0", fmt.Sprint(i)))
+	}
+	toC1 := w.To(c1, "ok")
+	toBad := w.To(bad, "bad")
+	w.Route(func(o chOut, _ wf.Ctx) wf.Edge[chWork] {
+		if o.OK {
+			return toC1
+		}
+		return toBad
+	}, toC1, toBad)
+	e1 := c1.To(c2, "step 1").With(stepEff(1))
+	c1.Route(func(ycOut, wf.Ctx) wf.Edge[yc1] { return e1 }, e1)
+	e2 := c2.To(c3, "step 2").With(stepEff(2))
+	c2.Route(func(ycOut, wf.Ctx) wf.Edge[yc2] { return e2 }, e2)
+	e3 := c3.To(c4, "step 3").With(stepEff(3))
+	c3.Route(func(ycOut, wf.Ctx) wf.Edge[yc3] { return e3 }, e3)
+	e4 := c4.To(c5, "step 4").With(stepEff(4))
+	c4.Route(func(ycOut, wf.Ctx) wf.Edge[yc4] { return e4 }, e4)
+	e5 := c5.To(ok, "step 5").With(stepEff(5))
+	c5.Route(func(ycOut, wf.Ctx) wf.Edge[yc5] { return e5 }, e5)
+	res := func(wf.Ctx) chRes { return chRes{} }
+	wf.Yield(ok, res)
+	wf.Yield(bad, res)
+
+	d := wf.New("yield-hold")
+	m := wf.NewMap[chFan, chItem, string, chRes](d, chItems(1, 2), func(i chItem) string { return fmt.Sprint(i.N) }, wf.Typed[chItem, chRes](child))
+	merged := wf.NewTerminal[chMerged](d, wf.Success)
+	partial := wf.NewTerminal[chPartial](d, wf.Stopped)
+	m.Parallel(2).Join(wf.AllSettled(), m.To(merged, "met"), m.To(partial, "partial"))
+
+	world := &countingWorld{count: map[string]int{}}
+	reg := wf.NewAdapters()
+	if err := reg.Register(world); err != nil {
+		t.Fatal(err)
+	}
+	r := &chainRun{t: t, e: e, cfg: wf.MainConfig{Adapters: reg, Defs: []wf.Registration{{Def: d}}}, world: world}
+	r.run = strings.TrimSpace(r.must("run", d.Name(), "--run-id", "yield-hold", "--state-dir", e.state, "--workspace", e.ws))
+	if err := json.Unmarshal([]byte(r.must("next", r.run, "2", "--state-dir", e.state, "--json")), &r.units); err != nil || len(r.units) != 2 {
+		t.Fatalf("next: %v: %+v", err, r.units)
+	}
+	for _, u := range r.units {
+		r.must("dev", "started", r.run, u.Name, "--session", "s", "--agent", u.Name, "--state-dir", e.state)
+	}
+	return r
 }
 
 // lastIntentAfter reports whether chFan[1]'s chain applied an effect after

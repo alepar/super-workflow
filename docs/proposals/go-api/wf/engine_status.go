@@ -720,6 +720,9 @@ func (c *cycle) recovered(in *instance) bool {
 // effect needs.
 func (c *cycle) effectInFlight(in *instance, seq int64) string {
 	n := "effect " + itoa(int(seq))
+	if c.intentInFlight(seq) {
+		return n + " is running, wait"
+	}
 	if cmd := in.Cmd; cmd != nil && cmd.Result == nil && c.e.opts.EffectRunner != nil && c.resultDir() != "" && (cmd.Started != nil || cmd.Max > 0) {
 		// Read-only, as next reads it: the journaled launch, else the proc
 		// and result files (a launch whose effect_started was lost).
