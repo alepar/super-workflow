@@ -36,7 +36,7 @@ func ruleExplicitPromptOutputs(c *lintCtx) []Problem {
 	scope := append(append([]*Def{}, c.ancestors...), c.d)
 	for _, n := range c.d.nodes {
 		k, ok := n.kind.(*agentKind)
-		if !ok {
+		if !ok || k.prompt.template != nil {
 			continue
 		}
 		named := map[string]bool{}

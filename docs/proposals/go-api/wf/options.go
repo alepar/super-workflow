@@ -51,7 +51,10 @@ type Pred struct {
 // pointer that is not a direct exported field is a RuleBuild problem).
 // Extend by: a new option is a struct field plus a Field handle; callers never
 // name option fields by string.
-type OptionField[T any, V comparable] struct{ name string }
+type OptionField[T any, V comparable] struct {
+	name string
+	def  *Def
+}
 
 // Field builds the handle for the field sel returns. sel runs once, here, on a
 // framework-owned zero T; render, hash and lint never run it.
@@ -60,7 +63,13 @@ func Field[T any, V comparable](o RunOptions[T], sel func(*T) *V) OptionField[T,
 	if err != nil {
 		o.d.misuse(fmt.Sprintf("wf.Field: %v", err))
 	}
-	return OptionField[T, V]{name: name}
+	return OptionField[T, V]{name: name, def: o.d}
+}
+
+// An option field is also a typed template input, preserving the run option's
+// Go type and registered enum values.
+func (f OptionField[T, V]) inputRef() inputDesc {
+	return inputDesc{kind: "option-field", name: f.name, templateOnly: true, typed: templateInputSpec{optionDef: f.def}}
 }
 
 // optionFieldName matches the pointer sel returns against the addresses of T's

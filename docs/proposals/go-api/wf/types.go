@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode/utf8"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 )
 
 // Def is a workflow definition: the root of one lintable, renderable tree.
@@ -55,6 +57,8 @@ type Def struct {
 	defaults   []failureDefault // OnFailure, in declaration order
 	sealed     bool             // seal ran: defaults are edges of the states
 	sealOnce   sync.Once
+
+	contractForm ContractForm
 
 	trackerOnce sync.Once
 	hasTracker  bool
@@ -330,6 +334,7 @@ const (
 	RuleDuplicateName       RuleID = "duplicate-name"
 	RuleBudgetUnwired       RuleID = "budget-unwired"
 	RulePromptCandidates    RuleID = "prompt-candidates"
+	RulePromptTemplate      RuleID = "prompt-template"
 	RuleArtifactNotUpstream RuleID = "artifact-not-upstream"
 	RuleArtifactType        RuleID = "artifact-type-mismatch"
 	RuleEffectKey           RuleID = "effect-key"
@@ -365,16 +370,18 @@ const (
 	RuleAgentOutputPath     RuleID = "agent-output-path"
 	RuleArtifactName        RuleID = "artifact-name"
 	RuleMaxlenTag           RuleID = "maxlen-tag"
+	RuleResultDescription   RuleID = "result-description"
 	RuleArtifactTemplated   RuleID = "artifact-templated" // staged (LintStaged): a note until every client allocates
 	RuleFetchCoverage       RuleID = "fetch-coverage"     // a note: coverage is known only in a paged run
 )
 
-// Severity says whether a finding fails the lint (an error) or only prints (a note).
+// Severity says whether a finding fails lint or prints as advice.
 type Severity int
 
 const (
 	SeverityError Severity = iota // the zero value: every existing rule
 	SeverityNote
+	SeverityWarning
 )
 
 // Problem is one lint finding: a rule id, the qualified state path
@@ -394,19 +401,25 @@ type Problem struct {
 	// parent states that run a child definition ("... -> Host > ChildStart
 	// -> ..."); "" for a finding about a definition as a whole at the root.
 	Route string `json:",omitempty"`
+	// TemplateDiagnostic carries the template parser or check location and code.
+	TemplateDiagnostic *prompttmpl.Diagnostic `json:",omitempty"`
 }
 
-// String renders "<rule> <path>: <msg> (path: <route>)", prefixed "note "
-// for a note.
+// String renders "<rule> <path>: <msg> (path: <route>)", with a severity
+// prefix for advisory findings.
 func (p Problem) String() string {
 	s := fmt.Sprintf("%s %s: %s", p.Rule, p.Path, p.Msg)
 	if p.Route != "" {
 		s += " (path: " + p.Route + ")"
 	}
-	if p.Severity == SeverityNote {
+	switch p.Severity {
+	case SeverityNote:
 		return "note " + s
+	case SeverityWarning:
+		return "warning " + s
+	default:
+		return s
 	}
-	return s
 }
 
 // Outcome is the result recorded by a terminal state. Definition-specific stop

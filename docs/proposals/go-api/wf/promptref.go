@@ -159,7 +159,7 @@ func jsonPointer(doc any, pointer string) (any, bool) {
 // (RulePromptCandidates), and that its item type is the input of the agent's
 // Typed child (RuleBuild). It runs at lint because Typed is called after Spec.
 func lintPromptFor(n *node, p Prompt) []Problem {
-	if p.item == nil {
+	if p.item == nil || p.template != nil {
 		return nil
 	}
 	var out []Problem

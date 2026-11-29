@@ -37,8 +37,8 @@ var allRules = []wf.RuleID{
 	wf.RuleMapPartialFailure, wf.RuleMapWriteOverlap, wf.RuleSubExitUnmapped,
 	wf.RuleSubResultType, wf.RuleSubRecursive, wf.RuleChildNameDuplicate, wf.RuleChildNotExported,
 	wf.RuleHoldEffectOutside, wf.RuleComputeUnavailable, wf.RuleRouteNoCandidates,
-	wf.RuleCounterScope, wf.RuleCounterScopeDef, wf.RulePromptCandidates, wf.RuleMapParallelReview, wf.RuleArtifactName, wf.RuleArtifactTemplated, wf.RuleCommandKey, wf.RuleLiteralModel, wf.RuleAgentSelfEdge, wf.RuleSendBackTarget, wf.RuleSendBackFallback,
-	wf.RuleAgentBlockedRoute, wf.RuleAgentOutputPath, wf.RuleMaxlenTag, wf.RuleFetchCoverage,
+	wf.RuleCounterScope, wf.RuleCounterScopeDef, wf.RulePromptCandidates, wf.RulePromptTemplate, wf.RuleMapParallelReview, wf.RuleArtifactName, wf.RuleArtifactTemplated, wf.RuleCommandKey, wf.RuleLiteralModel, wf.RuleAgentSelfEdge, wf.RuleSendBackTarget, wf.RuleSendBackFallback,
+	wf.RuleAgentBlockedRoute, wf.RuleAgentOutputPath, wf.RuleMaxlenTag, wf.RuleFetchCoverage, wf.RuleResultDescription,
 }
 
 // okDef is a valid agent -> terminal definition; fixtures break one thing in it.
@@ -148,6 +148,11 @@ var ruleCases = []struct {
 		a.Route(func(string, wf.Ctx) wf.Edge[rA] { return wf.Edge[rA]{} })
 		return d
 	}},
+	{wf.RulePromptTemplate, func() *wf.Def {
+		d, a, _, done := okDef("prompt-template")
+		a.Spec(wf.PromptTemplate("unrooted.tmpl.md"), wf.Retry(wf.Const(1), done))
+		return d
+	}},
 	{wf.RulePromptCandidates, func() *wf.Def {
 		d, a, _, done := okDef("prompt-candidates")
 		a.Spec(wf.PromptFor(func(rItem) string { return "" }, nil), wf.Retry(wf.Const(1), done))
@@ -241,6 +246,9 @@ var ruleCases = []struct {
 		return d
 	}},
 	{wf.RuleAgentOutputPath, func() *wf.Def { return outputPathDef[wf.RunPath]("") }},
+	{wf.RuleResultDescription, func() *wf.Def {
+		return outputPathDef[struct{ Summary string }]("")
+	}},
 	{wf.RuleMaxlenTag, func() *wf.Def {
 		type capped struct {
 			N int `json:"n" maxlen:"3"`

@@ -174,11 +174,7 @@ func (s scope) returnedDocument(n *node) (string, error) {
 	if r == nil {
 		return "", nil
 	}
-	doc := struct {
-		Return
-		Prior     json.RawMessage             `json:"prior,omitempty"`
-		Artifacts map[string]returnedArtifact `json:"artifacts,omitempty"`
-	}{Return: *r, Prior: s.in.Outputs[n.name]}
+	doc := returnedPromptDocument{Return: *r, Prior: s.in.Outputs[n.name]}
 	for _, a := range allocatedOf(n) {
 		prior, ok := s.in.Artifacts[a.name]
 		if !ok {
@@ -198,6 +194,12 @@ func (s scope) returnedDocument(n *node) (string, error) {
 		return "", err
 	}
 	return s.promptDocument(raw, "prompt input returned")
+}
+
+type returnedPromptDocument struct {
+	Return
+	Prior     json.RawMessage             `json:"prior,omitempty"`
+	Artifacts map[string]returnedArtifact `json:"artifacts,omitempty"`
 }
 
 type returnedArtifact struct {

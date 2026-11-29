@@ -13,6 +13,7 @@ type jsonField struct {
 	index    []int
 	field    reflect.StructField
 	optional bool
+	quoted   bool
 	tagged   bool
 }
 
@@ -51,7 +52,7 @@ func jsonFields(t reflect.Type) []jsonField {
 			if name == "" {
 				name = f.Name
 			}
-			fields = append(fields, jsonField{name: name, index: path, field: f, tagged: tagged, optional: strings.Contains(","+opts+",", ",omitempty,") || strings.Contains(","+opts+",", ",omitzero,")})
+			fields = append(fields, jsonField{name: name, index: path, field: f, tagged: tagged, optional: strings.Contains(","+opts+",", ",omitempty,") || strings.Contains(","+opts+",", ",omitzero,"), quoted: strings.Contains(","+opts+",", ",string,")})
 		}
 	}
 	collect(t, nil, map[reflect.Type]bool{})

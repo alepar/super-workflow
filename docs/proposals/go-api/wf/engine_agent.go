@@ -98,6 +98,9 @@ func (o agentOps[S, O]) execute(c *cycle, in *instance, n *node) error {
 // false when a failure was journaled instead.
 func (o agentOps[S, O]) render(c *cycle, in *instance, n *node, submit string) (text string, inputs map[string]string, reads []ObservedData, ok bool, err error) {
 	k := o.a.k
+	if k.prompt.template != nil {
+		return c.renderTypedTemplate(in, n, submit)
+	}
 	sc := c.scope(in)
 	text, ok, err = o.promptText(c, in, n)
 	if err != nil || !ok {
@@ -152,30 +155,7 @@ func (o agentOps[S, O]) render(c *cycle, in *instance, n *node, submit string) (
 		reads = append(reads, od)
 	}
 	var b strings.Builder
-	// The rules for the run open every agent prompt the engine issues, ahead
-	// of the definition's text, which stays as written: the same template
-	// dispatched outside the engine carries neither the rules nor a
-	// placeholder for them.
-	b.WriteString(c.rulesHead())
-	if pred := in.Unit; pred != nil && pred.Predecessor != "" && c.fetched(pred.Predecessor) {
-		name := pred.Name
-		if name == "" {
-			name = c.st.unitName(in)
-		}
-		// The two units are named whole: a name is a handle, and a Map key
-		// in it may hold any character, so nothing is cut out of it.
-		fmt.Fprintf(&b, "this is unit %s; the attempt before it, unit %s, was lost while running; its workspace %s may hold partial work\n\n",
-			name, pred.Predecessor, c.workdir(in))
-	}
-	if why := previousRefusal(in); why != nil {
-		b.WriteString(attemptNote("Your predecessor's output was refused", why, "Avoid this."))
-	}
-	if r := in.ReturnedTo[n.name]; r != nil {
-		b.WriteString(attemptNote(fmt.Sprintf("Your earlier output was returned by %s (round %d of %d)", r.From, r.Round, r.Of), r.Reasons, "Your prior output and files follow for revision."))
-	}
-	if why := previousBlocked(in); why != nil {
-		b.WriteString(attemptNote("The attempt before yours ended blocked", why, "The unit was started again with that known: if the same thing still blocks you, run failed again saying what you need."))
-	}
+	b.WriteString(c.promptPreamble(in, n))
 	b.WriteString(strings.TrimRight(text, "\n"))
 	if blk := inputsBlock(ins, used); blk != "" {
 		b.WriteString("\n\n" + blk)
@@ -203,6 +183,35 @@ func (o agentOps[S, O]) render(c *cycle, in *instance, n *node, submit string) (
 		inputs[pi.name] = originals[pi.name]
 	}
 	return b.String(), inputs, reads, true, nil
+}
+
+func (c *cycle) promptPreamble(in *instance, n *node) string {
+	var b strings.Builder
+	// The rules for the run open every agent prompt the engine issues, ahead
+	// of the definition's text, which stays as written: the same template
+	// dispatched outside the engine carries neither the rules nor a
+	// placeholder for them.
+	b.WriteString(c.rulesHead())
+	if pred := in.Unit; pred != nil && pred.Predecessor != "" && c.fetched(pred.Predecessor) {
+		name := pred.Name
+		if name == "" {
+			name = c.st.unitName(in)
+		}
+		// The two units are named whole: a name is a handle, and a Map key
+		// in it may hold any character, so nothing is cut out of it.
+		fmt.Fprintf(&b, "this is unit %s; the attempt before it, unit %s, was lost while running; its workspace %s may hold partial work\n\n",
+			name, pred.Predecessor, c.workdir(in))
+	}
+	if why := previousRefusal(in); why != nil {
+		b.WriteString(attemptNote("Your predecessor's output was refused", why, "Avoid this."))
+	}
+	if r := in.ReturnedTo[n.name]; r != nil {
+		b.WriteString(attemptNote(fmt.Sprintf("Your earlier output was returned by %s (round %d of %d)", r.From, r.Round, r.Of), r.Reasons, "Your prior output and files follow for revision."))
+	}
+	if why := previousBlocked(in); why != nil {
+		b.WriteString(attemptNote("The attempt before yours ended blocked", why, "The unit was started again with that known: if the same thing still blocks you, run failed again saying what you need."))
+	}
+	return b.String()
 }
 
 // previousRefusal is the reasons a later attempt of the state is shown: the
@@ -363,20 +372,15 @@ func (c *cycle) artifactsBlock(in *instance, n *node) (string, error) {
 	if len(as) == 0 {
 		return "", nil
 	}
-	var b strings.Builder
-	b.WriteString("## Artifacts\n\nWrite each artifact this step produces to its allocated path, exactly as printed; done is refused while a required one is missing.\n\n")
+	artifacts := make([]templateArtifact, 0, len(as))
 	for _, a := range as {
 		p, err := c.allocatedPath(in, a)
 		if err != nil {
 			return "", err
 		}
-		opt := ""
-		if a.optional {
-			opt = " (optional: leave it unwritten when there is nothing to record)"
-		}
-		fmt.Fprintf(&b, "- %s: %s%s\n", a.name, p, opt)
+		artifacts = append(artifacts, templateArtifact{Name: a.name, Path: p, Optional: a.optional})
 	}
-	return strings.TrimRight(b.String(), "\n"), nil
+	return templateArtifactBlock(artifacts), nil
 }
 
 // submit takes a submission for the open attempt: journal submitted, then

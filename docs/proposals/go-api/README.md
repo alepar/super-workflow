@@ -522,6 +522,75 @@ Programmatic `Submit` and `Done(Submission)` retain their raw submission
 behavior. Exit codes, instruction fields and flags are documented in
 [COORDINATOR.md](COORDINATOR.md) and the CLI's `--help`.
 
+### Typed prompt templates
+
+Use `wf.PromptTemplate("{assets}/review.tmpl.md", inputs...)` in an agent's
+`Spec` to load a checked Markdown template from the definition's asset root.
+Pass input references the agent can resolve, with `wf.As` to supply their
+template names. `{{name}}` binds an input and `{{name.field}}` selects a JSON
+field. Free text from an upstream output belongs on its own line. The engine
+labels and fences it as data. To use an optional value, first guard it with
+`{{#if present name}}`. Use `wf.OptionalInput` when an input can be absent.
+`wf.Label` and the `prompt:"label"` record field tag opt text into rendering as
+a single inline code span. A label must fit on one line and cannot contain
+control or formatting characters.
+
+An include such as `{{> review/common}}` reads `review/common.tmpl.md` under the
+same root. `{{> review/common#scope}}` includes the declared `scope` section.
+The definition hash includes files reached by these includes. Use
+`.Section("scope")` for a fixed section or
+`wf.PromptTemplateFor(selector, file, sections, inputs...)` to select from a
+declared list for each typed child item. Static checks cover every candidate.
+Model and class matches and per-input `wf.Reference` paging are deferred to
+slice 2b. A paged run delivers the rendered template as text.
+
+Place `{{@contract}}` where the result contract belongs and `{{@submission}}`
+where the agent needs the working directory and exact submit command.
+`{{@artifacts}}` lists allocated output paths. `{{@inputs}}` lets the engine
+show inputs the template does not reference. The engine appends any of these
+blocks missing from the rendered branch. Use `form=types` for a
+compact contract or `form=json` for JSON Schema. Set a definition default with
+`d.ContractForm(wf.ContractTypes)`. The default is JSON Schema.
+
+Both forms derive their field and allowed-value descriptions from Go. Use a
+`description:"..."` struct tag to explain a result field and
+`Enum.Describe(value, text)` to explain a declared enum value.
+`wf lint` warns when a result field has no description.
+
+```go
+type Verdict string
+
+type Review struct {
+    Verdict Verdict `json:"verdict" description:"Whether the change satisfies the acceptance criteria"`
+}
+
+wf.NewEnum(d, "verdict", Verdict("accept"), Verdict("revise")).
+    Describe(Verdict("accept"), "All required checks passed").
+    Describe(Verdict("revise"), "At least one required check failed")
+```
+
+A named workflow binary exposes three offline inspection commands.
+
+```sh
+./workflow wf prompt check --def review
+./workflow wf prompt list --def review
+./workflow wf prompt render --def review --state review/Review --inputs inputs.json
+```
+
+`check` validates template declarations without values, and `list` shows their
+source files, includes, sections and input kinds. Both accept `--assets` to
+check an alternate root. To preview a per-item template, pass a declared
+`--section`. `render` reads a JSON object keyed by declared input name and
+prints the preview as JSON. The response's `parts` preserve any slots the
+preview cannot fill, and `unresolved` lists their names (for example,
+`["submission"]`).
+
+For a preview with an exact submission command or artifact allocation, pass
+`--context context.json`. The `workspace` and optional `output` are absolute
+paths, `submit` is the exact command argv, and `artifacts` maps declared
+artifact names to absolute paths. You can omit the artifact map or omit the
+submission context. The preview uses the context to render its output.
+
 ### Opt-in paged prompt delivery
 
 Start a new run with `--paged-prompts` to trial engine-delivered prompts. The

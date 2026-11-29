@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 )
 
@@ -195,56 +196,59 @@ func (c *cycle) buildPromptPacket(in *instance, u *unit, claim string, who harne
 		packet.Child = u.Claim.Agent
 	}
 	nonce := c.e.opts.Nonce()
-	policies := map[string]string{}
-	if agent, ok := n.kind.(*agentKind); ok {
-		for _, input := range agent.prompt.inputs {
-			d := input.inputRef()
-			key := d.name
-			if d.alias != "" {
-				key = d.alias
-			}
-			policies[key] = d.reference
-		}
-	}
+	agent, isAgent := n.kind.(*agentKind)
 	manifest := ""
-	c.promptPresentation = func(key, value string) (string, error) {
-		rendered := readableInput(value)
-		refID := hashBytes([]byte(u.Name + "/" + key))[:16]
-		original := filepath.ToSlash(filepath.Join("prompt-inputs", hashBytes([]byte(u.Name))[:16], hashBytes([]byte(key))[:16]+".original"))
-		originalNote := "Original retained in the packet journal artifact."
-		if c.e.opts.RunDir != nil && c.e.opts.RunDir(c.run) != "" {
-			originalNote = "Original artifact relative to run directory: " + original
-		}
-		header := "Input: " + key + "\n" + originalNote + "\n"
-		pages, codes, e := pageText(rendered, header, env, func(page int, code string) string {
-			return c.pageFetchLine("read", refID, claim, page, code)
-		}, nonce+refID, commandPrefix, false)
-		if e != nil {
-			return "", e
-		}
-		if len(pages) > 4 || policies[key] != "" {
-			policy := policies[key]
-			if policy == "" {
-				policy = "required"
-			}
-			if policy == "optional" {
-				for i := range pages {
-					pages[i] = strings.Replace(pages[i], "Required prompt page", "Optional input page", 1)
-					pages[i] = strings.Replace(pages[i], "End of required pages.", "End of optional pages.", 1)
+	if !isAgent || agent.prompt.template == nil {
+		policies := map[string]string{}
+		if isAgent {
+			for _, input := range agent.prompt.inputs {
+				d := input.inputRef()
+				key := d.name
+				if d.alias != "" {
+					key = d.alias
 				}
+				policies[key] = d.reference
 			}
-			sections := referenceSections(pages, header, env.Columns, commandPrefix)
-			packet.References[refID] = PromptReference{Name: key, Required: policy == "required", Pages: pages, Codes: codes, Sections: sections}
-			cmd := c.pageFetchLine("read", refID, claim, 1, "")
-			rendered = fmt.Sprintf("%s reference %s (%s), sections/pages 1-%d.\n%s", policy, key, refID, len(pages), cmd)
-			manifest += "\n" + rendered + "\n"
-			rendered += "\nSection index:\n" + strings.Join(sections, "\n")
-		} else {
-			rendered += "\n" + originalNote
 		}
-		return rendered, nil
+		c.promptPresentation = func(key, value string) (string, error) {
+			rendered := readableInput(value)
+			refID := hashBytes([]byte(u.Name + "/" + key))[:16]
+			original := filepath.ToSlash(filepath.Join("prompt-inputs", hashBytes([]byte(u.Name))[:16], hashBytes([]byte(key))[:16]+".original"))
+			originalNote := "Original retained in the packet journal artifact."
+			if c.e.opts.RunDir != nil && c.e.opts.RunDir(c.run) != "" {
+				originalNote = "Original artifact relative to run directory: " + original
+			}
+			header := "Input: " + key + "\n" + originalNote + "\n"
+			pages, codes, e := pageText(rendered, header, env, func(page int, code string) string {
+				return c.pageFetchLine("read", refID, claim, page, code)
+			}, nonce+refID, commandPrefix, false)
+			if e != nil {
+				return "", e
+			}
+			if len(pages) > 4 || policies[key] != "" {
+				policy := policies[key]
+				if policy == "" {
+					policy = "required"
+				}
+				if policy == "optional" {
+					for i := range pages {
+						pages[i] = strings.Replace(pages[i], "Required prompt page", "Optional input page", 1)
+						pages[i] = strings.Replace(pages[i], "End of required pages.", "End of optional pages.", 1)
+					}
+				}
+				sections := referenceSections(pages, header, env.Columns, commandPrefix)
+				packet.References[refID] = PromptReference{Name: key, Required: policy == "required", Pages: pages, Codes: codes, Sections: sections}
+				cmd := c.pageFetchLine("read", refID, claim, 1, "")
+				rendered = fmt.Sprintf("%s reference %s (%s), sections/pages 1-%d.\n%s", policy, key, refID, len(pages), cmd)
+				manifest += "\n" + rendered + "\n"
+				rendered += "\nSection index:\n" + strings.Join(sections, "\n")
+			} else {
+				rendered += "\n" + originalNote
+			}
+			return rendered, nil
+		}
+		defer func() { c.promptPresentation = nil }()
 	}
-	defer func() { c.promptPresentation = nil }()
 	text, inputs, err := p.renderPrompt(c, in, n, c.verbLine("done", args...))
 	if err != nil {
 		return nil, err
@@ -304,58 +308,149 @@ func (c *cycle) buildPromptPacket(in *instance, u *unit, claim string, who harne
 	return packet, nil
 }
 
+type pageBody struct {
+	lines []string
+	cuts  map[int]pageCut // a boundary after lines[:i]; absent means an ordinary cut
+}
+
+type pageCut struct {
+	blocked bool
+	fence   *pageFence
+}
+
+type pageFence struct {
+	open     string // starts a continued data block on the next page
+	openRows int
+	close    string // ends the data block before the continuation command
+}
+
 // readableLines is a presentation only. Originals retain byte-exact values.
 // Non-ASCII runes conservatively cost two columns; control codes are escaped.
-func readableLines(text string, width int, commandPrefix string) []string {
-	var lines []string
-	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
-		if isCommandLine(line, commandPrefix) {
-			lines = append(lines, line)
+// In a prompt body, the cuts also keep each rendered data fence self-contained.
+func readableLines(text string, width int, commandPrefix string, framedData bool) pageBody {
+	source := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	var data []prompttmpl.DataFenceRange
+	if framedData {
+		data = prompttmpl.DataFences(source)
+	}
+	var body pageBody
+	for i := 0; i < len(source); i++ {
+		if len(data) > 0 && i == data[0].Label {
+			block := data[0]
+			body.appendData(source, block, width)
+			i, data = block.Close, data[1:]
 			continue
 		}
-		var b strings.Builder
-		cols := 0
-		for _, r := range line {
-			value := string(r)
-			cost := 1
-			if r > 127 {
-				cost = 2
-			}
-			if unicode.IsControl(r) {
-				value = fmt.Sprintf("\\u%04x", r)
-				cost = len(value)
-			}
-			if cols+cost > width {
-				lines = append(lines, b.String())
-				b.Reset()
-				cols = 0
-			}
-			b.WriteString(value)
-			cols += cost
+		line := source[i]
+		if isCommandLine(line, commandPrefix) {
+			body.lines = append(body.lines, line)
+		} else {
+			body.lines = appendReadableLine(body.lines, line, width)
 		}
-		lines = append(lines, b.String())
 	}
-	return lines
+	return body
+}
+
+func appendReadableLine(lines []string, line string, width int) []string {
+	var b strings.Builder
+	cols := 0
+	for _, r := range line {
+		value := string(r)
+		cost := 1
+		if r > 127 {
+			cost = 2
+		}
+		if unicode.IsControl(r) {
+			value = fmt.Sprintf("\\u%04x", r)
+			cost = len(value)
+		}
+		if cols+cost > width {
+			lines = append(lines, b.String())
+			b.Reset()
+			cols = 0
+		}
+		b.WriteString(value)
+		cols += cost
+	}
+	return append(lines, b.String())
+}
+
+func (b *pageBody) appendData(source []string, block prompttmpl.DataFenceRange, width int) {
+	payload := source[block.Payload:block.Close]
+	size := block.Width
+	for _, line := range payload {
+		size = max(size, longestRun(line, '`')+1)
+	}
+	payloadWidth := width
+	if size+len(block.Info) > width {
+		size = width - len(block.Info)
+		// Wrapped payload lines are shorter than the delimiter, even if a
+		// data value contains a backtick run longer than the page's width.
+		payloadWidth = size - 1
+	}
+	close := strings.Repeat("`", size)
+	opening := append(appendReadableLine(nil, source[block.Label], width), "", close+block.Info)
+	var continued strings.Builder
+	for _, line := range opening {
+		continued.WriteString(line)
+		continued.WriteByte('\n')
+	}
+	fence := &pageFence{open: continued.String(), openRows: len(opening), close: close + "\n"}
+	if b.cuts == nil {
+		b.cuts = map[int]pageCut{}
+	}
+	start := len(b.lines)
+	b.lines = append(b.lines, opening...)
+	for i := start + 1; i <= len(b.lines); i++ {
+		b.cuts[i] = pageCut{blocked: true}
+	}
+	start = len(b.lines)
+	for _, line := range payload {
+		b.lines = appendReadableLine(b.lines, line, payloadWidth)
+	}
+	for i := start + 1; i < len(b.lines); i++ {
+		b.cuts[i] = pageCut{fence: fence}
+	}
+	// The last payload line and the closer belong to the same page. This
+	// also avoids reopening a data block just to close it on the next page.
+	b.cuts[len(b.lines)] = pageCut{blocked: true}
+	b.lines = append(b.lines, close)
+}
+
+func (b pageBody) fit(start, limit int, fixed string, env harness.PromptEnvelope) int {
+	size, rows := len(fixed), strings.Count(fixed, "\n")
+	if fence := b.cuts[start].fence; fence != nil {
+		size += len(fence.open)
+		rows += fence.openRows
+	}
+	fit := start
+	for i := start; i < limit; i++ {
+		size += len(b.lines[i]) + 1
+		rows++
+		if size > env.Bytes || rows > env.Lines {
+			break
+		}
+		cut := b.cuts[i+1]
+		if cut.blocked {
+			continue
+		}
+		if cut.fence == nil || size+len(cut.fence.close) <= env.Bytes && rows+1 <= env.Lines {
+			fit = i + 1
+		}
+	}
+	return fit
 }
 
 func pageText(text, contract string, env harness.PromptEnvelope, next func(int, string) string, nonce, commandPrefix string, commandFirst bool) ([]string, []string, error) {
 	if env.Bytes <= 0 || env.Lines <= 0 || env.Columns < 8 {
 		return nil, nil, fmt.Errorf("invalid prompt envelope")
 	}
-	body := readableLines(text, env.Columns, commandPrefix)
-	rules := strings.Join(readableLines(contract, env.Columns, commandPrefix), "\n") + "\n"
+	// The main prompt can contain rendered data fences. A read reference
+	// contains the original input, so its own text does not declare framing.
+	body := readableLines(text, env.Columns, commandPrefix, commandFirst)
+	rules := strings.Join(readableLines(contract, env.Columns, commandPrefix, false).lines, "\n") + "\n"
 	var pages, codes []string
-	fit := func(fixed string) int {
-		size, lines := len(fixed), strings.Count(fixed, "\n")
-		take := 0
-		for take < len(body) && size+len(body[take])+1 <= env.Bytes && lines+1 <= env.Lines {
-			size += len(body[take]) + 1
-			lines++
-			take++
-		}
-		return take
-	}
-	for len(body) > 0 {
+	for start := 0; start < len(body.lines); {
 		index := len(pages) + 1
 		header := fmt.Sprintf("Required prompt page %06d of 999999\n", index)
 		if index == 1 && commandFirst {
@@ -364,8 +459,12 @@ func pageText(text, contract string, env harness.PromptEnvelope, next func(int, 
 		}
 		code := hashBytes([]byte(nonce + ":" + itoa(index)))[:12]
 		ending := "\nEnd of required pages.\n"
-		if fit(header+rules+ending) == len(body) {
-			pages = append(pages, header+rules+strings.Join(body, "\n")+"\n"+ending)
+		reopen := ""
+		if fence := body.cuts[start].fence; fence != nil {
+			reopen = fence.open
+		}
+		if body.fit(start, len(body.lines), header+rules+ending, env) == len(body.lines) {
+			pages = append(pages, header+rules+reopen+strings.Join(body.lines[start:], "\n")+"\n"+ending)
 			codes = append(codes, code)
 			break
 		}
@@ -375,17 +474,17 @@ func pageText(text, contract string, env harness.PromptEnvelope, next func(int, 
 		if index == 1 {
 			framing += rules
 		}
-		take := fit(framing + footer)
 		// Keep at least one payload line for a last page carrying the contract.
-		if take == len(body) {
-			take--
-		}
-		if take == 0 {
+		take := body.fit(start, len(body.lines)-1, framing+footer, env)
+		if take == start {
 			return nil, nil, fmt.Errorf("prompt envelope cannot fit contract, payload and continuation")
 		}
-		pages = append(pages, framing+strings.Join(body[:take], "\n")+"\n"+footer)
+		if fence := body.cuts[take].fence; fence != nil {
+			footer = fence.close + footer
+		}
+		pages = append(pages, framing+reopen+strings.Join(body.lines[start:take], "\n")+"\n"+footer)
 		codes = append(codes, code)
-		body = body[take:]
+		start = take
 	}
 	for i := range pages {
 		pages[i] = strings.Replace(pages[i], "of 999999", fmt.Sprintf("of %06d", len(pages)), 1)
@@ -527,7 +626,7 @@ func (c *cycle) promptDeliveryStatus() []PromptDeliveryStatus {
 }
 
 func referenceSections(pages []string, header string, width int, commandPrefix string) []string {
-	contractOffset := 1 + len(readableLines(header, width, commandPrefix))
+	contractOffset := 1 + len(readableLines(header, width, commandPrefix, false).lines)
 	var sections []string
 	for i, page := range pages {
 		offset := 1

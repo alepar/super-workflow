@@ -192,6 +192,7 @@ func ruleAgentSelfEdge(c *lintCtx) []Problem {
 var notes = []rule{
 	ruleMapParallelReview,
 	ruleFetchCoverage,
+	ruleResultDescription,
 }
 
 // Notes runs the note rules over the definition and its children. Notes print
@@ -748,6 +749,10 @@ func gateReservation(n *node) Reservation {
 
 func ruleInputUnresolved(c *lintCtx) []Problem {
 	var out []Problem
+	root := c.d
+	if len(c.ancestors) > 0 {
+		root = c.ancestors[0]
+	}
 	params := map[string]bool{}
 	for _, p := range c.d.params {
 		params[p.name] = true
@@ -755,7 +760,14 @@ func ruleInputUnresolved(c *lintCtx) []Problem {
 	for i := range c.states {
 		sv := &c.states[i]
 		n := sv.node
+		if err := templateOptionScope(n, root); err != nil {
+			out = append(out, n.problem(RuleInputUnresolved, "%v", err))
+		}
 		for _, in := range sv.inputs {
+			if in.templateOnly && sv.Template == nil {
+				out = append(out, n.problem(RuleInputUnresolved, "prompt input %s requires PromptTemplate", in.name))
+				continue
+			}
 			switch in.kind {
 			case "param":
 				if !params[in.name] {

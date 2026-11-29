@@ -508,8 +508,8 @@ call	wf/rewind_unchanged.go	cli.rewindUnchanged	strings.Join	1	F9 state identity
 call	wf/rewind_unchanged.go	cli.rewindUnchanged	strings.Split	1	F9 state identity
 call	wf/rewind_unchanged.go	stateID	strings.Cut	1	F9 state identity
 call	wf/rewind_unchanged.go	stateID	strings.Join	1	F9 state identity
+call	wf/routing.go	boundShellWords	strings.FieldsFunc	1	reads the declared legacy ASCII whitespace shell-word list for both render paths
 call	wf/routing.go	promptWord	strings.HasPrefix	1	seed, unclassified
-call	wf/routing.go	quoteBound	strings.FieldsFunc	1	seed, unclassified
 call	wf/routing.go	quoteBound	strings.Join	1	seed, unclassified
 call	wf/routing.go	shellWordText	strings.IndexFunc	1	seed, unclassified
 call	wf/run_path.go	RunPath.validate	strings.HasPrefix	1	RunPath validation

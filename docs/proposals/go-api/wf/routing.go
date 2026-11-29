@@ -139,9 +139,11 @@ func (n *node) to(target State, label string) *edgeData {
 }
 
 type enumData struct {
-	name   string
-	values []string
-	vals   any
+	name         string
+	values       []string
+	vals         any
+	def          *Def
+	descriptions map[int]string
 }
 
 // Enum is a registered closed value set (verdicts, gate answers, script exit
@@ -155,7 +157,7 @@ type Enum[V comparable] struct{ e *enumData }
 
 // NewEnum registers the closed set on d; values render with fmt.Sprint.
 func NewEnum[V comparable](d *Def, name string, values ...V) Enum[V] {
-	ed := &enumData{name: name, vals: append([]V{}, values...)}
+	ed := &enumData{name: name, vals: append([]V{}, values...), def: d}
 	for _, v := range values {
 		ed.values = append(ed.values, fmt.Sprint(v))
 	}
@@ -170,6 +172,40 @@ func (e Enum[V]) Name() string { return e.e.name }
 func (e Enum[V]) Values() []V {
 	vs, _ := e.e.vals.([]V)
 	return append([]V{}, vs...)
+}
+
+// Describe documents the meaning of a declared value in result contracts.
+// Call it while building the definition. A later description for the same
+// value replaces the earlier description.
+func (e Enum[V]) Describe(value V, description string) Enum[V] {
+	d := e.e.def
+	if d.sealed {
+		d.misuse(fmt.Sprintf("Enum.Describe(%s) after the definition was used", e.Name()))
+		return e
+	}
+	description = strings.TrimSpace(description)
+	if description == "" {
+		d.misuse(fmt.Sprintf("Enum.Describe(%s) needs a nonempty description", e.Name()))
+		return e
+	}
+	values := reflect.ValueOf(e.e.vals)
+	v := reflect.ValueOf(&value).Elem()
+	described := false
+	for i := 0; i < values.Len(); i++ {
+		candidate := values.Index(i)
+		if !v.Comparable() || !candidate.Comparable() || !v.Equal(candidate) {
+			continue
+		}
+		if e.e.descriptions == nil {
+			e.e.descriptions = map[int]string{}
+		}
+		e.e.descriptions[i] = description
+		described = true
+	}
+	if !described {
+		d.misuse(fmt.Sprintf("Enum.Describe(%s): %v is not a declared value", e.Name(), value))
+	}
+	return e
 }
 
 // Case maps one value of V to an edge (or to a free-form route) of state S.
@@ -363,14 +399,17 @@ func Joined[S, I any, K comparable, R any](c Ctx, m *Map[S, I, K, R]) MapResult[
 }
 
 type inputDesc struct {
-	reference string
-	kind      string
-	name      string
-	node      *node
-	art       *artifactData
-	alias     string // As: the name a prompt template binds this input under
-	tmpl      string // Bound: the template whose scope-bound value is the input
-	shell     string // ShellBound "word", ShellWords "words": how the bound value is quoted
+	templateOnly      bool
+	referenceDeclared bool // Reference explicitly requested, including legacy shell no-ops
+	typed             templateInputSpec
+	reference         string
+	kind              string
+	name              string
+	node              *node
+	art               *artifactData
+	alias             string // As: the name a prompt template binds this input under
+	tmpl              string // Bound: the template whose scope-bound value is the input
+	shell             string // ShellBound "word", ShellWords "words": how the bound value is quoted
 	// ObservedAs: the observation read at issue and its render of the value.
 	obs    *ObservationDesc
 	render func(json.RawMessage) (string, error)
@@ -465,9 +504,7 @@ func quoteBound(mode, v string) (string, error) {
 	}
 	words := []string{v}
 	if mode == shellWordList {
-		words = strings.FieldsFunc(v, func(r rune) bool {
-			return r == ' ' || r == '\t' || r == '\n' || r == '\r'
-		})
+		words = boundShellWords(v)
 	}
 	for _, w := range words {
 		if err := shellWordText(w); err != nil {
@@ -479,6 +516,13 @@ func quoteBound(mode, v string) (string, error) {
 		out[i] = promptWord(w)
 	}
 	return strings.Join(out, " "), nil
+}
+
+// boundShellWords reads the legacy Bound shell list before it is quoted.
+func boundShellWords(v string) []string {
+	return strings.FieldsFunc(v, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
 }
 
 // promptWord is w as one shell word that cannot start a Markdown block where
@@ -566,6 +610,7 @@ func ChildInput() Input { return childInput{} }
 type Prompt struct {
 	path, text string
 	inputs     []Input
+	template   *templateSpec
 	candidates []string              // PromptFor: declared references, as written
 	item       reflect.Type          // PromptFor: the item type I; nil otherwise
 	sel        func(item any) string // PromptFor: the erased selector; only the Engine runs it
@@ -661,6 +706,7 @@ type referenceInput struct {
 
 func (r referenceInput) inputRef() inputDesc {
 	d := r.in.inputRef()
+	d.referenceDeclared = true
 	if d.shell != "" {
 		return d // presented as bound, never as reference pages
 	}

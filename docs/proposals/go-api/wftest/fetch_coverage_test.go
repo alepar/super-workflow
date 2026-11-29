@@ -200,9 +200,14 @@ func TestFetchCoverageLintNote(t *testing.T) {
 	if ps := d.Lint(); len(ps) != 0 {
 		t.Fatalf("Lint = %v, want none", ps)
 	}
-	ns := d.Notes()
-	if len(ns) != 1 || ns[0].Rule != wf.RuleFetchCoverage || ns[0].Severity != wf.SeverityNote || !strings.Contains(ns[0].Msg, "fetched, never read") {
-		t.Fatalf("Notes = %v, want one fetch-coverage note", ns)
+	var coverage []wf.Problem
+	for _, p := range d.Notes() {
+		if p.Rule == wf.RuleFetchCoverage {
+			coverage = append(coverage, p)
+		}
+	}
+	if len(coverage) != 1 || coverage[0].Severity != wf.SeverityNote || !strings.Contains(coverage[0].Msg, "fetched, never read") {
+		t.Fatalf("fetch coverage notes = %v, want one", coverage)
 	}
 }
 

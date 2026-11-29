@@ -1031,6 +1031,9 @@ func (k *agentKind) view(n *node, v *StateView) {
 	v.Output = k.outType
 	v.Dispatch = hintsOf(k.dispatch).String()
 	switch {
+	case k.prompt.template != nil:
+		v.Prompt = k.prompt.path
+		v.Template = templateViewOf(n)
 	case k.prompt.item != nil:
 		v.Prompt = "one of " + strings.Join(k.prompt.candidates, " | ") + " (by item)"
 		v.PromptCandidates = append([]string{}, k.prompt.candidates...)

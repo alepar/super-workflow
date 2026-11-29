@@ -1,6 +1,7 @@
 package prompttmpl
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
@@ -371,11 +372,15 @@ func parseSlot(name string, args tagReader, pos Position) (Slot, *Diagnostic) {
 			slot.Form = DefaultContract
 			return slot, nil
 		}
-		if args.next() != "form=types" || args.more() {
-			return Slot{}, parseIssue(Syntax, pos, "contract format must be form=types or omitted")
+		switch args.next() {
+		case "form=types":
+			slot.Form = TypesContract
+		case "form=json":
+			slot.Form = JSONContract
+		default:
+			return Slot{}, parseIssue(Syntax, pos, "contract format must be form=types, form=json or omitted")
 		}
-		slot.Form = TypesContract
-		return slot, nil
+		return slot, noArguments(args, pos, name)
 	case "@submission":
 		slot.Kind = SubmissionSlot
 	case "@inputs":
@@ -441,13 +446,13 @@ func validEnumWord(s string) bool {
 	if s == "" {
 		return false
 	}
+	word, number := true, digit(s[0]) || s[0] == '-'
 	for i := range len(s) {
 		b := s[i]
-		if !(letter(b) || digit(b) || b == '_' || b == '-') {
-			return false
-		}
+		word = word && (letter(b) || digit(b) || b == '_' || b == '-')
+		number = number && (digit(b) || b == '.' || b == '+' || b == '-' || b == 'e' || b == 'E')
 	}
-	return true
+	return word || number && json.Valid([]byte(s))
 }
 
 type tagReader struct{ rest string }

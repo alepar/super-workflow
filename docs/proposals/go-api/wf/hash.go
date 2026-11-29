@@ -65,7 +65,7 @@ func definitionHashAssetsIn(d *Def, roots map[string]string, open func(root stri
 		if !ok {
 			root = v.assetRoot
 		}
-		v.Assets, _ = readAssetRefs(root, p.refs[len(assets)], open(root))
+		v.Assets = readAssetRefs(root, p.refs[len(assets)], open(root), false).contents
 		assets = append(assets, v.Assets)
 		for i := range v.Children {
 			walk(&v.Children[i], key+"/")

@@ -1,6 +1,7 @@
 package prompttmpl
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -140,12 +141,27 @@ func (c *checker) copyType(typ *Type, copied map[*Type]*Type, pos Position) *Typ
 		}
 	case List:
 		d.Elem = c.copyType(typ.Elem, copied, pos)
+		d.ElemOptional = typ.ElemOptional
 	case Enum:
 		if len(typ.Values) == 0 {
 			c.issue(InvalidSchema, pos, "an enum requires at least one value")
 		}
 		c.checkVocabulary(typ.Values, pos, "enum")
 		d.Values = slices.Clone(typ.Values)
+		if len(typ.WireValues) != 0 {
+			if len(typ.WireValues) != len(typ.Values) {
+				c.issue(InvalidSchema, pos, "enum case names and JSON values must have the same length")
+				break
+			}
+			d.WireValues = make([]json.RawMessage, len(typ.WireValues))
+			for i, raw := range typ.WireValues {
+				value, err := decodeInput(raw)
+				if key, scalar := scalarEnumCase(value); err != nil || !scalar || key != typ.Values[i] {
+					c.issue(InvalidSchema, pos, "enum case %q must match its scalar JSON value", typ.Values[i])
+				}
+				d.WireValues[i] = slices.Clone(raw)
+			}
+		}
 	case Label:
 		if typ.LabelLimit < 0 {
 			c.issue(InvalidSchema, pos, "label length must be nonnegative")
@@ -153,6 +169,30 @@ func (c *checker) copyType(typ *Type, copied map[*Type]*Type, pos Position) *Typ
 		d.LabelLimit = typ.LabelLimit
 	}
 	return d
+}
+
+// ScalarEnum builds a template enum from declared JSON literals. Each wire
+// value must have a unique case spelling representable in the language.
+func ScalarEnum(values []json.RawMessage) (*Type, error) {
+	if len(values) == 0 {
+		return nil, fmt.Errorf("enum must declare at least one scalar JSON value")
+	}
+	typ := &Type{Kind: Enum, Values: make([]string, 0, len(values)), WireValues: make([]json.RawMessage, 0, len(values))}
+	seen := make(map[string]bool, len(values))
+	for _, value := range values {
+		decoded, err := decodeInput(value)
+		if err != nil {
+			return nil, err
+		}
+		key, scalar := scalarEnumCase(decoded)
+		if !scalar || !validEnumWord(key) || seen[key] {
+			return nil, fmt.Errorf("JSON enum value %s needs a distinct template case word", value)
+		}
+		seen[key] = true
+		typ.Values = append(typ.Values, key)
+		typ.WireValues = append(typ.WireValues, slices.Clone(value))
+	}
+	return typ, nil
 }
 
 func (c *checker) checkVocabulary(values []string, pos Position, what string) {
@@ -377,18 +417,18 @@ func (c *checker) checkEach(il checkedNode, scope checkScope, state *markdownSta
 	il.ref = c.resolve(n.ref, scope, n.pos, true)
 	il.binding = c.next
 	c.next++
-	item := &Type{Kind: JSON}
+	item := Field{Type: &Type{Kind: JSON}}
 	if len(il.ref.fields) != 0 {
 		typ := il.ref.field().Type
 		if typ.Kind == List {
-			item = typ.Elem
+			item = Field{Type: typ.Elem, Optional: typ.ElemOptional}
 		} else {
 			c.issue(TypeMismatch, n.pos, "#each requires a list")
 		}
 	}
 	inner := scope
 	inner.names = maps.Clone(scope.names)
-	inner.names[n.name] = resolvedRef{binding: il.binding, fields: []Field{{Type: item}}}
+	inner.names[n.name] = resolvedRef{binding: il.binding, fields: []Field{item}}
 	inner.loop = true
 	var bodyState, emptyState markdownState
 	var bodySlots, emptySlots slotFlow

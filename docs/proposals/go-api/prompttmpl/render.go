@@ -18,9 +18,18 @@ import (
 // Render evaluates the checked entry using the supplied values. It returns
 // text and unresolved engine slots in order. Only reached inputs are read.
 func (p *Program) Render(values Values, target Target) (Result, error) {
+	return p.RenderWith(func(name string) (json.RawMessage, bool, error) {
+		value, ok := values[name]
+		return value, ok, nil
+	}, target)
+}
+
+// RenderWith evaluates the checked entry with inputs obtained on first use.
+// A reference to an input in an untaken branch does not call source.
+func (p *Program) RenderWith(source ValueSource, target Target) (Result, error) {
 	r := renderer{
 		inputs: p.inputs,
-		values: values,
+		source: source,
 		target: target,
 		bound:  make(map[int]runtimeValue),
 	}
@@ -40,7 +49,7 @@ type runtimeValue struct {
 
 type renderer struct {
 	inputs []string
-	values Values
+	source ValueSource
 	target Target
 	bound  map[int]runtimeValue
 	out    markdownOutput
@@ -147,7 +156,7 @@ func (r *renderer) match(ch checkedNode, index int) error {
 		if err != nil {
 			return err
 		}
-		key = v.value.(string)
+		key, _ = scalarEnumCase(v.value)
 	}
 	body, found := ch.arms[key]
 	if !found {
@@ -167,8 +176,10 @@ func (r *renderer) each(ch checkedNode, index int) error {
 	}
 	defer delete(r.bound, ch.binding)
 	for i, item := range items {
-		if err := checkValueShape(item, typ.Elem); err != nil {
-			return renderProblem(ch.source, InvalidValue, "list item %d: %v", i+1, err)
+		if item != nil || !typ.ElemOptional {
+			if err := checkValueShape(item, typ.Elem); err != nil {
+				return renderProblem(ch.source, InvalidValue, "list item %d: %v", i+1, err)
+			}
 		}
 		r.bound[ch.binding] = runtimeValue{value: item, present: true}
 		if err := r.nodes(ch.body, i+1); err != nil {
@@ -191,7 +202,8 @@ func evaluate(c condition, v runtimeValue) bool {
 			yes = len(raw) != 0
 		}
 	case isCond, inCond:
-		yes = slices.Contains(c.values, v.value.(string))
+		key, _ := scalarEnumCase(v.value)
+		yes = slices.Contains(c.values, key)
 	}
 	return yes != c.not
 }
@@ -200,7 +212,12 @@ func (r *renderer) resolve(ch checkedNode, presence bool) (runtimeValue, *Type, 
 	ref := ch.ref
 	cur, bound := r.bound[ref.binding]
 	if !bound {
-		raw, found := r.values[r.inputs[ref.binding]]
+		name := r.inputs[ref.binding]
+		raw, found, err := r.source(name)
+		if err != nil {
+			pos := ch.source.pos
+			return runtimeValue{}, nil, fmt.Errorf("%s:%d:%d: input %q: %w", pos.File, pos.Line, pos.Column, name, err)
+		}
 		cur.present = found
 		if found {
 			value, err := decodeInput(raw)
@@ -274,6 +291,11 @@ func checkValueShape(value any, typ *Type) error {
 			return nil
 		}
 		return fmt.Errorf("expected a list")
+	case Enum:
+		if matchesEnum(value, typ) {
+			return nil
+		}
+		return fmt.Errorf("value is outside the declared enum")
 	case Flag:
 		if _, ok := value.(bool); ok {
 			return nil
@@ -317,12 +339,64 @@ func checkValueShape(value any, typ *Type) error {
 		if !labelValid(s, typ.LabelLimit) {
 			return fmt.Errorf("label exceeds its length limit or contains control characters")
 		}
-	case Enum:
-		if !slices.Contains(typ.Values, s) {
-			return fmt.Errorf("value is outside the declared enum")
-		}
 	}
 	return nil
+}
+
+func scalarEnumCase(value any) (string, bool) {
+	switch value := value.(type) {
+	case string:
+		return value, true
+	case json.Number:
+		return value.String(), true
+	case bool:
+		return strconv.FormatBool(value), true
+	}
+	return "", false
+}
+
+func matchesEnum(value any, typ *Type) bool {
+	if len(typ.WireValues) == 0 {
+		s, ok := value.(string)
+		return ok && slices.Contains(typ.Values, s)
+	}
+	key, scalar := scalarEnumCase(value)
+	if !scalar {
+		return false
+	}
+	i := slices.Index(typ.Values, key)
+	if i < 0 || i >= len(typ.WireValues) {
+		return false
+	}
+	want, err := decodeInput(typ.WireValues[i])
+	return err == nil && want == value
+}
+
+// FormatInput validates a declared whole input and presents it as a data block.
+// Text declared UntrustedText is presented directly; the other kinds use JSON
+// so their wire values and types remain visible.
+func FormatInput(field Field, raw json.RawMessage) (string, error) {
+	value, err := decodeInput(raw)
+	if err != nil {
+		return "", err
+	}
+	if field.Type == nil {
+		return "", fmt.Errorf("input has no declared type")
+	}
+	if field.Optional && value == nil {
+		return "", nil
+	}
+	if err := checkWholeValue(node{}, value, field.Type); err != nil {
+		return "", err
+	}
+	if field.Type.Kind == UntrustedText {
+		return dataFence(value.(string), ""), nil
+	}
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return dataFence(string(data), "json"), nil
 }
 
 func checkWholeValue(n node, value any, typ *Type) error {
@@ -352,6 +426,9 @@ func checkWholeValue(n node, value any, typ *Type) error {
 		}
 	case List:
 		for _, item := range value.([]any) {
+			if item == nil && typ.ElemOptional {
+				continue
+			}
 			if err := checkWholeValue(n, item, typ.Elem); err != nil {
 				return err
 			}
@@ -405,11 +482,7 @@ func (r *renderer) interpolate(ch checkedNode, value any, typ *Type) error {
 		r.block(n, dataFence(truncate(value.(string), n.limit), ""))
 		return nil
 	default:
-		if typ.Kind == Flag {
-			text = strconv.FormatBool(value.(bool))
-		} else {
-			text = value.(string)
-		}
+		text, _ = scalarEnumCase(value)
 		if !place.fence {
 			text = inlineCode(text)
 		}

@@ -1231,6 +1231,14 @@ func CLIWithEnv(cfg MainConfig, args []string, stdout, stderr io.Writer, env har
 	if cmd == HeadlessSupervisorVerb { // the spawn verb re-executes this binary
 		return RunHeadlessSupervisor(args[1:], stderr)
 	}
+	// Template inspection is offline, so dispatch it before any run or
+	// child resolution. Existing prompt arguments still go to the run verb.
+	if _, extra := cfg.Extra[cmd]; !extra {
+		if verb, rest, ok := templateCommand(cfg, args); ok {
+			return (&cli{cfg: cfg, stdout: stdout, stderr: stderr}).promptTemplateCommand(verb, rest)
+		}
+	}
+
 	disposition := &refusalDisposition{}
 	defer func() {
 		if env == nil || len(harness.Markers(env)) == 0 || code == exitOK || code == exitEnded {

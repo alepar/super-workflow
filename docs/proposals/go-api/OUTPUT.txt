@@ -1,26 +1,101 @@
 #### lint
 lint agentless: ok
+  warning result-description agentless/Localize: result field Sites has no description tag (path: Localize)
+  warning result-description agentless/Localize: result field Sites[].File has no description tag (path: Localize)
+  warning result-description agentless/Localize: result field Sites[].Symbol has no description tag (path: Localize)
+  warning result-description agentless/agentless-repair/Patch: result field Diff has no description tag (path: Localize -[suspects found]-> Repair > Patch)
 lint approval: ok
+  warning result-description approval/Draft: result field Path has no description tag (path: Draft)
+  warning result-description approval/Draft: result field State has no description tag (path: Draft)
+  warning result-description approval/Execute: result field Summary has no description tag (path: Draft -[plan written]-> Approve -[approved]-> Execute)
 lint broaden: ok
+  warning result-description broaden/Answer: result field Confidence has no description tag (path: Answer)
+  warning result-description broaden/Answer: result field Text has no description tag (path: Answer)
+  warning result-description broaden/AnswerWider: result field Confidence has no description tag (path: Answer -[unsure: re-run with broadened context]-> AnswerWider)
+  warning result-description broaden/AnswerWider: result field Text has no description tag (path: Answer -[unsure: re-run with broadened context]-> AnswerWider)
 lint checkrepair: ok
+  warning result-description checkrepair/Repair: result field Summary has no description tag (path: RunTests -[tests fail: capture stderr]-> CaptureFailure -[stderr to the repair agent]-> Repair)
 lint critique: ok
+  warning result-description critique/Draft: result field Body has no description tag (path: Draft)
+  warning result-description critique/Critique: result field Notes has no description tag (path: Draft -[drafted]-> Critique)
+  warning result-description critique/Critique: result field Verdict has no description tag (path: Draft -[drafted]-> Critique)
 lint dispatch: ok
+  warning result-description dispatch/dispatch-item/Review: result field Reviewed has no description tag (path: Fan > Review)
 lint escalation: ok
+  warning result-description escalation/Cheap: result field Patch has no description tag (path: Cheap)
+  warning result-description escalation/Cheap: result field Status has no description tag (path: Cheap)
+  warning result-description escalation/Cheap: result field Tests has no description tag (path: Cheap)
+  warning result-description escalation/Strong: result field Patch has no description tag (path: Cheap -[escalate to the strong tier]-> Strong)
+  warning result-description escalation/Strong: result field Status has no description tag (path: Cheap -[escalate to the strong tier]-> Strong)
+  warning result-description escalation/Strong: result field Tests has no description tag (path: Cheap -[escalate to the strong tier]-> Strong)
 lint fanout: ok
+  warning result-description fanout/fanout-item/Work: result field Summary has no description tag (path: Fan > Work)
+  warning result-description fanout/fanout-item/Work: result field Tested has no description tag (path: Fan > Work)
 lint feature: ok
+  warning result-description feature/Design: result field tasks has no description tag (path: Setup -[isolated integration workspace]-> Design)
+  warning result-description feature/Design: result field tasks[].acceptance has no description tag (path: Setup -[isolated integration workspace]-> Design)
+  warning result-description feature/Design: result field tasks[].files has no description tag (path: Setup -[isolated integration workspace]-> Design)
+  warning result-description feature/Design: result field tasks[].id has no description tag (path: Setup -[isolated integration workspace]-> Design)
+  warning result-description feature/Design: result field tasks[].title has no description tag (path: Setup -[isolated integration workspace]-> Design)
+  warning result-description feature/DesignReview: result field rows has no description tag (path: Setup -[isolated integration workspace]-> Design -[review the design]-> DesignReview)
+  warning result-description feature/DesignReview: result field rows[].evidence has no description tag (path: Setup -[isolated integration workspace]-> Design -[review the design]-> DesignReview)
+  warning result-description feature/DesignReview: result field rows[].id has no description tag (path: Setup -[isolated integration workspace]-> Design -[review the design]-> DesignReview)
+  warning result-description feature/DesignReview: result field rows[].met has no description tag (path: Setup -[isolated integration workspace]-> Design -[review the design]-> DesignReview)
+  warning result-description feature/DesignReview: result field rows[].tasks has no description tag (path: Setup -[isolated integration workspace]-> Design -[review the design]-> DesignReview)
+  warning result-description feature/Fix: result field head has no description tag (path: Setup -[isolated integration workspace]-> Design -[design revision cap: retain open reasons]-> PrepareTasks -[dispatch independent tasks]-> Tasks -[all tasks merged]-> Verify -[pin clean integration commit for verification]-> Suite -[suite red]-> Fix)
+  warning result-description feature/Fix: result field summary has no description tag (path: Setup -[isolated integration workspace]-> Design -[design revision cap: retain open reasons]-> PrepareTasks -[dispatch independent tasks]-> Tasks -[all tasks merged]-> Verify -[pin clean integration commit for verification]-> Suite -[suite red]-> Fix)
+  warning result-description feature/ResolveBaseMerge: result field head has no description tag (path: Setup -[isolated integration workspace]-> Design -[design revision cap: retain open reasons]-> PrepareTasks -[dispatch independent tasks]-> Tasks -[task failed: not ready]-> Report -[human reviews readiness]-> Approve -[human approved pinned base merge]-> BaseMerge -[resolve base merge failure]-> ResolveBaseMerge)
+  warning result-description feature/ResolveBaseMerge: result field summary has no description tag (path: Setup -[isolated integration workspace]-> Design -[design revision cap: retain open reasons]-> PrepareTasks -[dispatch independent tasks]-> Tasks -[task failed: not ready]-> Report -[human reviews readiness]-> Approve -[human approved pinned base merge]-> BaseMerge -[resolve base merge failure]-> ResolveBaseMerge)
+  warning result-description feature/feature-task/Implement: result field head has no description tag (path: Setup -[isolated integration workspace]-> Design -[design revision cap: retain open reasons]-> PrepareTasks -[dispatch independent tasks]-> Tasks > StartTask -[isolated task workspace]-> Implement)
+  warning result-description feature/feature-task/Implement: result field summary has no description tag (path: Setup -[isolated integration workspace]-> Design -[design revision cap: retain open reasons]-> PrepareTasks -[dispatch independent tasks]-> Tasks > StartTask -[isolated task workspace]-> Implement)
+  warning result-description feature/feature-task/Review: result field rows has no description tag (path: Setup -[isolated integration workspace]-> Design -[design revision cap: retain open reasons]-> PrepareTasks -[dispatch independent tasks]-> Tasks > StartTask -[isolated task workspace]-> Implement -[check committed task]-> Check -[tests pass]-> Review)
+  warning result-description feature/feature-task/Review: result field rows[].evidence has no description tag (path: Setup -[isolated integration workspace]-> Design -[design revision cap: retain open reasons]-> PrepareTasks -[dispatch independent tasks]-> Tasks > StartTask -[isolated task workspace]-> Implement -[check committed task]-> Check -[tests pass]-> Review)
+  warning result-description feature/feature-task/Review: result field rows[].id has no description tag (path: Setup -[isolated integration workspace]-> Design -[design revision cap: retain open reasons]-> PrepareTasks -[dispatch independent tasks]-> Tasks > StartTask -[isolated task workspace]-> Implement -[check committed task]-> Check -[tests pass]-> Review)
+  warning result-description feature/feature-task/Review: result field rows[].met has no description tag (path: Setup -[isolated integration workspace]-> Design -[design revision cap: retain open reasons]-> PrepareTasks -[dispatch independent tasks]-> Tasks > StartTask -[isolated task workspace]-> Implement -[check committed task]-> Check -[tests pass]-> Review)
+  warning result-description feature/feature-task/Review: result field rows[].tasks has no description tag (path: Setup -[isolated integration workspace]-> Design -[design revision cap: retain open reasons]-> PrepareTasks -[dispatch independent tasks]-> Tasks > StartTask -[isolated task workspace]-> Implement -[check committed task]-> Check -[tests pass]-> Review)
+  warning result-description feature/feature-task/ResolveTaskMerge: result field head has no description tag (path: Setup -[isolated integration workspace]-> Design -[design revision cap: retain open reasons]-> PrepareTasks -[dispatch independent tasks]-> Tasks > StartTask -[isolated task workspace]-> Implement -[check committed task]-> Check -[tests pass]-> Review -[resolve task merge failure]-> ResolveTaskMerge)
+  warning result-description feature/feature-task/ResolveTaskMerge: result field summary has no description tag (path: Setup -[isolated integration workspace]-> Design -[design revision cap: retain open reasons]-> PrepareTasks -[dispatch independent tasks]-> Tasks > StartTask -[isolated task workspace]-> Implement -[check committed task]-> Check -[tests pass]-> Review -[resolve task merge failure]-> ResolveTaskMerge)
 lint gatedchain: ok
+  warning result-description gatedchain/Draft: result field Path has no description tag (path: Draft)
+  warning result-description gatedchain/Expand: result field Path has no description tag (path: Draft -[outline accepted]-> Vet -[vet passed]-> Expand)
 lint noprogress: ok
+  warning result-description noprogress/Fix: result field FailingIDs has no description tag (path: Fix)
+  warning result-description noprogress/Fix: result field Summary has no description tag (path: Fix)
 lint orchestrator: ok
+  warning result-description orchestrator/Lead: result field Tasks has no description tag (path: Lead)
+  warning result-description orchestrator/Lead: result field Tasks[].Brief has no description tag (path: Lead)
+  warning result-description orchestrator/Lead: result field Tasks[].ID has no description tag (path: Lead)
+  warning result-description orchestrator/orchestrator-worker/Worker: result field Summary has no description tag (path: Lead -[tasks listed]-> Fan > Worker)
 lint park: ok
 lint resumable: ok
+  warning result-description resumable/Verify: result field Published has no description tag (path: Fetch -[fetched]-> Transform -[transformed]-> Publish -[crash window: verify before repeating]-> Verify)
 lint router: ok
+  warning result-description router/Classify: result field Kind has no description tag (path: Classify)
+  warning result-description router/Classify: result field Reason has no description tag (path: Classify)
 lint sendback: ok
+  warning result-description sendback/Draft: result field Summary has no description tag (path: Draft)
+  warning result-description sendback/Review: result field Findings has no description tag (path: Draft -[drafted]-> Review)
+  warning result-description sendback/Review: result field OK has no description tag (path: Draft -[drafted]-> Review)
 lint stale: ok
+  warning result-description stale/Review: result field Approve has no description tag (path: AwaitHead -[head moved]-> Review)
 lint tour: ok
+  warning result-description tour/Plan: result field Tasks has no description tag (path: Plan)
+  warning result-description tour/Plan: result field Tasks[].ID has no description tag (path: Plan)
+  warning result-description tour/Plan: result field Tasks[].Title has no description tag (path: Plan)
+  warning result-description tour/Review: result field Rows has no description tag (path: Plan -[planned]-> Review)
+  warning result-description tour/Review: result field Rows[].Evidence has no description tag (path: Plan -[planned]-> Review)
+  warning result-description tour/Review: result field Rows[].ID has no description tag (path: Plan -[planned]-> Review)
+  warning result-description tour/Review: result field Rows[].Met has no description tag (path: Plan -[planned]-> Review)
+  warning result-description tour/tour-task/Implement: result field Summary has no description tag (path: Plan -[revision cap: build the latest plan]-> Build > Implement)
 lint tournament: ok
   note map-parallel-review tournament/Judges: Parallel(3) caps this Map; keep it only as a semantic limit (one merge at a time, a serial hot file): throughput is the n the coordinator passes to wf next (path: Judges)
+  warning result-description tournament/tournament-judge/Judge: result field Candidate has no description tag (path: Judges > Judge)
+  warning result-description tournament/tournament-judge/Judge: result field Score has no description tag (path: Judges > Judge)
 lint typedexit: ok
+  warning result-description typedexit/Work: result field Exit has no description tag (path: Work)
+  warning result-description typedexit/Work: result field Summary has no description tag (path: Work)
 lint unavailable: ok
+  warning result-description unavailable/Triage: result field Summary has no description tag (path: Triage)
 
 #### graph agentless
 agentless v0 — 7 states, start: Localize
@@ -1380,13 +1455,17 @@ ok  	github.com/alepar/super-workflow/docs/proposals/go-api/examples/tour
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/examples/tournament
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/examples/typedexit
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/examples/unavailable
+ok  	github.com/alepar/super-workflow/docs/proposals/go-api/form
+?   	github.com/alepar/super-workflow/docs/proposals/go-api/form/formtest	[no test files]
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/fsx
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/gh
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/git
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/harness
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/harness/agytest
+?   	github.com/alepar/super-workflow/docs/proposals/go-api/internal/foldcheck	[no test files]
 ?   	github.com/alepar/super-workflow/docs/proposals/go-api/internal/harnessfixture	[no test files]
 ?   	github.com/alepar/super-workflow/docs/proposals/go-api/internal/testgit	[no test files]
+ok  	github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/shell
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/sink
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/tools/reanchor

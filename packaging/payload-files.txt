@@ -47,6 +47,7 @@ docs/proposals/go-api/form/formtest/formtest.go
 docs/proposals/go-api/form/kinds.go
 docs/proposals/go-api/form/paths.go
 docs/proposals/go-api/form/revs.go
+docs/proposals/go-api/form/templates.go
 docs/proposals/go-api/fsx/fsx.go
 docs/proposals/go-api/fsx/runtime.go
 docs/proposals/go-api/gh/gh.go
@@ -83,6 +84,7 @@ docs/proposals/go-api/prompttmpl/check.go
 docs/proposals/go-api/prompttmpl/lexer.go
 docs/proposals/go-api/prompttmpl/markdown.go
 docs/proposals/go-api/prompttmpl/parse.go
+docs/proposals/go-api/prompttmpl/reachable.go
 docs/proposals/go-api/prompttmpl/render.go
 docs/proposals/go-api/prompttmpl/types.go
 docs/proposals/go-api/shell/detached.go
@@ -202,6 +204,7 @@ docs/proposals/go-api/wf/main_headless.go
 docs/proposals/go-api/wf/main_manufacture.go
 docs/proposals/go-api/wf/main_params.go
 docs/proposals/go-api/wf/main_run.go
+docs/proposals/go-api/wf/main_template.go
 docs/proposals/go-api/wf/manufacture.go
 docs/proposals/go-api/wf/mermaid.go
 docs/proposals/go-api/wf/next_wait.go
@@ -226,6 +229,7 @@ docs/proposals/go-api/wf/recovery.go
 docs/proposals/go-api/wf/reject.go
 docs/proposals/go-api/wf/render.go
 docs/proposals/go-api/wf/replay.go
+docs/proposals/go-api/wf/result_description.go
 docs/proposals/go-api/wf/result_run_paths.go
 docs/proposals/go-api/wf/retry.go
 docs/proposals/go-api/wf/rewind_unchanged.go
@@ -253,6 +257,10 @@ docs/proposals/go-api/wf/stats.go
 docs/proposals/go-api/wf/status_snapshot.go
 docs/proposals/go-api/wf/status_view.go
 docs/proposals/go-api/wf/stop.go
+docs/proposals/go-api/wf/template_assets.go
+docs/proposals/go-api/wf/template_contract.go
+docs/proposals/go-api/wf/template_inputs.go
+docs/proposals/go-api/wf/template_render.go
 docs/proposals/go-api/wf/tracker_rules.go
 docs/proposals/go-api/wf/types.go
 docs/proposals/go-api/wftest/agent_steps.go

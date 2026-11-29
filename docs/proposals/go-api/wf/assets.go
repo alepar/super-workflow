@@ -2,9 +2,11 @@ package wf
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -46,7 +48,8 @@ func assetContents(root string, states []StateView) (map[string]string, []Proble
 
 // assetContentsIn is assetContents reading through fsys.
 func assetContentsIn(root string, states []StateView, fsys assetFS) (map[string]string, []Problem) {
-	return readAssetRefs(root, assetRefs(states), fsys)
+	reads := readAssetRefs(root, assetRefs(states), fsys, true)
+	return reads.contents, reads.problems
 }
 
 // stateAssetRefs is one state's asset references, in first-reference order
@@ -54,6 +57,8 @@ func assetContentsIn(root string, states []StateView, fsys assetFS) (map[string]
 // out), with the problems found collecting them.
 type stateAssetRefs struct {
 	node     *node
+	path     string
+	template bool
 	rels     []string
 	problems []Problem
 }
@@ -64,7 +69,7 @@ func assetRefs(states []StateView) []stateAssetRefs {
 	var out []stateAssetRefs
 	seen := map[string]bool{}
 	for _, s := range states {
-		sr := stateAssetRefs{node: s.node}
+		sr := stateAssetRefs{node: s.node, path: s.Path}
 		var refs, texts []string
 		add := func(value string, prompt bool) {
 			if _, tail, ok := strings.Cut(value, "="); ok && strings.HasPrefix(tail, "{assets}/") {
@@ -81,11 +86,14 @@ func assetRefs(states []StateView) []stateAssetRefs {
 			}
 		}
 		if kind, ok := s.node.kind.(*agentKind); ok {
-			if kind.prompt.path != "" {
-				add(kind.prompt.path, true)
-			}
-			for _, ref := range kind.prompt.candidates {
-				add(ref, true)
+			sr.template = kind.prompt.template != nil
+			if !sr.template {
+				if kind.prompt.path != "" {
+					add(kind.prompt.path, true)
+				}
+				for _, ref := range kind.prompt.candidates {
+					add(ref, true)
+				}
 			}
 			texts = append(texts, kind.prompt.text)
 			for _, input := range kind.prompt.inputs {
@@ -155,18 +163,54 @@ func assetRefs(states []StateView) []stateAssetRefs {
 	return out
 }
 
+type assetReads struct {
+	contents      map[string]string
+	templateFiles map[*node][]string
+	problems      []Problem
+}
+
 // readAssetRefs reads each reference under root through fsys: a file's
-// content digest, "directory", or "unavailable" with a problem.
-func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS) (map[string]string, []Problem) {
-	var contents map[string]string
-	var problems []Problem
+// content digest, "directory", or "unavailable" with a problem. The typed
+// template dependency graph is also available per state for state IDs.
+func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS, check bool) assetReads {
+	var reads assetReads
+	var templates assetFS
 	for _, sr := range refs {
-		problems = append(problems, sr.problems...)
-		for _, rel := range sr.rels {
-			if contents == nil {
-				contents = map[string]string{}
+		reads.problems = append(reads.problems, sr.problems...)
+		if sr.template {
+			if templates == nil {
+				var closeRoot func()
+				templates, closeRoot = templateAssetFiles(root, fsys)
+				defer closeRoot()
 			}
-			contents[rel] = "unavailable"
+			var t *checkedTemplate
+			var err error
+			if check {
+				t, err = loadTemplate(sr.node, templates)
+			} else {
+				t, _, _, err = captureTemplate(sr.node, templates)
+			}
+			reads.problems = append(reads.problems, templateProblems(sr.path, err)...)
+			if reads.contents == nil {
+				reads.contents = map[string]string{}
+			}
+			files := slices.Sorted(maps.Keys(t.sources))
+			if reads.templateFiles == nil {
+				reads.templateFiles = map[*node][]string{}
+			}
+			reads.templateFiles[sr.node] = files
+			for _, file := range files {
+				reads.contents[file] = "sha256:" + hashBytes([]byte(t.sources[file]))
+			}
+		}
+		for _, rel := range sr.rels {
+			if _, seen := reads.contents[rel]; seen {
+				continue // a typed template's bytes were already read through confinement
+			}
+			if reads.contents == nil {
+				reads.contents = map[string]string{}
+			}
+			reads.contents[rel] = "unavailable"
 			var err error
 			switch {
 			case root == "":
@@ -178,22 +222,22 @@ func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS) (map[string
 				info, err = fsys.Stat(rel)
 				if err == nil {
 					if info.IsDir() {
-						contents[rel] = "directory"
+						reads.contents[rel] = "directory"
 					} else {
 						var data []byte
 						data, err = fsys.ReadFile(rel)
 						if err == nil {
-							contents[rel] = "sha256:" + hashBytes(data)
+							reads.contents[rel] = "sha256:" + hashBytes(data)
 						}
 					}
 				}
 			}
 			if err != nil {
-				problems = append(problems, sr.node.problem(RuleBuild, "asset %q: %v", rel, err))
+				reads.problems = append(reads.problems, sr.node.problem(RuleBuild, "asset %q: %v", rel, err))
 			}
 		}
 	}
-	return contents, problems
+	return reads
 }
 
 func ruleAssets(c *lintCtx) []Problem {
@@ -302,6 +346,6 @@ func assetProblems(d *Def, roots map[string]string) []Problem {
 			walk(child, key+"/")
 		}
 	}
-	walk(Inspect(d), "")
+	walk(inspectStructure(d), "")
 	return out
 }

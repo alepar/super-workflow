@@ -298,8 +298,11 @@ func TestMainSubcommands(t *testing.T) {
 		c := run(args, defs, &o, &e)
 		return c, o.String(), e.String()
 	}
-	// validDef's Map is Parallel(2): the lint passes and prints the note.
-	if c, o, _ := call([]string{"lint"}, validDef()); c != 0 || !strings.HasPrefix(o, "lint valid: ok\n  note map-parallel-review valid/wFan: Parallel(2) caps this Map") || strings.Count(o, "\n") != 2 {
+	// Lint passes and prints the Map note and the result description warning.
+	if c, o, _ := call([]string{"lint"}, validDef()); c != 0 ||
+		!strings.HasPrefix(o, "lint valid: ok\n  note map-parallel-review valid/wFan: Parallel(2) caps this Map") ||
+		!strings.Contains(o, "warning result-description valid/wWrite: result field V has no description tag") ||
+		strings.Count(o, "\n") != 3 {
 		t.Errorf("lint valid = %d %q", c, o)
 	}
 	nd := New("noted")

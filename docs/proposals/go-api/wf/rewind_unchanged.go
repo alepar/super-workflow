@@ -65,18 +65,22 @@ func stateIDs(d *Def, roots map[string]string) map[string]string {
 		}
 		refs := p.refs[i]
 		i++
-		assets, _ := readAssetRefs(root, refs, hostAssets(root))
+		reads := readAssetRefs(root, refs, hostAssets(root), false)
 		for _, sv := range v.States {
 			var read map[string]string
 			for _, sr := range refs {
 				if sr.node != sv.node {
 					continue
 				}
-				for _, rel := range sr.rels {
+				files := sr.rels
+				if includes := reads.templateFiles[sr.node]; len(includes) > 0 {
+					files = append(slices.Clone(files), includes...)
+				}
+				for _, rel := range files {
 					if read == nil {
 						read = map[string]string{}
 					}
-					read[rel] = assets[rel]
+					read[rel] = reads.contents[rel]
 				}
 			}
 			out[v.Name+"/"+sv.Name] = stateID(v, sv, read, shape)
@@ -122,7 +126,8 @@ func stateID(v *DefView, sv StateView, assets map[string]string, shape map[strin
 			Inputs     []string
 			Assets     map[string]string
 			Question   string
-		}{sv.Prompt, sv.PromptCandidates, sv.Inputs, assets, sv.Question}),
+			Template   *templateView `json:",omitempty"`
+		}{sv.Prompt, sv.PromptCandidates, sv.Inputs, assets, sv.Question, sv.Template}),
 		"c": shortHash(struct {
 			Checks, Observes []string
 			DoneWhen         string

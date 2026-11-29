@@ -163,3 +163,14 @@ func TestParsePreservesPhysicalLineEndingsAndLocations(t *testing.T) {
 		}
 	}
 }
+
+func TestExplicitJSONContract(t *testing.T) {
+	set, problems := Parse(map[string]string{"state.tmpl.md": "{{@contract form=json}}\n"})
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	parsed := set.docs["state.tmpl.md"].nodes
+	if len(parsed) < 1 || parsed[0].slot != (Slot{Kind: ContractSlot, Form: JSONContract}) {
+		t.Fatalf("parsed contract slot = %+v", parsed)
+	}
+}

@@ -108,6 +108,7 @@ type StateView struct {
 	Observes          []string
 	DoneWhen          string
 	Prompt            string
+	Template          *templateView `json:",omitempty"`
 	// PromptFor candidates; omitted otherwise so other definitions' hashes do not change
 	PromptCandidates []string `json:",omitempty"`
 	Argv             []string

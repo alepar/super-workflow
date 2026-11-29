@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 )
@@ -49,12 +50,18 @@ func submissionBlock(t reflect.Type, enums []*enumData, workspace, submit string
 // outputSchema returns the indented JSON schema of t. Keys are sorted, so the
 // text is deterministic for a fixed type and Enum set.
 func outputSchema(t reflect.Type, enums []*enumData) string {
-	w := &schemaWalk{enums: enums, active: map[reflect.Type]bool{}}
-	b, err := json.MarshalIndent(w.of(t), "", "  ")
+	b, err := json.MarshalIndent(resultSchema(t, enums), "", "  ")
 	if err != nil {
 		panic("wf: marshalling an output schema: " + err.Error()) // maps of strings and Enum values
 	}
 	return string(b)
+}
+
+// resultSchema is the shared set of wire-format facts for both contract
+// renderers and the schema export.
+func resultSchema(t reflect.Type, enums []*enumData) map[string]any {
+	w := &schemaWalk{enums: enums, active: map[reflect.Type]bool{}}
+	return w.of(t)
 }
 
 type schemaWalk struct {
@@ -64,8 +71,22 @@ type schemaWalk struct {
 
 func (w *schemaWalk) of(t reflect.Type) map[string]any {
 	s := w.shape(t)
-	if vals := w.enumValues(t); vals != nil {
+	if e := enumFor(t, w.enums); e != nil {
+		vals := enumSchemaValues(e)
 		s["enum"] = vals
+		if len(e.descriptions) > 0 {
+			// Keep the original value set for existing consumers. Each
+			// const branch carries the annotation for that wire value.
+			alternatives := make([]map[string]any, len(vals))
+			for i, value := range vals {
+				item := map[string]any{"const": value}
+				if text := e.descriptions[i]; text != "" {
+					item["description"] = text
+				}
+				alternatives[i] = item
+			}
+			s["anyOf"] = alternatives
+		}
 	}
 	return s
 }
@@ -73,21 +94,19 @@ func (w *schemaWalk) of(t reflect.Type) map[string]any {
 // enumValues returns the registered Enum values of t. Only a named type can
 // identify an Enum: NewEnum over plain strings must not constrain every string.
 func (w *schemaWalk) enumValues(t reflect.Type) []any {
-	if t.PkgPath() == "" {
-		return nil
-	}
-	for _, e := range w.enums {
-		vals := reflect.ValueOf(e.vals)
-		if vals.Kind() != reflect.Slice || vals.Type().Elem() != t {
-			continue
-		}
-		out := make([]any, vals.Len())
-		for i := range out {
-			out[i] = vals.Index(i).Interface()
-		}
-		return out
+	if e := enumFor(t, w.enums); e != nil {
+		return enumSchemaValues(e)
 	}
 	return nil
+}
+
+func enumSchemaValues(e *enumData) []any {
+	vals := reflect.ValueOf(e.vals)
+	out := make([]any, vals.Len())
+	for i := range out {
+		out[i] = vals.Index(i).Interface()
+	}
+	return out
 }
 
 var (
@@ -187,9 +206,13 @@ func (w *schemaWalk) object(t reflect.Type) map[string]any {
 // flattens, unexported fields are skipped, and omitempty or omitzero means not
 // required. A pattern:"..." tag on a string field becomes its "pattern", and
 // a maxlen:"N" tag its "maxLength" (on a list of strings, its items').
+// The description tag documents the field's purpose.
 func (w *schemaWalk) fields(t reflect.Type, props map[string]any, required *[]string) {
 	for _, f := range jsonFields(t) {
 		fs := w.of(f.field.Type)
+		if description := strings.TrimSpace(f.field.Tag.Get("description")); description != "" {
+			fs["description"] = description
+		}
 		if p, ok := f.field.Tag.Lookup("pattern"); ok && fs["type"] == "string" {
 			fs["pattern"] = p
 		}

@@ -721,6 +721,9 @@ func (s scope) inputValues(inputs []Input) ([]promptInput, error) {
 	var out []promptInput
 	for _, in := range inputs {
 		d := in.inputRef()
+		if d.templateOnly {
+			return nil, fmt.Errorf("%w: input %q requires wf.PromptTemplate", ErrUnresolved, templateInputName(d))
+		}
 		pi := promptInput{name: d.name}
 		switch d.kind {
 		case "param":
@@ -765,21 +768,7 @@ func (s scope) inputValues(inputs []Input) ([]promptInput, error) {
 			}
 			pi.value, pi.out = value, true
 		case "bound":
-			// A path marked in the prose keeps its path semantics: in a fork
-			// its bound target is checked before it is presented. Unmarked
-			// text is citation and passes.
-			for _, seg := range markedSegments(d.tmpl) {
-				p, err := s.bindString(seg)
-				if err != nil {
-					continue // the whole template's binding reports it
-				}
-				if err := s.c.checkForkValue(p, "prompt input "+pi.name); err != nil {
-					return nil, err
-				}
-			}
-			// Bound is rendered prose, so path tokens embedded by shared path
-			// helpers render as text rather than claiming the whole sentence.
-			v, err := s.bindString(strings.ReplaceAll(d.tmpl, pathTemplatePrefix, ""))
+			v, err := s.boundPromptValue(d)
 			if err != nil {
 				return nil, err
 			}
@@ -823,6 +812,23 @@ func (s scope) inputValues(inputs []Input) ([]promptInput, error) {
 		out = append(out, pi)
 	}
 	return out, nil
+}
+
+// boundPromptValue resolves shared Bound syntax and checks the target of any
+// explicitly marked path before either prompt renderer presents it.
+func (s scope) boundPromptValue(d inputDesc) (string, error) {
+	for _, seg := range markedSegments(d.tmpl) {
+		p, err := s.bindString(seg)
+		if err != nil {
+			continue // binding the whole template reports it
+		}
+		if err := s.c.checkForkValue(p, "prompt input "+d.name); err != nil {
+			return "", err
+		}
+	}
+	// A path embedded in prose keeps its text form rather than claiming
+	// the whole sentence as a path.
+	return s.bindString(strings.ReplaceAll(d.tmpl, pathTemplatePrefix, ""))
 }
 
 // promptDocument resolves typed paths for delivery, preserving the stored

@@ -88,8 +88,44 @@ const (
 	JSON
 )
 
+// String returns the stable spelling used in template metadata.
+func (k Kind) String() string {
+	switch k {
+	case Path:
+		return "path"
+	case Commit:
+		return "commit"
+	case Branch:
+		return "branch"
+	case ID:
+		return "id"
+	case ShellWord:
+		return "shell-word"
+	case ShellWords:
+		return "shell-words"
+	case AuthorText:
+		return "author-text"
+	case UntrustedText:
+		return "untrusted-text"
+	case Label:
+		return "label"
+	case Flag:
+		return "flag"
+	case Enum:
+		return "enum"
+	case Record:
+		return "record"
+	case List:
+		return "list"
+	case JSON:
+		return "json"
+	}
+	return "unknown"
+}
+
 // Type describes a JSON value. Path, Commit, Branch, ID, ShellWord, AuthorText,
-// UntrustedText, Label and Enum are strings. Flag is a boolean. ShellWords and
+// UntrustedText and Label are strings. An Enum uses strings by default or
+// explicitly declared scalar JSON values. Flag is a boolean. ShellWords and
 // List are arrays. Record is an object. JSON allows any JSON value.
 type Type struct {
 	Kind Kind
@@ -97,8 +133,15 @@ type Type struct {
 	Fields map[string]Field
 	// Elem is the item type of a List.
 	Elem *Type
-	// Values is the closed string vocabulary of an Enum.
+	// ElemOptional permits null items. Uses of such a loop item need a
+	// presence guard, just like an optional field.
+	ElemOptional bool `json:",omitempty"`
+	// Values is the closed case vocabulary of an Enum.
 	Values []string
+	// WireValues optionally gives the scalar JSON values in Values order.
+	// Without it, each case name is also the corresponding JSON string.
+	// Numeric case names use the exact spelling of their declared JSON value.
+	WireValues []json.RawMessage `json:"omitempty"`
 	// LabelLimit caps a Label in Unicode code points. Zero uses 200.
 	LabelLimit int
 }
@@ -127,6 +170,10 @@ type Entry struct {
 // gives these values their kinds before the renderer uses them.
 type Values map[string]json.RawMessage
 
+// ValueSource supplies one input on first use. The bool reports whether it
+// is present. A source error is returned without classifying it as absence.
+type ValueSource func(name string) (json.RawMessage, bool, error)
+
 // Target supplies model selectors. An unmatched family or class uses the
 // template's default arm.
 type Target struct {
@@ -143,12 +190,13 @@ const (
 	ArtifactsSlot
 )
 
-// ContractForm selects the caller's default contract form or compact types.
+// ContractForm selects the caller's default form, compact types, or JSON Schema.
 type ContractForm uint8
 
 const (
 	DefaultContract ContractForm = iota
 	TypesContract
+	JSONContract
 )
 
 // Slot marks where the caller supplies a generated block.

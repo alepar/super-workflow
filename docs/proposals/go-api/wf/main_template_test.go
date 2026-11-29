@@ -1,0 +1,199 @@
+package wf_test
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
+)
+
+func TestTemplateCommandsAreInspectionVerbs(t *testing.T) {
+	for _, named := range []bool{false, true} {
+		cfg := wf.MainConfig{DefaultStateDir: t.TempDir(), Defs: []wf.Registration{{Def: clAgentDef("legacy")}}}
+		args := []string{"prompt", "list"}
+		if named {
+			cfg.Binary = "example"
+			args = append([]string{"wf"}, args...)
+		}
+		code, out, stderr := cliCall(cfg, args...)
+		if code != 0 {
+			t.Fatalf("named=%t, %v exited %d: %s", named, args, code, stderr)
+		}
+		var result struct {
+			Templates []json.RawMessage `json:"templates"`
+		}
+		if err := json.Unmarshal([]byte(out), &result); err != nil || result.Templates == nil || len(result.Templates) != 0 {
+			t.Fatalf("named=%t, list result = %s, %v", named, out, err)
+		}
+		if named {
+			args = []string{"wf", "prompt", "--claim", "token"}
+		} else {
+			args = []string{"prompt", "missing", "--claim", "token"}
+		}
+		code, _, stderr = cliCall(cfg, args...)
+		if code == 0 || !strings.Contains(stderr, "run") {
+			t.Fatalf("named=%t, existing claim syntax exited %d: %s", named, code, stderr)
+		}
+	}
+}
+
+func TestTemplateCLIStillFetchesLegacyClaims(t *testing.T) {
+	def := plainAgentDef("legacy-prompt")
+	state := startPlain(t, def, "claude")
+	in := handOne(t, def, state)
+	out := mustSingle(t, def, "wf", "prompt", "--claim", claimToken(t, in), "--state-dir", state, "--json")
+	var fetched wf.PromptFetch
+	if err := json.Unmarshal([]byte(out), &fetched); err != nil || !strings.Contains(fetched.Prompt, "Say hello.") {
+		t.Fatalf("claim fetch = %s, %v", out, err)
+	}
+}
+
+func TestTemplateCLIPromptRunIDMatchingInspectionVerb(t *testing.T) {
+	cfg := wf.MainConfig{Defs: []wf.Registration{{Def: plainAgentDef("legacy")}}}
+	state := filepath.Join(t.TempDir(), "state")
+	run := "list"
+	call := func(args ...string) string {
+		t.Helper()
+		code, out, stderr := cliCall(cfg, args...)
+		if code != 0 {
+			t.Fatalf("%v exited %d: %s%s", args, code, out, stderr)
+		}
+		return out
+	}
+	call("run", "legacy", "--run-id", run, "--state-dir", state, "--workspace", t.TempDir())
+	handed := call("next", run, "1", "--state-dir", state, "--json")
+	var instructions []wf.Instruction
+	if err := json.Unmarshal([]byte(handed), &instructions); err != nil || len(instructions) != 1 {
+		t.Fatalf("handed = %s, %v", handed, err)
+	}
+	in := instructions[0]
+	out := call("prompt", run, in.Name, "--claim", claimToken(t, in), "--state-dir", state, "--json")
+	var fetched wf.PromptFetch
+	if err := json.Unmarshal([]byte(out), &fetched); err != nil || !strings.Contains(fetched.Prompt, "Say hello.") {
+		t.Fatalf("claim fetch = %s, %v", out, err)
+	}
+}
+
+func TestTemplateCLISharedRenderAndUnresolvedSlots(t *testing.T) {
+	root := t.TempDir()
+	templateCLIFile(t, root, "entry.tmpl.md", "{{> content}}\n{{@submission}}\n")
+	templateCLIFile(t, root, "content.tmpl.md", "Inspect the records.\n")
+	d, _ := simple("preview", wf.PromptTemplate("{assets}/entry.tmpl.md"))
+	d.Assets(root)
+	state := wf.Inspect(d).States[0].Path
+	cfg := wf.MainConfig{
+		Binary: "example",
+		// A run-driving command would have to use this invalid state path.
+		DefaultStateDir: filepath.Join(root, "entry.tmpl.md"),
+		Defs:            []wf.Registration{{Def: d}},
+	}
+	var listed struct {
+		Templates []struct {
+			State    string   `json:"state"`
+			File     string   `json:"file"`
+			Includes []string `json:"includes"`
+		} `json:"templates"`
+	}
+	out := templateCLI(t, cfg, "list", "--def", "preview", "--assets", root, "--json")
+	if err := json.Unmarshal([]byte(out), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Templates) != 1 {
+		t.Fatalf("list result = %s", out)
+	}
+	row := listed.Templates[0]
+	if row.State != state || row.File != "entry.tmpl.md" || len(row.Includes) != 1 || row.Includes[0] != "content.tmpl.md" {
+		t.Fatalf("list row = %+v", row)
+	}
+	out = templateCLI(t, cfg, "check", "--def", "preview")
+	var checked struct {
+		Checked  int               `json:"checked"`
+		Problems []json.RawMessage `json:"problems"`
+	}
+	if err := json.Unmarshal([]byte(out), &checked); err != nil || checked.Checked != 1 || len(checked.Problems) != 0 {
+		t.Fatalf("check = %s, %v", out, err)
+	}
+
+	var preview struct {
+		Prompt     string   `json:"prompt"`
+		Unresolved []string `json:"unresolved"`
+	}
+	read := func(out string) {
+		t.Helper()
+		preview.Unresolved = nil
+		if err := json.Unmarshal([]byte(out), &preview); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read(templateCLI(t, cfg, "render", "--state", state))
+	if !strings.Contains(preview.Prompt, "Inspect the records.") || !strings.Contains(preview.Prompt, "## Output Contract") ||
+		strings.Contains(preview.Prompt, "Then run") || len(preview.Unresolved) != 1 || preview.Unresolved[0] != "submission" {
+		t.Fatalf("preview without submission context = %+v", preview)
+	}
+
+	ctx := templateCLIFile(t, root, "context.json", `{"workspace":"/work/preview","output":"/work/result.json","submit":["/wf","done","claim with spaces"]}`)
+	read(templateCLI(t, cfg, "render", "--state", state, "--context", ctx))
+	if len(preview.Unresolved) != 0 || !strings.Contains(preview.Prompt, "/wf done 'claim with spaces'") ||
+		!strings.Contains(preview.Prompt, "/work/result.json") {
+		t.Fatalf("preview with real caller-supplied context = %+v", preview)
+	}
+}
+
+func TestTemplateCLIRejectsInvalidInputFiles(t *testing.T) {
+	root := t.TempDir()
+	templateCLIFile(t, root, "entry.tmpl.md", "Simple prompt.\n")
+	d, _ := simple("preview", wf.PromptTemplate("{assets}/entry.tmpl.md"))
+	d.Assets(root)
+	state := wf.Inspect(d).States[0].Path
+	cfg := wf.MainConfig{Binary: "example", Defs: []wf.Registration{{Def: d}}}
+	for _, test := range []struct{ body, want string }{
+		{`{"misspelled":1}`, "undeclared input"},
+		{`{} true`, "single JSON"},
+		{`null`, "JSON object"},
+		{`[]`, "JSON object"},
+	} {
+		t.Run(test.body, func(t *testing.T) {
+			inputs := templateCLIFile(t, t.TempDir(), "inputs.json", test.body)
+			code, _, stderr := cliCall(cfg, "wf", "prompt", "render", "--state", state, "--inputs", inputs)
+			if code == 0 || !strings.Contains(stderr, test.want) {
+				t.Fatalf("render exited %d: %s", code, stderr)
+			}
+		})
+	}
+}
+
+func TestTemplateCLICheckUsesAssetOverrideAndReportsLocation(t *testing.T) {
+	root := t.TempDir()
+	templateCLIFile(t, root, "entry.tmpl.md", "Declared body.\n")
+	override := t.TempDir()
+	templateCLIFile(t, override, "entry.tmpl.md", "Replacement body.\n{{undeclared}}\n")
+	d, _ := simple("preview", wf.PromptTemplate("{assets}/entry.tmpl.md"))
+	d.Assets(root)
+	cfg := wf.MainConfig{Binary: "example", Defs: []wf.Registration{{Def: d}}}
+	templateCLI(t, cfg, "check")
+	code, out, stderr := cliCall(cfg, "wf", "prompt", "check", "--assets", override)
+	if code == 0 || !strings.Contains(out+stderr, "entry.tmpl.md:2:") || !strings.Contains(out+stderr, "unknown-name") {
+		t.Fatalf("check with override exited %d: %s%s", code, out, stderr)
+	}
+}
+
+func templateCLI(t *testing.T, cfg wf.MainConfig, args ...string) string {
+	t.Helper()
+	code, out, stderr := cliCall(cfg, append([]string{"wf", "prompt"}, args...)...)
+	if code != 0 {
+		t.Fatalf("wf prompt %v exited %d: %s%s", args, code, out, stderr)
+	}
+	return out
+}
+
+func templateCLIFile(t *testing.T, dir, name, text string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
