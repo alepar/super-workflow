@@ -159,6 +159,9 @@ func (j *fileJournal) Lock(run RunID) (func(), error) {
 	if err := j.acquire(run, l); err != nil {
 		return nil, err
 	}
+	if h := lockAcquireHook; h != nil {
+		h(run)
+	}
 	return func() {
 		j.mu.Lock()
 		if j.held[run] == l {
@@ -166,6 +169,9 @@ func (j *fileJournal) Lock(run RunID) (func(), error) {
 		}
 		j.mu.Unlock()
 		l.release()
+		if h := lockReleaseHook; h != nil {
+			h(run)
+		}
 	}, nil
 }
 
@@ -623,7 +629,16 @@ func parseCached(path string, data []byte) ([]JournalRecord, int, error) {
 // torn write); a bad line before the last is an error. end is where the
 // committed records end. Records, the CLI's journal peek and Runs share it,
 // so they agree on what a run holds.
+// lockAcquireHook, lockReleaseHook and parseCommittedHook observe file-journal
+// lock acquisitions and JSON parsing in tests; nil in production.
+var (
+	lockAcquireHook    func(RunID)
+	lockReleaseHook    func(RunID)
+	parseCommittedHook func(bytesParsed, recsParsed int)
+)
+
 func parseCommitted(data []byte, off int, recs []JournalRecord) (_ []JournalRecord, end int, err error) {
+	startOff, startRecs := off, len(recs)
 	for off < len(data) {
 		nl := bytes.IndexByte(data[off:], '\n')
 		if nl < 0 {
@@ -641,6 +656,9 @@ func parseCommitted(data []byte, off int, recs []JournalRecord) (_ []JournalReco
 		}
 		recs = append(recs, r)
 		off += nl + 1
+	}
+	if h := parseCommittedHook; h != nil && off > startOff {
+		h(off-startOff, len(recs)-startRecs)
 	}
 	return recs, off, nil
 }

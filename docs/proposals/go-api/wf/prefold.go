@@ -78,13 +78,17 @@ func foldOnto(p *prefolded, recs []JournalRecord, def *Def) (_ *runState, onto b
 		return st, false, err
 	}
 	st := p.st
-	for _, r := range recs[len(p.recs):] {
+	delta := recs[len(p.recs):]
+	if h := foldHistoryHook; h != nil && len(delta) > 0 {
+		h(len(delta))
+	}
+	for _, r := range delta {
 		if err := st.apply(r); err != nil {
 			return nil, true, err
 		}
 	}
 	if foldcheck.On() {
-		full, err := foldRun(recs, def)
+		full, err := foldRunRaw(recs, def)
 		if err != nil {
 			panic(fmt.Sprintf("wf: fold check: the delta fold of %d+%d records succeeded, the full fold failed: %v", len(p.recs), len(recs)-len(p.recs), err))
 		}

@@ -422,8 +422,19 @@ func evalCounters(b Budget, counters map[string]int) int {
 	return total
 }
 
+// foldHistoryHook observes historical records folded by foldRun and foldOnto
+// in tests; nil in production.
+var foldHistoryHook func(recs int)
+
 // foldRun folds records into a runState. def is the run's root definition.
 func foldRun(recs []JournalRecord, def *Def) (*runState, error) {
+	if h := foldHistoryHook; h != nil {
+		h(len(recs))
+	}
+	return foldRunRaw(recs, def)
+}
+
+func foldRunRaw(recs []JournalRecord, def *Def) (*runState, error) {
 	st := &runState{def: def, insts: map[string]*instance{}}
 	st.initIndex()
 	for i, r := range recs {

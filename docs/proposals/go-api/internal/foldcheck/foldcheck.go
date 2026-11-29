@@ -12,3 +12,10 @@ func Enable() { on.Store(true) }
 
 // On reports whether the check is on.
 func On() bool { return on.Load() }
+
+// Pause turns the check off until the returned restore runs, for tests that
+// measure production preFold work without the synthetic prefix truncation.
+func Pause() (restore func()) {
+	prev := on.Swap(false)
+	return func() { on.Store(prev) }
+}
