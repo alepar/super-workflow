@@ -1257,7 +1257,7 @@ func (in *instance) failed(st *runState, class OutcomeClass, d RefusedData) {
 	case d.Plan != nil:
 		in.chose(*d.Plan)
 		in.Pending.Failure = true
-		if class == Blocked {
+		if class == Blocked || d.RoutedAs == Blocked {
 			in.Pending.BlockedCause = strings.Join(d.Reasons, "; ")
 		}
 	case d.Halt:

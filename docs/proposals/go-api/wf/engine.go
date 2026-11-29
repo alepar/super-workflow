@@ -2199,6 +2199,9 @@ func (c *cycle) decide(in *instance, n *node, class OutcomeClass, reasons []stri
 	if u, ok := classRoute(n, class); ok {
 		p, err := c.planOf(in, u)
 		rd.Plan = &p
+		if as, aliased := n.aliasAs[class]; aliased && u.e == n.defaults[class].e {
+			rd.RoutedAs = as
+		}
 		return rd, err
 	}
 	if class == Stale && in.Stales < StaleReissues {

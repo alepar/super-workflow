@@ -57,8 +57,21 @@
   including `wf.BoundPath`. Bounds with scope placeholders are validated when
   the agent unit is issued.
 
+- **An `OnFailureAs` route gives its target the cause (sw-478p).** A failure
+  that took a state's Blocked route through `OnFailureAs(wf.Uncertain,
+  wf.Blocked)` reached its target without the reasons as `{blockedCause}` /
+  `wf.BlockedCause`, which v0.4.29 set only for the Blocked class. A
+  workflow that tells a failed write from an agent's report by the cause read
+  an Uncertain write as neither. The refusal now records the class whose route
+  it took (`RefusedData.RoutedAs`), and a failure routed as Blocked sets the
+  target's cause as a Blocked one does.
+
 ### Upgrading
 
+- **New journal field.** `RefusedData.RoutedAs` (an outcome class, omitted
+  when zero) on a `refused` record whose route came from `OnFailureAs`. A
+  journal written by v0.4.29 has none, so on replay its alias routes carry no
+  `{blockedCause}`, as they did.
 Nothing to do. A program that decodes `next --json` strictly, refusing
 unknown fields, must accept `status`. The exported constants `NextNothing`,
 `NextFreed` and `NextMore` keep their names and values.

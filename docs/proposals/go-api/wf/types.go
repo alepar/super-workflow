@@ -221,6 +221,10 @@ func (d *Def) sealDefaults() {
 			}
 			n.defaults[fa.class] = edgeUse{e: &e, effects: slices.Clone(as.effects), optional: as.optional, routedBy: as.routedBy}
 			n.aliased = append(n.aliased, fa.class)
+			if n.aliasAs == nil {
+				n.aliasAs = map[OutcomeClass]OutcomeClass{}
+			}
+			n.aliasAs[fa.class] = fa.as
 		}
 	}
 }
@@ -353,9 +357,10 @@ type node struct {
 	cases     *caseView  // declared case table, when the state routes through Cases
 	route     *routeData // declared candidates, when the state routes through a Route closure
 	doneWhen  *doneWhenData
-	defaults  map[OutcomeClass]edgeUse // Def.OnFailure edges this state takes (seal)
-	aliased   []OutcomeClass           // the defaults Def.OnFailureAs added, in order (seal)
-	measure   string                   // Measure: the strict progress measure bounding its cycles
+	defaults  map[OutcomeClass]edgeUse      // Def.OnFailure edges this state takes (seal)
+	aliased   []OutcomeClass                // the defaults Def.OnFailureAs added, in order (seal)
+	aliasAs   map[OutcomeClass]OutcomeClass // Def.OnFailureAs: the class each aliased default stands for (seal)
+	measure   string                        // Measure: the strict progress measure bounding its cycles
 }
 
 // stepKind is the per-kind behaviour of one state (agent, command, compute,

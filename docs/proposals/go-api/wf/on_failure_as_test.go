@@ -157,3 +157,63 @@ func TestOnFailureAsRoutesAnUncertainEffect(t *testing.T) {
 		t.Fatalf("refused records %v: want the plan through %q", c.kind(run, wf.JournalRefused), "uncertain as blocked: blocked: hand back")
 	}
 }
+
+type faSeen struct{}
+
+// The alias route's target reads the failure's reasons as its BlockedCause,
+// as the Blocked route's target does: a workflow that tells a failed write
+// from an agent's report by the cause sees an Uncertain write the same way.
+func TestOnFailureAsGivesTheTargetTheBlockedCause(t *testing.T) {
+	w := newWorld()
+	w.status["build/t1"] = wf.EffectNotDone
+	d := wf.New("command")
+	d.Param("topic")
+	exits := wf.NewEnum(d, "c-exit", cExit(0), cExit(1))
+	cmd := wf.NewCommand[cRun](d, "make", "{topic}")
+	ok := wf.NewTerminal[cOK](d, wf.Success)
+	fail := wf.NewTerminal[cFail](d, wf.Stopped)
+	seen := wf.NewCompute[faSeen](d, func(c wf.Ctx) (string, error) { return wf.BlockedCause(c), nil })
+	seen.ThenTo(fail, "cause read")
+	cmd.RouteCases(wf.Cases[cRun, wf.RunResult](wf.ExitAs[cExit], exits,
+		wf.On(cExit(0), cmd.To(ok, "passes")),
+		wf.On(cExit(1), cmd.To(fail, "fails"))))
+	cmd.Retry(wf.Retry[cRun](wf.Const(2), cmd.To(fail, "gave up")).OnClass(wf.Blocked, cmd.To(seen, "blocked: read the cause")))
+	keyedBuild(cmd)
+	d.OnFailureAs(wf.Uncertain, wf.Blocked)
+	c := newCrashHarness(t, d, w, wf.JournalEffectResult)
+	run := c.run(d, map[string]string{"topic": "t1"})
+	c.cj.armed = true
+	if _, err := c.e.Next(run, ""); !errors.Is(err, errCrash) {
+		t.Fatalf("Next error = %v, want the crash", err)
+	}
+	c.resume()
+	crashAgain(t, c, run)
+	if ins := c.next(run); len(ins) != 0 {
+		t.Fatalf("instructions = %+v, want none", ins)
+	}
+	statusOf(t, c.status(run), wf.RunEnded, "cFail")
+	refused := c.kind(run, wf.JournalRefused)
+	if len(refused) != 1 {
+		t.Fatalf("refused = %+v, want one", refused)
+	}
+	var rd wf.RefusedData
+	if err := json.Unmarshal(refused[0].Data, &rd); err != nil {
+		t.Fatal(err)
+	}
+	if refused[0].Class != wf.Uncertain || rd.RoutedAs != wf.Blocked || len(rd.Reasons) == 0 {
+		t.Fatalf("refused = %+v class %s, want Uncertain routed as Blocked with its reasons", rd, refused[0].Class)
+	}
+	var cause string
+	for _, r := range c.kind(run, wf.JournalAccepted) {
+		if r.State == "faSeen" {
+			var a struct{ Output string }
+			if err := json.Unmarshal(r.Data, &a); err != nil {
+				t.Fatal(err)
+			}
+			cause = a.Output
+		}
+	}
+	if want := strings.Join(rd.Reasons, "; "); cause != want {
+		t.Fatalf("the alias target read BlockedCause %q, want the failure's reasons %q", cause, want)
+	}
+}

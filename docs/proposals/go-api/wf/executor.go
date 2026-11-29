@@ -950,6 +950,11 @@ type RefusedData struct {
 	Recovery bool `json:",omitempty"`
 	// ChildFailed marks a failure the child's own failed verb recorded.
 	ChildFailed bool `json:",omitempty"`
+	// RoutedAs is the class whose route the failure took through
+	// Def.OnFailureAs (an Uncertain failure on the state's Blocked route);
+	// zero for the class's own route. Routed as Blocked, the reasons become
+	// the target's {blockedCause}, as on the Blocked route itself.
+	RoutedAs OutcomeClass `json:",omitempty"`
 }
 
 // RecoveryView is a recovery instruction's evidence and choices: the unit,
