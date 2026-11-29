@@ -148,7 +148,7 @@ const RulesForCoordinators = "When you hand out this run's units, start each sub
 const RulesForThisRun = RulesForAnyAgent + coordinatorRulesTail
 
 const coordinatorRulesTail = " " + RulesForCoordinators +
-	" The workflow, not your judgment, decides when a phase or the run is over: keep following next. End your turn only if your child is running, the run ends, or next says to wait or stop."
+	" The workflow, not your judgment, decides when a phase or the run is over: keep following next. " + NextTurnRule
 
 // ProtocolVersion names the coordinator protocol the bootstrap teaches: its
 // first line, so a coordinator that remembers an older loop sees that this

@@ -3,6 +3,7 @@
     "run": "golden",
     "state": "clAsk",
     "kind": "agent",
+    "status": "offers",
     "attempt": 1,
     "name": "clAsk#1",
     "output": "<state>/runs/golden/out/clAsk-1-3eb0461c2ec5.md",

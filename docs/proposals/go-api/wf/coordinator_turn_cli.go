@@ -127,7 +127,7 @@ func (c *cycle) prepareTurnHandoff(ins []Instruction) error {
 		ins[i].HandoffReceipt = t.handoff.seq
 	}
 	if !t.handoff.acknowledged {
-		ins[len(ins)-1].Prompt += "\nAfter showing the person's requests, record receipt before ending your turn:\n" +
+		ins[len(ins)-1].Prompt += "\n" + NextHandoffReceipt + "\n" +
 			c.verbLine("acknowledge-handoff", "--receipt", strconv.FormatInt(t.handoff.seq, 10))
 	}
 	return nil

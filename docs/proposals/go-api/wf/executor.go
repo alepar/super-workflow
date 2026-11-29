@@ -234,6 +234,7 @@ type Instruction struct {
 	Run             RunID              `json:"run"`
 	State           string             `json:"state"`            // child def names joined with "/", then the state; the root def is omitted
 	Kind            InstructionKind    `json:"kind"`             // the closed set above
+	Status          NextStatus         `json:"status,omitempty"` // next --json: the one status of the whole hand-out this instruction is part of (NextStatuses), the same on each of its instructions
 	Attempt         int                `json:"attempt"`          // 1-based attempt number
 	Name            string             `json:"name,omitempty"`   // the unit name (paged agent units)
 	Output          string             `json:"output,omitempty"` // allocated result JSON file for file-backed units

@@ -222,7 +222,7 @@ func (c *cycle) backoffInstruction(in *instance) *Instruction {
 	if b == nil || !ok {
 		return nil
 	}
-	return c.waitInstruction(in, fmt.Sprintf("Retrying %s after %s failure%s (delay %d, %s); call next again after the retry-after.",
+	return c.waitInstruction(in, fmt.Sprintf("Retrying %s after %s failure%s (delay %d, %s); "+NextWaitAgain,
 		in.Cur, withArticle(b.Class.String()), failureWhy(in.LastFailure), b.Index+1, b.Delay), d.Due.Sub(c.now()))
 }
 
@@ -567,7 +567,7 @@ func (o waitOps[S, T]) present(c *cycle, in *instance, n *node) *Instruction {
 			next = d.Due
 		}
 	}
-	return c.waitInstruction(in, fmt.Sprintf("Waiting until %s; call next again after the retry-after.", o.k.cond), next.Sub(now))
+	return c.waitInstruction(in, fmt.Sprintf("Waiting until %s; "+NextWaitAgain, o.k.cond), next.Sub(now))
 }
 
 // reservedCoordinatorInstruction ends this coordinator turn at the oldest

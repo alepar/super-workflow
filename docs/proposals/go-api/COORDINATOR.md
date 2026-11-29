@@ -272,6 +272,15 @@ these fields.
 - `run`: the run id.
 - `state`: the qualified state.
 - `kind`: `agent`, `human-gate`, `wait`, `manual-verification`, `recovery`, `waiting`, `stopped` or `ended`.
+- `status`: the one status of the whole hand-out, the same on every element
+  (an empty array is `idle`). The closed set, in the order a hand-out holding
+  several is named by: `ended`, `stopped`, `held` (the `waiting` instruction),
+  `person`, `settle`, `choose`, `recheck`, `blocked`, `stalled`, `recovery`,
+  `offers`, `freed`, `wait`, `idle`. The text form of `next` has the same
+  status and prints its rule from it; `blocked`, `stalled` and `freed` arise
+  only there. `ended`, `stopped`, `held`, `person` and `blocked` ask you to
+  report and end the session; every other status asks you to act on the
+  output and run `next` again.
 - `attempt`: 1-based attempt number.
 - `name`: the unit name of an agent unit. It is the handle of every later call
   about the unit.

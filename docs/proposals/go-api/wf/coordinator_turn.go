@@ -311,6 +311,11 @@ func (c *cycle) mayEndTurn(co Coordinator) TurnEndDecision {
 	default:
 		d.Decision, d.Reason = "continue", "coordinator_work"
 	}
+	if _, ok := turnEndStatus[d.Reason]; ok {
+		// The run's own state allows the end only where the status that
+		// state shows the coordinator says to end the turn.
+		d.Decision = turnDecision(d.Reason)
+	}
 	return d
 }
 

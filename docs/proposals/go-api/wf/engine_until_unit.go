@@ -191,7 +191,7 @@ func (c *cycle) untilUnitInstruction() (Instruction, bool) {
 	if !status.Settled {
 		return Instruction{}, false
 	}
-	return Instruction{Run: c.run, State: status.Target.State, Child: status.Target.Instance, Name: status.Unit, Kind: InstructionStopped, Cause: status.Reason, Workspace: c.workspace(), Prompt: status.Reason + ". This fork's target attempt is settled. End the session; run no further work.", Counts: c.countsLine()}, true
+	return Instruction{Run: c.run, State: status.Target.State, Child: status.Target.Instance, Name: status.Unit, Kind: InstructionStopped, Cause: status.Reason, Workspace: c.workspace(), Prompt: status.Reason + ". This fork's target attempt is settled. " + nextForkSettledText, Counts: c.countsLine()}, true
 }
 
 // driveUntilUnit reconciles only the selected child's liveness, then issues or

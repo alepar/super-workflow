@@ -199,9 +199,9 @@ func (c *cycle) waitingInstruction() Instruction {
 		approval = approval || v.ApprovalAction != ""
 	}
 	if approval {
-		b.WriteString("The run is waiting on held units. Clear a blocker or report it and end your turn.")
+		b.WriteString(nextHeldApprovalText)
 	} else {
-		b.WriteString("The run is waiting on a human: every remaining unit is held. Report each cause and end the session; nothing moves until a held unit is released.")
+		b.WriteString(NextStatusHeld.text())
 	}
 	for _, v := range holds {
 		fmt.Fprintf(&b, "\nheld: %s (%s): %s", v.Name, v.State, v.Cause)

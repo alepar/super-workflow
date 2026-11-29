@@ -209,6 +209,7 @@ docs/proposals/go-api/wf/main_run.go
 docs/proposals/go-api/wf/main_template.go
 docs/proposals/go-api/wf/manufacture.go
 docs/proposals/go-api/wf/mermaid.go
+docs/proposals/go-api/wf/next_status.go
 docs/proposals/go-api/wf/next_wait.go
 docs/proposals/go-api/wf/observe.go
 docs/proposals/go-api/wf/observed_blob.go

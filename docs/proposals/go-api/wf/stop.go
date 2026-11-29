@@ -208,5 +208,5 @@ func (c *cycle) stoppedInstruction() Instruction {
 	}
 	return Instruction{Run: c.run, Kind: InstructionStopped, Workspace: c.workspace(), Counts: c.countsLine(), Breakpoint: c.st.breakpoint,
 		Prompt: reason + " Children already running finish on their own. " +
-			"Report that the run is stopped, quoting this line, and end the session; run nothing further. A coordinator does not clear its own stop: the run's operator, another session, does."}
+			NextStatusStopped.text()}
 }

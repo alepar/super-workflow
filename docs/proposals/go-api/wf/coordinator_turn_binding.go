@@ -299,7 +299,7 @@ func (c *cli) nativeTurnResult(hook, workspace string, input io.Reader) (continu
 		for i, arg := range decision.Argv {
 			parts[i] = sink.Quote(arg)
 		}
-		return toolWorkdirAdvice(decision.WorkingDir) + "Continue the workflow with:\n" +
+		return toolWorkdirAdvice(decision.WorkingDir) + NextStopContinue + "\n" +
 			workspaceCommand(hook, decision.WorkingDir, strings.Join(parts, " ")), ""
 	case "allow":
 		switch decision.Reason {

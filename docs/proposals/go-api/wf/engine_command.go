@@ -303,7 +303,7 @@ func (o commandOps[S]) launch(c *cycle, in *instance, intent int64, eff EffectDa
 					c.markTransient(in, err)
 					return nil
 				}
-				c.noteDetached(in, detachedNote{wait: true, why: fmt.Sprintf("Waiting for process group %d of dead launch %d to end before the re-run; call next again after the retry-after.", p.Pgid, r.Of)})
+				c.noteDetached(in, detachedNote{wait: true, why: fmt.Sprintf("Waiting for process group %d of dead launch %d to end before the re-run; "+NextWaitAgain, p.Pgid, r.Of)})
 				return nil
 			}
 		}
@@ -373,7 +373,7 @@ func (o commandOps[S]) launch(c *cycle, in *instance, intent int64, eff EffectDa
 		// A systemd-run that timed out may still start its unit. Nothing is
 		// journaled: past the start grace resume decides from this intent's own
 		// proc record, adopting a late unit or stepping down when none ran.
-		c.noteDetached(in, detachedNote{wait: true, why: fmt.Sprintf("Detached effect %d may still be starting; call next again after the retry-after.", intent)})
+		c.noteDetached(in, detachedNote{wait: true, why: fmt.Sprintf("Detached effect %d may still be starting; "+NextWaitAgain, intent)})
 		return nil
 	case err != nil:
 		return c.emit(in, JournalEffectResult, 0, EffectResultData{Intent: intent, OK: false, Outcome: "unavailable", Error: err.Error()})
@@ -406,7 +406,7 @@ func (o commandOps[S]) started(c *cycle, in *instance, intent int64, p DetachedP
 }
 
 func waitPrompt(intent int64, pid int) string {
-	return fmt.Sprintf("Waiting for detached effect %d (pid %d); call next again after the retry-after.", intent, pid)
+	return fmt.Sprintf("Waiting for detached effect %d (pid %d); "+NextWaitAgain, intent, pid)
 }
 
 // fileResult journals the result file's RunResult as the effect's result.
@@ -482,7 +482,7 @@ func (o commandOps[S]) resume(c *cycle, in *instance, n *node) error {
 		return err
 	}
 	if c.now().Before(cmd.At.Add(startGrace)) {
-		c.noteDetached(in, detachedNote{wait: true, why: fmt.Sprintf("Detached effect %d may still be starting; call next again after the retry-after.", cmd.Seq)})
+		c.noteDetached(in, detachedNote{wait: true, why: fmt.Sprintf("Detached effect %d may still be starting; "+NextWaitAgain, cmd.Seq)})
 		return nil
 	}
 	if !o.detachedOn(c) {

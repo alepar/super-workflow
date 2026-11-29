@@ -17,10 +17,6 @@ import (
 // is used instead).
 const DefaultNextWait = 100 * time.Second
 
-// NextMore follows the count of ready units a next left out because its
-// output would not fit the harness's limit.
-const NextMore = "run next again once these are started"
-
 // NextWaitCapEnv caps the wait a next picks for itself (the harness's or the
 // default, never an explicit --timeout) when set to a duration: a test
 // suite sets it so no test blocks for a harness's whole tool limit by
@@ -265,10 +261,6 @@ func (c *cycle) hasRunningChild() bool {
 	return false
 }
 
-// NextNothing is the line next prints when its timeout passed with nothing
-// for the coordinator, after "nothing yet after <wait>: " (H2).
-const NextNothing = "run next again; next returns as soon as there is something, so sleeping or checking status in between gains nothing"
-
 // NextRelisted heads the units a coordinator was offered and has not
 // started, shown again at the end of a wait with nothing else (J4). They
 // are the offers it already has, under the same claim tokens (relist).
@@ -308,10 +300,6 @@ const (
 // NextStartAll heads an offer to a coordinator whose child cap is unknown.
 const NextStartAll = "start all of these (if you run fewer children at once, pass next --children <k> and you are offered only what fits)"
 
-// NextFreed is the line blocking next prints when a child settled and ready
-// units wait beyond the n it was given.
-const NextFreed = "a child finished and units are ready: run next again"
-
 // RenderNext is what next prints: per unit an offer to the coordinator naming
 // the caller's harness's spawn call, then the unit's brief between two rule
 // lines (I1), and each other event with the rule that applies to it (C2). l is the
@@ -333,10 +321,10 @@ func RenderNext(r NextResult, harnessName string, l func(verb string, args ...st
 		if r.Waited < 10*time.Second {
 			waited = r.Waited.Round(100 * time.Millisecond)
 		}
-		return r.withDriveReminder(fmt.Sprintf("nothing yet after %s: %s\n", waited, NextNothing))
+		return fmt.Sprintf("nothing yet after %s: %s\n", waited, NextStatusWait.text()) + r.driveReminder()
 	}
-	if r.Freed && len(r.Instructions) == 0 && r.Blocked == nil && len(r.Stalled) == 0 {
-		return r.withDriveReminder(NextFreed + "\n")
+	if r.Status() == NextStatusFreed {
+		return NextStatusFreed.text() + "\n" + r.driveReminder()
 	}
 	if r.Relisted {
 		b.WriteString(NextRelisted + "\n")
@@ -368,27 +356,27 @@ func RenderNext(r NextResult, harnessName string, l func(verb string, args ...st
 			if in.CoordinatorAnswers {
 				// A fanout fork measures the coordinator's own answer here.
 				fmt.Fprintf(&b, "%s %s: this fork measures your answer\n%s\n", in.Kind, in.State, indent(in.Prompt))
-				b.WriteString("  Choose the answer yourself, as the person who started the run would, and run the command above with your choice.\n")
+				b.WriteString("  " + NextStatusChoose.text() + "\n")
 				continue
 			}
 			if in.Kind == InstructionManualVerification && in.Transient {
 				fmt.Fprintf(&b, "%s %s: checked again on the next call\n%s\n", in.Kind, in.State, indent(in.Prompt))
-				b.WriteString("  Its check failed for now and runs again: do not settle it; run next again.\n")
+				b.WriteString("  " + NextStatusRecheck.text() + "\n")
 				continue
 			}
 			if in.Kind == InstructionManualVerification && !in.Person {
 				fmt.Fprintf(&b, "%s %s: yours to settle\n%s\n", in.Kind, in.State, indent(in.Prompt))
-				b.WriteString("  Yours to settle, not a person's: check the effect in the world, run the command above with your verdict and what you checked, then next again. If what you can check does not decide it, leave it unsettled and report why: the run waits here.\n")
+				b.WriteString("  " + NextStatusSettle.text() + "\n")
 				continue
 			}
 			fmt.Fprintf(&b, "%s %s: this needs a person\n%s\n", in.Kind, in.State, indent(in.Prompt))
-			b.WriteString("  This needs a human: ask yours and give the command above their answer, or report it and end the session.\n")
+			b.WriteString("  " + NextStatusPerson.text() + "\n")
 		case InstructionEnded:
 			fmt.Fprintf(&b, "ended: %s, outcome %s", in.Terminal, in.Outcome)
 			if in.Cause != "" {
 				fmt.Fprintf(&b, ", cause %s", in.Cause)
 			}
-			b.WriteString("\n  The run is over: write your final report now, quoting this line.\n")
+			b.WriteString("\n  " + NextStatusEnded.text() + "\n")
 			if r.continuations != nil {
 				fmt.Fprintf(&b, "  automatic continuations: %d\n", *r.continuations)
 			}
@@ -400,7 +388,7 @@ func RenderNext(r NextResult, harnessName string, l func(verb string, args ...st
 			}
 		case InstructionRecovery:
 			fmt.Fprintf(&b, "recovery %s:\n%s\n", in.Name, indent(in.Prompt))
-			b.WriteString("  Yours to answer, not a human's: choose on the evidence above and run one of its recover lines (for resume, make the harness call first), then this command again. Never leave it unanswered.\n")
+			b.WriteString("  " + NextStatusRecovery.text() + "\n")
 		case InstructionStopped, InstructionWaiting:
 			fmt.Fprintf(&b, "%s:\n%s\n", in.Kind, indent(in.Prompt))
 			if in.Counts != "" {
@@ -423,7 +411,7 @@ func RenderNext(r NextResult, harnessName string, l func(verb string, args ...st
 			child = []string{"--child", bl.Child}
 		}
 		fmt.Fprintf(&b, "blocked %s: %s\n", bl.State, bl.Reason)
-		fmt.Fprintf(&b, "  The run waits on a human: report this cause and end the session. On their answer, run one of these, then this command again.\n  One more attempt:\n  %s\n  Its fallback edge:\n  %s\n",
+		fmt.Fprintf(&b, "  "+NextStatusBlocked.text()+"\n  One more attempt:\n  %s\n  Its fallback edge:\n  %s\n",
 			l("retry", child...), l("retry", append(child, "--stop")...))
 	}
 	for _, s := range r.Stalled {
@@ -437,6 +425,7 @@ func RenderNext(r NextResult, harnessName string, l func(verb string, args ...st
 		if !s.Recheck.IsZero() {
 			recheck = "its recheck at " + s.Recheck.UTC().Format(time.RFC3339)
 		}
+		again := fmt.Sprintf(NextStatusStalled.text(), recheck)
 		if s.Unprogressed >= unprogressedAsk {
 			// A child stuck on a prompt its coordinator could not
 			// see kept its lease on bare liveness answers, forever.
@@ -449,31 +438,18 @@ func RenderNext(r NextResult, harnessName string, l func(verb string, args ...st
 			if s.Asks > 1 {
 				fmt.Fprintf(&b, "  You could not tell when last asked: if you still cannot tell (you cannot see its thread, or cannot judge it), run:\n  %s\n", l("heartbeat", "died", s.Name))
 			} else {
-				fmt.Fprintf(&b, "  If you cannot see its thread or cannot tell, run neither: run next again, and next waits for a sign of life or %s, then asks again.\n", recheck)
+				fmt.Fprintf(&b, "  If you cannot see its thread or cannot tell, run neither: %s.\n", again)
 			}
 			continue
 		}
 		fmt.Fprintf(&b, "stalled %s: its child%s has shown the engine no sign of life since %s. Is it still running?\n", s.Name, claim, s.Since.UTC().Format(time.RFC3339))
-		fmt.Fprintf(&b, "  Look with your own harness, without stopping it: a quiet child may be inside one long tool call. If it is still working, run:\n  %s\n  If you confirmed it has exited without done or failed, run:\n  %s\n  If you cannot tell (you cannot see it, or your check failed or was refused), run neither and wait for fresh evidence: run next again, and next waits for a sign of life or %s, then asks again. Its claim stays pending meanwhile. Not seeing a child does not mean it is gone.\n",
-			l("heartbeat", "active", s.Name), l("heartbeat", "died", s.Name), recheck)
+		fmt.Fprintf(&b, "  Look with your own harness, without stopping it: a quiet child may be inside one long tool call. If it is still working, run:\n  %s\n  If you confirmed it has exited without done or failed, run:\n  %s\n  If you cannot tell (you cannot see it, or your check failed or was refused), run neither and wait for fresh evidence: %s. Its claim stays pending meanwhile. Not seeing a child does not mean it is gone.\n",
+			l("heartbeat", "active", s.Name), l("heartbeat", "died", s.Name), again)
 	}
-	return r.withDriveReminder(b.String())
-}
-
-func (r NextResult) withDriveReminder(text string) string {
-	if r.childRunning || r.Blocked != nil || len(r.Stalled) > 0 {
-		// A stall question asks for a look first: the reminder to run next
-		// at once would send a coordinator that cannot tell straight back to
-		// the same question.
-		return text
-	}
-	for _, in := range r.Instructions {
-		switch in.Kind {
-		case InstructionHumanGate, InstructionManualVerification, InstructionEnded, InstructionStopped, InstructionWaiting:
-			return text
-		}
-	}
-	return text + "continue driving: if no child you started is running, run next before ending your turn.\n"
+	// A stall question asks for a look first: its rule has no reminder,
+	// which would send a coordinator that cannot tell straight back to the
+	// same question.
+	return b.String() + r.driveReminder()
 }
 
 func indent(s string) string {

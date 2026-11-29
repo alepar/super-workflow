@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+### What changed
+
 - **What a key promises is stated in one place (sw-cqnr).** The engine guide
   has a new section, "What a key promises, and what recovery does", under
   "Your own adapter and exactly-once effects". It says what a key, the
@@ -20,6 +22,29 @@
   applies again with no check. `bd.create` is the op that can file a
   duplicate that way; the other `bd` writes read the bead first and write
   only what differs.
+- **`next` has one typed status, and its turn instruction is rendered from
+  it (sw-1s91).** A `next` result now has exactly one status from a closed
+  set (`wf.NextStatuses`: `ended`, `stopped`, `held`, `person`, `settle`,
+  `choose`, `recheck`, `blocked`, `stalled`, `recovery`, `offers`, `freed`,
+  `wait`, `idle`), read with `NextResult.Status()`. Each status has one row
+  in one table (`wf/next_status.go`): whether it asks the coordinator to go
+  on or to report and end (`NextStatus.Turn()`), the sentence `next` prints
+  for it, and whether the "continue driving" reminder follows. The `next`
+  renderer, the bootstrap's turn rule, the Stop hook's continuation line,
+  the handoff receipt line and the prompts of the stopped, waiting and wait
+  instructions all take their sentences from that file, and a test refuses a
+  second copy elsewhere in the package. `may-end-turn` allows a turn end on
+  the run's own state only for a status whose row says end. The text `next`
+  prints is unchanged, byte for byte.
+- **`next --json` carries the status.** Each element of the array has a new
+  `status` field, the status of the whole hand-out, the same on every
+  element; an empty array is `idle`. The field is additive.
+
+### Upgrading
+
+Nothing to do. A program that decodes `next --json` strictly, refusing
+unknown fields, must accept `status`. The exported constants `NextNothing`,
+`NextFreed` and `NextMore` keep their names and values.
 
 ## v0.4.29
 

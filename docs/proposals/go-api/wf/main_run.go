@@ -464,6 +464,10 @@ var Subcommands = []Subcommand{
 				if ins == nil {
 					ins = []Instruction{}
 				}
+				status := instructionsStatus(ins)
+				for i := range ins {
+					ins[i].Status = status
+				}
 				if code := c.printJSON(ins); code != exitOK {
 					return code
 				}
