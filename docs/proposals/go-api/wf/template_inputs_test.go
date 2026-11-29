@@ -150,14 +150,17 @@ func TestTemplateInputForkChecksTypedPathsWithoutChangingCitations(t *testing.T)
 	d := New("example")
 	producer := NewAgent[struct{ Producer int }, result](d)
 	consumer := NewAgent[struct{ Consumer int }, struct{}](d)
+	fork, source := t.TempDir(), t.TempDir()
+	sourcePath := filepath.Join(source, "answer.txt")
 	consumer.k.prompt.inputs = []Input{
 		OutField(producer, "path"),
 		Label("labelled_path", OutField(producer, "path")),
 		JSONInput("whole_result", Out(producer)),
 		OutField(producer, "citation"),
+		BoundPath("bound_path", sourcePath),
+		Label("labelled_bound_path", BoundPath("bound_path", sourcePath)),
+		JSONInput("json_bound_path", BoundPath("bound_path", sourcePath)),
 	}
-	fork, source := t.TempDir(), t.TempDir()
-	sourcePath := filepath.Join(source, "answer.txt")
 	raw, err := json.Marshal(result{Path: form.MustParse[form.AbsPath](sourcePath), Citation: sourcePath})
 	if err != nil {
 		t.Fatal(err)
@@ -167,7 +170,7 @@ func TestTemplateInputForkChecksTypedPathsWithoutChangingCitations(t *testing.T)
 		in: &instance{def: d, Outputs: map[string]json.RawMessage{producer.n.name: raw}},
 		c:  &cycle{e: &Engine{}, forkRoots: &roots, st: &runState{started: &RunStartedData{Workspace: fork}}},
 	}
-	for _, name := range []string{"path", "labelled_path", "whole_result"} {
+	for _, name := range []string{"path", "labelled_path", "whole_result", "bound_path", "labelled_bound_path", "json_bound_path"} {
 		if _, _, err := s.templateInput(consumer.n, name); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("%s typed source path = %v", name, err)
 		}
@@ -225,4 +228,28 @@ func TestTemplateOptionMustBelongToConsumingTree(t *testing.T) {
 	if _, err := templateInputSchema(consumer.n); err != nil {
 		t.Fatalf("child cannot use its root option: %v", err)
 	}
+}
+
+func TestTemplateBoundPathWithJSONInput(t *testing.T) {
+	d := New("example")
+	consumer := NewAgent[struct{ Consumer int }, struct{}](d)
+	consumer.k.prompt.inputs = []Input{
+		JSONInput("path", BoundPath("path", "/work/report`2026.md")),
+		JSONInput("invalid", BoundPath("invalid", `["src/../outside"]`)),
+	}
+	s := scope{
+		in: &instance{def: d},
+		c:  &cycle{e: &Engine{}, st: &runState{started: &RunStartedData{}}},
+	}
+	t.Run("path remains a JSON string", func(t *testing.T) {
+		got, present, err := s.templateInput(consumer.n, "path")
+		if err != nil || !present || string(got) != "\"/work/report`2026.md\"" {
+			t.Fatalf("bound path = %q, present %t, err %v", got, present, err)
+		}
+	})
+	t.Run("JSON cannot stand in for a path", func(t *testing.T) {
+		if _, _, err := s.templateInput(consumer.n, "invalid"); !errors.Is(err, form.ErrNotRepoPath) {
+			t.Fatalf("non-path JSON = %v, want %v", err, form.ErrNotRepoPath)
+		}
+	})
 }

@@ -309,15 +309,7 @@ func checkValueShape(value any, typ *Type) error {
 	}
 	switch typ.Kind {
 	case Path:
-		if !singleLine(s) {
-			return fmt.Errorf("path must fit on one line")
-		}
-		if len(s) > 0 && s[0] == '/' {
-			_, err := form.Parse[form.AbsPath](s)
-			return err
-		}
-		_, err := form.Parse[form.RepoPath](s)
-		return err
+		return ValidatePath(s)
 	case Commit:
 		_, err := form.Parse[form.CommitID](s)
 		return err
@@ -341,6 +333,22 @@ func checkValueShape(value any, typ *Type) error {
 		}
 	}
 	return nil
+}
+
+// ValidatePath checks the string accepted by a template Path value.
+func ValidatePath(s string) error {
+	if !utf8.ValidString(s) {
+		return fmt.Errorf("path is not valid UTF-8")
+	}
+	if !singleLine(s) {
+		return fmt.Errorf("path must fit on one line")
+	}
+	if len(s) > 0 && s[0] == '/' {
+		_, err := form.Parse[form.AbsPath](s)
+		return err
+	}
+	_, err := form.Parse[form.RepoPath](s)
+	return err
 }
 
 func scalarEnumCase(value any) (string, bool) {

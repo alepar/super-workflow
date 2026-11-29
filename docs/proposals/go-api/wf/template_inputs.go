@@ -15,6 +15,7 @@ import (
 // templateInputSpec carries modifiers without changing the input's graph
 // identity. A projected Out still has to name a valid upstream producer.
 type templateInputSpec struct {
+	boundPath bool
 	kind      prompttmpl.Kind
 	optional  bool
 	projected bool
@@ -45,6 +46,13 @@ func OptionalInput(in Input) Input {
 // Untrusted binds text as template data fenced by the renderer.
 func Untrusted(name string, in Input) Input {
 	return textTemplateInput(name, in, prompttmpl.UntrustedText)
+}
+
+// BoundPath resolves a scope template as Bound does and supplies the result
+// to a PromptTemplate as an operational path. The renderer writes the code
+// span in prose. The bound value must be a clean absolute or repository path.
+func BoundPath(name, template string) Input {
+	return qualifiedTemplateInput{Bound(name, template), func(d *inputDesc) { d.typed.boundPath = true }}
 }
 
 // AuthorText binds text that the definition owns and can present as prose.
@@ -94,6 +102,7 @@ func EnumParam[V comparable](p Param, e Enum[V]) Input {
 
 type templateInputOrigin struct {
 	Source    string
+	BoundPath bool   `json:",omitempty"`
 	Member    string `json:",omitempty"`
 	ParamFlag bool   `json:",omitempty"`
 	ParamEnum string `json:",omitempty"`
@@ -105,7 +114,10 @@ func templateInputSources(n *node) []templateInputOrigin {
 	var origins []templateInputOrigin
 	for _, in := range ins {
 		d := in.inputRef()
-		origin := templateInputOrigin{Source: inputString(d), Member: d.typed.member, ParamFlag: d.typed.paramFlag}
+		origin := templateInputOrigin{
+			Source: inputString(d), Member: d.typed.member,
+			BoundPath: d.typed.boundPath, ParamFlag: d.typed.paramFlag,
+		}
 		if d.typed.paramEnum != nil {
 			origin.ParamEnum = d.typed.paramEnum.name
 		}
@@ -197,6 +209,9 @@ func templateSourceField(n *node, d inputDesc) (prompttmpl.Field, error) {
 	case "artifact":
 		return prompttmpl.Field{Type: &prompttmpl.Type{Kind: prompttmpl.Path}}, nil
 	case "bound":
+		if d.typed.boundPath {
+			return prompttmpl.Field{Type: &prompttmpl.Type{Kind: prompttmpl.Path}}, nil
+		}
 		switch d.shell {
 		case shellWord:
 			return prompttmpl.Field{Type: &prompttmpl.Type{Kind: prompttmpl.ShellWord}}, nil
@@ -494,6 +509,12 @@ func (s scope) templateSourceValue(n *node, d inputDesc) (json.RawMessage, error
 		value, err := s.boundPromptValue(d)
 		if err != nil {
 			return nil, err
+		}
+		if d.typed.boundPath {
+			if err := prompttmpl.ValidatePath(value); err != nil {
+				return nil, err
+			}
+			return json.Marshal(value)
 		}
 		if d.shell != "" {
 			if !utf8.ValidString(value) {

@@ -152,7 +152,7 @@ func templateSubmissionBlock(ctx templateRenderContext) string {
 		return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nWrite your result as JSON to this allocated output file: %s\n\nThen run this exact command:\n\n%s",
 			ctx.workspace, ctx.output, ctx.submit)
 	}
-	return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nWhen the work is done, write your result as JSON to a file outside %s and outside any other git worktree, for example in a directory made by mktemp -d.\n\nThen run this exact command, with <file> replaced by that file's absolute path:\n\n%s",
+	return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nWhen the work is done, write your result as JSON to a file outside %s and outside any other git worktree, for example in a directory made by mktemp -d. A result file left in a worktree stops its removal.\n\nThen run this exact command, with <file> replaced by that file's absolute path:\n\n%s",
 		ctx.workspace, ctx.workspace, ctx.submit)
 }
 

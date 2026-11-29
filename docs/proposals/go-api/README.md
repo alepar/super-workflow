@@ -533,7 +533,10 @@ labels and fences it as data. To use an optional value, first guard it with
 `{{#if present name}}`. Use `wf.OptionalInput` when an input can be absent.
 `wf.Label` and the `prompt:"label"` record field tag opt text into rendering as
 a single inline code span. A label must fit on one line and cannot contain
-control or formatting characters.
+control or formatting characters. Use `wf.BoundPath("report", "{workspace}/{report_path}")`
+to bind a scope path and insert it as `{{report}}`. In prose the renderer
+adds a Markdown code span around the path. Bind the whole path and let the
+renderer choose the backticks. Use `wf.ShellBound` for a shell argument.
 
 An include such as `{{> review/common}}` reads `review/common.tmpl.md` under the
 same root. `{{> review/common#scope}}` includes the declared `scope` section.

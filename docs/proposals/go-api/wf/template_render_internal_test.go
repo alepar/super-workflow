@@ -86,6 +86,34 @@ func TestTemplateAssemblyOfflineReportsUnresolvedSlots(t *testing.T) {
 	}
 }
 
+func TestTemplateAssemblySubmissionGuidance(t *testing.T) {
+	d := New("template-submission")
+	n := NewAgent[templateAssemblyState, templateAssemblyResult](d).node()
+	program := templateProgram(t, "Work.\n\n{{@submission}}\n", prompttmpl.Schema{})
+	const worktreeWarning = "A result file left in a worktree stops its removal."
+	for _, tc := range []struct {
+		name, output, guidance string
+	}{
+		{"outside worktree", "", worktreeWarning},
+		{"allocated file", "/out/result.json", "Write your result as JSON to this allocated output file: /out/result.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := assembleTemplate(n, program, "", templateFixtureSource(nil), templateRenderContext{
+				workspace: "/work", output: tc.output, submit: "wf done --claim token",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.Prompt, tc.guidance) {
+				t.Fatalf("submission guidance %q missing from prompt:\n%s", tc.guidance, out.Prompt)
+			}
+			if tc.output != "" && strings.Contains(out.Prompt, worktreeWarning) {
+				t.Fatalf("allocated submission included worktree warning:\n%s", out.Prompt)
+			}
+		})
+	}
+}
+
 func TestTemplateInputsSlotUsesOnlyStaticallyUnusedValues(t *testing.T) {
 	d := New("template-unused")
 	n := NewAgent[templateAssemblyState, templateAssemblyResult](d).node()

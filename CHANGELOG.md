@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Upgrading
+
+- Since v0.4.23, typed prompts omit absent optional keys from `Inputs` in
+  issued instructions and prompt-fetch responses. Check key presence to
+  distinguish an absent input from a present input with an empty value.
+  Legacy prompts retain their existing `Inputs` behavior.
+
 ## v0.4.23
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`

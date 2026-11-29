@@ -144,3 +144,17 @@ func TestReplayUsesTypedTemplateIncludesFromTheRecordedRoot(t *testing.T) {
 		t.Fatalf("replay of pinned templates: %v\n%s", err, report)
 	}
 }
+
+func TestTemplateBoundPathChangesHashUnderSamePresentation(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "entry.tmpl.md", "Read {{file}}.\n")
+	makeDef := func(in wf.Input) *wf.Def {
+		d, _ := simple("template-hash-bound-path", wf.PromptTemplate("{assets}/entry.tmpl.md", wf.Label("file", in)))
+		return d.Assets(root)
+	}
+	text := makeDef(wf.Bound("input", "{workspace}/report.md"))
+	path := makeDef(wf.BoundPath("input", "{workspace}/report.md"))
+	if text.Hash() == path.Hash() {
+		t.Fatal("definition hash ignored the path semantics of the BoundPath source")
+	}
+}
