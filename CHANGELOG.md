@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## v0.4.33
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.4.33`. GitHub installs use the plugin tag
+`plugin-v0.4.33`. New runs keep their journal in a per-run SQLite database
+(`run.db`) with a disposable cache of the folded state; existing
+`journal.jsonl` runs keep working. The engine module now depends on the
+pure-Go `modernc.org/sqlite` (no CGO). `bd.DepAddBatch` wires several
+blockers in one call. Read Upgrading.
 
 ### What changed
 
