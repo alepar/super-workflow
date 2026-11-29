@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## v0.4.31
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.4.31`. GitHub installs use the plugin tag
+`plugin-v0.4.31`. This release lets rendered result schemas state lower
+bounds. No definition hash or journal shape changes for a definition that
+uses no new tag.
+
+### What changed
 
 - Result schema exports and rendered contracts support `minlen` on strings
   and string-array items and `minimum` on numeric fields. Numeric bounds
