@@ -9,7 +9,7 @@
       },
       "source": {
         "path": "plugins/super-workflow",
-        "ref": "plugin-v0.4.22",
+        "ref": "plugin-v0.4.23",
         "source": "git-subdir",
         "url": "https://github.com/alepar/super-workflow.git"
       }

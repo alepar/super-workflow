@@ -1,5 +1,40 @@
 # Changelog
 
+## v0.4.23
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.4.23`. GitHub installs use the plugin tag
+`plugin-v0.4.23`. This release wires typed prompt templates into agent
+states. Definitions that do not use them keep their hash and journal bytes.
+
+### What changed
+
+- **Agent states can take a typed prompt template (sw-e5xn, slice 2a).**
+  `wf.PromptTemplate(path, inputs...)`, with `.Section(name)`, and
+  `wf.PromptTemplateFor(selector, file, sections, inputs...)` declare a
+  `.tmpl.md` prompt under the assets root. The template's include graph is
+  part of the definition's asset hash and replays from the captured bytes.
+  Inputs reach the template typed, with presence kept apart from empty, false
+  and null; nothing is guessed by case or position.
+- **Slots and contracts.** `{{@inputs}}`, `{{@artifacts}}`, `{{@contract}}`
+  and `{{@submission}}` are filled by the engine; a slot the template leaves
+  out is appended in that order. The contract is printed once, as JSON
+  Schema or as compact types, and carries field meanings from a
+  `description:"..."` struct tag and value meanings from `Enum.Describe`.
+  A result field with no description is a lint warning.
+- **`wf prompt check`, `list` and `render`** inspect templates without a run.
+  An offline render reports `{{@submission}}` and `{{@artifacts}}` as
+  unresolved unless it is given a preview context; it never prints a command
+  that was not issued.
+- **Paged delivery keeps data blocks intact.** A long data block split across
+  pages repeats its labelled fence on each page.
+
+### Upgrading
+
+- Template inputs cannot yet be delivered by reference, and `#match` on
+  `@model` or `@class` is refused at check; both arrive with the per-offer
+  model record in a later release.
+
 ## v0.4.22
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
