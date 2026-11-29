@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## v0.4.30
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.4.30`. GitHub installs use the plugin tag
+`plugin-v0.4.30`. This release gives an `OnFailureAs` route's target the
+failure's cause, adds typed commit and branch bindings for templates, builds
+every child process's environment in one place (headless children, `gh`,
+`bd` and others now drop git's repository selectors), gives `next` one typed
+status, adds an advisory late-refusal lint note, and documents what a key
+promises on each recovery path. The journal gains one optional field. Read
+Upgrading.
 
 ### What changed
 
