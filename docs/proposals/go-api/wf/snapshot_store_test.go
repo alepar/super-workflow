@@ -2,7 +2,6 @@ package wf_test
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	bdadapter "github.com/alepar/super-workflow/docs/proposals/go-api/bd"
 	gitadapter "github.com/alepar/super-workflow/docs/proposals/go-api/git"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
@@ -374,15 +372,12 @@ func forkRunDataCheckpoint(t *testing.T, e *wf.Engine, state string, run wf.RunI
 	return fork
 }
 
-// Through the engine with the real git and bd adapters: a checkpoint of an
-// unchanged world in a later cycle stores no tracker bytes again (its bd
-// tree is the same) and adds only what the git adapter writes anew each
-// time (a bundle under a fresh ref).
-func TestStoreEngineUnchangedWorldRealGitAndBd(t *testing.T) {
-	for _, bin := range []string{"git", "bd"} {
-		if _, err := exec.LookPath(bin); err != nil {
-			t.Skipf("%s unavailable", bin)
-		}
+// Through the engine with the real git adapter: a checkpoint of an unchanged
+// world in a later cycle stores only what the git adapter writes anew each time
+// (a bundle under a fresh ref).
+func TestStoreEngineUnchangedWorldRealGit(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
 	}
 	t.Setenv("HOME", t.TempDir())
 	ws := t.TempDir()
@@ -399,18 +394,11 @@ func TestStoreEngineUnchangedWorldRealGitAndBd(t *testing.T) {
 	command(ws, "git", "init", "-q", "-b", "main")
 	command(ws, "git", "config", "user.name", "Snapshot Test")
 	command(ws, "git", "config", "user.email", "snapshot@example.invalid")
-	command(ws, "bd", "init", "--quiet", "--prefix", "snap")
-	command(ws, "git", "add", "-f", ".beads/config.yaml", ".beads/metadata.json")
-	command(ws, "git", "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-qm", "tracker configuration")
-	for i := 0; i < 20; i++ {
-		command(ws, "bd", "create", fmt.Sprintf("issue %d", i), "--json")
-	}
+	command(ws, "git", "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-qm", "initial")
 	state := t.TempDir()
 	reg := wf.NewAdapters()
-	for _, adapter := range []wf.AdapterRuntime{gitadapter.Runtime(gitadapter.Config{}), bdadapter.Runtime(bdadapter.Config{})} {
-		if err := reg.Register(adapter); err != nil {
-			t.Fatal(err)
-		}
+	if err := reg.Register(gitadapter.Runtime(gitadapter.Config{})); err != nil {
+		t.Fatal(err)
 	}
 	d := twoAttemptDef()
 	e := wf.NewEngine(wf.FileJournal(state), reg, wf.EngineOptions{Defs: []*wf.Def{d}, Workspace: ws, StateRoot: state, Snapshots: true,
@@ -440,20 +428,8 @@ func TestStoreEngineUnchangedWorldRealGitAndBd(t *testing.T) {
 	if len(cps) < 2 {
 		t.Fatalf("checkpoints %+v", cps)
 	}
-	last, prev := cps[len(cps)-1], cps[len(cps)-2]
-	bdTree := func(tree string) string {
-		out, err := exec.Command("git", "--git-dir", store, "rev-parse", tree+":bd").Output()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return strings.TrimSpace(string(out))
-	}
-	if bdTree(last.Tree) != bdTree(prev.Tree) {
-		t.Error("an unchanged tracker got a new tree")
-	}
 	grew := dirBytes(t, store) - before
-	world := dirBytes(t, filepath.Join(ws, ".beads"))
-	t.Logf("real git+bd, unchanged world: the whole fail cycle %v; store grew %d bytes (tracker %d bytes)", took, grew, world)
+	t.Logf("real git, unchanged world: the whole fail cycle %v; store grew %d bytes", took, grew)
 	if grew > 64<<10 {
 		t.Errorf("an unchanged world added %d bytes", grew)
 	}

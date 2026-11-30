@@ -6,6 +6,13 @@
 
 - **Composite inspection and pi model tiers (sw-tr6z.1).** The engine's definition walkers can inspect all templates in a composite state. Tier defaults now come from registered harness adapters, including pi's declared model tiers.
 - **Beads write recovery (sw-bm1b).** If a Beads write reports a transient lock or timeout, the engine checks whether a keyed effect already took effect before retrying it. When the check confirms completion, it records the issue result so later states can use it. Transient failures during read-only calls still use the unavailable classification.
+- **Remove mid-run `.beads` engine coupling (sw-tr6z.6).** Removed `bd`'s embedded-Dolt world snapshotter (`bd/snapshot.go`, `bd/config.go`) and stopped `wf` from auto-requiring a `"bd"` snapshot adapter when `.beads` exists in the workspace; `git` primary-tree snapshots now preserve tracked `.beads` files like linked worktrees while leaving untracked `.beads` runtime state out. Removed the `bd --sandbox` `PATH` shim (`wf/sandbox_shim.go`), `EffectContext.SandboxBin`, and `--sandbox-bin` in `shell`; `bd/runtime.go` continues to enforce `EffectContext.Sandboxed` directly via `--sandbox` and stripped environment. Removed `wf/tracker_rules.go`, dropped the tracker-items clause from `wf.RulesForAnyAgent`, `wf.RulesForSpawnBrief`, and `wf.RulesForThisRun`, and removed `writesTracker` `bd` special-casing in `wf/lint_sound.go`. `docs/proposals/go-api/bd` CRUD, metadata, dependency, and `Check` operations remain intact for edge and `herdr-graph` marking.
+
+### Upgrading
+
+- **Old checkpoints carrying a `"bd"` adapter snapshot (sw-tr6z.6).** Because `bd.Runtime` no longer implements `wf.WorldSnapshotter`, `ForkSnapshot` and `RewindInto` refuse legacy checkpoints whose `WorldSnapshotData.Adapters` records a `"bd"` entry with `wf.ErrUnavailable` (`snapshot adapter "bd" unavailable`). Use the prior engine release (`v0.4.33`) to rewind or fork those checkpoints, and keep the current `superpowers-wf` pin for definitions that mutate the tracker mid-run.
+- **`EffectContext.SandboxBin` and `wf.WriteSandboxShim` removed (sw-tr6z.6).** Callers referencing `EffectContext.SandboxBin`, `wf.WriteSandboxShim`, `wf.SandboxStorageOverride`, `wf.SandboxEnv`, `wf.SandboxArgv0`, or `wf.ErrNoSandboxShim` should remove them: `bd/runtime.go` enforces `EffectContext.Sandboxed` directly via `--sandbox` (keeping only `PATH` and `HOME`) without a `PATH` shim.
+- **Tracker guidance constants (sw-tr6z.6).** `wf.RulesForAnyAgent`, `wf.RulesForSpawnBrief`, and `wf.RulesForThisRun` no longer carry the tracker-items clause; definitions that still drive `bd` mid-run should put any tracker policy in their own prompt text.
 
 ## v0.4.33
 

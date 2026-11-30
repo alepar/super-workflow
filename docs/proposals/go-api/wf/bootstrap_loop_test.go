@@ -263,7 +263,7 @@ func TestWaitTimeoutCarriesACursor(t *testing.T) {
 // carry the user's unit-fanout sentences verbatim.
 func TestBootstrapIsTheRulesAndTheLoopUnderThreeKB(t *testing.T) {
 	const workspace = "/example/projects/workflow-client"
-	rules := trackerFreeAgentRules + strings.TrimPrefix(wf.RulesForThisRun, wf.RulesForAnyAgent)
+	rules := wf.RulesForThisRun
 	for _, h := range []string{"agy", "claude", "codex", "generic", "hermes", "pi", "unchained-test"} {
 		// The longest Describe phrase a definition may set.
 		work := strings.Repeat("w", 128)
@@ -703,7 +703,7 @@ func TestEveryBriefCarriesTheRules(t *testing.T) {
 	d := fanDef("brief-rules", chItems(1, 2), 2, wf.AllSettled())
 	h := newHarness(t, d, nil)
 	run := h.run(d, nil)
-	rules := strings.Replace(wf.RulesForSpawnBrief, " The workflow moves the tracker items of this run: change one only if the prompt of your task says so.", "", 1)
+	rules := wf.RulesForSpawnBrief
 	for _, in := range handOutAs(t, h, run, 2, "boss") {
 		first, _, _ := strings.Cut(in.Brief, "\n")
 		if !strings.Contains(first, "--claim "+claimToken(t, in)) {

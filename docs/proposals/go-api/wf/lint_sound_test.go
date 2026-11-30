@@ -5,8 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/alepar/super-workflow/docs/proposals/go-api/bd"
-	"github.com/alepar/super-workflow/docs/proposals/go-api/shell"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
@@ -335,40 +333,4 @@ func TestLintSoundCrossReviewRepros(t *testing.T) {
 	}, self, selfInc, ok)
 	wf.Measure(x, "probe: A3 is not under test here")
 	wantSound(t, d2, `lint: refusal-no-repair sd-cr-b/sdStart · the loop through sdStart`)
-}
-
-// E2 (hermes-ds rung 3c): a refused tracker write on an edge took the
-// definition's default Blocked route to the stop. That route is a stop the
-// lint reports, while an unavailable read's route stays a failure route.
-func TestLintSoundRefusedTrackerWriteIsNotAFailureRoute(t *testing.T) {
-	d := wf.New("sd-tracker")
-	w := wf.NewCompute[sdStart, bool](d, func(wf.Ctx) (bool, error) { return true, nil })
-	done := wf.NewTerminal[sdDone](d, wf.Success)
-	stop := wf.NewTerminal[sdStop](d, wf.Stopped)
-	d.OnFailure(wf.Blocked, stop)
-	d.OnFailure(wf.Unavailable, stop)
-	wire := w.To(done, "wired").With(bd.DepAdd(wf.KeyOf("dep", "a", "b"), "a", "b", "r"))
-	w.Route(func(bool, wf.Ctx) wf.Edge[sdStart] { return wire }, wire)
-	wantSound(t, d, `lint: stop-unmarked sd-tracker/sdStart edge "default blocked route" -> sdStop · `)
-
-	// The same write made through a shell effect, as a command and inside a
-	// bash -c script; a read through the shell is not a write.
-	for name, run := range map[string]shell.Invocation{
-		"sd-tracker-shell":  shell.Run("bd", "dep", "add", "a", "b"),
-		"sd-tracker-script": shell.Run("bash", "-c", "set -e\nbd update \"$1\" -t epic", "promote", "a"),
-		"sd-tracker-read":   shell.Run("bash", "-c", "bd list --json", "read"),
-	} {
-		d := wf.New(name)
-		w := wf.NewCompute[sdStart, bool](d, func(wf.Ctx) (bool, error) { return true, nil })
-		done := wf.NewTerminal[sdDone](d, wf.Success)
-		stop := wf.NewTerminal[sdStop](d, wf.Stopped)
-		d.OnFailure(wf.Blocked, stop)
-		e := w.To(done, "wired").With(shell.Effect(wf.KeyOf("w", name), run))
-		w.Route(func(bool, wf.Ctx) wf.Edge[sdStart] { return e }, e)
-		if name == "sd-tracker-read" {
-			wantSound(t, d)
-			continue
-		}
-		wantSound(t, d, `lint: stop-unmarked `+name+`/sdStart edge "default blocked route" -> sdStop · `)
-	}
 }

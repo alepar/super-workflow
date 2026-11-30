@@ -172,21 +172,6 @@ func TestHostileGateIntInstructions(t *testing.T) {
 	}
 }
 
-func TestHostileSandboxShim(t *testing.T) {
-	for _, in := range hostile.Corpus() {
-		t.Run(in.Name, func(t *testing.T) {
-			skipNUL(t, in.Value)
-			script := sandboxShimScript(in.Value)
-			i := strings.Index(script, "\nexec ")
-			if i < 0 {
-				t.Fatalf("no exec line in %q", script)
-			}
-			line := strings.TrimSuffix(script[i+len("\nexec "):], "\n")
-			checkShell(t, "fake "+strings.Replace(line, `"$@"`, "", 1), []string{in.Value, "--sandbox"})
-		})
-	}
-}
-
 // The coordinator Stop hook command is stored in the harness's JSON config.
 func TestHostileCoordinatorHookJSON(t *testing.T) {
 	for _, in := range hostile.Corpus() {
@@ -836,75 +821,7 @@ func TestHostileReplayArtifactsReparse(t *testing.T) {
 	}
 }
 
-// writesTracker's lint reads bd writes out of shell argv text. These spell a
-// bd write the way a definition plausibly would; the reads, and the bd
-// write that is only data (a grep pattern, a quoted word, an echo), are
-// not writes.
-func TestHostileShellWritesTracker(t *testing.T) {
-	for name, tc := range map[string]struct {
-		argv  []string
-		write bool
-	}{
-		"plain":               {[]string{"bd", "create", "x"}, true},
-		"global-flag":         {[]string{"bd", "--json", "create", "x"}, true},
-		"global-db":           {[]string{"bd", "--db", "/x", "create", "y"}, true},
-		"global-db-equals":    {[]string{"bd", "--db=/x y", "close", "sw-1"}, true},
-		"global-actor":        {[]string{"bd", "--actor", "bot", "update", "sw-1"}, true},
-		"global-dir-short":    {[]string{"bd", "-C", "/repo", "dep", "add", "a", "b"}, true},
-		"global-db-spaces":    {[]string{"bd", "--db", "/x y", "label", "add", "a", "l"}, true},
-		"abs-path":            {[]string{"/usr/local/bin/bd", "close", "sw-1"}, true},
-		"quoted-in-sh":        {[]string{"sh", "-c", "'bd' create x"}, true},
-		"bash-lc":             {[]string{"bash", "-lc", "bd update sw-1 --claim"}, true},
-		"bash-ec-script":      {[]string{"bash", "-ec", "set -e\nbd update \"$1\" -t epic", "promote", "a"}, true},
-		"script-global-db":    {[]string{"sh", "-c", "bd --db '/x y' create z"}, true},
-		"script-after-and":    {[]string{"sh", "-c", "test -f x && bd close sw-1"}, true},
-		"script-subshell":     {[]string{"sh", "-c", "id=$(bd create x --silent)"}, true},
-		"script-quoted-subst": {[]string{"sh", "-c", "id=\"$(bd --json create x)\""}, true},
-		"script-quoted-tick":  {[]string{"sh", "-c", "echo \"`bd close sw-1`\""}, true},
-		"script-comment":      {[]string{"sh", "-c", "# bd close sw-1\nbd list"}, false},
-		"script-if":           {[]string{"sh", "-c", "if bd close sw-1; then echo ok; fi"}, true},
-		"script-assign":       {[]string{"sh", "-c", "BD_ACTOR=x bd close sw-1"}, true},
-		"nested-shell":        {[]string{"sh", "-c", "bash -c 'bd close sw-1'"}, true},
-		"env-prefix":          {[]string{"env", "BD_ACTOR=x", "bd", "close", "sw-1"}, true},
-		"env-shell":           {[]string{"env", "-i", "sh", "-c", "bd close sw-1"}, true},
-		"read":                {[]string{"bd", "list", "--json"}, false},
-		"read-global-db":      {[]string{"bd", "--db", "create", "list"}, false},
-		"script-read":         {[]string{"bash", "-c", "bd list --json"}, false},
-		"grep-count":          {[]string{"grep", "-c", "bd create", "log.txt"}, false},
-		"script-grep":         {[]string{"sh", "-c", "grep -c 'bd create' log.txt"}, false},
-		"script-echo":         {[]string{"sh", "-c", "echo \"bd close sw-1\""}, false},
-		"script-positional":   {[]string{"sh", "-c", "echo \"$1\"", "x", "bd create y"}, false},
-		"not-a-shell-c-flag":  {[]string{"python3", "-c", "bd create x"}, false},
-		"bd-like-name":        {[]string{"sh", "-c", "xbd create x; bd-tool close y"}, false},
-		"shell-option-value":  {[]string{"bash", "-euo", "pipefail", "-c", "bd create x"}, true},
-		"shell-options-after": {[]string{"sh", "-c", "-e", "bd close x"}, true},
-		"shell-dashdash":      {[]string{"sh", "-c", "--", "bd close x"}, true},
-		"shell-long-option":   {[]string{"bash", "--norc", "--rcfile", "/x", "-c", "bd close x"}, true},
-		"shell-shopt":         {[]string{"bash", "-O", "extglob", "-c", "bd close x"}, true},
-		"timeout":             {[]string{"timeout", "60", "sh", "-c", "bd close x"}, true},
-		"timeout-options":     {[]string{"timeout", "-k", "5", "--signal=TERM", "60", "bd", "close", "x"}, true},
-		"env-unset":           {[]string{"env", "-u", "FOO", "sh", "-c", "bd close x"}, true},
-		"env-chdir":           {[]string{"env", "-C", "/repo", "-i", "bd", "close", "x"}, true},
-		"env-split-string":    {[]string{"env", "-S", "sh -c 'bd close x'"}, true},
-		"nice":                {[]string{"nice", "-n", "5", "bash", "-c", "bd update x"}, true},
-		"nohup":               {[]string{"nohup", "sh", "-c", "bd create y"}, true},
-		"command":             {[]string{"command", "-p", "bd", "close", "x"}, true},
-		"command-v":           {[]string{"command", "-v", "bd", "close"}, false},
-		"xargs":               {[]string{"xargs", "-n", "1", "-P", "4", "bd", "close"}, true},
-		"wrapper-chain":       {[]string{"env", "A=1", "nice", "timeout", "5", "nohup", "sh", "-c", "bd close x"}, true},
-		"script-wrapper":      {[]string{"sh", "-c", "timeout 5 bd close x"}, true},
-		"shell-script-file":   {[]string{"sh", "-e", "bd create x"}, false},
-		"option-value-only":   {[]string{"bash", "-o", "bd create x", "-c", "echo"}, false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if got := shellWritesTracker(tc.argv); got != tc.write {
-				t.Errorf("shellWritesTracker(%q) = %v, want %v", tc.argv, got, tc.write)
-			}
-		})
-	}
-}
-
-// manufacture's template check and the tracker lint read a shell call's
+// manufacture's template check and the lint read a shell call's
 // program the same way: through env and wrappers, [shell, options with a -c
 // cluster and their values, program], where the program is the first word
 // after the options.

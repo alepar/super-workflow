@@ -2,11 +2,14 @@ package wf_test
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
+	bdadapter "github.com/alepar/super-workflow/docs/proposals/go-api/bd"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
@@ -101,4 +104,99 @@ func (u *unrelocatableOutput) Apply(string, wf.ExternalEffect) (json.RawMessage,
 }
 func (*unrelocatableOutput) Check(string, wf.ExternalEffect) (wf.EffectStatus, error) {
 	return wf.EffectNotDone, nil
+}
+
+type legacyBdSnapshotRuntime struct{}
+
+func (*legacyBdSnapshotRuntime) Ops() []string { return []string{"bd.show"} }
+func (*legacyBdSnapshotRuntime) Read(string, wf.ObservationDesc) (json.RawMessage, error) {
+	return nil, nil
+}
+func (*legacyBdSnapshotRuntime) Apply(string, wf.ExternalEffect) (json.RawMessage, error) {
+	return nil, nil
+}
+func (*legacyBdSnapshotRuntime) Check(string, wf.ExternalEffect) (wf.EffectStatus, error) {
+	return wf.EffectDone, nil
+}
+func (*legacyBdSnapshotRuntime) SnapshotPreflight(wf.SnapshotRequest) error { return nil }
+func (*legacyBdSnapshotRuntime) Snapshot(wf.SnapshotRequest) (json.RawMessage, error) {
+	return json.RawMessage(`{"version":1,"tracker":"embedded"}`), nil
+}
+func (*legacyBdSnapshotRuntime) Restore(wf.RestoreRequest, json.RawMessage) error { return nil }
+
+// A checkpoint recorded by an earlier engine version with a "bd" adapter
+// snapshot is refused cleanly on fork and rewind once bd no longer implements
+// WorldSnapshotter.
+func TestRewindRefusesLegacyBdAdapterSnapshot(t *testing.T) {
+	workspace, state := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(workspace, "data"), []byte("source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := twoAttemptDef()
+	legacyReg := wf.NewAdapters()
+	for _, rt := range []wf.AdapterRuntime{&snapshotRuntime{}, &legacyBdSnapshotRuntime{}} {
+		if err := legacyReg.Register(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := wf.EngineOptions{
+		Defs: []*wf.Def{d}, Workspace: workspace, StateRoot: state, Snapshots: true,
+		RunDir: func(run wf.RunID) string { return filepath.Join(state, "runs", string(run)) },
+	}
+	legacyEngine := wf.NewEngine(wf.FileJournal(state), legacyReg, opts).(*wf.Engine)
+	run, err := legacyEngine.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins, err := legacyEngine.Next(run, "")
+	if err != nil || len(ins) != 1 {
+		t.Fatalf("next: %+v %v", ins, err)
+	}
+	if _, err := legacyEngine.FailedAs(run, ins[0].Name, "stop for rewind", wf.FailBlocked); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacyEngine.Next(run, ""); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := wf.ReadJournal(state, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bdSeq int64
+	for _, r := range recs {
+		if r.Kind == wf.JournalWorldSnapshot {
+			bdSeq = r.Seq
+			break
+		}
+	}
+	if bdSeq == 0 {
+		t.Fatal("missing world snapshot")
+	}
+
+	upgradedReg := wf.NewAdapters()
+	for _, rt := range []wf.AdapterRuntime{&snapshotRuntime{}, bdadapter.Runtime(bdadapter.Config{})} {
+		if err := upgradedReg.Register(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := wf.NewEngine(wf.FileJournal(state), upgradedReg, opts).(*wf.Engine)
+
+	for name, call := range map[string]func(string) (wf.SnapshotFork, error){
+		"rewind-died": func(out string) (wf.SnapshotFork, error) { return e.RewindInto(run, "died", out) },
+		"rewind-seq": func(out string) (wf.SnapshotFork, error) {
+			return e.RewindInto(run, strconv.FormatInt(bdSeq, 10), out)
+		},
+		"fork-snapshot": func(out string) (wf.SnapshotFork, error) { return e.ForkSnapshot(run, bdSeq, out) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "fork")
+			_, err := call(out)
+			if !errors.Is(err, wf.ErrUnavailable) || !strings.Contains(err.Error(), `snapshot adapter "bd" unavailable`) {
+				t.Fatalf("%s = %v, want ErrUnavailable naming snapshot adapter \"bd\"", name, err)
+			}
+			if _, statErr := os.Stat(out); !os.IsNotExist(statErr) {
+				t.Fatalf("%s created destination directory: %v", name, statErr)
+			}
+		})
+	}
 }

@@ -62,9 +62,6 @@ type Def struct {
 
 	contractForm ContractForm
 
-	trackerOnce sync.Once
-	hasTracker  bool
-
 	// frozen: the definition was handed to an engine (NewEngine), so it is
 	// complete and its walk and hash are memoised (inspectStructure,
 	// definitionHashAssetsIn). Before that, every walk is fresh.

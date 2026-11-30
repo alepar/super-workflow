@@ -2,7 +2,6 @@ package wf_test
 
 import (
 	"encoding/json"
-	bdadapter "github.com/alepar/super-workflow/docs/proposals/go-api/bd"
 	gitadapter "github.com/alepar/super-workflow/docs/proposals/go-api/git"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 	"os"
@@ -224,7 +223,6 @@ func TestNativeSnapshotNestedStateForkResumes(t *testing.T) {
 	state := filepath.Join(ws, ".state")
 	reg := wf.NewAdapters()
 	_ = reg.Register(gitadapter.Runtime(gitadapter.Config{}))
-	_ = reg.Register(bdadapter.Runtime(bdadapter.Config{}))
 	d := snapshotDef()
 	opts := wf.EngineOptions{Defs: []*wf.Def{d}, Workspace: ws, StateRoot: state, Snapshots: true, RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) }}
 	engine := wf.NewEngine(wf.FileJournal(state), reg, opts).(*wf.Engine)

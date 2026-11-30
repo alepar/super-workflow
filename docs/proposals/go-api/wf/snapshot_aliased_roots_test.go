@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	bdadapter "github.com/alepar/super-workflow/docs/proposals/go-api/bd"
 	gitadapter "github.com/alepar/super-workflow/docs/proposals/go-api/git"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
@@ -46,7 +45,6 @@ func TestSnapshotForkThroughAliasedRoots(t *testing.T) {
 
 	reg := wf.NewAdapters()
 	_ = reg.Register(gitadapter.Runtime(gitadapter.Config{}))
-	_ = reg.Register(bdadapter.Runtime(bdadapter.Config{}))
 	d := snapshotDef()
 	options := func(ws, state string) wf.EngineOptions {
 		return wf.EngineOptions{Defs: []*wf.Def{d}, Workspace: ws, StateRoot: state, Snapshots: true,

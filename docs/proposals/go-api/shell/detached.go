@@ -163,7 +163,7 @@ func spawnRunner(args []string, stdout, stderr io.Writer) int {
 }
 
 func runDetached(args []string, stderr io.Writer) int {
-	var result, dir, proc, sandboxBin string
+	var result, dir, proc string
 	var argv []string
 	var beat time.Duration
 	for i := 0; i < len(args); i++ {
@@ -180,9 +180,6 @@ func runDetached(args []string, stderr io.Writer) int {
 		case args[i] == "--dir" && i+1 < len(args):
 			i++
 			dir = args[i]
-		case args[i] == "--sandbox-bin" && i+1 < len(args):
-			i++
-			sandboxBin = args[i]
 		case args[i] == "--heartbeat" && i+1 < len(args):
 			i++
 			d, err := time.ParseDuration(args[i])
@@ -224,7 +221,7 @@ func runDetached(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%s: stop request before the command started; not run\n", DetachedVerb)
 		return 0
 	}
-	res := runArgv(argv, dir, result+".out", sandboxBin)
+	res := runArgv(argv, dir, result+".out")
 	if err := writeJSON(result, res); err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", DetachedVerb, err)
 		return 2
@@ -307,17 +304,11 @@ func heartbeat(result string) (present, fresh bool) {
 	return true, time.Since(fi.ModTime()) < staleBeats*heartbeatEvery
 }
 
-// A sandboxed run's command (sandboxBin set) runs with the run's bd shim
-// first on PATH, as an inline one does.
-func runArgv(argv []string, dir, fullPath, sandboxBin string) wf.RunResult {
+func runArgv(argv []string, dir, fullPath string) wf.RunResult {
 	var stdout, stderr bytes.Buffer
-	argv0 := argv[0]
-	if sandboxBin != "" {
-		argv0 = wf.SandboxArgv0(argv0, sandboxBin)
-	}
-	cmd := exec.Command(argv0, argv[1:]...)
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = dir
-	cmd.Env = childenv.For(childenv.Command, inherited(sandboxBin))
+	cmd.Env = childenv.For(childenv.Command, os.Environ())
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	// A descendant holding the pipes past the command's exit does not hold the
 	// result back.
@@ -564,12 +555,6 @@ func (d detached) Start(r wf.DetachedRequest) (wf.DetachedProcess, error) {
 	}
 	args := []string{DetachedVerb, "--result", r.ResultPath, "--proc", r.ProcPath, "--dir", r.Dir,
 		"--heartbeat", heartbeatEvery.String()}
-	if r.Context.Sandboxed {
-		if r.Context.SandboxBin == "" {
-			return wf.DetachedProcess{}, fmt.Errorf("%w: %w", wf.ErrNotLaunched, wf.ErrNoSandboxShim)
-		}
-		args = append(args, "--sandbox-bin", r.Context.SandboxBin)
-	}
 	args = append(append(args, "--"), r.Argv...)
 	mode := r.Mode
 	if mode == "" {

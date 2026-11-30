@@ -193,6 +193,7 @@ func TestSnapshotExcludesTrackedAdapterStateFromWorktreeOnly(t *testing.T) {
 	sh(t, repo, "commit", "-m", "tracked adapter state")
 	writeFile(t, filepath.Join(repo, ".beads"), "config", "staged\n")
 	sh(t, repo, "add", ".beads/config")
+	writeFile(t, filepath.Join(repo, ".beads"), "runtime.db", "untracked\n")
 	before, err := os.ReadFile(filepath.Join(repo, ".git/index"))
 	if err != nil {
 		t.Fatal(err)
@@ -211,10 +212,14 @@ func TestSnapshotExcludesTrackedAdapterStateFromWorktreeOnly(t *testing.T) {
 	if err = s.Restore(wf.RestoreRequest{Workspace: target, Directory: cp}, raw); err != nil {
 		t.Fatal(err)
 	}
-	for _, dir := range []string{".beads", "state"} {
-		if _, err = os.Stat(filepath.Join(target, dir)); !os.IsNotExist(err) {
-			t.Fatalf("restored excluded %s", dir)
-		}
+	if _, err = os.Stat(filepath.Join(target, "state")); !os.IsNotExist(err) {
+		t.Fatalf("restored excluded state")
+	}
+	if body, err := os.ReadFile(filepath.Join(target, ".beads", "config")); err != nil || string(body) != "staged\n" {
+		t.Fatalf("tracked .beads/config = %q, %v; want %q", body, err, "staged\n")
+	}
+	if _, err = os.Stat(filepath.Join(target, ".beads", "runtime.db")); !os.IsNotExist(err) {
+		t.Fatalf("restored untracked .beads/runtime.db")
 	}
 	if got := sh(t, target, "show", ":.beads/config"); got != "staged" {
 		t.Fatalf("saved index content %q", got)

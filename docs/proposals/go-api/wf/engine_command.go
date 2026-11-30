@@ -368,7 +368,7 @@ func (o commandOps[S]) launch(c *cycle, in *instance, intent int64, eff EffectDa
 	req := c.effectPaths(intent)
 	mode := c.modeOf(in.Cmd)
 	req.Argv, req.Dir, req.Mode = args.Argv, dir, mode
-	req.Context = EffectContext{Run: c.run, Instance: in.ID, State: c.st.qualified(in), Sandboxed: c.st.forked, SandboxBin: c.sandboxBin()}
+	req.Context = EffectContext{Run: c.run, Instance: in.ID, State: c.st.qualified(in), Sandboxed: c.st.forked}
 	p, err := runner.Start(req)
 	switch {
 	case err != nil && errors.Is(err, ErrNotLaunched) && stepBelow(mode) != "":

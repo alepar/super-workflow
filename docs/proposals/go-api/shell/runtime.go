@@ -39,42 +39,21 @@ type runtime struct{ timeout time.Duration }
 func (runtime) Ops() []string { return []string{"shell.run"} }
 
 func (r runtime) Read(workspace string, d wf.ObservationDesc) (json.RawMessage, error) {
-	return r.run(workspace, d.Args, "")
+	return r.run(workspace, d.Args)
 }
 
 func (r runtime) Apply(workspace string, e wf.ExternalEffect) (json.RawMessage, error) {
-	return r.run(workspace, e.Args, "")
+	return r.run(workspace, e.Args)
 }
 
-// ReadAt and ApplyAt run a sandboxed run's command with its bd shim first on
-// PATH (wf.WriteSandboxShim), so a bd it calls, directly or from a script,
-// runs with --sandbox.
-func (r runtime) ReadAt(workspace string, at wf.EffectContext, d wf.ObservationDesc) (json.RawMessage, error) {
-	bin, err := sandboxBin(at)
-	if err != nil {
-		return nil, err
-	}
-	return r.run(workspace, d.Args, bin)
+// ReadAt and ApplyAt implement the contextual interfaces so a sandboxed run
+// does not refuse shell commands.
+func (r runtime) ReadAt(workspace string, _ wf.EffectContext, d wf.ObservationDesc) (json.RawMessage, error) {
+	return r.Read(workspace, d)
 }
 
-func (r runtime) ApplyAt(workspace string, at wf.EffectContext, e wf.ExternalEffect) (json.RawMessage, error) {
-	bin, err := sandboxBin(at)
-	if err != nil {
-		return nil, err
-	}
-	return r.run(workspace, e.Args, bin)
-}
-
-// sandboxBin is at's shim directory, "" for a run that is not sandboxed; a
-// sandboxed context without one is refused.
-func sandboxBin(at wf.EffectContext) (string, error) {
-	if !at.Sandboxed {
-		return "", nil
-	}
-	if at.SandboxBin == "" {
-		return "", fmt.Errorf("shell.run: %w", wf.ErrNoSandboxShim)
-	}
-	return at.SandboxBin, nil
+func (r runtime) ApplyAt(workspace string, _ wf.EffectContext, e wf.ExternalEffect) (json.RawMessage, error) {
+	return r.Apply(workspace, e)
 }
 
 // CheckAt is Check: the answer depends only on the key, so a sandboxed run's
@@ -93,7 +72,7 @@ func (runtime) Check(_ string, e wf.ExternalEffect) (wf.EffectStatus, error) {
 	return wf.EffectNotDone, nil
 }
 
-func (r runtime) run(workspace string, args map[string]any, sandboxBin string) (json.RawMessage, error) {
+func (r runtime) run(workspace string, args map[string]any) (json.RawMessage, error) {
 	b, err := json.Marshal(args)
 	if err != nil {
 		return nil, err
@@ -113,9 +92,6 @@ func (r runtime) run(workspace string, args map[string]any, sandboxBin string) (
 	}
 	if len(a.Argv) == 0 {
 		return nil, errors.New("shell.run: empty argv")
-	}
-	if sandboxBin != "" {
-		a.Argv = append([]string{wf.SandboxArgv0(a.Argv[0], sandboxBin)}, a.Argv[1:]...)
 	}
 	if !strings.Contains(a.Argv[0], "/") {
 		if err := wf.RequireCLI(a.Argv[0]); err != nil {
@@ -142,7 +118,7 @@ func (r runtime) run(workspace string, args map[string]any, sandboxBin string) (
 	defer cancel()
 	cmd := exec.CommandContext(ctx, a.Argv[0], a.Argv[1:]...)
 	cmd.Dir = dir
-	cmd.Env = childenv.For(childenv.Command, inherited(sandboxBin))
+	cmd.Env = childenv.For(childenv.Command, os.Environ())
 	cmd.SysProcAttr = procAttr()
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
@@ -172,17 +148,6 @@ func (r runtime) run(workspace string, args map[string]any, sandboxBin string) (
 		return json.Marshal(res)
 	}
 	return nil, fmt.Errorf("shell.run %s: %w", a.Argv[0], runErr)
-}
-
-// inherited is what a workflow command's environment is built from: this
-// process's, with the bd shim first on PATH for a sandboxed run. The command
-// gets childenv.Command's part of it: the workspace defines the repository,
-// and a command that wants another names it in its own argv (git -C).
-func inherited(sandboxBin string) []string {
-	if sandboxBin != "" {
-		return wf.SandboxEnv(sandboxBin)
-	}
-	return os.Environ()
 }
 
 // procAttr gives an inline command its own process group, so a timeout kills

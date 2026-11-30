@@ -9,8 +9,6 @@ import (
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
-var trackerFreeAgentRules, _, _ = strings.Cut(wf.RulesForAnyAgent, " The workflow moves this run's tracker items:")
-
 // Every agent prompt the engine issues opens with the rules for the run,
 // ahead of the definition's own text, whatever that text is: the template is
 // untouched, so the same prompt dispatched raw (outside the engine) carries
@@ -24,7 +22,7 @@ func TestEveryIssuedAgentPromptStartsWithTheRules(t *testing.T) {
 		if err := json.Unmarshal(r.Data, &data); err != nil {
 			t.Fatal(err)
 		}
-		if !strings.HasPrefix(data.Prompt, trackerFreeAgentRules+"\n\n") || !strings.Contains(data.Prompt, "\n\nDo the task.") {
+		if !strings.HasPrefix(data.Prompt, wf.RulesForAnyAgent+"\n\n") || !strings.Contains(data.Prompt, "\n\nDo the task.") {
 			t.Fatalf("issued prompt = %q, want the rules first, then the task", data.Prompt)
 		}
 	}
@@ -32,10 +30,10 @@ func TestEveryIssuedAgentPromptStartsWithTheRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(f.Prompt, trackerFreeAgentRules+"\n\n") {
+	if !strings.HasPrefix(f.Prompt, wf.RulesForAnyAgent+"\n\n") {
 		t.Fatalf("fetched prompt = %q, want the rules first", f.Prompt)
 	}
-	if n := strings.Count(f.Prompt, trackerFreeAgentRules); n != 1 {
+	if n := strings.Count(f.Prompt, wf.RulesForAnyAgent); n != 1 {
 		t.Fatalf("the rules appear %d times in the fetched prompt", n)
 	}
 }
@@ -56,35 +54,13 @@ func TestAPagedPromptStartsWithTheRules(t *testing.T) {
 	// Paged lines wrap between words, so the text is compared without its
 	// white space.
 	flat := strings.Join(strings.Fields(all), "")
-	rules := strings.Join(strings.Fields(trackerFreeAgentRules), "")
+	rules := strings.Join(strings.Fields(wf.RulesForAnyAgent), "")
 	r, task := strings.Index(flat, rules), strings.Index(flat, "Firstconstraint.longinstruction.")
 	if r < 0 || task < 0 || r > task {
 		t.Fatalf("paged body: rules at %d, task at %d; want the rules ahead of the task", r, task)
 	}
 	if n := strings.Count(flat, rules); n != 1 {
 		t.Fatalf("the paged body carries the rules %d times, want once", n)
-	}
-}
-
-// The rules say who moves this run's tracker items, the workflow, and leave
-// a write the task's prompt directs to the agent (Decompose files beads, a
-// design fix and Implement update them): a prompt-directed bd create or
-// update must not read as a violation, or the child refuses its own task.
-func TestTheRulesLetATasksPromptDirectTrackerWrites(t *testing.T) {
-	const clause = "The workflow moves this run's tracker items: change one only if your task's prompt says so."
-	// The spawn brief holds no single quote (a pi launch quotes it whole).
-	const briefClause = "The workflow moves the tracker items of this run: change one only if the prompt of your task says so."
-	for name, rules := range map[string]string{"RulesForAnyAgent": wf.RulesForAnyAgent, "RulesForSpawnBrief": wf.RulesForSpawnBrief, "RulesForThisRun": wf.RulesForThisRun} {
-		clause := clause
-		if name == "RulesForSpawnBrief" {
-			clause = briefClause
-		}
-		if !strings.Contains(rules, clause) {
-			t.Errorf("%s does not let the task's prompt direct tracker writes: %q", name, rules)
-		}
-		if strings.Count(rules, "tracker items") != strings.Count(rules, clause) {
-			t.Errorf("%s names tracker items without the prompt exception: %q", name, rules)
-		}
 	}
 }
 

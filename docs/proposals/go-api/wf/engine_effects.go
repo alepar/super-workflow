@@ -127,7 +127,7 @@ func (c *cycle) applyAs(in *instance, intent int64, idx int, e EffectData, edge 
 		return err
 	}
 	ws := c.workspace()
-	at := EffectContext{Run: c.run, Instance: in.ID, State: c.st.qualified(in), Sandboxed: c.st.forked, SandboxBin: c.sandboxBin()}
+	at := EffectContext{Run: c.run, Instance: in.ID, State: c.st.qualified(in), Sandboxed: c.st.forked}
 	ext := externalOf(e, args.(map[string]any))
 
 	if s, ok := c.e.j.(lockSuspender); ok && !c.dry && c.resultDir() != "" {
@@ -315,7 +315,7 @@ func (c *cycle) checkThenApply(in *instance, intent int64, idx int, e EffectData
 	if resolveErr != nil {
 		return false, resolveErr
 	}
-	st, res, cerr := c.e.reg.CheckResultAt(c.workspace(), EffectContext{Run: c.run, Instance: in.ID, State: c.st.qualified(in), Sandboxed: c.st.forked, SandboxBin: c.sandboxBin()}, externalOf(e, args.(map[string]any)))
+	st, res, cerr := c.e.reg.CheckResultAt(c.workspace(), EffectContext{Run: c.run, Instance: in.ID, State: c.st.qualified(in), Sandboxed: c.st.forked}, externalOf(e, args.(map[string]any)))
 	if errors.Is(cerr, ErrSandboxRefused) {
 		return false, c.uncertain(in, fmt.Sprintf("effect %d (%s.%s): %s, and its check was refused: %v", intent, e.Adapter, e.Op, why, cerr))
 	}

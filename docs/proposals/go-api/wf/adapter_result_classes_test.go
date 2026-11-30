@@ -331,7 +331,7 @@ func shellCases() []classCase {
 		// named by path fails as any other start error does.
 		c("run: program path does not exist", live, "failed", mayHaveLanded, false, "./no-such-program"),
 		c("run: empty argv", live, "failed", mayHaveLanded, false),
-		c("run: a sandboxed run with no bd shim", wf.EffectContext{Sandboxed: true}, "failed", mayHaveLanded, false, "sh", "-c", "touch ran"),
+		c("run: a sandboxed run", wf.EffectContext{Sandboxed: true}, "applied", landed, true, "sh", "-c", "touch ran"),
 	}
 }
 

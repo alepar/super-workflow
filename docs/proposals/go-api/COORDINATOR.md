@@ -60,18 +60,13 @@ by default as printed, one per line, and that work.
 
 The rules for the run, as the bootstrap prints them:
 
-> Rules for this run. Move this run only with the workflow engine's verbs, the commands it prints; ordinary shell work (mkdir, reading files) is your own. By default run a printed command as printed, one per line, with no wait loop around it: the engine's commands wait by themselves. If a command refuses, say what blocked you and what you need: a child with its failed command; a coordinator goes on with next, and reports to the person who started the run when a command asks for a person. Never edit or delete lock, journal or state files (see the lock verb), use flags that bypass a sandbox or approvals, reach a refused permission or approval another way, or address another run's state. The workflow moves this run's tracker items: change one only if your task's prompt says so. When you hand out this run's units, start each sub-agent with your own harness's sub-agent tool. Do not start another agent CLI (codex, claude, hermes) to do a unit, except through the engine's child dispatch (the call or the spawn command next prints), unless the workflow or the person who started the run explicitly asks you to. The workflow, not your judgment, decides when a phase or the run is over: keep following next. End your turn only if your child is running, the run ends, or next says to wait or stop.
-
-The tracker sentence appears when the definition declares a typed Beads
-observation or effect, including in a nested definition. Workflows that use
-Beads through raw shell commands or agent work alone put their tracker
-policy in the workflow prompt.
+> Rules for this run. Move this run only with the workflow engine's verbs, the commands it prints; ordinary shell work (mkdir, reading files) is your own. By default run a printed command as printed, one per line, with no wait loop around it: the engine's commands wait by themselves. If a command refuses, say what blocked you and what you need: a child with its failed command; a coordinator goes on with next, and reports to the person who started the run when a command asks for a person. Never edit or delete lock, journal or state files (see the lock verb), use flags that bypass a sandbox or approvals, reach a refused permission or approval another way, or address another run's state. When you hand out this run's units, start each sub-agent with your own harness's sub-agent tool. Do not start another agent CLI (codex, claude, hermes) to do a unit, except through the engine's child dispatch (the call or the spawn command next prints), unless the workflow or the person who started the run explicitly asks you to. The workflow, not your judgment, decides when a phase or the run is over: keep following next. End your turn only if your child is running, the run ends, or next says to wait or stop.
 
 Every agent prompt the engine issues opens with them, ahead of the
 definition's own text, which stays as written. Every spawn brief ends with a
 short form of them, so a child that never fetches its prompt has them too:
 
-> Rules for this run: do your assigned task with ordinary tools, and change workflow state only through the workflow commands you are given for this run. Never edit the lock, journal or state files of the workflow, bypass a sandbox or approvals, or start another agent CLI except through the child dispatch of the engine. The workflow moves the tracker items of this run: change one only if the prompt of your task says so. If you are blocked, run your failed command with --reason saying what blocked you and what you need.
+> Rules for this run: do your assigned task with ordinary tools, and change workflow state only through the workflow commands you are given for this run. Never edit the lock, journal or state files of the workflow, bypass a sandbox or approvals, or start another agent CLI except through the child dispatch of the engine. If you are blocked, run your failed command with --reason saying what blocked you and what you need.
 
 Running again with the same run key or `--run-id` resumes the run, so a crashed
 coordinator restarts from the bootstrap. `--model-map key=model[,key=model]`
@@ -1351,7 +1346,7 @@ ends with a `rewound` record naming the source, the last kept seq, the state
 and each effect whose applied result was dropped (not undone). The fork's run
 dir starts with the source's records, detached effects' results, outputs and
 prompt bodies. A run that holds a `rewound` record (every rewind, snapshot
-fork, fanout target and manufactured fork, and their forks) runs sandboxed. A fork's tracker has no remote.
+fork, fanout target and manufactured fork, and their forks) runs sandboxed.
 A sandboxed run can never perform a remote effect. An effect whose adapter
 cannot be told the run is sandboxed (it has no `ApplyAt`), and every `gh`
 effect, is refused rather than applied. The fork then stops Blocked at that
@@ -1360,25 +1355,10 @@ The source run is unaffected. A rewind made to carry a fix into a running
 run therefore stops at its first remote effect. Shell commands are not
 refused: a command that itself calls `gh`, `git push` or the network
 reaches it from a fork too.
-A snapshot restore drops each Dolt database's remotes, backups and branch
-upstreams from the restored `.beads`, and blanks every remote setting
-(`sync.remote`, any remote URL) in its `config.yaml`. The fork's `rewound`
-record lists each one under `Omitted`. This is a deliberate divergence from
-the source, which is unchanged. The shim adds `--sandbox` for
-engine-launched commands. bd adapter calls carry the run's sandboxed
-context and run with `--sandbox`, with an environment of PATH and HOME
-only. Shell effects and detached commands find the run's own `bd` first on
-PATH, in `<run dir>/sandbox-bin`, and a `bd` they launch by any path is
-that shim. The shim runs the real bd with `--sandbox`, drops bd's storage
-overrides and refuses `--db`, `--database` and `--global`. A process the
-engine does not launch (an agent a harness runs, a script that names
-another bd) gets no shim; the tracker having no remote is what protects
-those. A plain rewind shares its source's workspace and tracker, so only
-the shim applies there. A snapshot reads `config.yaml` and `.beads/.env`
-itself and never starts bd in the tracker it captures. It refuses a
-setting that moves the database, a storage override in `.env`, and YAML
-it cannot resolve (flow, anchors, aliases, merge keys, tags) wherever a
-storage or remote setting could be. A run ended by a stop with no terminal, or with no halt left
+bd adapter calls carry the run's sandboxed context and run with `--sandbox`,
+with an environment of PATH and HOME only. Tracked `.beads` files in git
+are preserved in snapshots like any other tracked content, while untracked
+`.beads` runtime state is left out. A run ended by a stop with no terminal, or with no halt left
 (after a retry), is refused. It prints the fork's id, points the
 state dir's `run-id` at it, and names the line that carries on: `next <fork>
 --adopt`, which adopts the fixed binary (above), after which the coordinator

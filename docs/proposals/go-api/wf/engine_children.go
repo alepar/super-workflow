@@ -145,7 +145,7 @@ func (c *cycle) checkOpen(ch *instance) (resolved bool, err error) {
 	if !ok || e.NonIdempotent || c.intentInFlight(seq) {
 		return false, nil
 	}
-	st, cerr := c.e.reg.CheckAt(c.workspace(), EffectContext{Run: c.run, Instance: ch.ID, Sandboxed: c.st.forked, SandboxBin: c.sandboxBin()}, externalOf(e, e.Args))
+	st, cerr := c.e.reg.CheckAt(c.workspace(), EffectContext{Run: c.run, Instance: ch.ID, Sandboxed: c.st.forked}, externalOf(e, e.Args))
 	if cerr != nil || st != EffectDone {
 		return false, nil
 	}

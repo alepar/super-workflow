@@ -12,15 +12,6 @@
 # "seed, unclassified" marks a site not judged yet; a family tag (F1..F14,
 # H-A..H-I, adapter) names the audit family the site belongs to.
 call	bd/bd.go	ReadyIn	strings.Join	1	adapter: bd labels
-call	bd/config.go	configSensitive	strings.Cut	1	adapter: bd config reader (LF-only, audit BROKEN)
-call	bd/config.go	configWithoutRemotes	strings.Index	1	adapter: bd config reader (LF-only, audit BROKEN)
-call	bd/config.go	configWithoutRemotes	strings.Join	1	adapter: bd config reader (LF-only, audit BROKEN)
-call	bd/config.go	configWithoutRemotes	strings.Split	1	adapter: bd config reader (LF-only, audit BROKEN)
-call	bd/config.go	readConfig	bytes.TrimPrefix	1	adapter: bd config reader (LF-only, audit BROKEN)
-call	bd/config.go	readConfig	strings.Cut	1	adapter: bd config reader (LF-only, audit BROKEN)
-call	bd/config.go	readConfig	strings.HasPrefix	12	adapter: bd config reader (LF-only, audit BROKEN)
-call	bd/config.go	readConfig	strings.Index	1	adapter: bd config reader (LF-only, audit BROKEN)
-call	bd/config.go	readConfig	strings.Split	1	adapter: bd config reader (LF-only, audit BROKEN)
 call	bd/runtime.go	-	regexp.MustCompile	3	adapter: bd output
 call	bd/runtime.go	closeEligible	bytes.HasPrefix	1	adapter: bd output
 call	bd/runtime.go	closeEligible	strings.HasPrefix	1	adapter: bd output
@@ -34,15 +25,6 @@ call	bd/runtime.go	runtime.run	strings.Cut	1	adapter: bd output
 call	bd/runtime.go	runtime.run	strings.Join	2	adapter: bd output
 call	bd/runtime.go	runtime.supersedeState	strings.HasPrefix	1	adapter: bd output
 call	bd/runtime.go	wordByte	strings.IndexByte	1	adapter: bd output
-call	bd/snapshot.go	-	regexp.MustCompile	2	adapter: bd config/.env reader (audit BROKEN)
-call	bd/snapshot.go	envStorageOverride	bytes.TrimPrefix	1	adapter: bd config/.env reader (audit BROKEN)
-call	bd/snapshot.go	envStorageOverride	strings.CutPrefix	1	adapter: bd config/.env reader (audit BROKEN)
-call	bd/snapshot.go	envStorageOverride	strings.HasPrefix	1	adapter: bd config/.env reader (audit BROKEN)
-call	bd/snapshot.go	envStorageOverride	strings.IndexAny	1	adapter: bd config/.env reader (audit BROKEN)
-call	bd/snapshot.go	envStorageOverride	strings.Split	1	adapter: bd config/.env reader (audit BROKEN)
-call	bd/snapshot.go	nativeGateFile	strings.HasSuffix	2	adapter: bd config/.env reader (audit BROKEN)
-call	bd/snapshot.go	snapshotEnvironment	strings.Cut	1	adapter: bd config/.env reader (audit BROKEN)
-call	bd/snapshot.go	stripRemotes	strings.TrimSuffix	1	adapter: bd config/.env reader (audit BROKEN)
 call	childenv/childenv.go	Drops	strings.HasPrefix	1	process environment: the dropped-name table's prefix rows (GIT_CONFIG_KEY_n)
 call	childenv/childenv.go	For	strings.Cut	1	process environment: NAME=value entries of os.Environ
 call	examples/feature/contracts.go	-	regexp.MustCompile	1	seed, unclassified
@@ -360,9 +342,6 @@ call	wf/lint_exec.go	ruleExecArgv	strings.Split	1	F14 dotted lookup
 call	wf/lint_late_refusal.go	ruleLateRefusal	strings.Join	2	a lint message is prose shown to a reader, never parsed
 call	wf/lint_loud.go	typeBinds	strings.Split	1	seed, unclassified
 call	wf/lint_output_path.go	ruleAgentOutputPath	strings.HasPrefix	1	seed, unclassified
-call	wf/lint_sound.go	-	regexp.MustCompile	1	F14 author-script shell lexer
-call	wf/lint_sound.go	bdWrites	strings.HasPrefix	2	F14 author-script shell lexer
-call	wf/lint_sound.go	bdWrites	strings.HasSuffix	1	F14 author-script shell lexer
 call	wf/lint_sound.go	scriptCommands	strings.HasPrefix	1	F14 author-script shell lexer
 call	wf/lint_sound.go	scriptCommands	strings.IndexByte	2	F14 author-script shell lexer
 call	wf/lint_sound.go	soundGraph.names	strings.Join	1	F14 author-script shell lexer
@@ -507,8 +486,6 @@ call	wf/routing.go	shellWordText	strings.IndexFunc	1	seed, unclassified
 call	wf/run_path.go	RunPath.validate	strings.HasPrefix	1	RunPath validation
 call	wf/run_path.go	confinedRunPath	strings.HasPrefix	1	RunPath validation
 call	wf/run_path.go	confinedRunPath	strings.Split	1	RunPath validation
-call	wf/sandbox_shim.go	SandboxEnv	strings.Cut	1	seed, unclassified
-call	wf/sandbox_shim.go	SandboxStorageOverride	strings.HasPrefix	3	seed, unclassified
 call	wf/segment_models.go	mapText	strings.Join	1	seed, unclassified
 call	wf/segment_models.go	tiersOf	strings.Join	1	seed, unclassified
 call	wf/snapshot_paths.go	commandAcceptances	strings.HasPrefix	1	F11 substring root detection

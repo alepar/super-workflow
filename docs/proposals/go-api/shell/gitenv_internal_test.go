@@ -39,7 +39,7 @@ func TestACommandIgnoresAnInheritedRepositorySelector(t *testing.T) {
 	if inline.Exit != 0 || inline.Stdout != want {
 		t.Errorf("inline: %+v, want stdout %q", inline, want)
 	}
-	if res := runArgv(argv, ws, filepath.Join(t.TempDir(), "full"), ""); res.Exit != 0 || res.Stdout != want {
+	if res := runArgv(argv, ws, filepath.Join(t.TempDir(), "full")); res.Exit != 0 || res.Stdout != want {
 		t.Errorf("detached runner: %+v, want stdout %q", res, want)
 	}
 }

@@ -150,17 +150,6 @@ func (c *cycle) capture(instance, state string, attempt int, before JournalKind,
 	if len(adapters) == 0 {
 		return fmt.Errorf("%w: no world snapshot adapters registered", ErrUnavailable)
 	}
-	// Worktree ownership comes from declared effects, never every checkout in
-	// the repository (which may belong to another run).
-	if _, statErr := os.Lstat(filepath.Join(c.workspace(), ".beads")); statErr == nil {
-		haveTracker := false
-		for _, a := range adapters {
-			haveTracker = haveTracker || a.name == "bd"
-		}
-		if !haveTracker {
-			return fmt.Errorf("%w: tracker workspace requires bd snapshot adapter", ErrUnavailable)
-		}
-	}
 	seenNames := map[string]bool{}
 	for _, a := range adapters {
 		if seenNames[a.name] {
@@ -168,6 +157,8 @@ func (c *cycle) capture(instance, state string, attempt int, before JournalKind,
 		}
 		seenNames[a.name] = true
 	}
+	// Worktree ownership comes from declared effects, never every checkout in
+	// the repository (which may belong to another run).
 	// A successor carries on in the worktrees its predecessors added and did
 	// not remove: its recorded
 	// set first, then this run's own effects.

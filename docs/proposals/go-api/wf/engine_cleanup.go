@@ -104,14 +104,14 @@ func (c *cycle) drainCleanups() error {
 			return err
 		}
 		effect := ExternalEffect{Adapter: pending.Effect.Adapter, Op: pending.Effect.Op, Args: args.(map[string]any), Key: keyOfData(pending.Effect)}
-		state, err := c.e.reg.CheckAt(c.workspace(), EffectContext{Run: c.run, Instance: pending.Instance, Sandboxed: c.st.forked, SandboxBin: c.sandboxBin()}, effect)
+		state, err := c.e.reg.CheckAt(c.workspace(), EffectContext{Run: c.run, Instance: pending.Instance, Sandboxed: c.st.forked}, effect)
 		if err != nil {
 			return fmt.Errorf("cleanup %d check: %w", pending.Deferred, err)
 		}
 		switch state {
 		case EffectDone:
 		case EffectNotDone:
-			if _, err := c.e.reg.ApplyAt(c.workspace(), EffectContext{Run: c.run, Instance: pending.Instance, State: rec.State, Sandboxed: c.st.forked, SandboxBin: c.sandboxBin()}, effect); err != nil {
+			if _, err := c.e.reg.ApplyAt(c.workspace(), EffectContext{Run: c.run, Instance: pending.Instance, State: rec.State, Sandboxed: c.st.forked}, effect); err != nil {
 				return fmt.Errorf("cleanup %d: %w", pending.Deferred, err)
 			}
 		default:

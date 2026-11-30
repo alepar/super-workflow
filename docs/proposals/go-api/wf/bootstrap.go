@@ -62,7 +62,7 @@ func bootstrap(rs RunStatus, stateDir, nextLine string) string {
 		b.WriteString(detachNoneAdvice + "\n")
 	}
 	b.WriteString("\n" + whatThisRunDoes(rs.Workspace, rs.Work) + "\n")
-	b.WriteString("\n" + agentRules(rs.usesTracker) + coordinatorRulesTail + "\n")
+	b.WriteString("\n" + RulesForThisRun + "\n")
 	b.WriteString("\nloop:\n")
 	fmt.Fprintf(&b, "  %s\n", workspaceCommand(rs.Harness, rs.Workspace, nextLine))
 	b.WriteString("    -> Start one fresh child agent per offer, as many as your harness allows. Use its call and brief. Repeat.\n")
@@ -70,27 +70,17 @@ func bootstrap(rs RunStatus, stateDir, nextLine string) string {
 	return b.String()
 }
 
-// The base rules apply to every agent of a run, a coordinator or a sub-agent: what moves the run, the defaults with their reasons, and the
-// few hard rules (the engine protocol, the person's permissions, other runs).
-// They say what to do; they do not police the agent (guidance, not
-// containment). Every spawn brief carries their short form
-// (RulesForSpawnBrief), since a child that never fetches its prompt sees only
-// its brief. Exported so a client's prompt preamble quotes the same text.
-const baseAgentRules = "Rules for this run. Move this run only with the workflow engine's verbs, the commands it prints; ordinary shell work (mkdir, reading files) is your own. " +
+// RulesForAnyAgent are the rules for every agent of a run, coordinator or
+// sub-agent: what moves the run, the defaults with their reasons, and the few
+// hard rules (the engine protocol, the person's permissions, other runs). They
+// say what to do; they do not police the agent (guidance, not containment).
+// Every spawn brief carries their short form (RulesForSpawnBrief), since a
+// child that never fetches its prompt sees only its brief. Exported so a
+// client's prompt preamble quotes the same text.
+const RulesForAnyAgent = "Rules for this run. Move this run only with the workflow engine's verbs, the commands it prints; ordinary shell work (mkdir, reading files) is your own. " +
 	"By default run a printed command as printed, one per line, with no wait loop around it: the engine's commands wait by themselves. " +
 	"If a command refuses, say what blocked you and what you need: a child with its failed command; a coordinator goes on with next, and reports to the person who started the run when a command asks for a person. " +
 	"Never edit or delete lock, journal or state files (see the lock verb), use flags that bypass a sandbox or approvals, reach a refused permission or approval another way, or address another run's state."
-
-// RulesForAnyAgent includes the rule for definitions that declare a tracker.
-const RulesForAnyAgent = baseAgentRules +
-	" The workflow moves this run's tracker items: change one only if your task's prompt says so."
-
-func agentRules(tracker bool) string {
-	if tracker {
-		return RulesForAnyAgent
-	}
-	return baseAgentRules
-}
 
 // whatThisRunDoes is the coordinator bootstrap's statement of the run's work
 // : an unattended run, the commands its coordinator runs, and the
@@ -116,28 +106,15 @@ func whatThisUnitRuns(work string) string {
 
 // rulesHead opens every agent prompt the engine renders (agentOps.render).
 func (c *cycle) rulesHead() string {
-	return agentRules(c.st.def.usesTracker()) + "\n\n"
+	return RulesForAnyAgent + "\n\n"
 }
 
-// The base spawn rules are the rules for any agent as every spawn brief ends:
+// RulesForSpawnBrief are the rules for any agent as every spawn brief ends:
 // the same rules, short, since a coordinator reads every brief it is offered
-// and its tool output caps how many fit (a child that never
-// fetched saw only its brief). It holds no single quote: a pi brief is
-// single-quoted.
-const baseSpawnRules = "Rules for this run: do your assigned task with ordinary tools, and change workflow state only through the workflow commands you are given for this run. Never edit the lock, journal or state files of the workflow, bypass a sandbox or approvals, or start another agent CLI except through the child dispatch of the engine."
-
-const spawnBlockedRule = " If you are blocked, run your failed command with --reason saying what blocked you and what you need."
-
-// RulesForSpawnBrief includes the rule for definitions that declare a tracker.
-const RulesForSpawnBrief = baseSpawnRules +
-	" The workflow moves the tracker items of this run: change one only if the prompt of your task says so." + spawnBlockedRule
-
-func spawnRules(tracker bool) string {
-	if tracker {
-		return RulesForSpawnBrief
-	}
-	return baseSpawnRules + spawnBlockedRule
-}
+// and its tool output caps how many fit (a child that never fetched saw only
+// its brief). It holds no single quote: a pi brief is single-quoted.
+const RulesForSpawnBrief = "Rules for this run: do your assigned task with ordinary tools, and change workflow state only through the workflow commands you are given for this run. Never edit the lock, journal or state files of the workflow, bypass a sandbox or approvals, or start another agent CLI except through the child dispatch of the engine." +
+	" If you are blocked, run your failed command with --reason saying what blocked you and what you need."
 
 // RulesForCoordinators are the coordinator's own rules: how it fans out
 // units. The agent CLI rule is the user's own; it excepts the engine's child

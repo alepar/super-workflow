@@ -877,7 +877,7 @@ func (c *cycle) brief(claim string) string {
 	if c.briefBare {
 		unit = ""
 	}
-	return briefText(c.verbLine("prompt", "--claim", claim)) + "\n" + unit + toolWorkdirAdvice(c.workspace()) + spawnRules(c.st.def.usesTracker()) + "\n"
+	return briefText(c.verbLine("prompt", "--claim", claim)) + "\n" + unit + toolWorkdirAdvice(c.workspace()) + RulesForSpawnBrief + "\n"
 }
 
 // childRules closes every fetched prompt: how the child finishes, and the

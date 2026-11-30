@@ -374,7 +374,6 @@ type CoordinatorTurnStatus struct {
 // RunStatus is where a run stands, as folded from its journal.
 type RunStatus struct {
 	CoordinatorTurn *CoordinatorTurnStatus `json:",omitempty"`
-	usesTracker     bool                   // selects the tracker guidance in the bootstrap
 	PromptDelivery  []PromptDeliveryStatus `json:",omitempty"`
 	PendingCleanups []PendingCleanup       `json:",omitempty"`
 	Workspace       string                 // stable run workspace, used as the tool cwd for workflow commands

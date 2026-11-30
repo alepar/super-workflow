@@ -1603,7 +1603,7 @@ func (e *Engine) Status(run RunID) (RunStatus, error) { return e.status(run, fal
 func (e *Engine) status(run RunID, strict bool) (RunStatus, error) {
 	var rs RunStatus
 	err := e.readOnly(run, strict, func(c *cycle) error {
-		rs = RunStatus{usesTracker: c.st.def.usesTracker(), PendingCleanups: c.pendingCleanups(), Workspace: c.workspace(), Work: c.st.work(), Run: run, Def: c.st.started.Def, Phase: RunRunning, Outcome: c.st.outcome, Terminal: c.st.term,
+		rs = RunStatus{PendingCleanups: c.pendingCleanups(), Workspace: c.workspace(), Work: c.st.work(), Run: run, Def: c.st.started.Def, Phase: RunRunning, Outcome: c.st.outcome, Terminal: c.st.term,
 			Options: c.st.started.Options, Delegations: c.st.started.Delegations}
 		rs.Harness, rs.LegacyHarness = recordedHarness(*c.st.started)
 		rs.Predecessor = c.st.started.Predecessor
@@ -2986,7 +2986,7 @@ func (c *cycle) readObs(in *instance, d ObservationDesc, purpose string, journal
 // readObsFor is readObs for the input observations of the issue token.
 func (c *cycle) readObsFor(in *instance, d ObservationDesc, purpose, issue string, journal bool) (ObservedData, error) {
 	od := ObservedData{Desc: d, Purpose: purpose, Issue: issue}
-	raw, err := c.e.reg.ReadAt(c.workspace(), EffectContext{Run: c.run, Instance: in.ID, State: c.st.qualified(in), Purpose: purpose, Sandboxed: c.st.forked, SandboxBin: c.sandboxBin()}, d)
+	raw, err := c.e.reg.ReadAt(c.workspace(), EffectContext{Run: c.run, Instance: in.ID, State: c.st.qualified(in), Purpose: purpose, Sandboxed: c.st.forked}, d)
 	switch {
 	case err == nil:
 		if json.Valid(raw) {

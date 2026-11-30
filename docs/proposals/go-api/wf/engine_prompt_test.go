@@ -97,7 +97,7 @@ func TestFirstAttemptNoPredecessorLine(t *testing.T) {
 func afterRules(t *testing.T, prompt string) string {
 	t.Helper()
 	rules, body, ok := strings.Cut(prompt, "\n\n")
-	if !ok || (rules != wf.RulesForAnyAgent && rules != trackerFreeAgentRules) {
+	if !ok || rules != wf.RulesForAnyAgent {
 		t.Fatalf("the prompt does not open with the rules: %q", prompt)
 	}
 	return body

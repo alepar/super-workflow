@@ -6,9 +6,7 @@ docs/proposals/go-api/LICENSE-APACHE
 docs/proposals/go-api/LICENSE-MIT
 docs/proposals/go-api/README.md
 docs/proposals/go-api/bd/bd.go
-docs/proposals/go-api/bd/config.go
 docs/proposals/go-api/bd/runtime.go
-docs/proposals/go-api/bd/snapshot.go
 docs/proposals/go-api/childenv/childenv.go
 docs/proposals/go-api/cmd/wfcheck/README.md
 docs/proposals/go-api/cmd/wfcheck/main.go
@@ -244,7 +242,6 @@ docs/proposals/go-api/wf/retry.go
 docs/proposals/go-api/wf/rewind_unchanged.go
 docs/proposals/go-api/wf/routing.go
 docs/proposals/go-api/wf/run_path.go
-docs/proposals/go-api/wf/sandbox_shim.go
 docs/proposals/go-api/wf/schema.go
 docs/proposals/go-api/wf/schema_view.go
 docs/proposals/go-api/wf/scratch.go
@@ -272,7 +269,6 @@ docs/proposals/go-api/wf/template_contract.go
 docs/proposals/go-api/wf/template_inputs.go
 docs/proposals/go-api/wf/template_models.go
 docs/proposals/go-api/wf/template_render.go
-docs/proposals/go-api/wf/tracker_rules.go
 docs/proposals/go-api/wf/types.go
 docs/proposals/go-api/wftest/agent_steps.go
 docs/proposals/go-api/wftest/calibrate.go

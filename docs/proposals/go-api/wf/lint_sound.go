@@ -2,8 +2,6 @@ package wf
 
 import (
 	"fmt"
-	"path"
-	"regexp"
 	"slices"
 	"strings"
 )
@@ -265,14 +263,6 @@ func ruleStopUnmarked(c *lintCtx) []Problem {
 			}
 			ev := v.Edges[j]
 			role := !decides[e] && (ev.Fallback != "" || ev.Class != "" || e.visits != nil)
-			// A refused tracker write is data the run can repair (graph-gate
-			// plan E2): the Blocked route of a deterministic state whose
-			// edges write the tracker must reach a repair, not a stop. An
-			// agent's Blocked route is its own declaration, with the
-			// recovery offer.
-			if role && e.class == Blocked && v.Kind != "agent" && writesTracker(v) {
-				role = false
-			}
 			if e.ends != "" || role || ev.Timeout > 0 || human || forwards[e] {
 				continue
 			}
@@ -281,107 +271,6 @@ func ruleStopUnmarked(c *lintCtx) []Problem {
 		}
 	}
 	return out
-}
-
-// writesTracker reports whether some edge use of the state writes the
-// tracker: a bd effect, or a shell effect that runs a bd write (bd as the
-// command, or a bd write verb in a bash -c script).
-func writesTracker(v StateView) bool {
-	for _, u := range v.uses {
-		for _, ef := range u.effects {
-			x, ok := ef.(ExternalEffect)
-			if !ok {
-				continue
-			}
-			if x.Adapter == "bd" || (x.Adapter == "shell" && shellWritesTracker(x.Args["argv"])) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// shellWritesTracker reports whether a shell effect's argv writes the
-// tracker: a bd write as the command (bd by any path, read through env and
-// the wrappers commandWords knows), or one in the program of a shell call
-// (shellCall, the shape manufacture also reads), at any nesting. It is lint guidance, so it reads the argv the
-// way a definition plausibly spells one, not as a shell would: a bd write
-// that is only data (a grep pattern, a quoted string, a positional
-// argument) is not a write.
-func shellWritesTracker(argv any) bool {
-	var args []string
-	switch a := argv.(type) {
-	case []string:
-		args = a
-	case []any:
-		for _, x := range a {
-			s, _ := x.(string)
-			args = append(args, s)
-		}
-	}
-	return argvWritesTracker(args)
-}
-
-// shellWord is an assignment (NAME=value) or a keyword that may come before
-// a command's name in a script.
-var (
-	shellAssign   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
-	shellKeywords = map[string]bool{"!": true, "if": true, "then": true, "else": true, "elif": true, "do": true, "while": true, "until": true, "time": true, "exec": true, "{": true}
-)
-
-// argvWritesTracker is shellWritesTracker for one command's words.
-func argvWritesTracker(args []string) bool {
-	for len(args) > 0 && (shellKeywords[args[0]] || shellAssign.MatchString(args[0])) {
-		args = args[1:]
-	}
-	args, _ = commandWords(args)
-	if len(args) == 0 {
-		return false
-	}
-	if path.Base(args[0]) == "bd" {
-		return bdWrites(args[1:])
-	}
-	if prog, ok := shellProgram(args); ok {
-		for _, cmd := range scriptCommands(prog) {
-			if argvWritesTracker(cmd) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// bdValueFlags are bd's global flags that take a value as the word after
-// them (bd --help); the value is not the verb.
-var bdValueFlags = map[string]bool{"--actor": true, "--database": true, "--db": true, "-C": true, "--directory": true, "--dolt-auto-commit": true, "--mem-profile": true}
-
-// bdWrites reports whether bd's arguments (after the command name) are a
-// verb that changes the tracker, after the global flags and their values.
-func bdWrites(args []string) bool {
-	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
-		f := args[0]
-		args = args[1:]
-		if f == "--" {
-			break
-		}
-		// A value flag takes the next word, also at the end of a cluster of
-		// short flags (-qC dir); --db=x and -Cdir carry their own.
-		if (bdValueFlags[f] || !strings.HasPrefix(f, "--") && strings.HasSuffix(f, "C")) && len(args) > 0 {
-			args = args[1:]
-		}
-	}
-	if len(args) == 0 {
-		return false
-	}
-	switch args[0] {
-	case "create", "update", "close", "reopen", "delete", "supersede":
-		return true
-	case "dep":
-		return len(args) > 1 && (args[1] == "add" || args[1] == "remove" || args[1] == "rm")
-	case "label":
-		return len(args) > 1 && (args[1] == "add" || args[1] == "remove")
-	}
-	return false
 }
 
 // scriptCommands splits a shell program into its simple commands' words,

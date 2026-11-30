@@ -239,10 +239,6 @@ type EffectContext struct {
 	// fork); its adapters must not reach a real remote. bd runs every call
 	// with --sandbox.
 	Sandboxed bool `json:",omitempty"`
-	// SandboxBin is the directory of a sandboxed run's bd shim, which its
-	// subprocesses find first on PATH (WriteSandboxShim); "" when the run is
-	// not sandboxed.
-	SandboxBin string `json:",omitempty"`
 }
 
 // ContextualObservationRuntime optionally receives observation ownership and

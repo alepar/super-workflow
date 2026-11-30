@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -249,8 +250,9 @@ func (r runtime) SnapshotPreflight(req wf.SnapshotRequest) error {
 				}
 				return nil
 			}
-			// A linked checkout's .beads is ordinary content (bd restores only
-			// the primary's tracker), so its links are checked like any other.
+			// Untracked .beads runtime state is excluded from snapshots, while
+			// tracked .beads files are ordinary content, so links are checked
+			// like any other.
 			var exclusions []string
 			if walkRoot == root {
 				exclusions = snapshotExclusions(req)
@@ -405,23 +407,21 @@ func (r runtime) Snapshot(req wf.SnapshotRequest) (json.RawMessage, error) {
 		if err != nil {
 			return nil, err
 		}
-		if i > 0 {
-			// A linked checkout's tracked .beads files are staged as tracked
-			// only: one replaced by a directory records a deletion and never
-			// imports the directory's untracked contents (tracker state).
-			kept, tracker := paths[:0], false
-			for _, p := range paths {
-				if p == ".beads" || strings.HasPrefix(p, ".beads/") {
-					tracker = true
-				} else {
-					kept = append(kept, p)
-				}
+		// Every checkout's tracked .beads files are staged as tracked only:
+		// one replaced by a directory records a deletion and never imports
+		// the directory's untracked contents (runtime tracker state).
+		kept, tracker := paths[:0], false
+		for _, p := range paths {
+			if p == ".beads" || strings.HasPrefix(p, ".beads/") {
+				tracker = true
+			} else {
+				kept = append(kept, p)
 			}
-			paths = kept
-			if tracker {
-				if _, err = call("--literal-pathspecs", "add", "-u", "--", ".beads"); err != nil {
-					return nil, err
-				}
+		}
+		paths = kept
+		if tracker {
+			if _, err = call("--literal-pathspecs", "add", "-u", "--", ".beads"); err != nil {
+				return nil, err
 			}
 		}
 		// The client's declared files ride the primary tree even where git
@@ -480,11 +480,10 @@ func (r runtime) Snapshot(req wf.SnapshotRequest) (json.RawMessage, error) {
 			}
 		}
 
-		// Adapter state is restored by its owner, while the saved staged tree
-		// still records its original index entries. bd owns only the
-		// primary's tracker: a linked checkout keeps its tracked .beads files.
-		if i == 0 {
-			if _, err = call(append([]string{"--literal-pathspecs", "rm", "--cached", "-r", "-f", "--ignore-unmatch", "--"}, snapshotExclusions(req)...)...); err != nil {
+		// Excluded directories stay out of the restored worktree while the
+		// saved staged tree still records its original index entries.
+		if exclusions := snapshotExclusions(req); i == 0 && len(exclusions) > 0 {
+			if _, err = call(append([]string{"--literal-pathspecs", "rm", "--cached", "-r", "-f", "--ignore-unmatch", "--"}, exclusions...)...); err != nil {
 				return nil, err
 			}
 		}
@@ -866,7 +865,7 @@ func snapshotRefName(name string) bool {
 }
 
 func snapshotExclusions(req wf.SnapshotRequest) []string {
-	out := append([]string{".beads"}, req.Exclude...)
+	out := append([]string(nil), req.Exclude...)
 	if req.StateRoot != "" && req.StateRoot != req.Workspace && snapshotBelow(req.Workspace, req.StateRoot) {
 		rel, _ := filepath.Rel(req.Workspace, req.StateRoot)
 		out = append(out, rel)
@@ -1057,13 +1056,14 @@ func snapshotNewTarget(path string) error {
 // capture reads (wipFiles). It reads only; the index is not refreshed. A
 // change undone within the capture (A to B to A) is not seen.
 // wipFiles are the files the capture of tree i reads into its work-in-progress
-// tree: tracked and untracked non-ignored ones, without the tracker, and for
-// the primary tree without the linked worktrees and the state and checkpoint
-// directories. A linked tree's tracked .beads files are its own content (bd
-// restores only the primary's tracker); its untracked ones stay out. The
-// stamp digests the same set.
-// wipSpecs are the pathspecs of a tree's working files: all of it, less the
-// tracker and, in the primary tree, the linked checkouts and exclusions.
+// tree: tracked and untracked non-ignored ones, without untracked .beads
+// runtime state, and for the primary tree without the linked worktrees and the
+// state and checkpoint directories. Any checkout's tracked .beads files are
+// its own content; its untracked ones stay out. The stamp digests the same
+// set.
+// wipSpecs are the pathspecs of a tree's working files: all of it, less
+// untracked .beads and, in the primary tree, the linked checkouts and
+// exclusions.
 func wipSpecs(i int, req wf.SnapshotRequest) []string {
 	specs := []string{".", ":(top,exclude,literal).beads"}
 	if i == 0 {
@@ -1082,7 +1082,7 @@ func (r runtime) wipFiles(dir string, i int, req wf.SnapshotRequest) ([]string, 
 	if err != nil {
 		return nil, err
 	}
-	if i > 0 {
+	if i > 0 || !slices.Contains(snapshotExclusions(req), ".beads") {
 		tracked, _, err := r.git(dir, "ls-files", "-z", "--cached", "--", ":(top,literal).beads")
 		if err != nil {
 			return nil, err

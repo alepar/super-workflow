@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	bdadapter "github.com/alepar/super-workflow/docs/proposals/go-api/bd"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/examples/feature"
 	gitadapter "github.com/alepar/super-workflow/docs/proposals/go-api/git"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/shell"
@@ -110,7 +109,7 @@ func trackedTrackerFeature(t *testing.T) trackedFeature {
 	run(workspace, "git", "add", "-f", ".beads/config.yaml", ".beads/metadata.json", ".beads/README.md", ".beads/hooks/pre-commit")
 	run(workspace, "git", "commit", "-qm", "fixture with a tracked tracker")
 	adapters := wf.NewAdapters()
-	for _, rt := range []wf.AdapterRuntime{gitadapter.Runtime(gitadapter.Config{}), shell.Runtime(shell.Config{}), bdadapter.Runtime(bdadapter.Config{})} {
+	for _, rt := range []wf.AdapterRuntime{gitadapter.Runtime(gitadapter.Config{}), shell.Runtime(shell.Config{})} {
 		if err := adapters.Register(rt); err != nil {
 			t.Fatal(err)
 		}
