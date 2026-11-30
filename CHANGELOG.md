@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## v0.5.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.5.0`. GitHub installs use the plugin tag
+`plugin-v0.5.0`. This release adds `wf.SpawnGraph`, removes mid-run Beads
+snapshot coupling, improves recovery for Beads writes, and restores pi
+model tier defaults. See the upgrade notes for journal and checkpoint compatibility.
 
 ### What changed
 
