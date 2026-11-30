@@ -288,15 +288,10 @@ func templateSourceField(n *node, d inputDesc) (prompttmpl.Field, error) {
 }
 
 func templateOutputType(n *node) reflect.Type {
-	switch kind := n.kind.(type) {
-	case *agentKind:
-		return kind.outT
-	case *computeKind:
-		return kind.outT
-	case *commandKind:
-		return reflect.TypeFor[RunResult]()
+	if len(n.kind.childDefs()) > 0 {
+		return nil
 	}
-	return nil
+	return n.kind.outputType()
 }
 
 func templateReturnedField(n *node) prompttmpl.Field {

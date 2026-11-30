@@ -178,15 +178,8 @@ func (d *Def) sealDefaults() {
 			if n.kind.terminal() || n == fd.to {
 				continue
 			}
-			if k, ok := n.kind.(*mapKind); ok {
-				if _, own := k.byClass[fd.class]; own {
-					continue
-				}
-			}
-			if r := retryOf(n); r != nil {
-				if _, own := r.byClass[fd.class]; own {
-					continue
-				}
+			if _, own := ownClassRoute(n, fd.class); own {
+				continue
 			}
 			e := &edgeData{from: n, to: fd.to, label: "default " + fd.class.String() + " route", class: fd.class}
 			n.edges = append(n.edges, e)
@@ -381,6 +374,23 @@ type stepKind interface {
 	hashInto(n *node, w io.Writer)
 	lint(n *node) []Problem
 	terminal() bool
+	// childDefs lists every child definition this state can spawn (none for
+	// leaf states, one for Sub/Map, or all allowlisted templates for a
+	// multi-template composite state).
+	childDefs() []*Def
+	// observations lists the static observations this kind declares (before
+	// node-level DoneWhen).
+	observations() []ObservationDesc
+	// outputType is the typed result stored for this state (nil when the kind
+	// produces no typed output).
+	outputType() reflect.Type
+	// retryPolicy is this state's retry policy (nil when the kind has none).
+	retryPolicy() *retryData
+	// classRoutes returns kind-owned failure-class routes outside RetryPolicy
+	// (nil for kinds that carry class routes only on RetryPolicy, or none).
+	classRoutes() map[OutcomeClass]edgeUse
+	// triggers returns kind-specific route triggers for dead-end analysis.
+	triggers(n *node) []trigger
 	// view fills the kind's part of the shared walk (Inspect); Render, Mermaid
 	// and Hash are functions of that view.
 	view(n *node, v *StateView)

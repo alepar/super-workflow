@@ -2496,21 +2496,14 @@ func describeUse(u edgeUse) string {
 
 // ---------------------------------------------------------------- failures
 
-type retrier interface{ retryPolicy() *retryData }
+func retryOf(n *node) *retryData { return n.kind.retryPolicy() }
 
-func retryOf(n *node) *retryData {
-	if r, ok := n.kind.(retrier); ok {
-		return r.retryPolicy()
-	}
-	return nil
-}
-
-// classRoute is the fallback edge for a class: the state's own OnClass route,
-// else the definition's OnFailure default (C2), which Def.seal added to the
-// state as an edge of its own.
-func classRoute(n *node, class OutcomeClass) (edgeUse, bool) {
-	if k, ok := n.kind.(*mapKind); ok {
-		if u, own := k.byClass[class]; own {
+// ownClassRoute is the fallback edge a state declared for class directly (either
+// on kind-level class routes such as Map.OnClass or on its RetryPolicy), before
+// falling back to Def.OnFailure defaults.
+func ownClassRoute(n *node, class OutcomeClass) (edgeUse, bool) {
+	if cr := n.kind.classRoutes(); cr != nil {
+		if u, own := cr[class]; own {
 			return u, true
 		}
 	}
@@ -2518,6 +2511,16 @@ func classRoute(n *node, class OutcomeClass) (edgeUse, bool) {
 		if u, ok := r.byClass[class]; ok {
 			return u, true
 		}
+	}
+	return edgeUse{}, false
+}
+
+// classRoute is the fallback edge for a class: the state's own OnClass route,
+// else the definition's OnFailure default (C2), which Def.seal added to the
+// state as an edge of its own.
+func classRoute(n *node, class OutcomeClass) (edgeUse, bool) {
+	if u, ok := ownClassRoute(n, class); ok {
+		return u, true
 	}
 	u, ok := n.defaults[class]
 	return u, ok

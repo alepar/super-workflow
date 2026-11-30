@@ -142,7 +142,7 @@ type StateView struct {
 	useKinds []edgeUseKind
 	inputs   []inputDesc
 	presents []*artifactData
-	child    *Def
+	children []*Def
 	budgets  []Budget
 }
 
@@ -295,7 +295,7 @@ func inspectStates(d *Def, path string) []StateView {
 	d.seal()
 	out := make([]StateView, 0, len(d.nodes))
 	for _, n := range d.nodes {
-		sv := StateView{Path: path + "/" + n.name, Name: n.name, Kind: n.kind.kindName(), node: n}
+		sv := StateView{Path: path + "/" + n.name, Name: n.name, Kind: n.kind.kindName(), node: n, children: n.kind.childDefs()}
 		for _, e := range n.edges {
 			ev := EdgeView{Label: e.label, To: targetName(n, e.to), Timeout: e.timeout, Ends: e.ends, EndsOutcome: e.endsOutcome, Unreachable: e.unreachable, UnreachableReason: e.unreachableReason}
 			if e.when != nil {

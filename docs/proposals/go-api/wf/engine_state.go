@@ -1536,8 +1536,8 @@ func (in *instance) statusReason() string {
 // state is gone or runs another definition now: a journal of an older shape.
 func (d *Def) spawnedChild(state, name string) *Def {
 	if n := d.find(state); n != nil {
-		if k, ok := n.kind.(interface{ childDef() *Def }); ok {
-			if ch := k.childDef(); ch != nil && ch.name == name {
+		for _, ch := range n.kind.childDefs() {
+			if ch != nil && ch.name == name {
 				return ch
 			}
 		}

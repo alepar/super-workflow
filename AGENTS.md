@@ -62,6 +62,15 @@ verification commands and results when handing off a change.
   its totals). A count may go down, never up without a reviewed reason; when you remove a
   site, lower or delete its line.
 
+### Abstractions and Go interfaces
+
+- Default to concrete structs and generic value types. Return concrete structs; accept an interface only at a real decoupling seam (external adapters, harnesses, storage backends, or a strategy with at least two implementations). Do not wrap a single concrete engine or service in a 1:1 interface.
+- Keep interfaces small and capability-complete; avoid optional-interface proliferation. Type-asserting optional capabilities (`x.(OptionalCap)`) breaks silently through decorators and test wrappers. Put universal arguments (like context or check results) in the core interface, describe static capabilities with a concrete metadata/profile struct, and provide `Unwrap()` on wrappers when an optional capability must survive decoration.
+- Never switch on adapter or harness names in engine core. Core `wf/` code does not branch on `"bd"`, `"git"`, `"shell"`, `"claude"`, `"codex"`, `"pi"`, or `"agy"`; express tool and harness differences through registered adapter capabilities or harness metadata so a new workflow or harness works without editing `wf/`.
+- Keep static graph primitives closed and concrete. Types that `Inspect`, `Lint`, and `Hash` walk (`Edge`, `Budget`, `Pred`, `Artifact`, `Observation`, `DispatchOption`) stay closed value types or sealed marker interfaces. Put universal per-kind behavior on `stepKind` (`childDefs`, `observations`, `outputType`, `retryPolicy`, `classRoutes`, `triggers`) instead of adding new `n.kind.(type)` switches.
+- Use one pure value pipeline from typed facts to persisted outputs. Derive readiness, status lines, reports, and terminal outcomes from one immutable assessment value computed from typed facts; never mutate an assessment after persisting it, patch rendered prose on disk, or re-parse prose or pretty-printed JSON to recover a decision.
+- Pass explicit per-definition wiring builders. Reusable subgraph builders take a typed config/builder struct (and a narrow strategy interface only where policy varies); never store per-`*wf.Def` wiring in package-global `sync.Map`s or pass 15+ field bags of closures.
+
 ### Writing agent prompts
 
 - State the goal and what done looks like. Leave the method to the agent.

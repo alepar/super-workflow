@@ -18,7 +18,7 @@ func (s StateView) OutputSchema() json.RawMessage {
 	if !ok {
 		return nil
 	}
-	return json.RawMessage(outputSchema(agent.ops.(outputTyper).outputType(), s.node.def.enums))
+	return json.RawMessage(outputSchema(agent.outputType(), s.node.def.enums))
 }
 
 // OutputExample returns a filled example of an agent state's declared
@@ -33,7 +33,7 @@ func (s StateView) OutputExample() json.RawMessage {
 	if !ok {
 		return nil
 	}
-	return json.RawMessage(outputExample(agent.ops.(outputTyper).outputType(), s.node.def.enums))
+	return json.RawMessage(outputExample(agent.outputType(), s.node.def.enums))
 }
 
 // AgentOutputSchema is an agent state's declared JSON result schema paired

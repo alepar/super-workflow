@@ -2,6 +2,7 @@ package wf
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -94,20 +95,7 @@ func scopeBinds(defs []*Def, consumer *node, name string) bool {
 		if !outputBefore(n, consumer) {
 			continue
 		}
-		var ops kindOps
-		switch k := n.kind.(type) {
-		case *agentKind:
-			ops = k.ops
-		case *commandKind:
-			ops = k.ops
-		case *computeKind:
-			ops = k.ops
-		case *subKind:
-			ops = k.ops
-		case *mapKind:
-			ops = k.ops
-		}
-		if typed, ok := ops.(outputTyper); ok && typeBinds(typed.outputType(), name) {
+		if typeBinds(n.kind.outputType(), name) {
 			return true
 		}
 	}
@@ -117,14 +105,7 @@ func scopeBinds(defs []*Def, consumer *node, name string) bool {
 	parent := defs[len(defs)-2]
 	entries := 0
 	for _, entry := range parent.nodes {
-		var child *Def
-		switch k := entry.kind.(type) {
-		case *subKind:
-			child = k.child
-		case *mapKind:
-			child = k.child
-		}
-		if child != d {
+		if !slices.Contains(entry.kind.childDefs(), d) {
 			continue
 		}
 		entries++

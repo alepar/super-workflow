@@ -319,47 +319,8 @@ func triggersOf(n *node) []trigger {
 			add(trigger{u: u, what: what, single: single, why: why})
 		}
 	}
-	switch k := n.kind.(type) {
-	case *waitKind:
-		if k.readyTo != nil {
-			add(trigger{u: *k.readyTo, what: "condition " + k.cond + " ready", single: "no", why: "an observation"})
-		}
-		if k.timeout != nil {
-			add(trigger{u: *k.timeout, what: fmt.Sprintf("not ready within %s", k.timeout.e.timeout), single: "no", why: "a timeout", failure: true})
-		}
-	case *gateKind:
-		if k.timeout != nil {
-			add(trigger{u: *k.timeout, what: fmt.Sprintf("no answer within %s", k.timeout.e.timeout), single: "no", why: "a timeout", failure: true})
-		}
-	case *subKind:
-		for _, x := range k.exits {
-			child, terminal := k.child, x.terminal
-			add(trigger{u: x.e, what: fmt.Sprintf("child %s ends at %s", child.name, terminal), single: "yes", why: "the child ending there takes it",
-				causes: func(w *deadEndWalk, parent DefView) []DeadEnd {
-					return w.routesInto(childView(parent, child), func(t *node) bool { return t.name == terminal })
-				}})
-		}
-	case *mapKind:
-		if k.met != nil {
-			add(trigger{u: *k.met, what: "join met (" + k.join.String() + ")", single: "no", why: "the join over every child"})
-		}
-		if k.partial != nil {
-			single, why := "unknown", "how many children the join needs depends on the item count"
-			switch k.join.kind {
-			case "all_ok", "all_settled":
-				single, why = "yes", "one child not ending in success takes it"
-			case "predicate":
-				why = "the join predicate decides"
-			}
-			child := k.child
-			add(trigger{u: *k.partial, what: "join partial (" + k.join.String() + ")", single: single, why: why,
-				causes: func(w *deadEndWalk, parent DefView) []DeadEnd {
-					return w.routesInto(childView(parent, child), func(t *node) bool { return t.kind.(*terminalKind).outcome != Success })
-				}})
-		}
-		for _, class := range sortedClasses(k.byClass) {
-			add(trigger{u: k.byClass[class], what: "class " + class.String(), single: "no", why: "the Map's own " + class.String() + " result", failure: true})
-		}
+	for _, t := range n.kind.triggers(n) {
+		add(t)
 	}
 	if r := retryOf(n); r != nil {
 		_, agent := n.kind.(*agentKind)
@@ -397,6 +358,61 @@ func triggersOf(n *node) []trigger {
 		if e.when != nil && !routed[e] {
 			add(trigger{u: edgeUse{e: e, effects: e.effects, optional: e.optional}, what: "route-around when " + e.when.String(), single: "no", why: "a run option"})
 		}
+	}
+	return out
+}
+
+func (k *waitKind) triggers(*node) []trigger {
+	var out []trigger
+	if k.readyTo != nil {
+		out = append(out, trigger{u: *k.readyTo, what: "condition " + k.cond + " ready", single: "no", why: "an observation"})
+	}
+	if k.timeout != nil {
+		out = append(out, trigger{u: *k.timeout, what: fmt.Sprintf("not ready within %s", k.timeout.e.timeout), single: "no", why: "a timeout", failure: true})
+	}
+	return out
+}
+
+func (k *gateKind) triggers(*node) []trigger {
+	if k.timeout == nil {
+		return nil
+	}
+	return []trigger{{u: *k.timeout, what: fmt.Sprintf("no answer within %s", k.timeout.e.timeout), single: "no", why: "a timeout", failure: true}}
+}
+
+func (k *subKind) triggers(*node) []trigger {
+	out := make([]trigger, 0, len(k.exits))
+	for _, x := range k.exits {
+		child, terminal := k.child, x.terminal
+		out = append(out, trigger{u: x.e, what: fmt.Sprintf("child %s ends at %s", child.name, terminal), single: "yes", why: "the child ending there takes it",
+			causes: func(w *deadEndWalk, parent DefView) []DeadEnd {
+				return w.routesInto(childView(parent, child), func(t *node) bool { return t.name == terminal })
+			}})
+	}
+	return out
+}
+
+func (k *mapKind) triggers(*node) []trigger {
+	var out []trigger
+	if k.met != nil {
+		out = append(out, trigger{u: *k.met, what: "join met (" + k.join.String() + ")", single: "no", why: "the join over every child"})
+	}
+	if k.partial != nil {
+		single, why := "unknown", "how many children the join needs depends on the item count"
+		switch k.join.kind {
+		case "all_ok", "all_settled":
+			single, why = "yes", "one child not ending in success takes it"
+		case "predicate":
+			why = "the join predicate decides"
+		}
+		child := k.child
+		out = append(out, trigger{u: *k.partial, what: "join partial (" + k.join.String() + ")", single: single, why: why,
+			causes: func(w *deadEndWalk, parent DefView) []DeadEnd {
+				return w.routesInto(childView(parent, child), func(t *node) bool { return t.kind.(*terminalKind).outcome != Success })
+			}})
+	}
+	for _, class := range sortedClasses(k.byClass) {
+		out = append(out, trigger{u: k.byClass[class], what: "class " + class.String(), single: "no", why: "the Map's own " + class.String() + " result", failure: true})
 	}
 	return out
 }

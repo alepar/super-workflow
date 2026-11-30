@@ -29,8 +29,11 @@ import (
 // https://github.com/openai/codex/blob/rust-v0.167.1/codex-rs/core/src/tools/handlers/multi_agents_spec.rs
 // An empty effort leaves the choice to the harness.
 // agy: every tier inherit, the coordinator's model (spec §3); the values agy
-// takes are its own tier names (harness.ModelChecker). The rows are listed
-// here, never taken from harness.Names(): pi and hermes have none.
+// takes are its own tier names (harness.ModelChecker).
+// pi: OpenRouter models at pi's catalog thinking levels (harness/pi.go).
+// Every registered harness whose adapter declares a non-empty Tiers() map gets
+// a row here; harnesses returning nil/empty (hermes, opencode, generic) have
+// none, so a tiered run on them requires --model-map or degrades.
 //
 // Built on first use, never at package initialization: reading the harness
 // registry closes it to Register, and a binary that links the engine
@@ -38,9 +41,13 @@ import (
 // package's.
 var harnessTiers = sync.OnceValue(func() map[string]map[Tier]TierModel {
 	out := map[string]map[Tier]TierModel{}
-	for _, h := range []string{"claude", "codex", "agy"} {
+	for _, h := range harness.Names() {
+		tiers := harness.For(h).Tiers()
+		if len(tiers) == 0 {
+			continue
+		}
 		row := map[Tier]TierModel{}
-		for t, tm := range harness.For(h).Tiers() {
+		for t, tm := range tiers {
 			row[Tier(t)] = TierModel{tm.Model, tm.Effort}
 		}
 		out[h] = row

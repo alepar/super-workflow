@@ -247,21 +247,7 @@ func argvOf(ef Effect) []string {
 // and the staleness token's, a wait's condition, a Map's item source and a
 // DoneWhen.
 func nodeReads(n *node) []ObservationDesc {
-	var out []ObservationDesc
-	switch k := n.kind.(type) {
-	case *agentKind:
-		out = append(append(out, k.observes...), k.inputs...)
-	case *computeKind:
-		out = append(out, k.observes...)
-	case *subKind:
-		out = append(out, k.observes...)
-	case *waitKind:
-		out = append(out, k.obs)
-	case *mapKind:
-		if k.src.obs != nil {
-			out = append(out, *k.src.obs)
-		}
-	}
+	out := slices.Clone(n.kind.observations())
 	if n.doneWhen != nil {
 		out = append(out, n.doneWhen.obs)
 	}

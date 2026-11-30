@@ -33,7 +33,16 @@ func TestHarnessTiersRows(t *testing.T) {
 	if !reflect.DeepEqual(harnessTiers()["agy"], wantAgy) {
 		t.Fatalf("agy row = %v", harnessTiers()["agy"])
 	}
-	for _, h := range []string{"pi", "hermes"} {
+	wantPi := map[Tier]TierModel{
+		TierLight:    {"openrouter/deepseek/deepseek-v4.1-flash-1017", "low"},
+		TierStandard: {"openrouter/deepseek/deepseek-v4.1-flash-1017", "high"},
+		TierStrong:   {"openrouter/z-ai/glm-5.3-flash", "high"},
+		TierTop:      {"openrouter/z-ai/glm-5.3-flash", "high"},
+	}
+	if !reflect.DeepEqual(harnessTiers()["pi"], wantPi) {
+		t.Fatalf("pi row = %v", harnessTiers()["pi"])
+	}
+	for _, h := range []string{"hermes", "opencode"} {
 		if _, ok := harnessTiers()[h]; ok {
 			t.Fatalf("%s must have no tier row", h)
 		}

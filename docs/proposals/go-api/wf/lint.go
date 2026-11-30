@@ -301,7 +301,7 @@ func lintDefInScope(d *Def, prefix string, seen map[*Def]bool, rs []rule, errors
 		checkedHere[ch] = true
 		host := ""
 		for _, n := range d.nodes {
-			if k, ok := n.kind.(interface{ childDef() *Def }); ok && k.childDef() == ch {
+			if slices.Contains(n.kind.childDefs(), ch) {
 				host = routeTo(d, n.name)
 				break
 			}
@@ -596,15 +596,16 @@ func ruleArtifactType(c *lintCtx) []Problem {
 	return out
 }
 
-// childExport finds the artifact the child definition exports under a's name.
+// childExport finds the artifact a child definition exports under a's name.
 func childExport(a *artifactData) *artifactData {
-	ch, ok := a.via.kind.(interface{ childDef() *Def })
-	if !ok || ch.childDef() == nil {
-		return nil
-	}
-	for _, e := range ch.childDef().exports {
-		if e.name == a.name {
-			return e
+	for _, ch := range a.via.kind.childDefs() {
+		if ch == nil {
+			continue
+		}
+		for _, e := range ch.exports {
+			if e.name == a.name {
+				return e
+			}
 		}
 	}
 	return nil
@@ -901,8 +902,10 @@ func childNameClashes(d *Def) []nameClash {
 		}
 		seen[visit{x, root}] = true
 		for _, n := range x.nodes {
-			if k, ok := n.kind.(interface{ childDef() *Def }); ok && k.childDef() != nil {
-				walk(k.childDef(), where+"/"+n.name, root)
+			for _, ch := range n.kind.childDefs() {
+				if ch != nil {
+					walk(ch, where+"/"+n.name, root)
+				}
 			}
 		}
 	}

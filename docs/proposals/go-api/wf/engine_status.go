@@ -320,13 +320,15 @@ func (c *cycle) walkFrom(d *Def, prefix, start string, includeStart bool, onPath
 		switch {
 		case sv.Kind == "agent":
 			out = append(out, qualify(prefix, sv.Name))
-		case sv.Kind == "map":
-			return false // the item count is not known in advance
-		case sv.child != nil:
-			if len(sv.child.nodes) == 0 || onPath[sv.child] {
+		case len(sv.children) > 0:
+			if sv.Kind != "sub" || len(sv.children) != 1 {
+				return false // dynamic or multi-template child fan-out count is not known in advance
+			}
+			ch := sv.children[0]
+			if len(ch.nodes) == 0 || onPath[ch] {
 				return false
 			}
-			sub, reached := c.walkFrom(sv.child, qualify(prefix, sv.child.name), sv.child.nodes[0].name, true, onPath)
+			sub, reached := c.walkFrom(ch, qualify(prefix, ch.name), ch.nodes[0].name, true, onPath)
 			out = append(out, sub...)
 			return reached
 		}
@@ -510,10 +512,12 @@ func agentsAhead(d *Def, start string, includeStart bool, inDefs map[*Def]bool) 
 		if sv.Kind == "agent" {
 			n++
 		}
-		if sv.child != nil && len(sv.child.nodes) > 0 && !inDefs[sv.child] {
-			inDefs[sv.child] = true
-			n += agentsAhead(sv.child, sv.child.nodes[0].name, true, inDefs)
-			delete(inDefs, sv.child)
+		for _, ch := range sv.children {
+			if ch != nil && len(ch.nodes) > 0 && !inDefs[ch] {
+				inDefs[ch] = true
+				n += agentsAhead(ch, ch.nodes[0].name, true, inDefs)
+				delete(inDefs, ch)
+			}
 		}
 	}
 	if includeStart {

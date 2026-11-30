@@ -16,11 +16,17 @@ import (
 // base gives every kind its name and the defaults a kind need not override.
 type base struct{ name string }
 
-func (b base) kindName() string              { return b.name }
-func (b base) renderHead(n *node) string     { return n.name + " " + b.name }
-func (b base) hashInto(n *node, w io.Writer) { io.WriteString(w, b.name) }
-func (b base) terminal() bool                { return false }
-func (b base) view(n *node, v *StateView)    {}
+func (b base) kindName() string                      { return b.name }
+func (b base) renderHead(n *node) string             { return n.name + " " + b.name }
+func (b base) hashInto(n *node, w io.Writer)         { io.WriteString(w, b.name) }
+func (b base) terminal() bool                        { return false }
+func (b base) childDefs() []*Def                     { return nil }
+func (b base) observations() []ObservationDesc       { return nil }
+func (b base) outputType() reflect.Type              { return nil }
+func (b base) retryPolicy() *retryData               { return nil }
+func (b base) classRoutes() map[OutcomeClass]edgeUse { return nil }
+func (b base) triggers(n *node) []trigger            { return nil }
+func (b base) view(n *node, v *StateView)            {}
 
 type agentKind struct {
 	base
@@ -594,10 +600,10 @@ func Yield[S, R any](t *Terminal[S], fn func(c Ctx) R) {
 	t.k.result, t.k.yield = reflect.TypeFor[R](), fn
 }
 
-// Composite is a state that includes a child definition (Sub or Map).
+// Composite is a state that includes one or more child definitions (Sub, Map).
 type Composite interface {
 	State
-	child() *Def
+	children() []*Def
 }
 
 // ---------------------------------------------------------------- sub
@@ -648,8 +654,8 @@ func NewSub[S, I, R any](d *Def, child Child[I, R], input func(c Ctx) I) *Sub[S,
 	return s
 }
 
-func (s *Sub[S, I, R]) node() *node { return s.n }
-func (s *Sub[S, I, R]) child() *Def { return s.k.child }
+func (s *Sub[S, I, R]) node() *node      { return s.n }
+func (s *Sub[S, I, R]) children() []*Def { return s.k.childDefs() }
 
 // To declares an edge from this state.
 func (s *Sub[S, I, R]) To(target State, label string) Edge[S] { return edgeTo[S](s.n, target, label) }
@@ -880,8 +886,8 @@ func NewMap[S, I any, K comparable, R any](d *Def, src Source[I], key func(item 
 	return m
 }
 
-func (m *Map[S, I, K, R]) node() *node { return m.n }
-func (m *Map[S, I, K, R]) child() *Def { return m.k.child }
+func (m *Map[S, I, K, R]) node() *node      { return m.n }
+func (m *Map[S, I, K, R]) children() []*Def { return m.k.childDefs() }
 
 // To declares an edge from this state.
 func (m *Map[S, I, K, R]) To(target State, label string) Edge[S] {
@@ -1119,11 +1125,42 @@ func (k *waitKind) view(n *node, v *StateView) {
 	}
 }
 
-func (k *subKind) childDef() *Def { return k.child }
+func (k *agentKind) observations() []ObservationDesc {
+	if len(k.observes) == 0 && len(k.inputs) == 0 {
+		return nil
+	}
+	out := make([]ObservationDesc, 0, len(k.observes)+len(k.inputs))
+	out = append(out, k.observes...)
+	return append(out, k.inputs...)
+}
+
+func (k *agentKind) outputType() reflect.Type   { return k.outT }
+func (k *commandKind) outputType() reflect.Type { return reflect.TypeFor[RunResult]() }
+
+func (k *computeKind) observations() []ObservationDesc { return k.observes }
+func (k *computeKind) outputType() reflect.Type        { return k.outT }
+
+func (k *waitKind) observations() []ObservationDesc { return []ObservationDesc{k.obs} }
+
+func (k *subKind) childDefs() []*Def {
+	if k.child == nil {
+		return nil
+	}
+	return []*Def{k.child}
+}
+
+func (k *subKind) observations() []ObservationDesc { return k.observes }
+
+func (k *subKind) outputType() reflect.Type {
+	if typed, ok := k.ops.(outputTyper); ok {
+		return typed.outputType()
+	}
+	return nil
+}
 
 func (k *subKind) view(n *node, v *StateView) {
 	if k.child != nil {
-		v.Child, v.child = k.child.name, k.child
+		v.Child = k.child.name
 	}
 	for _, o := range k.observes {
 		v.Observes = append(v.Observes, obsString(o))
@@ -1138,7 +1175,28 @@ func (k *subKind) view(n *node, v *StateView) {
 	}
 }
 
-func (k *mapKind) childDef() *Def { return k.child }
+func (k *mapKind) childDefs() []*Def {
+	if k.child == nil {
+		return nil
+	}
+	return []*Def{k.child}
+}
+
+func (k *mapKind) observations() []ObservationDesc {
+	if k.src.obs == nil {
+		return nil
+	}
+	return []ObservationDesc{*k.src.obs}
+}
+
+func (k *mapKind) outputType() reflect.Type {
+	if typed, ok := k.ops.(outputTyper); ok {
+		return typed.outputType()
+	}
+	return nil
+}
+
+func (k *mapKind) classRoutes() map[OutcomeClass]edgeUse { return k.byClass }
 
 func (k *mapKind) view(n *node, v *StateView) {
 	classes := make([]OutcomeClass, 0, len(k.byClass))
@@ -1150,7 +1208,7 @@ func (k *mapKind) view(n *node, v *StateView) {
 		v.useAs(k.byClass[class], failedUse)
 	}
 	if k.child != nil {
-		v.Child, v.child = k.child.name, k.child
+		v.Child = k.child.name
 	}
 	switch {
 	case k.src.obs != nil:

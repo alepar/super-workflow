@@ -1121,10 +1121,16 @@ func computeDepths(d *Def, defPath map[*Def]bool) *defDepths {
 		switch {
 		case sv.Kind == "agent":
 			own[i] = 1
-		case sv.child != nil && !defPath[sv.child] && len(sv.child.nodes) > 0:
-			cd := computeDepths(sv.child, defPath)
-			own[i] = cd.at[sv.child.nodes[0].name]
-			dd.steps += cd.steps
+		case len(sv.children) > 0:
+			for _, ch := range sv.children {
+				if ch != nil && !defPath[ch] && len(ch.nodes) > 0 {
+					cd := computeDepths(ch, defPath)
+					if d := cd.at[ch.nodes[0].name]; d > own[i] {
+						own[i] = d
+					}
+					dd.steps += cd.steps
+				}
+			}
 		}
 	}
 	at, steps := condensedDepths(states, index, own)

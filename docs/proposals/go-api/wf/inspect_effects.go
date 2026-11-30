@@ -158,24 +158,7 @@ func (s StateView) ObservationKinds() []EffectKind {
 			}
 		}
 	}
-	switch k := s.node.kind.(type) {
-	case *agentKind:
-		add(k.observes...)
-		add(k.inputs...)
-	case *computeKind:
-		add(k.observes...)
-	case *subKind:
-		add(k.observes...)
-	case *waitKind:
-		add(k.obs)
-	case *mapKind:
-		if k.src.obs != nil {
-			add(*k.src.obs)
-		}
-	}
-	if s.node.doneWhen != nil {
-		add(s.node.doneWhen.obs)
-	}
+	add(nodeReads(s.node)...)
 	return out
 }
 
