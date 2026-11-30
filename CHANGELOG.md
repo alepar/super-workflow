@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### What changed
+
+- **Beads write recovery (sw-bm1b).** If a Beads write reports a transient lock or timeout, the engine checks whether a keyed effect already took effect before retrying it. When the check confirms completion, it records the issue result so later states can use it. Transient failures during read-only calls still use the unavailable classification.
+
 ## v0.4.33
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`

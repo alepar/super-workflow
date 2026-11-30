@@ -1135,3 +1135,71 @@ func TestCreateWritesMetadataAndCheckReadsIt(t *testing.T) {
 		t.Errorf("an issue without metadata encodes it: %s", raw)
 	}
 }
+
+func TestCheckResultAtReturnsIssueJSON(t *testing.T) {
+	dir := tempTracker(t)
+	rt := bd.Runtime(bd.Config{})
+	crr, ok := rt.(wf.CheckResultRuntime)
+	if !ok {
+		t.Fatalf("bd.Runtime does not implement wf.CheckResultRuntime")
+	}
+	reg := wf.NewAdapters()
+	if err := reg.Register(rt); err != nil {
+		t.Fatal(err)
+	}
+	checkDone := func(label string, e wf.ExternalEffect, wantID string, wantStatus bd.Status) bd.Issue {
+		t.Helper()
+		st, raw, err := crr.CheckResultAt(dir, wf.EffectContext{}, e)
+		if err != nil || st != wf.EffectDone {
+			t.Fatalf("%s: CheckResultAt = %v, %s, %v; want done", label, st, raw, err)
+		}
+		var got bd.Issue
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("%s: decode CheckResultAt %s: %v", label, raw, err)
+		}
+		if got.ID != wantID || (wantStatus != "" && got.Status != wantStatus) {
+			t.Fatalf("%s: issue = %+v, want ID=%s Status=%s", label, got, wantID, wantStatus)
+		}
+		return got
+	}
+
+	// create
+	epic := apply(t, rt, dir, bd.Create(wf.KeyOf("cr-epic"), bd.Issue{Title: "Epic", Type: "epic"}))
+	createEff := bd.Create(wf.KeyOf("cr-task"), bd.Issue{Title: "Task", Parent: epic.ID})
+	if st, raw, err := reg.CheckResultAt(dir, wf.EffectContext{}, createEff); err != nil || st != wf.EffectNotDone || len(raw) != 0 {
+		t.Fatalf("before create: CheckResultAt = %v, %s, %v; want not_done nil", st, raw, err)
+	}
+	task := apply(t, rt, dir, createEff)
+	gotCreate := checkDone("create", createEff, task.ID, bd.Open)
+	if gotCreate.Parent != epic.ID || gotCreate.Title != "Task" {
+		t.Fatalf("create CheckResultAt = %+v, want parent=%s title=Task", gotCreate, epic.ID)
+	}
+
+	// update_status
+	updEff := bd.UpdateStatus(wf.KeyOf("cr-upd"), task.ID, bd.InProgress)
+	apply(t, rt, dir, updEff)
+	checkDone("update_status", updEff, task.ID, bd.InProgress)
+
+	// dep_add & dep_add_batch
+	depTarget := apply(t, rt, dir, bd.Create(wf.KeyOf("cr-dep"), bd.Issue{Title: "Blocker"}))
+	depEff := bd.DepAdd(wf.KeyOf("cr-dep-add"), task.ID, depTarget.ID, "blocked-by "+depTarget.ID)
+	apply(t, rt, dir, depEff)
+	checkDone("dep_add", depEff, task.ID, "")
+
+	dep2 := apply(t, rt, dir, bd.Create(wf.KeyOf("cr-dep2"), bd.Issue{Title: "Blocker2"}))
+	batchEff := bd.DepAddBatch(wf.KeyOf("cr-dep-batch"), task.ID, []bd.Blocker{{ID: dep2.ID, Reason: "blocked-by " + dep2.ID}})
+	apply(t, rt, dir, batchEff)
+	checkDone("dep_add_batch", batchEff, task.ID, "")
+
+	// close (an unblocked bead)
+	closeEff := bd.Close(wf.KeyOf("cr-close"), depTarget.ID, "done")
+	apply(t, rt, dir, closeEff)
+	checkDone("close", closeEff, depTarget.ID, bd.Closed)
+
+	// supersede
+	oldB := apply(t, rt, dir, bd.Create(wf.KeyOf("cr-old"), bd.Issue{Title: "Old"}))
+	newB := apply(t, rt, dir, bd.Create(wf.KeyOf("cr-new"), bd.Issue{Title: "New"}))
+	supEff := bd.Supersede(wf.KeyOf("cr-sup"), oldB.ID, newB.ID)
+	apply(t, rt, dir, supEff)
+	checkDone("supersede", supEff, oldB.ID, bd.Closed)
+}

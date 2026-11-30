@@ -1,6 +1,7 @@
 package wf_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -145,8 +146,8 @@ func lockFailure(what string) string {
 func bdCases() []classCase {
 	key := wf.KeyOf("k")
 	showOpen := stubRule{"show*", `echo '[{"id":"x-1","title":"T","status":"open"}]'`}
-	c := func(name string, e wf.ExternalEffect, write string, rules []stubRule, outcome string, class landing, wrote bool, pinned string) classCase {
-		return classCase{name: "bd " + name, outcome: outcome, class: class, wrote: wrote, pinned: pinned,
+	c := func(name string, e wf.ExternalEffect, write string, rules []stubRule, outcome string, class landing, wrote bool) classCase {
+		return classCase{name: "bd " + name, outcome: outcome, class: class, wrote: wrote,
 			apply: func(t *testing.T) (wf.ExternalEffect, json.RawMessage, error, bool) {
 				bin, dir := stubCLI(t, rules, "echo 'Error: unexpected call' >&2\nexit 1")
 				res, err := applyThrough(t, bd.Runtime(bd.Config{Bin: bin, Timeout: stubTimeout}), t.TempDir(), wf.EffectContext{}, e)
@@ -156,42 +157,32 @@ func bdCases() []classCase {
 	create := bd.Create(key, bd.Issue{Title: "T"})
 	status := bd.UpdateStatus(key, "x-1", bd.InProgress)
 	return []classCase{
-		c("create: created", create, "create", []stubRule{{"create*", `echo '{"id":"x-1","title":"T"}'`}}, "applied", landed, true, ""),
+		c("create: created", create, "create", []stubRule{{"create*", `echo '{"id":"x-1","title":"T"}'`}}, "applied", landed, true),
 		{name: "bd create: bd not on PATH", outcome: "unavailable", class: neverRan,
 			apply: func(t *testing.T) (wf.ExternalEffect, json.RawMessage, error, bool) {
 				res, err := applyThrough(t, bd.Runtime(bd.Config{Bin: "no-such-bd-for-this-test"}), t.TempDir(), wf.EffectContext{}, create)
 				return create, res, err, false
 			}},
-		c("create: a NUL in an argument, refused before any call", bd.Create(key, bd.Issue{Title: "T\x00"}), "create", nil, "failed", mayHaveLanded, false, ""),
-		c("create: non-zero exit", create, "create", []stubRule{{"create*", lockFailure("validation failed")}}, "failed", mayHaveLanded, true, ""),
-		c("create: killed at the adapter's timeout", create, "create", []stubRule{{"create*", hang}}, "uncertain", mayHaveLanded, true, ""),
-		c("create: exit 0 with output that does not decode", create, "create", []stubRule{{"create*", "echo created"}}, "failed", mayHaveLanded, true, ""),
-		// The tracker adapter's transient classifier reads the diagnostic of
-		// any failed call, a write included. Nothing here establishes that a
-		// create which reported a lock or its own timeout did not commit
-		// first, and bd.create does not look for its key label before it
-		// creates, so the re-apply can file a second bead.
-		c("create: non-zero exit naming a lock", create, "create", []stubRule{{"create*", lockFailure("database is locked")}}, "unavailable", neverRan, true,
-			"transient classifier applies to the create call"),
-		c("create: non-zero exit naming bd's own timeout", create, "create", []stubRule{{"create*", lockFailure("lock acquisition timed out")}}, "unavailable", neverRan, true,
-			"transient classifier applies to the create call"),
-		c("update_status: the read before the write fails transiently", status, "update", []stubRule{{"show*", lockFailure("database is locked")}}, "unavailable", neverRan, false, ""),
-		// The ops below read the bead and write only what differs, so their
-		// re-apply does not duplicate anything; the outcome is still wrong
-		// about whether the write was started.
-		c("update_status: the write names a lock", status, "update", []stubRule{showOpen, {"update*", lockFailure("database is locked")}}, "unavailable", neverRan, true,
-			"transient classifier applies to the update call"),
-		c("close: the write names a lock", bd.Close(key, "x-1", "done"), "close", []stubRule{showOpen, {"close*", lockFailure("database is locked")}}, "unavailable", neverRan, true,
-			"transient classifier applies to the close call"),
+		c("create: a NUL in an argument, refused before any call", bd.Create(key, bd.Issue{Title: "T\x00"}), "create", nil, "failed", mayHaveLanded, false),
+		c("create: non-zero exit", create, "create", []stubRule{{"create*", lockFailure("validation failed")}}, "failed", mayHaveLanded, true),
+		c("create: killed at the adapter's timeout", create, "create", []stubRule{{"create*", hang}}, "uncertain", mayHaveLanded, true),
+		c("create: exit 0 with output that does not decode", create, "create", []stubRule{{"create*", "echo created"}}, "failed", mayHaveLanded, true),
+		// Once a write starts (or after a write lands), transient lock/timeout
+		// diagnostics return ErrUncertain so the engine retries on the
+		// Unavailable schedule and asks Check first instead of re-applying blind.
+		c("create: non-zero exit naming a lock", create, "create", []stubRule{{"create*", lockFailure("database is locked")}}, "uncertain", mayHaveLanded, true),
+		c("create: non-zero exit naming bd's own timeout", create, "create", []stubRule{{"create*", lockFailure("lock acquisition timed out")}}, "uncertain", mayHaveLanded, true),
+		c("update_status: the read before the write fails transiently", status, "update", []stubRule{{"show*", lockFailure("database is locked")}}, "unavailable", neverRan, false),
+		c("update_status: the write names a lock", status, "update", []stubRule{showOpen, {"update*", lockFailure("database is locked")}}, "uncertain", mayHaveLanded, true),
+		c("close: the write names a lock", bd.Close(key, "x-1", "done"), "close", []stubRule{showOpen, {"close*", lockFailure("database is locked")}}, "uncertain", mayHaveLanded, true),
 		c("set_metadata: written, then the read back fails transiently", bd.SetMetadata(key, "x-1", map[string]string{"a": "b"}), "update",
-			[]stubRule{{"update*", "echo '{}'"}, {"show*", lockFailure("database is locked")}}, "unavailable", neverRan, true,
-			"the write landed and the read after it is classed transient"),
+			[]stubRule{{"update*", "echo '{}'"}, {"show*", lockFailure("database is locked")}}, "uncertain", mayHaveLanded, true),
 		c("dep_add: edge added, then the reason write names a lock", bd.DepAdd(key, "x-1", "x-2", "because"), "dep_add",
-			[]stubRule{showOpen, {`"dep add"*`, "echo '{}'"}, {"update*", lockFailure("database is locked")}}, "unavailable", neverRan, true,
-			"the first of two writes landed and the second is classed transient"),
+			[]stubRule{showOpen, {`"dep add"*`, "echo '{}'"}, {"update*", lockFailure("database is locked")}}, "uncertain", mayHaveLanded, true),
 		c("dep_add_batch: edges added, then the reason write names a lock", bd.DepAddBatch(key, "x-1", []bd.Blocker{{ID: "x-2", Reason: "because"}, {ID: "x-3", Reason: "also"}}), "dep_add",
-			[]stubRule{showOpen, {`"dep add"*`, "echo '{}'"}, {"update*", lockFailure("database is locked")}}, "unavailable", neverRan, true,
-			"the first of two writes landed and the second is classed transient"),
+			[]stubRule{showOpen, {`"dep add"*`, "echo '{}'"}, {"update*", lockFailure("database is locked")}}, "uncertain", mayHaveLanded, true),
+		c("supersede: the write names a lock", bd.Supersede(key, "x-1", "x-2"), "supersede",
+			[]stubRule{{`"show --json -- x-1"`, `echo '[{"id":"x-1","title":"T","status":"open"}]'`}, {`"show --json -- x-2"`, `echo '[{"id":"x-2","title":"T2","status":"open"}]'`}, {"supersede*", lockFailure("database is locked")}}, "uncertain", mayHaveLanded, true),
 	}
 }
 
@@ -393,6 +384,115 @@ func TestAdapterResultClasses(t *testing.T) {
 				t.Fatalf("the write was started and the outcome %q reads %q: the engine would apply it again with no Check", outcome, class)
 			case !wrong && tc.pinned != "":
 				t.Fatalf("pinned as misclassified (%s) and it no longer is: remove the pin", tc.pinned)
+			}
+		})
+	}
+}
+
+// TestBDCreateLockRetryChecksBeforeReapplying verifies end-to-end that when
+// bd.create exits non-zero with a lock diagnostic, the engine journals
+// "uncertain", retries on the Unavailable schedule, and runs CheckResultAt
+// before applying again: a create that already committed settles "done" with
+// the bead JSON and never calls bd create a second time; one that did not
+// commit re-applies cleanly.
+func TestBDCreateLockRetryChecksBeforeReapplying(t *testing.T) {
+	for _, committed := range []bool{true, false} {
+		name := "did_not_commit"
+		if committed {
+			name = "committed_before_lock_error"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bd")
+			committedFlag := "0"
+			if committed {
+				committedFlag = "1"
+			}
+			script := `#!/bin/sh
+dir='` + dir + `'
+case "$1" in
+create)
+  echo x >> "$dir/creates"
+  if [ ! -f "$dir/first_done" ]; then
+    touch "$dir/first_done"
+    if [ '` + committedFlag + `' = "1" ]; then
+      touch "$dir/exists"
+    fi
+    echo 'Error: database is locked' >&2
+    exit 1
+  fi
+  touch "$dir/exists"
+  echo '{"id":"bd-2","title":"T","status":"open","labels":["key:k"]}'
+  exit 0
+  ;;
+list)
+  echo x >> "$dir/checks"
+  if [ -f "$dir/exists" ]; then
+    echo '[{"id":"bd-1","title":"T","status":"open","labels":["key:k"]}]'
+  else
+    echo '[]'
+  fi
+  exit 0
+  ;;
+*)
+  echo "unexpected call: $*" >&2
+  exit 1
+  ;;
+esac
+`
+			if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			eff := bd.Create(wf.KeyOf("k"), bd.Issue{Title: "T"})
+			d := edgeDef(false, eff)
+			h := newHarness(t, d, bd.Runtime(bd.Config{Bin: bin, Timeout: stubTimeout}))
+			run := h.run(d, nil)
+			// First submission triggers bd.create -> lock error -> uncertain -> scheduled backoff.
+			h.submit(run, h.next(run)[0], `{}`)
+			rs := effectResults(t, h, run)
+			if len(rs) != 1 || rs[0].Outcome != "uncertain" {
+				t.Fatalf("first effect_results = %+v, want one uncertain", rs)
+			}
+			// Advance past the Unavailable backoff: the next drive retries the
+			// pending edge effect through CheckResultAt and ends the run.
+			h.now = h.now.Add(time.Hour)
+			if ins := h.next(run); len(ins) != 0 {
+				t.Fatalf("after backoff: next = %+v, want none (run should end)", ins)
+			}
+			if st, err := h.e.Status(run); err != nil || st.Phase != wf.RunEnded {
+				t.Fatalf("status after retry = %+v, %v; want phase=%s", st, err, wf.RunEnded)
+			}
+			// Verify Check ran before any second create.
+			if _, err := os.Stat(filepath.Join(dir, "checks")); err != nil {
+				t.Fatalf("expected bd list Check before re-apply: %v", err)
+			}
+			createsRaw, err := os.ReadFile(filepath.Join(dir, "creates"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			createCount := bytes.Count(createsRaw, []byte("x"))
+			rs = effectResults(t, h, run)
+			if len(rs) != 2 {
+				t.Fatalf("effect_results = %+v, want 2", rs)
+			}
+			if committed {
+				if createCount != 1 {
+					t.Fatalf("bd create ran %d times when bead already committed; want 1 (duplicate bead!)", createCount)
+				}
+				if rs[1].Outcome != "done" || !rs[1].OK {
+					t.Fatalf("second effect_result = %+v, want OK outcome=done", rs[1])
+				}
+				var got bd.Issue
+				if err := json.Unmarshal(rs[1].Result, &got); err != nil || got.ID != "bd-1" || got.Title != "T" {
+					t.Fatalf("done result = %s (%v), want bead bd-1 from CheckResultAt", rs[1].Result, err)
+				}
+			} else {
+				if createCount != 2 {
+					t.Fatalf("bd create ran %d times when bead did not commit; want 2", createCount)
+				}
+				if rs[1].Outcome != "applied" || !rs[1].OK {
+					t.Fatalf("second effect_result = %+v, want OK outcome=applied", rs[1])
+				}
 			}
 		})
 	}

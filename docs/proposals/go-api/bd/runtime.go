@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -52,6 +53,9 @@ type runtime struct {
 	// sandbox runs every call with --sandbox: the run is a fork, and bd must
 	// not sync it to a configured remote (EffectContext.Sandboxed).
 	sandbox bool
+	// write marks a mutating call so a transient diagnostic (lock contention,
+	// bd's own timeout) returns wf.ErrUncertain rather than wf.ErrUnavailable.
+	write bool
 }
 
 func (r runtime) withStdin(b []byte) runtime {
@@ -75,7 +79,15 @@ func (r runtime) ApplyAt(workspace string, ctx wf.EffectContext, e wf.ExternalEf
 }
 
 func (r runtime) CheckAt(workspace string, ctx wf.EffectContext, e wf.ExternalEffect) (wf.EffectStatus, error) {
-	return r.at(ctx).Check(workspace, e)
+	st, _, err := r.CheckResultAt(workspace, ctx, e)
+	return st, err
+}
+
+// CheckResultAt reports whether e already landed and, when it did, returns the
+// bead JSON Apply would have returned so the Engine journals it on the "done"
+// result.
+func (r runtime) CheckResultAt(workspace string, ctx wf.EffectContext, e wf.ExternalEffect) (wf.EffectStatus, json.RawMessage, error) {
+	return r.at(ctx).checkResult(workspace, e)
 }
 
 // metadataKey is a metadata key set_metadata accepts: a plain word, so the
@@ -86,7 +98,19 @@ func (runtime) Ops() []string {
 	return []string{"bd.ready", "bd.show", "bd.list", "bd.epic_close_eligible", "bd.create", "bd.update_status", "bd.set_metadata", "bd.dep_add", "bd.dep_add_batch", "bd.close", "bd.supersede"}
 }
 
-// run invokes bd in workspace and returns its stdout.
+// runWrite invokes bd in workspace for a mutating call and returns its stdout.
+// A transient diagnostic (lock contention, bd's own lock timeout) is returned as
+// wf.ErrUncertain rather than wf.ErrUnavailable because the started write may
+// have committed: the engine still retries on the Unavailable schedule, and
+// asks Check before applying again.
+func (r runtime) runWrite(workspace string, args ...string) ([]byte, error) {
+	r.write = true
+	return r.run(workspace, args...)
+}
+
+// run invokes bd in workspace and returns its stdout. For read-only calls, a
+// transient diagnostic returns wf.ErrUnavailable; for mutating calls (runWrite),
+// it returns wf.ErrUncertain.
 func (r runtime) run(workspace string, args ...string) ([]byte, error) {
 	// No process can receive a NUL byte; a value holding one (free text, an
 	// id) is refused here, before any call, with the argument named.
@@ -117,11 +141,25 @@ func (r runtime) run(workspace string, args ...string) ([]byte, error) {
 	if res.Exit != 0 {
 		msg := strings.TrimSpace(res.Stderr + res.Stdout)
 		if transient(diagnostic(res.Stdout, res.Stderr, args)) {
-			return nil, fmt.Errorf("%w: bd %s: exit %d: %s", wf.ErrUnavailable, strings.Join(args, " "), res.Exit, msg)
+			sentinel := wf.ErrUnavailable
+			if r.write {
+				sentinel = wf.ErrUncertain
+			}
+			return nil, fmt.Errorf("%w: bd %s: exit %d: %s", sentinel, strings.Join(args, " "), res.Exit, msg)
 		}
 		return nil, fmt.Errorf("bd %s: exit %d: %s", strings.Join(args, " "), res.Exit, msg)
 	}
 	return []byte(res.Stdout), nil
+}
+
+// afterWrite reclassifies a transient unavailable error from a read-back or
+// follow-up step that ran after a write already landed as wf.ErrUncertain, so
+// the engine never records a started write as "never ran".
+func afterWrite(err error) error {
+	if errors.Is(err, wf.ErrUnavailable) {
+		return fmt.Errorf("%w: %v", wf.ErrUncertain, err)
+	}
+	return err
 }
 
 // transientFailure matches a bd failure that passes on its own: a timeout or
@@ -569,12 +607,12 @@ func (r runtime) Apply(workspace string, e wf.ExternalEffect) (json.RawMessage, 
 		if err != nil {
 			return nil, err
 		}
-		if _, err := r.run(workspace, "update", "--metadata", string(obj), "--json", "--", id); err != nil {
+		if _, err := r.runWrite(workspace, "update", "--metadata", string(obj), "--json", "--", id); err != nil {
 			return nil, err
 		}
 		b, err := r.show(workspace, id)
 		if err != nil {
-			return nil, err
+			return nil, afterWrite(err)
 		}
 		return json.Marshal(b.issue())
 	case "update_status":
@@ -584,7 +622,7 @@ func (r runtime) Apply(workspace string, e wf.ExternalEffect) (json.RawMessage, 
 			return nil, err
 		}
 		if b.Status != status {
-			if _, err := r.run(workspace, "update", "--status", status, "--json", "--", id); err != nil {
+			if _, err := r.runWrite(workspace, "update", "--status", status, "--json", "--", id); err != nil {
 				return nil, err
 			}
 			b.Status = status
@@ -597,7 +635,7 @@ func (r runtime) Apply(workspace string, e wf.ExternalEffect) (json.RawMessage, 
 			return nil, err
 		}
 		if b.Status != string(Closed) {
-			if _, err := r.run(workspace, "close", "--reason", argStr(e.Args, "reason"), "--json", "--", id); err != nil {
+			if _, err := r.runWrite(workspace, "close", "--reason", argStr(e.Args, "reason"), "--json", "--", id); err != nil {
 				return nil, err
 			}
 			b.Status = string(Closed)
@@ -612,6 +650,7 @@ func (r runtime) Apply(workspace string, e wf.ExternalEffect) (json.RawMessage, 
 		if err != nil {
 			return nil, err
 		}
+		wrote := false
 		if !done {
 			// bd refuses the supersedes edge while another dependency links
 			// old to new. A blocks edge (from wiring the pair) is obsolete
@@ -624,22 +663,27 @@ func (r runtime) Apply(workspace string, e wf.ExternalEffect) (json.RawMessage, 
 				if d.Type != "blocks" {
 					return nil, fmt.Errorf("bd supersede: %s already depends on %s with type %q; superseding would replace that link, so it is refused", argStr(e.Args, "old"), d.ID, d.Type)
 				}
-				if _, err := r.run(workspace, "dep", "remove", "--", argStr(e.Args, "old"), argStr(e.Args, "new")); err != nil {
+				if _, err := r.runWrite(workspace, "dep", "remove", "--", argStr(e.Args, "old"), argStr(e.Args, "new")); err != nil {
 					return nil, err
 				}
+				wrote = true
 			}
-			if _, err := r.run(workspace, "supersede", "--with", argStr(e.Args, "new"), "--", argStr(e.Args, "old")); err != nil {
+			if _, err := r.runWrite(workspace, "supersede", "--with", argStr(e.Args, "new"), "--", argStr(e.Args, "old")); err != nil {
+				if wrote {
+					return nil, afterWrite(err)
+				}
 				return nil, err
 			}
+			wrote = true
 			b, done, err = r.supersedeState(workspace, e)
 			if err != nil {
-				return nil, err
+				return nil, afterWrite(err)
 			}
 			if !done {
 				return nil, fmt.Errorf("bd supersede: replacement not confirmed")
 			}
 		}
-		if err := r.repointDependents(workspace, argStr(e.Args, "old"), argStr(e.Args, "new")); err != nil {
+		if err := r.repointDependents(workspace, argStr(e.Args, "old"), argStr(e.Args, "new"), wrote); err != nil {
 			return nil, err
 		}
 		return json.Marshal(b.issue())
@@ -697,7 +741,7 @@ func (r runtime) create(workspace string, e wf.ExternalEffect, is Issue) (json.R
 		// One argv element after its flag: never read as an option.
 		args = append(args, "--metadata", string(md))
 	}
-	out, err := r.run(workspace, args...)
+	out, err := r.runWrite(workspace, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -719,22 +763,31 @@ func (r runtime) depAdd(workspace string, e wf.ExternalEffect) (json.RawMessage,
 	if err != nil {
 		return nil, err
 	}
+	wrote := false
 	if !blocks(b, blocker) {
-		if _, err := r.run(workspace, "dep", "add", "--", dependent, blocker); err != nil {
+		if _, err := r.runWrite(workspace, "dep", "add", "--", dependent, blocker); err != nil {
 			return nil, err
 		}
+		wrote = true
 	}
 	if reason != "" && !hasReason(b.Description, reason) {
 		desc := reason
 		if b.Description != "" {
 			desc = strings.TrimRight(b.Description, "\n") + "\n" + reason
 		}
-		if _, err := r.run(workspace, "update", "--description", desc, "--json", "--", dependent); err != nil {
+		if _, err := r.runWrite(workspace, "update", "--description", desc, "--json", "--", dependent); err != nil {
+			if wrote {
+				return nil, afterWrite(err)
+			}
 			return nil, err
 		}
+		wrote = true
 	}
 	b, err = r.show(workspace, dependent)
 	if err != nil {
+		if wrote {
+			return nil, afterWrite(err)
+		}
 		return nil, err
 	}
 	return json.Marshal(b.issue())
@@ -809,10 +862,12 @@ func (r runtime) depAddBatch(workspace string, e wf.ExternalEffect) (json.RawMes
 		jsonl.Write(line)
 		jsonl.WriteByte('\n')
 	}
+	wrote := false
 	if jsonl.Len() > 0 {
-		if _, err := r.withStdin(jsonl.Bytes()).run(workspace, "dep", "add", "--file", "-", "--no-cycle-check"); err != nil {
+		if _, err := r.withStdin(jsonl.Bytes()).runWrite(workspace, "dep", "add", "--file", "-", "--no-cycle-check"); err != nil {
 			return nil, err
 		}
+		wrote = true
 	}
 	desc := b.Description
 	descChanged := false
@@ -828,12 +883,19 @@ func (r runtime) depAddBatch(workspace string, e wf.ExternalEffect) (json.RawMes
 		descChanged = true
 	}
 	if descChanged {
-		if _, err := r.run(workspace, "update", "--description", desc, "--json", "--", dependent); err != nil {
+		if _, err := r.runWrite(workspace, "update", "--description", desc, "--json", "--", dependent); err != nil {
+			if wrote {
+				return nil, afterWrite(err)
+			}
 			return nil, err
 		}
+		wrote = true
 	}
 	b, err = r.show(workspace, dependent)
 	if err != nil {
+		if wrote {
+			return nil, afterWrite(err)
+		}
 		return nil, err
 	}
 	return json.Marshal(b.issue())
@@ -872,34 +934,43 @@ func hasReason(text, reason string) bool {
 
 // Check answers from a read of the tracker; a failed read is EffectUnknown.
 func (r runtime) Check(workspace string, e wf.ExternalEffect) (wf.EffectStatus, error) {
-	yes := func(ok bool) wf.EffectStatus {
-		if ok {
-			return wf.EffectDone
+	st, _, err := r.checkResult(workspace, e)
+	return st, err
+}
+
+func (r runtime) checkResult(workspace string, e wf.ExternalEffect) (wf.EffectStatus, json.RawMessage, error) {
+	doneWith := func(ok bool, b rawIssue) (wf.EffectStatus, json.RawMessage, error) {
+		if !ok {
+			return wf.EffectNotDone, nil, nil
 		}
-		return wf.EffectNotDone
+		res, err := json.Marshal(b.issue())
+		if err != nil {
+			return wf.EffectUnknown, nil, err
+		}
+		return wf.EffectDone, res, nil
 	}
 	switch e.Op {
 	case "supersede":
-		_, done, err := r.supersedeState(workspace, e)
+		b, done, err := r.supersedeState(workspace, e)
 		if err != nil {
-			return wf.EffectUnknown, err
+			return wf.EffectUnknown, nil, err
 		}
 		if !done {
-			return yes(false), nil
+			return wf.EffectNotDone, nil, nil
 		}
 		// Done also takes the dependents moved onto the replacement.
 		deps, err := r.blockingDependents(workspace, argStr(e.Args, "old"), argStr(e.Args, "new"))
 		if err != nil {
-			return wf.EffectUnknown, err
+			return wf.EffectUnknown, nil, err
 		}
-		return yes(len(deps) == 0), nil
+		return doneWith(len(deps) == 0, b)
 	case "create":
 		if e.KeyID() == "" {
-			return wf.EffectUnknown, nil
+			return wf.EffectUnknown, nil, nil
 		}
 		is, err := issueArg(e.Args)
 		if err != nil {
-			return wf.EffectUnknown, err
+			return wf.EffectUnknown, nil, err
 		}
 		// Each spelling the key may have been stamped with (KeyIDs: before
 		// part escaping too), each with its label and legacy label.
@@ -909,7 +980,7 @@ func (r runtime) Check(workspace string, e wf.ExternalEffect) (wf.EffectStatus, 
 			ek.Key = wf.KeyOf(id) // one part: the key as it is spelled
 			l, err := keyLabel(ek)
 			if err != nil {
-				return wf.EffectUnknown, err
+				return wf.EffectUnknown, nil, err
 			}
 			labels = append(labels, l.String())
 			if legacy, ok := legacyKeyLookup(ek, l.String()); ok {
@@ -919,11 +990,11 @@ func (r runtime) Check(workspace string, e wf.ExternalEffect) (wf.EffectStatus, 
 		for _, l := range labels {
 			out, err := r.run(workspace, "list", "--label", l, "--all", "--limit", "0", "--json")
 			if err != nil {
-				return wf.EffectUnknown, err
+				return wf.EffectUnknown, nil, err
 			}
 			v, err := beads(out)
 			if err != nil {
-				return wf.EffectUnknown, err
+				return wf.EffectUnknown, nil, err
 			}
 			for _, x := range v {
 				if x.Title == is.Title && (is.Parent == "" || x.Parent == is.Parent) {
@@ -932,17 +1003,20 @@ func (r runtime) Check(workspace string, e wf.ExternalEffect) (wf.EffectStatus, 
 					// result, and refiling would duplicate it: uncertain.
 					if len(is.Metadata) != 0 {
 						if ok, err := metadataHolds(x.Metadata, is.Metadata); err != nil || !ok {
-							return wf.EffectUnknown, fmt.Errorf("bd create: %s has the key and title but not the metadata it was created with", x.ID)
+							return wf.EffectUnknown, nil, fmt.Errorf("bd create: %s has the key and title but not the metadata it was created with", x.ID)
 						}
 					}
-					return wf.EffectDone, nil
+					if x.Parent == "" {
+						x.Parent = is.Parent
+					}
+					return doneWith(true, x)
 				}
 			}
 		}
-		return wf.EffectNotDone, nil
+		return wf.EffectNotDone, nil, nil
 	case "set_metadata":
 		// Rewriting the same values is harmless: recovery applies it again.
-		return wf.EffectNotDone, nil
+		return wf.EffectNotDone, nil, nil
 	case "update_status", "close", "dep_add", "dep_add_batch":
 		id := argStr(e.Args, "id")
 		if e.Op == "dep_add" || e.Op == "dep_add_batch" {
@@ -950,31 +1024,31 @@ func (r runtime) Check(workspace string, e wf.ExternalEffect) (wf.EffectStatus, 
 		}
 		b, err := r.show(workspace, id)
 		if err != nil {
-			return wf.EffectUnknown, err
+			return wf.EffectUnknown, nil, err
 		}
 		switch e.Op {
 		case "update_status":
-			return yes(b.Status == argStr(e.Args, "status")), nil
+			return doneWith(b.Status == argStr(e.Args, "status"), b)
 		case "close":
-			return yes(b.Status == string(Closed)), nil
+			return doneWith(b.Status == string(Closed), b)
 		case "dep_add_batch":
 			blockers, err := blockersArg(e.Args)
 			if err != nil {
-				return wf.EffectUnknown, err
+				return wf.EffectUnknown, nil, err
 			}
 			for _, bl := range blockers {
 				if !blocks(b, bl.ID) || (bl.Reason != "" && !hasReason(b.Description, bl.Reason)) {
-					return wf.EffectNotDone, nil
+					return wf.EffectNotDone, nil, nil
 				}
 			}
-			return wf.EffectDone, nil
+			return doneWith(true, b)
 		}
 		// An edge without its reason line is not done: recovery re-applies
 		// the idempotent depAdd.
 		reason := argStr(e.Args, "reason")
-		return yes(blocks(b, argStr(e.Args, "blocker")) && (reason == "" || hasReason(b.Description, reason))), nil
+		return doneWith(blocks(b, argStr(e.Args, "blocker")) && (reason == "" || hasReason(b.Description, reason)), b)
 	}
-	return wf.EffectUnknown, fmt.Errorf("bd: unknown effect op %q", e.Op)
+	return wf.EffectUnknown, nil, fmt.Errorf("bd: unknown effect op %q", e.Op)
 }
 
 // blockingDependents are the open beads blocked on id (bd dep list
@@ -1006,9 +1080,12 @@ func (r runtime) blockingDependents(workspace, id, except string) ([]string, err
 // edge to the replacement is added before the edge to the closed bead is
 // removed, so a dependent is never unblocked in between. Both bd commands are
 // idempotent, so a replay after a crash finishes the move.
-func (r runtime) repointDependents(workspace, oldID, newID string) error {
+func (r runtime) repointDependents(workspace, oldID, newID string, wrote bool) error {
 	deps, err := r.blockingDependents(workspace, oldID, newID)
 	if err != nil {
+		if wrote {
+			return afterWrite(err)
+		}
 		return err
 	}
 	for _, d := range deps {
@@ -1016,11 +1093,15 @@ func (r runtime) repointDependents(workspace, oldID, newID string) error {
 		// already waits on d) or when d is the replacement's parent. Then d
 		// cannot wait on the replacement at all; it still leaves the closed
 		// bead, which no longer stands for any work.
-		if _, err := r.run(workspace, "dep", "add", "--", d, newID); err != nil && !edgeRefused(err) {
+		if _, err := r.runWrite(workspace, "dep", "add", "--", d, newID); err != nil && !edgeRefused(err) {
+			if wrote {
+				return afterWrite(err)
+			}
 			return err
 		}
-		if _, err := r.run(workspace, "dep", "remove", "--", d, oldID); err != nil {
-			return err
+		wrote = true
+		if _, err := r.runWrite(workspace, "dep", "remove", "--", d, oldID); err != nil {
+			return afterWrite(err)
 		}
 	}
 	return nil
