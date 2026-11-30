@@ -450,6 +450,47 @@ resumes to the same result, with every child spawned once and every state
 accepted once. `wf/nested_map_test.go` and `wftest`'s `TestCheckNestedMap`
 hold these cases.
 
+### Bounded dynamic sub-DAGs with `wf.SpawnGraph`
+
+Use `wf.NewSpawnGraph[S](d, fn)` when items have runtime dependency edges or
+heterogeneous child definitions that cannot fit a flat `Map`. The
+[runnable judge panel](examples/spawngraph/def.go) starts two independent seats
+per finding. On a split verdict, it adds a tie-breaker with both seats' evidence.
+A downstream `Compute` derives the final assessment from the joined results.
+
+- **Allowlisted templates:** Register named child definitions with
+  `Template(name, child)` or `Templates(map[string]*wf.Def{...})`. Every
+  template must declare both its input and result types with `wf.Typed[I, R]`.
+  Each `NodeSpec` names one template and supplies a matching `Input`, plus
+  optional `Tier`, `Family`, and `Writes` conflict scopes.
+- **Required bounds:** `Bounds(wf.GraphBounds{MaxNodes, MaxDepth, MaxExpandRounds})`
+  must set `MaxNodes > 0`, `MaxDepth > 0`, and `MaxExpandRounds >= 0`. The
+  engine rejects cycles, duplicate IDs, off-template nodes, and batches that
+  exceed any bound. `Parallel(n)`, `Lease(ttl)`, `OnSiblingFailure(p)`,
+  `Observes(os...)`, `OnClass(class, edge)`, and `Retry(p)` configure capacity,
+  leases, sibling cancellation, initial builder observations, and initial
+  builder failure routes.
+- **Pure incremental expansion:** `OnNodeSettled(func(snap wf.GraphSnapshot, settled wf.SettledNode) (wf.GraphDelta, error))`
+  runs for settled non-cancelled nodes before newly unblocked pending nodes
+  spawn, with no global wave barrier. Recovery reuses committed deltas and can
+  rerun a hook if it stopped before committing. The hook sees
+  `GraphSnapshot` (`Nodes`, `Edges`, `Meta`, `RemainingNodeBudget`) and
+  `SettledNode` (no `wf.Ctx`, no external I/O) and may return new `NodeSpec`s
+  and `EdgeSpec`s targeting new or still-pending nodes.
+- **Drop propagation and join:** When an upstream dependency fails, is dropped,
+  or is cancelled, pending downstream nodes are journaled
+  `JournalGraphNodeDropped` (`DroppedNode` with `Reason`, `BlockedBy`,
+  `ExpandRound`) and never spawn; `CancelSiblings` cancels active nodes and
+  drops remaining pending ones. `Join(p, met, partial)` supports `AllSettled()`
+  and `AllOK()`. Read the joined `wf.GraphResult` (`Completed`, `Failed`,
+  `Dropped`, `SourceError`, `ByID`) in a downstream `Compute` or `Route` via
+  `wf.GraphJoined(c, g)` and decode typed node payloads with
+  `wf.DecodeNodeResult[R](settledNode)`.
+- **Testing in `wftest`:** Use `wftest.SubmitNode(nodeID, statePath, out)` and
+  `wftest.FailNode(nodeID, statePath, class, reason)` to drive nodes by `NodeSpec.ID`.
+  See [the spawngraph example](examples/spawngraph/def.go) and
+  `wftest/spawn_graph_test.go`.
+
 Compute callbacks return `(T, error)` even when they cannot fail:
 
 ```go

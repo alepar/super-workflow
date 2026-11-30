@@ -78,6 +78,7 @@ lint sendback: ok
   warning result-description sendback/Draft: result field Summary has no description tag (path: Draft)
   warning result-description sendback/Review: result field Findings has no description tag (path: Draft -[drafted]-> Review)
   warning result-description sendback/Review: result field OK has no description tag (path: Draft -[drafted]-> Review)
+lint spawngraph: ok
 lint stale: ok
   warning result-description stale/Review: result field Approve has no description tag (path: AwaitHead -[head moved]-> Review)
 lint tour: ok
@@ -733,6 +734,64 @@ sendback v0 — 5 states, start: Draft
   Accepted           terminal ■ success
   Dropped            terminal ■ stopped
 
+#### graph spawngraph
+spawngraph v0 — 5 states, start: Triage
+
+▶ Triage             agent → TriageOut
+      prompt: Identify distinct findings to judge for goal: {{goal}}.
+      inputs: param goal
+      checks: distinct bounded findings
+      route: findings listed
+      ├── triage produced no findings [retry ≤2, then recovery offer] ──▶ Stopped
+      ├── findings listed ──▶ Panel
+      ├── default blocked route [on blocked] ──▶ Stopped
+      ├── default unavailable route [on unavailable] ──▶ Stopped
+      └── default uncertain route [on uncertain] ──▶ Stopped
+  Done               terminal ■ success (partial when not ready)
+  Stopped            terminal ■ stopped
+  Panel              spawn_graph ×4 join all_settled
+      ├── panel settled ──▶ Assess
+      ├── panel failed to start ──▶ Stopped
+      ├── default blocked route [on blocked] ──▶ Stopped
+      ├── default unavailable route [on unavailable] ──▶ Stopped
+      └── default uncertain route [on uncertain] ──▶ Stopped
+  Assess             compute → RunAssessment
+      route: assessment recorded
+      ├── assessment recorded ──▶ Done
+      ├── default blocked route [on blocked] ──▶ Stopped
+      ├── default unavailable route [on unavailable] ──▶ Stopped
+      └── default uncertain route [on uncertain] ──▶ Stopped
+  ┆ child spawngraph-refute
+    spawngraph-refute v0 — 3 states, start: RefuteStep
+
+    ▶ RefuteStep         agent → RefuteOut
+          prompt: Resolve split verdicts and evidence for {{item}} and explain the rationale.
+          inputs: child-input item
+          checks: finding and rationale supplied
+          route: split resolved
+          ├── refute judge produced no verdict [retry ≤2, then recovery offer] ──▶ RefuteFail
+          ├── split resolved ──▶ RefuteOK
+          ├── default blocked route [on blocked] ──▶ RefuteFail
+          ├── default unavailable route [on unavailable] ──▶ RefuteFail
+          └── default uncertain route [on uncertain] ──▶ RefuteFail
+      RefuteOK           terminal ■ success → spawngraph.RefuteOut
+      RefuteFail         terminal ■ stopped → spawngraph.RefuteOut
+  ┆ child spawngraph-seat
+    spawngraph-seat v0 — 3 states, start: SeatStep
+
+    ▶ SeatStep           agent → SeatOut
+          prompt: Evaluate finding {{item}} and cite supporting evidence.
+          inputs: child-input item
+          checks: evidence cited
+          route: verdict recorded
+          ├── seat judge produced no verdict [retry ≤2, then recovery offer] ──▶ SeatFail
+          ├── verdict recorded ──▶ SeatOK
+          ├── default blocked route [on blocked] ──▶ SeatFail
+          ├── default unavailable route [on unavailable] ──▶ SeatFail
+          └── default uncertain route [on uncertain] ──▶ SeatFail
+      SeatOK             terminal ■ success → spawngraph.SeatOut
+      SeatFail           terminal ■ stopped → spawngraph.SeatOut
+
 #### graph stale
 stale v2 — 5 states, start: AwaitHead
 
@@ -1294,6 +1353,46 @@ stateDiagram-v2
   Accepted --> [*]
   Dropped --> [*]
 
+#### mermaid spawngraph
+stateDiagram-v2
+  [*] --> Triage
+  Triage --> Stopped : triage produced no findings
+  Triage --> Panel : findings listed
+  Triage --> Stopped : default blocked route
+  Triage --> Stopped : default unavailable route
+  Triage --> Stopped : default uncertain route
+  Done --> [*]
+  Stopped --> [*]
+  Panel --> Assess : panel settled
+  Panel --> Stopped : panel failed to start
+  Panel --> Stopped : default blocked route
+  Panel --> Stopped : default unavailable route
+  Panel --> Stopped : default uncertain route
+  Assess --> Done : assessment recorded
+  Assess --> Stopped : default blocked route
+  Assess --> Stopped : default unavailable route
+  Assess --> Stopped : default uncertain route
+  state spawngraph_refute {
+    [*] --> spawngraph_refute_RefuteStep
+    spawngraph_refute_RefuteStep --> spawngraph_refute_RefuteFail : refute judge produced no verdict
+    spawngraph_refute_RefuteStep --> spawngraph_refute_RefuteOK : split resolved
+    spawngraph_refute_RefuteStep --> spawngraph_refute_RefuteFail : default blocked route
+    spawngraph_refute_RefuteStep --> spawngraph_refute_RefuteFail : default unavailable route
+    spawngraph_refute_RefuteStep --> spawngraph_refute_RefuteFail : default uncertain route
+    spawngraph_refute_RefuteOK --> [*]
+    spawngraph_refute_RefuteFail --> [*]
+  }
+  state spawngraph_seat {
+    [*] --> spawngraph_seat_SeatStep
+    spawngraph_seat_SeatStep --> spawngraph_seat_SeatFail : seat judge produced no verdict
+    spawngraph_seat_SeatStep --> spawngraph_seat_SeatOK : verdict recorded
+    spawngraph_seat_SeatStep --> spawngraph_seat_SeatFail : default blocked route
+    spawngraph_seat_SeatStep --> spawngraph_seat_SeatFail : default unavailable route
+    spawngraph_seat_SeatStep --> spawngraph_seat_SeatFail : default uncertain route
+    spawngraph_seat_SeatOK --> [*]
+    spawngraph_seat_SeatFail --> [*]
+  }
+
 #### mermaid stale
 stateDiagram-v2
   [*] --> AwaitHead
@@ -1420,6 +1519,7 @@ park sha256:36f91bf486abcbdb
 resumable sha256:8206ecbc17d360af
 router sha256:8488bc4d070fbc50
 sendback sha256:0f40e503fb8beee9
+spawngraph sha256:233c66c8449aaab9
 stale sha256:e016cadef9b798d7
 tour sha256:d4505783bbba8d35
 tournament sha256:9ae56e08d486985c
@@ -1450,6 +1550,7 @@ ok  	github.com/alepar/super-workflow/docs/proposals/go-api/examples/park
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/examples/resumable
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/examples/router
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/examples/sendback
+ok  	github.com/alepar/super-workflow/docs/proposals/go-api/examples/spawngraph
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/examples/stale
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/examples/tour
 ?   	github.com/alepar/super-workflow/docs/proposals/go-api/examples/tour/checker	[no test files]

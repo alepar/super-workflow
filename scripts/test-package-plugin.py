@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix=".test-package-", dir=repo) as scratch:
     files = set(release["files"])
     # Non-Go engine files the allowlist completeness test does not walk.
     assert "docs/proposals/go-api/opencode/super-workflow.js" in files
-    assert not any(f.endswith("_test.go") and "/examples/tour/" not in f for f in files)
+    assert not any(f.endswith("_test.go") and "/examples/tour/" not in f and "/examples/spawngraph/" not in f for f in files)
     for file in files:
         if "/harness/testdata/" in file:
             assert (plugin / file).stat().st_size < 1200, file
@@ -58,6 +58,10 @@ with tempfile.TemporaryDirectory(prefix=".test-package-", dir=repo) as scratch:
         subprocess.run(["go", "vet", "./..."], cwd=module, env=go_env, check=True)
         subprocess.run(["go", "run", "./cmd/wfcheck", "check", "feature"], cwd=module, env=go_env,
                        check=True, stdout=subprocess.DEVNULL)
+        spawngraph_out = subprocess.check_output(
+            ["go", "test", "-v", "-count=1", "./examples/spawngraph"],
+            cwd=module, env=go_env, text=True)
+        assert "--- PASS:" in spawngraph_out, spawngraph_out
     zip_path = output / f'super-workflow-{release["version"]}-codex.zip'
     assert zip_path.read_bytes() == (repeat / zip_path.name).read_bytes()
     with zipfile.ZipFile(zip_path) as archive:

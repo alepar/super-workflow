@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### What changed
+
+- **Authoring skill overhaul, `SpawnGraph` docs, and `examples/spawngraph` (sw-tr6z.11).** Overhauled `skills/super-workflow/SKILL.md` and `skills/super-workflow/workflow-checks.md` around coarse goal-driven stages, `Static`/`Map`/`SpawnGraph` primitive selection, immediate inline repair, typed contracts, single immutable `RunAssessment` pipelines, and edge-only external trackers; documented `wf.SpawnGraph` in `docs/proposals/go-api/README.md` and added the runnable `examples/spawngraph` judge-panel example.
+
 ## v0.5.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`

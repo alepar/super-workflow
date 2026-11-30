@@ -23,6 +23,7 @@ import (
 	"github.com/alepar/super-workflow/docs/proposals/go-api/examples/resumable"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/examples/router"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/examples/sendback"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/examples/spawngraph"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/examples/stale"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/examples/tour"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/examples/tournament"
@@ -53,6 +54,7 @@ func main() {
 		resumable.Definition(),
 		router.Definition(),
 		sendback.Definition(),
+		spawngraph.Definition(),
 		stale.Definition(),
 		tour.Definition(),
 		tournament.Definition(),

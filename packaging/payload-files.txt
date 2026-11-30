@@ -32,6 +32,8 @@ docs/proposals/go-api/examples/park/def.go
 docs/proposals/go-api/examples/resumable/def.go
 docs/proposals/go-api/examples/router/def.go
 docs/proposals/go-api/examples/sendback/def.go
+docs/proposals/go-api/examples/spawngraph/def.go
+docs/proposals/go-api/examples/spawngraph/def_test.go
 docs/proposals/go-api/examples/stale/def.go
 docs/proposals/go-api/examples/tour/checker/checker.go
 docs/proposals/go-api/examples/tour/cmd/workflow/main.go

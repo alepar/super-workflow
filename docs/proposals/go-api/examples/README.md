@@ -33,6 +33,7 @@ Each example exports `Definition() *wf.Def`. From the module directory,
 | P13 | `examples/checkrepair` | `shell.Command`, `shell.Run`, `wf.RunResult`, `wf.Out` |
 | P14 | `examples/park` | `wf.PolicyAnswerable`, `wf.Policy`, `wf.PolicyAnswer`, `wf.PolicyRule.Park` |
 | P15 | `examples/sendback` | `wf.Agent.SendBack`, `wf.Returned`, `wf.NewArtifact`, `wf.Reserved` |
+| P16 | `examples/spawngraph` | `wf.NewSpawnGraph`, `wf.SpawnGraph.Templates`, `wf.SpawnGraph.Bounds`, `wf.SpawnGraph.OnNodeSettled`, `wf.GraphJoined` |
 | E2 | `examples/noprogress` | `wf.Retry`, `wf.RetryPolicy.NoProgressAfter`, `wf.RetryPolicy.OnStalled`, `wf.RetryPolicy.Fingerprint` |
 | E14 | `examples/dispatch` | `wf.Agent.Dispatch`, `wf.Model`, `wf.Effort`, `wf.AgentType`, `wf.Map.Parallel` |
 | E15 | `examples/unavailable` | `wf.Unavailable`, `wf.RetryPolicy.OnClass`, `wf.Retry`, `bd.Create` |
