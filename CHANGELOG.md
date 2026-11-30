@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## v0.5.1
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.5.1`. GitHub installs use the plugin tag
+`plugin-v0.5.1`. This release updates the authoring skill and adds a runnable
+`wf.SpawnGraph` example.
 
 ### What changed
 
