@@ -89,6 +89,10 @@ func execBinders(c *lintCtx) []execBinder {
 				out = append(out, execBinder{d.name + "/" + n.name + " map join", reflect.TypeFor[struct {
 					SourceError string `json:"sourceError"`
 				}]()})
+			case *spawnGraphKind:
+				out = append(out, execBinder{d.name + "/" + n.name + " graph join", reflect.TypeFor[struct {
+					SourceError string `json:"sourceError"`
+				}]()})
 			}
 		}
 		for _, ch := range d.children {

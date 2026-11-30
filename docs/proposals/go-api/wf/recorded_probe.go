@@ -174,7 +174,7 @@ func validateRecordedValue(d *Def, r RecordedRead) error {
 			if r.Kind == "childOutcome" {
 				typ = reflect.TypeOf(Outcome(""))
 			}
-		case *mapKind:
+		case *mapKind, *spawnGraphKind:
 			if r.Kind == "joined" {
 				return nil
 			}

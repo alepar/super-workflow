@@ -459,7 +459,7 @@ func ruleCycleNoMeasure(c *lintCtx) []Problem {
 // command, a wait, a child run, or an edge with an effect.
 func (g soundGraph) changes(s int) bool {
 	switch g.view(s).Kind {
-	case "agent", "gate", "command", "wait", "sub", "map":
+	case "agent", "gate", "command", "wait", "sub", "map", "spawn_graph":
 		return true
 	}
 	return false

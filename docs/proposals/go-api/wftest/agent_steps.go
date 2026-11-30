@@ -25,6 +25,12 @@ func Fail[S, O any](a *wf.Agent[S, O], class wf.FailureClass, reason string) Ste
 	return Step{kind: stepFail, path: name, desc: fmt.Sprintf("Fail at %q (%s: %s)", name, class, reason), times: 1, failure: class, reason: reason}
 }
 
+// FailNode scripts a fake agent at statePath inside SpawnGraph/Map node nodeID
+// reporting a failed unit with class and reason.
+func FailNode(nodeID, statePath string, class wf.FailureClass, reason string) Step {
+	return Step{kind: stepFail, nodeID: nodeID, path: statePath, desc: fmt.Sprintf("FailNode(%q, %q, %s: %s)", nodeID, statePath, class, reason), times: 1, failure: class, reason: reason}
+}
+
 func (r *runner) writeArtifacts(st Step, in wf.Instruction) error {
 	if len(st.files) == 0 {
 		return nil

@@ -100,6 +100,10 @@ func (s StateView) DefaultEdgeInapplicable(index int) string {
 			return "gate has no adapter operation that can be unavailable"
 		case *mapKind:
 			return "map source failures take join.partial; child failures are settlement data; no external edge effects"
+		case *spawnGraphKind:
+			if len(k.observes) == 0 && k.retry == nil {
+				return "spawn_graph source failures take join.partial; child failures are settlement data; no external edge effects"
+			}
 		case *agentKind:
 			// Any check can return ErrUnavailable, even without declaring
 			// observations. This also excludes dynamic ObservesFrom checks.

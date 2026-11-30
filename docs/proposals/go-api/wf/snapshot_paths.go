@@ -115,6 +115,14 @@ func CheckJournalRelocation(records []JournalRecord, roots PathRoots) error {
 			values["Output"] = data["Output"]
 		case JournalChildSpawned:
 			values["Input"] = typedPaths(data["Input"])
+		case JournalGraphExpanded:
+			if nodes, ok := data["Nodes"].([]any); ok {
+				for i, node := range nodes {
+					if m, ok := node.(map[string]any); ok {
+						values[fmt.Sprintf("Nodes[%d].Input", i)] = typedPaths(m["Input"])
+					}
+				}
+			}
 		case JournalChildSettled:
 			values["Result"] = typedPaths(data["Result"])
 		case JournalEffectIntent, JournalCleanupDeferred:

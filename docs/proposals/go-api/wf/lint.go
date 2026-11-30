@@ -779,6 +779,8 @@ func ruleInputUnresolved(c *lintCtx) []Problem {
 			case "out":
 				if in.node != nil && in.node.kind.kindName() == "map" {
 					out = append(out, n.problem(RuleInputUnresolved, "prompt input Out(%s) is a Map: read its results with wf.Joined in a Compute, then feed that Compute's output to the prompt with wf.Out", in.name))
+				} else if in.node != nil && in.node.kind.kindName() == "spawn_graph" {
+					out = append(out, n.problem(RuleInputUnresolved, "prompt input Out(%s) is a SpawnGraph: read its results with wf.GraphJoined in a Compute, then feed that Compute's output to the prompt with wf.Out", in.name))
 				} else if in.node == nil || in.node.def != c.d || !(in.node.kind.kindName() == "agent" || in.node.kind.kindName() == "compute" || in.node.kind.kindName() == "command") || !reach(in.node)[n] {
 					out = append(out, n.problem(RuleInputUnresolved, "prompt input Out(%s) is not an agent, compute or command state upstream", in.name))
 				}

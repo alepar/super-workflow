@@ -153,6 +153,7 @@ const (
 // or LoseSession.
 type Step struct {
 	kind    stepKind
+	nodeID  string // SpawnGraph/Map node ID matched against Instruction.Name segment
 	path    string // state path (qualified suffix) for submit and answer
 	desc    string // how the step reads in a mismatch message
 	files   map[string]string
@@ -195,6 +196,14 @@ func SubmitTimes[S, O any](a *wf.Agent[S, O], n int, out O) Step {
 // cannot name.
 func SubmitAt(path string, out any) Step {
 	return Step{kind: stepSubmit, path: path, desc: fmt.Sprintf("SubmitAt %q", path), value: out, times: 1}
+}
+
+// SubmitNode scripts the agent at statePath inside SpawnGraph/Map node nodeID
+// answering its next instruction with out. It matches the node segment of
+// Instruction.Name so parallel nodes sharing a template can be scripted
+// deterministically. If statePath is "", any agent state of that node matches.
+func SubmitNode(nodeID, statePath string, out any) Step {
+	return Step{kind: stepSubmit, nodeID: nodeID, path: statePath, desc: fmt.Sprintf("SubmitNode(%q, %q)", nodeID, statePath), value: out, times: 1}
 }
 
 // ValidateAt scripts the agent at the state path checking out with validate
@@ -1209,7 +1218,7 @@ func (r *runner) act(i int, st Step) {
 func pick(st Step, ins []wf.Instruction) (wf.Instruction, bool) {
 	for _, in := range ins {
 		switch {
-		case (st.kind == stepSubmit || st.kind == stepValidate || st.kind == stepFail) && in.Kind == wf.InstructionAgent && pathMatches(st.path, in.State):
+		case (st.kind == stepSubmit || st.kind == stepValidate || st.kind == stepFail) && in.Kind == wf.InstructionAgent && stepMatches(st, in):
 			return in, true
 		case st.kind == stepAnswer && in.Kind == wf.InstructionHumanGate && pathMatches(st.path, in.State):
 			return in, true
@@ -1220,6 +1229,37 @@ func pick(st Step, ins []wf.Instruction) (wf.Instruction, bool) {
 		}
 	}
 	return wf.Instruction{}, false
+}
+
+func stepMatches(st Step, in wf.Instruction) bool {
+	if st.path != "" && !pathMatches(st.path, in.State) {
+		return false
+	}
+	if st.nodeID != "" && !nodeMatches(st.nodeID, in.Name) {
+		return false
+	}
+	return true
+}
+
+func nodeMatches(nodeID, unitName string) bool {
+	esc := escapeIDKey(nodeID)
+	return strings.Contains(unitName, "/"+esc+"/") || strings.Contains(unitName, "["+esc+"]")
+}
+
+func escapeIDKey(key string) string {
+	if !strings.ContainsAny(key, "%/[]") {
+		return key
+	}
+	var b strings.Builder
+	for i := 0; i < len(key); i++ {
+		switch ch := key[i]; ch {
+		case '%', '/', '[', ']':
+			fmt.Fprintf(&b, "%%%02X", ch)
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
 }
 
 // pathMatches compares a script path with a qualified state by suffix on whole

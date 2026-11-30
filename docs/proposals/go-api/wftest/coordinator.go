@@ -393,7 +393,7 @@ func (c *coordinator) act(i int, st Step) {
 		}
 		found := false
 		if st.kind == stepSubmit || st.kind == stepFail {
-			u = c.running(st.path)
+			u = c.running(st)
 			found = u != nil
 		} else {
 			in, found = pick(st, rest)
@@ -467,10 +467,10 @@ func (c *coordinator) blockedNote() string {
 	return "\n  (the run blocked at " + strings.Join(c.blocked, ", ") + ")"
 }
 
-// running is the first working unit whose state matches path.
-func (c *coordinator) running(path string) *coordUnit {
+// running is the first working unit matching st.
+func (c *coordinator) running(st Step) *coordUnit {
 	for _, u := range c.held {
-		if u.stage == stageRunning && pathMatches(path, u.ins.State) {
+		if u.stage == stageRunning && stepMatches(st, u.ins) {
 			return u
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -267,9 +268,36 @@ type instance struct {
 	Class         OutcomeClass `json:",omitempty"`
 	BudgetStopped bool         `json:",omitempty"`
 	// BudgetStoppedBelow: see above.
-	BudgetStoppedBelow bool           `json:",omitempty"`
-	LastFail           OutcomeClass   `json:",omitempty"`
-	SourceReads        map[string]int `json:",omitempty"`
+	BudgetStoppedBelow bool                   `json:",omitempty"`
+	LastFail           OutcomeClass           `json:",omitempty"`
+	SourceReads        map[string]int         `json:",omitempty"`
+	Tier               Tier                   `json:",omitempty"`
+	Family             Family                 `json:",omitempty"`
+	Graphs             map[string]*graphState `json:",omitempty"`
+}
+
+type graphState struct {
+	State    string
+	Entry    int
+	Admitted bool
+	Meta     json.RawMessage            `json:",omitempty"`
+	Order    []string                   `json:",omitempty"`
+	Nodes    map[string]*graphNodeState `json:",omitempty"`
+	Edges    []EdgeSpec                 `json:",omitempty"`
+	Handled  map[string]bool            `json:",omitempty"`
+}
+
+type graphNodeState struct {
+	ID          string
+	Template    string
+	Input       json.RawMessage `json:",omitempty"`
+	Tier        Tier            `json:",omitempty"`
+	Family      Family          `json:",omitempty"`
+	Writes      []string        `json:",omitempty"`
+	ExpandRound int
+	Dropped     bool   `json:",omitempty"`
+	DropReason  string `json:",omitempty"`
+	BlockedBy   string `json:",omitempty"`
 }
 
 type tokenInfo struct {
@@ -793,9 +821,77 @@ func (st *runState) apply(r JournalRecord) error {
 			}
 		}
 		ci.Input = d.Input
+		ci.Tier, ci.Family = d.Tier, d.Family
 		ci.arrived, ci.arrivalSeq = r.At, r.Seq
 		st.insts[d.ID] = ci
 		st.order = append(st.order, d.ID)
+	case *GraphExpandedData:
+		if in.Graphs == nil {
+			in.Graphs = map[string]*graphState{}
+		}
+		g := in.Graphs[d.State]
+		if g == nil || g.Entry != d.Entry {
+			g = &graphState{
+				State: d.State,
+				Entry: d.Entry,
+			}
+			in.Graphs[d.State] = g
+		}
+		if d.Round == 0 {
+			g.Admitted = true
+			if len(d.Meta) > 0 {
+				g.Meta = slices.Clone(d.Meta)
+			}
+		}
+		if d.Trigger != "" {
+			if g.Handled == nil {
+				g.Handled = map[string]bool{}
+			}
+			g.Handled[d.Trigger] = true
+		}
+		if len(d.Nodes) > 0 && g.Nodes == nil {
+			g.Nodes = map[string]*graphNodeState{}
+		}
+		for _, nr := range d.Nodes {
+			if _, exists := g.Nodes[nr.ID]; !exists {
+				g.Order = append(g.Order, nr.ID)
+			}
+			var input json.RawMessage
+			if len(nr.Input) > 0 {
+				input = slices.Clone(nr.Input)
+			}
+			var writes []string
+			if len(nr.Writes) > 0 {
+				writes = slices.Clone(nr.Writes)
+			}
+			g.Nodes[nr.ID] = &graphNodeState{
+				ID:          nr.ID,
+				Template:    nr.Template,
+				Input:       input,
+				Tier:        nr.Tier,
+				Family:      nr.Family,
+				Writes:      writes,
+				ExpandRound: nr.ExpandRound,
+			}
+		}
+		if len(d.Edges) > 0 {
+			g.Edges = append(g.Edges, d.Edges...)
+		}
+	case *GraphNodeDroppedData:
+		if in.Graphs == nil {
+			return corrupt(r, "graph_node_dropped for %q before graph_expanded", d.State)
+		}
+		g := in.Graphs[d.State]
+		if g == nil || g.Entry != d.Entry {
+			return corrupt(r, "graph_node_dropped for %q#%d without matching graph", d.State, d.Entry)
+		}
+		ns := g.Nodes[d.NodeID]
+		if ns == nil {
+			return corrupt(r, "graph_node_dropped for unknown node %q", d.NodeID)
+		}
+		ns.Dropped = true
+		ns.DropReason = d.Reason
+		ns.BlockedBy = d.BlockedBy
 	case *ChildSettledData:
 		child := st.insts[d.ID]
 		if child == nil {
@@ -818,9 +914,9 @@ func (st *runState) apply(r JournalRecord) error {
 		if !child.BudgetStopped {
 			child.Phase = phaseDone
 		}
-		// A Map's keyed result is its join (accepted, computed); a Sub's child
+		// A Map or SpawnGraph's keyed result is its join (accepted, computed); a Sub's child
 		// result is the child's.
-		if n := in.def.find(d.State); n == nil || !isMapKind(n) {
+		if n := in.def.find(d.State); n == nil || !isKeyedChildKind(n) {
 			in.Children[d.State] = d.Result
 			if in.ChildOutcomes == nil {
 				in.ChildOutcomes = map[string]Outcome{}
@@ -1230,12 +1326,50 @@ func (in *instance) rename(states map[string]string, cur string) {
 			}
 		}
 	}
+	if len(in.Graphs) > 0 {
+		gs := map[string]*graphState{}
+		for k, g := range in.Graphs {
+			n := name(k)
+			g.State = n
+			gs[n] = g
+		}
+		in.Graphs = gs
+	}
 	if in.Pending != nil {
 		for i := range in.Pending.Plan.Steps {
 			s := &in.Pending.Plan.Steps[i]
 			s.From, s.To = name(s.From), name(s.To)
 		}
 	}
+}
+
+// nodeDispatchHints applies any SpawnGraph NodeSpec Tier/Family overrides
+// recorded on in or its ancestors over hints.
+func (st *runState) nodeDispatchHints(in *instance, hints DispatchHints) DispatchHints {
+	var tierSet, familySet bool
+	for cur := in; cur != nil && cur.ID != ""; cur = st.insts[cur.Parent] {
+		if !tierSet && cur.Tier != "" {
+			hints.Tier = cur.Tier
+			tierSet = true
+		}
+		if !familySet && cur.Family != "" {
+			hints.Family = cur.Family
+			familySet = true
+		}
+		if tierSet && familySet {
+			break
+		}
+	}
+	return hints
+}
+
+func (st *runState) hasDynamicDispatch(in *instance) bool {
+	for cur := in; cur != nil && cur.ID != ""; cur = st.insts[cur.Parent] {
+		if cur.Tier != "" || cur.Family != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // settledRunResult is the RunResult a command settled as applied completed with.

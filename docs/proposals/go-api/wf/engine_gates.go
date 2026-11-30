@@ -147,7 +147,10 @@ func (c *cycle) mapLeaseOf(in *instance) time.Duration {
 	if pn == nil {
 		return 0
 	}
-	if m, ok := pn.kind.(*mapKind); ok {
+	switch m := pn.kind.(type) {
+	case *mapKind:
+		return m.lease
+	case *spawnGraphKind:
 		return m.lease
 	}
 	return 0

@@ -33,6 +33,14 @@ func isMapKind(n *node) bool {
 	return ok
 }
 
+func isKeyedChildKind(n *node) bool {
+	switch n.kind.(type) {
+	case *mapKind, *spawnGraphKind:
+		return true
+	}
+	return false
+}
+
 func (k *subKind) execute(c *cycle, in *instance, n *node) error {
 	return execOps(k.ops, k.base, c, in, n)
 }
@@ -1187,7 +1195,7 @@ func (c *cycle) stopOnBudget(in *instance, why string) error {
 	if in.ID == "" || parent == nil {
 		return nil
 	}
-	if n := parent.def.find(in.Spawner); n != nil && isMapKind(n) {
+	if n := parent.def.find(in.Spawner); n != nil && isKeyedChildKind(n) {
 		return c.settleChild(parent, in, Unavailable)
 	}
 	return nil

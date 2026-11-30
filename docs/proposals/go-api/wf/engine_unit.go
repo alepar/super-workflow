@@ -346,10 +346,7 @@ func (st *runState) within(id, ancestor string) bool {
 // An id the current constructors did not mint (a journal from before them:
 // "kid-1") is its own segment, as it always was.
 func unitSegment(parent *instance, n *node, x *instance) string {
-	isMap := false
-	if n != nil {
-		_, isMap = n.kind.(*mapKind)
-	}
+	isMap := n != nil && isKeyedChildKind(n)
 	minted := subSegment(x.Spawner, x.Entry)
 	if isMap {
 		minted = mapSegment(x.Spawner, x.Key, x.gen, x.Entry)

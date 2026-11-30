@@ -518,6 +518,10 @@ func (c *cycle) turnOnlyFrontiers(frontiers []*instance, waitingMaps map[string]
 				if arrival, ok := waitingMaps[parent.ID]; k.requery || !ok || arrival != parent.arrivalSeq {
 					parent = nil
 				}
+			case *spawnGraphKind:
+				if arrival, ok := waitingMaps[parent.ID]; !ok || arrival != parent.arrivalSeq {
+					parent = nil
+				}
 			default:
 				parent = nil
 			}

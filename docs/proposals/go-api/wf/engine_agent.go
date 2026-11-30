@@ -70,7 +70,7 @@ func (o agentOps[S, O]) execute(c *cycle, in *instance, n *node) error {
 	var pin *prompttmpl.Target
 	typed := k.prompt.template != nil
 	if typed {
-		dispatch, ok, err = c.agentDispatch(in, n, hintsOf(k.dispatch))
+		dispatch, ok, err = c.agentDispatch(in, n, c.st.nodeDispatchHints(in, hintsOf(k.dispatch)))
 		if err != nil || !ok {
 			return err
 		}
@@ -81,7 +81,7 @@ func (o agentOps[S, O]) execute(c *cycle, in *instance, n *node) error {
 		return err
 	}
 	if !typed {
-		dispatch, ok, err = c.agentDispatch(in, n, hintsOf(k.dispatch))
+		dispatch, ok, err = c.agentDispatch(in, n, c.st.nodeDispatchHints(in, hintsOf(k.dispatch)))
 		if err != nil || !ok {
 			return err
 		}
@@ -670,16 +670,43 @@ func (c *cycle) agentDispatch(in *instance, n *node, hints DispatchHints) (Dispa
 // (callerDispatch), so what a child spawns with is the hand-out's. The
 // state's own hints, and so the definition hash, are untouched.
 func (c *cycle) mapModel(in *instance, h DispatchHints) (DispatchHints, error) {
-	d, err := c.resolveDispatch(h, c.segmentHarness(len(c.st.segments)-1), c.unitModels(in, JournalInstructionIssued))
+	coord := c.segmentHarness(len(c.st.segments) - 1)
+	sm := c.unitModels(in, JournalInstructionIssued)
+	d, err := c.resolveDispatch(h, coord, sm)
 	if err != nil {
 		return DispatchHints{}, err
 	}
+	d = c.resolveDynamicNodeTier(in, d, coord, sm)
 	// Never the coordinator's harness as a fallback: a unit whose harness
 	// is unavailable fails with class Unavailable.
 	if why := c.familyUnavailable(string(d.Family)); d.Family != "" && why != "" {
 		return DispatchHints{}, fmt.Errorf("%w: %s", ErrUnavailable, why)
 	}
 	return d, nil
+}
+
+func (c *cycle) resolveDynamicNodeTier(in *instance, d DispatchHints, coord string, sm SegmentModels) DispatchHints {
+	if d.Model != "" || d.Tier == "" || !c.st.hasDynamicDispatch(in) {
+		return d
+	}
+	target := coord
+	modelMap := sm.ModelMap
+	if d.Family != "" {
+		target = string(d.Family)
+		modelMap = keysFor(sm.ModelMap, target)
+	}
+	if target == "" {
+		return d
+	}
+	if resolved, _, err := resolveTiers(target, []Tier{d.Tier}, modelMap); err == nil {
+		if tm, ok := resolved[string(d.Tier)]; ok {
+			d.Model = tm.Model
+			if d.Effort == "" && tm.Effort != "" {
+				d.Effort = tm.Effort
+			}
+		}
+	}
+	return d
 }
 
 // resolveDispatch is what a unit with hints h spawns with for a coordinator

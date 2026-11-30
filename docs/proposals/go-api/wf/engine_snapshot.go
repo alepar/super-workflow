@@ -430,6 +430,8 @@ var worldUnchanged = map[JournalKind]bool{
 	JournalCoordinatorHandoff:     true,
 	JournalCoordinatorContinued:   true,
 	JournalCoordinatorStopStalled: true,
+	JournalGraphExpanded:          true,
+	JournalGraphNodeDropped:       true,
 }
 
 func syncCheckpoint(root string, syncFile func(string) error) error {

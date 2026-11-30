@@ -611,6 +611,12 @@ const (
 	// JournalHeadlessStarted is the spawn verb's start of a unit's headless
 	// child of another harness (HeadlessStartedData).
 	JournalHeadlessStarted
+	// JournalGraphExpanded is the admission or OnNodeSettled delta of a
+	// SpawnGraph state (GraphExpandedData).
+	JournalGraphExpanded
+	// JournalGraphNodeDropped marks a pending SpawnGraph node dropped because
+	// an upstream dependency did not succeed or sibling failure cancelled it.
+	JournalGraphNodeDropped
 )
 
 var journalKindNames = [...]string{
@@ -627,6 +633,8 @@ var journalKindNames = [...]string{
 	JournalCoordinatorStopStalled: "coordinator_stop_stalled",
 	JournalHarnessChecked:         "harness_checked",
 	JournalHeadlessStarted:        "headless_started",
+	JournalGraphExpanded:          "graph_expanded",
+	JournalGraphNodeDropped:       "graph_node_dropped",
 	JournalUntilUnitBound:         "until_unit_bound",
 	JournalWorldSnapshot:          "world_snapshot",
 	JournalRunStarted:             "run_started",
@@ -1327,15 +1335,53 @@ type RunEndedData struct {
 	Cause    string          `json:",omitempty"` // why a run with no terminal stopped ("blocked: <cause>")
 }
 
-// ChildSpawnedData is the payload of child_spawned: a Sub entry or a Map item
-// started as a fresh instance. State is the parent's state, Def the child
+// ChildSpawnedData is the payload of child_spawned: a Sub entry or a Map/SpawnGraph
+// item started as a fresh instance. State is the parent's state, Def the child
 // definition's name.
 type ChildSpawnedData struct {
-	ID    string
-	Def   string
-	State string
-	Key   string          `json:",omitempty"`
-	Input json.RawMessage `json:",omitempty"`
+	ID     string
+	Def    string
+	State  string
+	Key    string          `json:",omitempty"`
+	Input  json.RawMessage `json:",omitempty"`
+	Tier   Tier            `json:",omitempty"`
+	Family Family          `json:",omitempty"`
+}
+
+// GraphNodeRecord is one SpawnGraph node committed in GraphExpandedData.
+type GraphNodeRecord struct {
+	ID          string
+	Template    string
+	Input       json.RawMessage `json:",omitempty"`
+	Tier        Tier            `json:",omitempty"`
+	Family      Family          `json:",omitempty"`
+	Writes      []string        `json:",omitempty"`
+	ExpandRound int
+}
+
+// GraphExpandedData is the payload of graph_expanded: Round 0 for the initial
+// GraphSpec admission (with optional Meta) or Round >= 1 for an OnNodeSettled
+// delta triggered by Trigger.
+type GraphExpandedData struct {
+	State   string
+	Entry   int
+	Round   int
+	Trigger string            `json:",omitempty"`
+	Meta    json.RawMessage   `json:",omitempty"`
+	Nodes   []GraphNodeRecord `json:",omitempty"`
+	Edges   []EdgeSpec        `json:",omitempty"`
+}
+
+// GraphNodeDroppedData is the payload of graph_node_dropped: a pending node
+// dropped because an upstream node did not succeed or sibling failure cancelled it.
+type GraphNodeDroppedData struct {
+	State       string
+	Entry       int
+	NodeID      string
+	Template    string
+	Reason      string
+	BlockedBy   string `json:",omitempty"`
+	ExpandRound int
 }
 
 // ChildSettledData is the payload of child_settled: the child reached a
@@ -1805,6 +1851,8 @@ var JournalPayloads = map[JournalKind]reflect.Type{
 	JournalCoordinatorStopStalled: reflect.TypeFor[CoordinatorContinuationData](),
 	JournalHarnessChecked:         reflect.TypeFor[HarnessCheckedData](),
 	JournalHeadlessStarted:        reflect.TypeFor[HeadlessStartedData](),
+	JournalGraphExpanded:          reflect.TypeFor[GraphExpandedData](),
+	JournalGraphNodeDropped:       reflect.TypeFor[GraphNodeDroppedData](),
 	JournalResumed:                reflect.TypeFor[ResumedData](),
 	JournalNote:                   reflect.TypeFor[NoteData](),
 	JournalRouteOffCandidates:     reflect.TypeFor[RouteOffCandidatesData](),

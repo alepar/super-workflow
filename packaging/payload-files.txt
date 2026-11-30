@@ -258,6 +258,7 @@ docs/proposals/go-api/wf/snapshot_paths.go
 docs/proposals/go-api/wf/snapshot_store.go
 docs/proposals/go-api/wf/snapshot_trust.go
 docs/proposals/go-api/wf/spawn.go
+docs/proposals/go-api/wf/spawn_graph.go
 docs/proposals/go-api/wf/state_cache.go
 docs/proposals/go-api/wf/states.go
 docs/proposals/go-api/wf/stats.go

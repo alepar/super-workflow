@@ -158,6 +158,12 @@ func kindLine(s StateView) string {
 			par = fmt.Sprintf(" ×%d", s.Parallel)
 		}
 		return fmt.Sprintf("map over %s by %s%s join %s", s.Source, s.Key, par, s.Join)
+	case "spawn_graph":
+		par := ""
+		if s.Parallel > 0 {
+			par = fmt.Sprintf(" ×%d", s.Parallel)
+		}
+		return fmt.Sprintf("spawn_graph%s join %s", par, s.Join)
 	case "sub":
 		return "sub " + s.Child
 	case "terminal":

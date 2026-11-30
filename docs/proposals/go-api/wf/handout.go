@@ -828,12 +828,13 @@ func (c *cycle) callerDispatch(in *instance) DispatchHints {
 	// hand-out, so the error is unreachable here; none is shown models-less.
 	// A family with no harness for this coordinator keeps its unresolved
 	// name, which handOut refuses (familyUnavailable).
-	hints := hintsOf(k.dispatch)
-	d, err := c.resolveDispatch(hints, h, shown(c.currentModels(h)))
+	hints := c.st.nodeDispatchHints(in, hintsOf(k.dispatch))
+	sm := shown(c.currentModels(h))
+	d, err := c.resolveDispatch(hints, h, sm)
 	if err != nil {
 		return hints
 	}
-	return d
+	return c.resolveDynamicNodeTier(in, d, h, sm)
 }
 
 func (c *cycle) coordinatorDispatchHarness() string {
@@ -850,7 +851,7 @@ func (c *cycle) dispatchForOffer(in *instance, u *unit, claim string) DispatchHi
 		return c.callerDispatch(in)
 	}
 	k := in.node().kind.(*agentKind)
-	d := hintsOf(k.dispatch)
+	d := c.st.nodeDispatchHints(in, hintsOf(k.dispatch))
 	if d.AgentType == "" && spawn.Harness == "" {
 		h := u.HandHarness
 		if h == "" {
