@@ -388,8 +388,8 @@ func writeJSON(path string, v any) error {
 // environment is forwarded by name, never by value.
 //
 // A launch is identified by its process group, the pre-launch proc record and
-// the leader's /proc start ticks, which exist only on Linux: elsewhere Start
-// returns an error wrapping wf.ErrUnavailable and saying so.
+// the leader's start time (Linux /proc start ticks or macOS sysctl start time):
+// on unsupported OSes Start returns an error wrapping wf.ErrUnavailable and saying so.
 //
 // Limitation: under Codex's workspace-write sandbox every command runs in its
 // own PID namespace, so a runner dies when the coordinator session ends; Start
@@ -407,9 +407,7 @@ func (detached) DetachMode() wf.DetachFact {
 		return wf.DetachFact{Mode: m, Systemd: wf.DetachSetBy + detachModeEnv}
 	}
 	detachOnce.Do(func() {
-		status, _ := os.ReadFile("/proc/self/status")
-		pid1, _ := os.ReadFile("/proc/1/comm")
-		detachProbed = probeDetach(status, strings.TrimSpace(string(pid1)), systemdAnswer)
+		detachProbed = hostDetachMode()
 	})
 	return detachProbed
 }
@@ -522,7 +520,7 @@ func unitName(procPath string) string {
 
 func (d detached) Start(r wf.DetachedRequest) (wf.DetachedProcess, error) {
 	if !detachedSupported {
-		return wf.DetachedProcess{}, fmt.Errorf("%w: the detached runner needs Linux /proc start ticks", wf.ErrUnavailable)
+		return wf.DetachedProcess{}, fmt.Errorf("%w: the detached runner needs Linux /proc or macOS sysctl", wf.ErrUnavailable)
 	}
 	if r.ProcPath == "" || r.LogPath == "" {
 		return wf.DetachedProcess{}, errors.New("detached start needs a proc path and a log path")
@@ -733,7 +731,7 @@ func (d detached) startForked(r wf.DetachedRequest, log *os.File, args []string)
 		return wf.DetachedProcess{}, fmt.Errorf("%w: detached runner exited before its proc record: %s", wf.ErrNotLaunched, logTail(r.LogPath))
 	case res == procTimeout:
 		// The runner is its own session leader: kill its group.
-		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		if err := killGroup(pid, syscall.SIGKILL); err != nil {
 			return wf.DetachedProcess{}, fmt.Errorf("detached runner wrote no proc record within %v and could not be killed: %w", startWait, err)
 		}
 		return wf.DetachedProcess{}, fmt.Errorf("%w: detached runner wrote no proc record within %v; runner killed: %s", wf.ErrNotLaunched, startWait, logTail(r.LogPath))
@@ -875,10 +873,7 @@ func deathReason(path string) string {
 // ticks is a recycled pgid: not this launch's, treated as empty. A legacy
 // record (no start ticks) is judged by the group alone.
 func owned(p wf.DetachedProcess) (nonEmpty, running bool) {
-	if p.Pgid <= 0 {
-		return false, false
-	}
-	if err := syscall.Kill(-p.Pgid, 0); err != nil && !errors.Is(err, syscall.EPERM) {
+	if !groupAlive(p.Pgid) {
 		return false, false
 	}
 	if p.StartTicks == 0 {
@@ -931,7 +926,7 @@ func (d detached) Terminate(p wf.DetachedProcess, r wf.DetachedRequest) error {
 	if nonEmpty, _ := owned(p); !nonEmpty {
 		return nil
 	}
-	if err := syscall.Kill(-p.Pgid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+	if err := killGroup(p.Pgid, syscall.SIGTERM); err != nil {
 		return err
 	}
 	deadline := time.Now().Add(terminateGrace)
@@ -941,7 +936,7 @@ func (d detached) Terminate(p wf.DetachedProcess, r wf.DetachedRequest) error {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if err := syscall.Kill(-p.Pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+	if err := killGroup(p.Pgid, syscall.SIGKILL); err != nil {
 		return err
 	}
 	return nil

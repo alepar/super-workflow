@@ -4,6 +4,7 @@
 
 ### What changed
 
+- The detached command runner supports macOS through native process groups and kernel process start times. Linux keeps its existing systemd and process-group selection.
 - Oversized typed-template `## Output Contract` fences (`ContractJSON` and `ContractTypes`) now spill to run files (`Follow the output contract in this file: <path>`) when they exceed a page, instead of failing with `PromptOverflowError`, and `wftest.PagedPromptsIn(env)` lets simulations and fuzz runs test paged delivery under an explicit `harness.PromptEnvelope`.
 - Named workflow binaries now defer post-submission external effects, observations, and snapshots from `wf done` to coordinator `wf next`. A child can submit its result from a smaller sandbox without running the coordinator’s Git operations.
 - New runs prefer an installed workspace skills tree over a global default when it satisfies all declared assets. Child commands include the run’s recorded asset root when the run uses a single root.

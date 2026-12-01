@@ -93,6 +93,11 @@ type DetachFact struct {
 // (WF_DETACH_MODE): a choice, so it journals no degraded record.
 const DetachSetBy = "set by "
 
+// DetachNative is a DetachFact's Systemd when the host OS has no systemd
+// (macOS), so DetachProcess is its normal mode and journals no degraded
+// record at preflight.
+const DetachNative = "native (no systemd)"
+
 // DetachProber is an EffectRunner that knows its host's detach mode, probed
 // once per process. The engine journals it at run start, and with
 // DetachNone it runs .Detached() commands inline: a launch would die with the

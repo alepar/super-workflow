@@ -115,7 +115,7 @@ func TestHostileShellRunDirResolvesAsWritten(t *testing.T) {
 // either launch mode.
 func TestHostileDetachedArgvRoundTrip(t *testing.T) {
 	if !detachedSupported {
-		t.Skip("the detached runner needs Linux")
+		t.Skip("the detached runner is unsupported on this OS")
 	}
 	printer := hostilePrinter(t)
 	for _, mode := range []string{wf.DetachProcess, wf.DetachSystemd} {
@@ -151,7 +151,7 @@ func TestHostileDetachedArgvRoundTrip(t *testing.T) {
 // result, proc and log paths reach the runner and systemd as given.
 func TestHostileDetachedRunDirRoundTrip(t *testing.T) {
 	if !detachedSupported {
-		t.Skip("the detached runner needs Linux")
+		t.Skip("the detached runner is unsupported on this OS")
 	}
 	for _, mode := range []string{wf.DetachProcess, wf.DetachSystemd} {
 		t.Run(mode, func(t *testing.T) {
@@ -171,6 +171,8 @@ func TestHostileDetachedRunDirRoundTrip(t *testing.T) {
 					p, err := r.Start(req)
 					if errors.Is(err, wf.ErrNotLaunched) {
 						t.Skipf("refused, nothing launched (the ladder falls back): %v", err)
+					} else if errors.Is(err, syscall.EILSEQ) {
+						t.Skipf("filesystem refused hostile dir name: %v", err)
 					} else if err != nil {
 						t.Errorf("run dir %q: launch failed: %v", v, err)
 						return

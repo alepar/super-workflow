@@ -464,6 +464,7 @@ func TestDetachPreflightBelowSystemdIsDegraded(t *testing.T) {
 	}{
 		{wf.DetachFact{Mode: wf.DetachNone, NSpidFields: 1, Pid1: "codex", Systemd: "not probed: per-command sandbox"}, "per-command sandbox (pid1 codex)"},
 		{wf.DetachFact{Mode: wf.DetachProcess, Pid1: "systemd", Systemd: "no user bus: exit 1: Failed to connect to bus"}, "no user bus: exit 1: Failed to connect to bus"},
+		{wf.DetachFact{Mode: wf.DetachProcess, Systemd: wf.DetachNative}, ""},                // macOS native double-fork
 		{wf.DetachFact{Mode: wf.DetachNone, Systemd: wf.DetachSetBy + "WF_DETACH_MODE"}, ""}, // the user's choice
 	} {
 		t.Run(c.fact.Mode+" "+c.fact.Systemd, func(t *testing.T) {

@@ -573,7 +573,11 @@ func TestRunnerFailureGoesToLog(t *testing.T) {
 
 func TestStartFailsWhenRunnerCannotWriteProc(t *testing.T) {
 	if !detachedSupported {
-		t.Skip("the detached runner needs Linux")
+		t.Skip("the detached runner is unsupported on this OS")
+	}
+	falseBin, err := exec.LookPath("false")
+	if err != nil {
+		t.Skip("false not found")
 	}
 	for _, c := range []struct {
 		name    string
@@ -586,7 +590,7 @@ func TestStartFailsWhenRunnerCannotWriteProc(t *testing.T) {
 			}
 			withLauncher(t, c.systemd)
 			req := reqIn(t, t.TempDir(), "true")
-			r := DetachedRunner("/bin/false")
+			r := DetachedRunner(falseBin)
 			if _, err := r.Start(req); !errors.Is(err, wf.ErrNotLaunched) {
 				t.Fatalf("Start = %v, want not launched (the engine steps down)", err)
 			}
@@ -598,7 +602,7 @@ func TestStartFailsWhenRunnerCannotWriteProc(t *testing.T) {
 // before startWait.
 func TestStartFailsWhenRunnerExitsBeforeProc(t *testing.T) {
 	if !detachedSupported {
-		t.Skip("the detached runner needs Linux")
+		t.Skip("the detached runner is unsupported on this OS")
 	}
 	withLauncher(t, false)
 	t.Setenv(envRunnerExit, "1")
@@ -930,7 +934,7 @@ func startNoRecord(t *testing.T) {
 // no runner in the launch's group.
 func TestStartTimeoutKillsTheRunnerGroup(t *testing.T) {
 	if !detachedSupported {
-		t.Skip("the detached runner needs Linux")
+		t.Skip("the detached runner is unsupported on this OS")
 	}
 	t.Run("fork", func(t *testing.T) {
 		withLauncher(t, false)
@@ -949,7 +953,7 @@ func TestStartTimeoutKillsTheRunnerGroup(t *testing.T) {
 // the runner it already forked into a session of its own.
 func TestStartWaitExpiryBeforeIntermediateExitsKillsRunner(t *testing.T) {
 	if !detachedSupported {
-		t.Skip("the detached runner needs Linux")
+		t.Skip("the detached runner is unsupported on this OS")
 	}
 	withLauncher(t, false)
 	withStartWait(t, 200*time.Millisecond)
@@ -977,7 +981,7 @@ func noSecret(t *testing.T, what, text, secret string) {
 // silent double fork, the engine steps down.
 func TestSystemdRunFailureLaunchesNothingWithoutEnvValues(t *testing.T) {
 	if !detachedSupported {
-		t.Skip("the detached runner needs Linux")
+		t.Skip("the detached runner is unsupported on this OS")
 	}
 	secret := secretEnv(t)
 	argv := stubSystemdRun(t, "echo 'Failed to connect to bus: No such file or directory' >&2\nexit 1\n")
@@ -1014,7 +1018,7 @@ func TestSystemdRunFailureLaunchesNothingWithoutEnvValues(t *testing.T) {
 // command, so the engine may step down at once.
 func TestSystemdRunTimeoutNeverRunsTwice(t *testing.T) {
 	if !detachedSupported {
-		t.Skip("the detached runner needs Linux")
+		t.Skip("the detached runner is unsupported on this OS")
 	}
 	if _, err := exec.LookPath("setsid"); err != nil {
 		t.Skip("setsid(1) not found")
@@ -1076,21 +1080,6 @@ exec sleep 30
 	log, _ := os.ReadFile(req.LogPath)
 	noSecret(t, "launch log", string(log), secret)
 	noSecret(t, "Status reason", reasonOf(t, req), secret)
-}
-
-// ppidOf is the parent pid of pid: field 4 of /proc/<pid>/stat.
-func ppidOf(t *testing.T, pid int) int {
-	t.Helper()
-	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := strings.Fields(string(b[bytes.LastIndexByte(b, ')')+1:]))
-	var ppid int
-	if _, err := fmt.Sscan(f[1], &ppid); err != nil {
-		t.Fatalf("stat %q: %v", b, err)
-	}
-	return ppid
 }
 
 // withLauncher selects the launch path of a request with no mode: systemd-run,
@@ -1197,7 +1186,7 @@ func cgroupOf(t *testing.T, pid int) string {
 func skipWithoutSystemd(t *testing.T) {
 	t.Helper()
 	if !detachedSupported {
-		t.Skip("the detached runner needs Linux")
+		t.Skip("the detached runner is unsupported on this OS")
 	}
 	out, err := exec.Command("systemd-run", "--user", "--collect", "--quiet", "--wait", "true").CombinedOutput()
 	if err != nil {
@@ -1207,16 +1196,14 @@ func skipWithoutSystemd(t *testing.T) {
 
 func TestStartViaDoubleForkLeavesNoDescendant(t *testing.T) {
 	if !detachedSupported {
-		t.Skip("the detached runner needs Linux")
+		t.Skip("the detached runner is unsupported on this OS")
 	}
 	withLauncher(t, false)
 	r, p, req := startSh(t, "sleep 1")
 	if pp := ppidOf(t, p.Pid); pp == os.Getpid() {
 		t.Fatalf("runner %d is a child of the caller", p.Pid)
 	}
-	if cg := cgroupOf(t, p.Pid); strings.Contains(cg, "/wf-") {
-		t.Fatalf("double-fork runner is in a transient unit: %s", cg)
-	}
+	checkNoTransientUnit(t, p.Pid)
 	if rep, err := r.Status(p, req); err != nil || rep.Status != wf.DetachedRunning {
 		t.Fatalf("status = %v, %v right after Start, want running", rep.Status, err)
 	}
@@ -1305,7 +1292,7 @@ func (m *modeRunner) Start(r wf.DetachedRequest) (wf.DetachedProcess, error) {
 // launch's, not an earlier systemd-run line.
 func TestDetachLadderUnderARefusingSystemd(t *testing.T) {
 	if !detachedSupported {
-		t.Skip("the detached runner needs Linux")
+		t.Skip("the detached runner is unsupported on this OS")
 	}
 	t.Setenv(detachModeEnv, wf.DetachSystemd)
 	stubSystemdRun(t, "echo 'Failed to connect to user scope bus via local transport: Operation not permitted' >&2\nexit 1\n")

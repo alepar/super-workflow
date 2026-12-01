@@ -220,7 +220,7 @@ func (e *Engine) detachFact() *DetachFact {
 // mode the user set (a choice, not a degradation). A crash between
 // run_started and this record loses it: an accepted gap, as in relaunch.
 func preflightDegraded(root string, f *DetachFact) *DegradedData {
-	if f == nil || (f.Mode != DetachProcess && f.Mode != DetachNone) || strings.HasPrefix(f.Systemd, DetachSetBy) {
+	if f == nil || (f.Mode != DetachProcess && f.Mode != DetachNone) || strings.HasPrefix(f.Systemd, DetachSetBy) || (f.Mode == DetachProcess && f.Systemd == DetachNative) {
 		return nil
 	}
 	cause := f.Systemd

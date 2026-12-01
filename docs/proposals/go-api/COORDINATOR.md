@@ -1509,9 +1509,9 @@ effect an engine call runs while it holds the lock, which is the effect's own
 timeout (the shell timeout, 10 minutes by default for a shell command). `next`
 adds its wait (its harness's tool limit less a margin, else 100s) to that; it holds no lock while
 it sleeps. Detached effects do not block: they run beside the engine and their
-result is journaled when it arrives. The detached runner is Linux-only (it
-identifies a launch by its process group and the leader's `/proc` start ticks);
-on any other OS a detached step settles Unavailable.
+result is journaled when it arrives. The detached runner supports Linux (via
+process group and `/proc` start ticks) and macOS (via process group and `sysctl`
+start time); on any other OS a detached step settles Unavailable.
 The runner is launched outside the driving call's process tree, as a transient
 `systemd-run --user` unit when the probe's unit runs, else by a double fork, so
 killing or stopping the tool call does not stop it. The detach modes form a

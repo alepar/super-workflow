@@ -578,14 +578,15 @@ func TestEveryNextLineHasCoordinatorAction(t *testing.T) {
 	}
 }
 
-func TestDocsDetachedRunnerLinuxOnlyAndQuotedLines(t *testing.T) {
+func TestDocsDetachedRunnerPlatformsAndQuotedLines(t *testing.T) {
 	for path, text := range readDocs(t) {
 		if !strings.Contains(norm(text), "already shell-quoted") {
 			t.Errorf("%s lacks %q", path, "already shell-quoted")
 		}
 	}
-	if !strings.Contains(norm(readDocs(t)["../COORDINATOR.md"]), "detached runner is linux-only") {
-		t.Errorf("COORDINATOR.md lacks %q", "detached runner is linux-only")
+	doc := norm(readDocs(t)["../COORDINATOR.md"])
+	if !strings.Contains(doc, "detached runner supports linux") || !strings.Contains(doc, "macos") {
+		t.Errorf("COORDINATOR.md lacks Linux and macOS detached runner platform note")
 	}
 }
 
