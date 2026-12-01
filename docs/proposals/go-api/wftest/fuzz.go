@@ -1279,18 +1279,19 @@ func (f *fuzzRun) claim(in *wf.Instruction, transcript string) error {
 	if err := f.engine.Started(f.runner.id, in.Name, f.claimOf(*in, transcript)); err != nil {
 		return err
 	}
-	fetched, err := f.engine.PromptFetch(f.runner.id, in.Name, "")
-	if err != nil {
-		return err
-	}
-	in.Prompt = fetched.Prompt
-	in.PromptHash, in.PromptShapeHash = fetched.PromptHash, fetched.PromptShapeHash
-	in.Inputs = fetched.Inputs
 	if f.runner.s.paged {
-		// A paged child repeats the fetch until the page that ends the feed.
-		if err := feedToEnd(f.engine, f.runner.id, in.Name); err != nil {
+		// A paged child fetches the feed to its end using the configured envelope.
+		if err := feedToEnd(f.engine, f.runner.id, in.Name, f.runner.s.envelope); err != nil {
 			return err
 		}
+	} else {
+		fetched, err := f.engine.PromptFetch(f.runner.id, in.Name, "")
+		if err != nil {
+			return err
+		}
+		in.Prompt = fetched.Prompt
+		in.PromptHash, in.PromptShapeHash = fetched.PromptHash, fetched.PromptShapeHash
+		in.Inputs = fetched.Inputs
 	}
 	// A real child reads the prompt body it was pointed at before done (F2).
 	return f.readPromptBody(in.Name, transcript)

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
@@ -229,7 +230,12 @@ func (c *coordinator) handOut(stop KillPoint) (rest []wf.Instruction, ok bool) {
 			return rest, true
 		}
 		if !c.call("prompt "+u.ins.Name, func() error {
-			f, err := c.r.e.(*wf.Engine).PromptFetch(c.r.id, u.ins.Name, "")
+			e := c.r.e.(*wf.Engine)
+			if c.r.s.paged {
+				_, err := e.PromptPage(c.r.id, u.ins.Name, "", harness.Caller{}, wf.PromptPageRequest{Envelope: c.r.s.envelope})
+				return err
+			}
+			f, err := e.PromptFetch(c.r.id, u.ins.Name, "")
 			u.ins.Prompt, u.ins.Inputs = f.Prompt, f.Inputs
 			return err
 		}) {

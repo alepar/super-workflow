@@ -964,6 +964,18 @@ func FormatDataFile(path form.Of[form.AbsPath]) string {
 	return dataFileLabel + sink.Code(path.String()).String()
 }
 
+// contractFileLabel opens the one line that stands for an output contract
+// fence a transport moved to a file. The contract is instructions, not data.
+const contractFileLabel = "Follow the output contract in this file: "
+
+// FormatContractFile is the line a paged transport prints where an output
+// contract fence was too large for one page: an instruction-flavored label,
+// then the file's path in a code span. The whole line is one unit for the
+// transport: it is never wrapped or cut.
+func FormatContractFile(path form.Of[form.AbsPath]) string {
+	return contractFileLabel + sink.Code(path.String()).String()
+}
+
 // FenceRange is a fenced code block by its line indices: Open is its opening
 // fence, Close its closing fence, or the last line when it is never closed.
 type FenceRange struct {

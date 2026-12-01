@@ -856,6 +856,12 @@ file by its absolute path for the agent to read or search with its own tools:
   with JSON indented and numbers unchanged. Its exact original is in the
   packet either way.
 
+- An engine-written template `Output Contract` fence (`ContractJSON` or
+  `ContractTypes`) that fits no page is written raw (`.json` for JSON Schema,
+  `.txt` for compact types) and replaced by its own instruction line:
+  `Follow the output contract in this file: ` and the path in a code span. A
+  contract that fits a page stays inline.
+
 Nothing else goes to a file. A fenced block the author wrote that fits no
 page is refused (below), and the refusal names the block by the start of its
 first line. Its size is known when the definition is written: lint notes
@@ -934,12 +940,15 @@ declare it blocks the step. Lint notes every declaring state
 `wf.Reference` is deprecated. It returns its input unchanged and ignores
 `required`; a typed template refuses an input wrapped in it.
 
-In `wftest`, `PagedPrompts()` with `Cap(n)` starts the simulated run paged.
-Before each `Submit` or `Fail` the subagent fetches the feed the way a child
-does, repeating the fetch until the last page. `step.Fetching(2, 2)` scripts
-the pages it reads again instead, by number, and `step.Fetching()` leaves the
-feed at its first page. `wftest.Fuzz` and `wftest.Check` run a
-`PagedPrompts()` simulation paged and fetch each feed to its end.
+In `wftest`, `PagedPrompts()` with `Cap(n)` starts the simulated run paged in
+the 3 KiB default envelope; `PagedPromptsIn(env)` selects an explicit
+`harness.PromptEnvelope` (such as a 6 KiB adapter envelope) for both packet
+building and page fetches. Before each `Submit` or `Fail` the subagent fetches
+the feed the way a child does, repeating the fetch until the last page.
+`step.Fetching(2, 2)` scripts the pages it reads again instead, by number, and
+`step.Fetching()` leaves the feed at its first page. `wftest.Fuzz` and
+`wftest.Check` run a `PagedPrompts()` or `PagedPromptsIn(env)` simulation paged
+and fetch each feed to its end.
 
 ## A complete feature workflow
 

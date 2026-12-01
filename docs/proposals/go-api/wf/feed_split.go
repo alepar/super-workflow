@@ -16,17 +16,23 @@ type feedSplit struct {
 	// wholeLines are lines the engine wrote that stay whole: membership, by
 	// the exact line.
 	wholeLines map[string]bool
+	// contractFences are engine-written output-contract fenced blocks keyed by
+	// their exact fenced text: membership, by the exact block, so an oversized
+	// contract spills to a file while author fences stay inline or overflow.
+	contractFences map[string]feedBlock
 	// spill moves a data block that fits no page to a file and returns the
 	// one line that stands for it. nil when the engine has nowhere to write.
 	spill func(feedBlock) (string, error)
 }
 
-// feedBlock is a labelled data block (prompttmpl.DataFences): Payload is the
-// value between its fence lines, with neither fence nor the line break
+// feedBlock is a spillable fenced block (a labelled data block from
+// prompttmpl.DataFences, or an engine-written output contract fence): Payload
+// is the value between its fence lines, with neither fence nor the line break
 // before the closing one.
 type feedBlock struct {
-	Info    string // the fence's info string
-	Payload string
+	Info        string // the fence's info string
+	Payload     string
+	Instruction bool // true for engine-written instructions (output contract), false for task data
 }
 
 // The boundaries a page may end at, largest first.
@@ -280,7 +286,13 @@ func feedAtoms(doc string, o feedSplit) []feedAtom {
 			// one cannot take the text after it into a piece that stays whole.
 			f := fences[0]
 			fences = fences[1:]
-			add(feedAtom{text: joinedLines(lines[f.Open : f.Close+1]), cut: lineCut(line), solid: true})
+			text := joinedLines(lines[f.Open : f.Close+1])
+			var block *feedBlock
+			if b, ok := o.contractFences[text]; ok {
+				b := b
+				block = &b
+			}
+			add(feedAtom{text: text, cut: lineCut(line), solid: true, block: block})
 			i = f.Close
 		case strings.TrimSpace(line) == "":
 		case isCommandLine(line, o.commandPrefix):

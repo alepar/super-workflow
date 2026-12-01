@@ -45,7 +45,7 @@ func templateContractFingerprint(n *node) string {
 	return hashBytes(append([]byte{byte(n.def.effectiveContractForm())}, schema...))
 }
 
-func templateContractBlock(n *node, form prompttmpl.ContractForm) (string, error) {
+func templateContractFence(n *node, form prompttmpl.ContractForm) (string, feedBlock, error) {
 	if form == prompttmpl.DefaultContract {
 		form = n.def.effectiveContractForm()
 	}
@@ -57,7 +57,7 @@ func templateContractBlock(n *node, form prompttmpl.ContractForm) (string, error
 	case ContractJSON:
 		raw, err := json.MarshalIndent(schema, "", "  ")
 		if err != nil {
-			return "", fmt.Errorf("encoding result schema: %w", err)
+			return "", feedBlock{}, fmt.Errorf("encoding result schema: %w", err)
 		}
 		text, language = string(raw), "json"
 	case ContractTypes:
@@ -65,15 +65,35 @@ func templateContractBlock(n *node, form prompttmpl.ContractForm) (string, error
 		out.comments(schema, "")
 		out.writeType(schema, "")
 		if out.err != nil {
-			return "", fmt.Errorf("encoding result types: %w", out.err)
+			return "", feedBlock{}, fmt.Errorf("encoding result types: %w", out.err)
 		}
 		text, language = out.body.String(), "text"
 	default:
-		return "", fmt.Errorf("unknown contract form %d", form)
+		return "", feedBlock{}, fmt.Errorf("unknown contract form %d", form)
 	}
 	fence := strings.Repeat("`", max(3, longestRun(text, '`')+1))
-	return "## Output Contract\n\nWrite JSON matching this contract.\n\n" +
-		fence + language + "\n" + text + "\n" + fence, nil
+	fenced := fence + language + "\n" + text + "\n" + fence
+	return fenced, feedBlock{Info: language, Payload: text, Instruction: true}, nil
+}
+
+func templateContractFences(n *node) (map[string]feedBlock, error) {
+	fences := make(map[string]feedBlock, 2)
+	for _, form := range [...]prompttmpl.ContractForm{ContractJSON, ContractTypes} {
+		fenced, block, err := templateContractFence(n, form)
+		if err != nil {
+			return nil, err
+		}
+		fences[joinedLines(readableLines(fenced))] = block
+	}
+	return fences, nil
+}
+
+func templateContractBlock(n *node, form prompttmpl.ContractForm) (string, error) {
+	fenced, _, err := templateContractFence(n, form)
+	if err != nil {
+		return "", err
+	}
+	return "## Output Contract\n\nWrite JSON matching this contract.\n\n" + fenced, nil
 }
 
 type compactContract struct {

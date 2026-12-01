@@ -315,6 +315,12 @@ func (c *cycle) buildPromptPacket(in *instance, u *unit, claim string, who harne
 			return line, err
 		}
 		defer func() { c.promptPresentation = nil }()
+	} else {
+		fences, err := templateContractFences(n)
+		if err != nil {
+			return nil, err
+		}
+		split.contractFences = fences
 	}
 	text, inputs, err := p.renderPrompt(c, in, n, c.verbLine("done", args...), fetchTemplateTarget(in, u, claim))
 	if err != nil {
@@ -411,6 +417,9 @@ func (c *cycle) promptSpill(u *unit, attempt int, packet *PromptPacket) func(fee
 			}
 		}
 		packet.Files = append(packet.Files, PromptDataFile{Path: rel, Bytes: len(b.Payload), Digest: "sha256:" + hashBytes([]byte(b.Payload))})
+		if b.Instruction {
+			return prompttmpl.FormatContractFile(path), nil
+		}
 		return prompttmpl.FormatDataFile(path), nil
 	}
 }

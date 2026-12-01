@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
@@ -44,6 +45,7 @@ type Sim struct {
 	recover      string           // WithRecovery: how the simulated coordinator answers a recovery offer no Recover step names
 	recoverSet   bool
 	paged        bool // PagedPrompts: the run starts with paged prompt delivery
+	envelope     harness.PromptEnvelope
 }
 
 // Option configures a Sim. It is sealed: build one with the With constructors.

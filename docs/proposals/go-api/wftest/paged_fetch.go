@@ -15,6 +15,17 @@ import (
 // says otherwise with Fetching.
 func PagedPrompts() Option { return Option{func(s *Sim) { s.paged = true }} }
 
+// PagedPromptsIn starts the Sim's run with paged prompt delivery using env as
+// the fetcher's prompt envelope, as a child with that harness envelope sees.
+// A zero env uses the engine's 3 KiB default envelope. Like PagedPrompts, it
+// needs Cap.
+func PagedPromptsIn(env harness.PromptEnvelope) Option {
+	return Option{func(s *Sim) {
+		s.paged = true
+		s.envelope = env
+	}}
+}
+
 // Fetching scripts exactly which pages the subagent reads again before this
 // Submit or Fail, in a Sim with PagedPrompts, in place of the rest of the
 // feed. The first page is always fetched: the coordinator fetches it when it
@@ -28,9 +39,9 @@ func (s Step) Fetching(pages ...int) Step {
 
 // feedToEnd fetches the rest of a unit's feed as its child does: the same
 // request until the page that ends it.
-func feedToEnd(e *wf.Engine, run wf.RunID, name string) error {
+func feedToEnd(e *wf.Engine, run wf.RunID, name string, env harness.PromptEnvelope) error {
 	for {
-		p, err := e.PromptPage(run, name, "", harness.Caller{}, wf.PromptPageRequest{})
+		p, err := e.PromptPage(run, name, "", harness.Caller{}, wf.PromptPageRequest{Envelope: env})
 		if err != nil || p.Page >= p.Pages {
 			return err
 		}
@@ -46,7 +57,7 @@ func (c *coordinator) fetchPages(i int, st Step, name string) bool {
 	fetch := func(page int) (wf.PromptPage, bool) {
 		var p wf.PromptPage
 		ok := c.call(fmt.Sprintf("script step %d (%s): fetch %s page %d", i+1, st.desc, name, page), func() (err error) {
-			p, err = e.PromptPage(c.r.id, name, "", harness.Caller{}, wf.PromptPageRequest{Page: page})
+			p, err = e.PromptPage(c.r.id, name, "", harness.Caller{}, wf.PromptPageRequest{Envelope: c.r.s.envelope, Page: page})
 			return err
 		})
 		return p, ok
@@ -60,6 +71,6 @@ func (c *coordinator) fetchPages(i int, st Step, name string) bool {
 		return true
 	}
 	return c.call(fmt.Sprintf("script step %d (%s): fetch the feed of %s", i+1, st.desc, name), func() error {
-		return feedToEnd(e, c.r.id, name)
+		return feedToEnd(e, c.r.id, name, c.r.s.envelope)
 	})
 }

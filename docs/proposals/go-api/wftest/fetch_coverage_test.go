@@ -1,9 +1,11 @@
 package wftest_test
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wftest"
 )
@@ -219,5 +221,132 @@ func TestFuzzFollowsThePagedFeed(t *testing.T) {
 	}
 	if read := lastRead(t, seen); !read.ok || !read.f.Prompt.Complete() || read.f.Prompt.Pages < 3 {
 		t.Fatalf("coverage %+v, want a feed of several pages served to its end", read)
+	}
+}
+
+func firstPromptPacket(t *testing.T, tr *wftest.Trace) *wf.PromptPacket {
+	t.Helper()
+	for _, r := range tr.Journal() {
+		if r.Kind != wf.JournalPromptFetched {
+			continue
+		}
+		var d wf.PromptFetchedData
+		if err := json.Unmarshal(r.Data, &d); err != nil {
+			t.Fatal(err)
+		}
+		if d.Packet != nil {
+			return d.Packet
+		}
+	}
+	t.Fatal("no prompt packet recorded in journal")
+	return nil
+}
+
+// PagedPromptsIn selects the fetcher envelope for Sim: 5 KB bound values
+// spill to files at 3 KiB and stay inline at 6 KiB and larger envelopes,
+// changing spill behavior and page counts.
+func TestPagedPromptsInEnvelopeSizes(t *testing.T) {
+	var seen3 []coverageRead
+	d3, _ := coverageDef("coverage-3k", &seen3)
+	tr3 := wftest.New(d3, wftest.Cap(1), wftest.PagedPrompts(), wftest.WithTB(t)).Run(
+		wftest.SubmitAt("fcReview", fcOut{OK: true}),
+	)
+	if tr3.Terminal() != "fcFull" {
+		t.Fatalf("3 KiB terminal %q, want fcFull", tr3.Terminal())
+	}
+	pkt3 := firstPromptPacket(t, tr3)
+	if len(pkt3.Files) != 2 {
+		t.Fatalf("3 KiB spilled %d files, want 2", len(pkt3.Files))
+	}
+
+	env6 := harness.PromptEnvelope{Bytes: 6 << 10, Lines: 150, Columns: 100}
+	var seen6 []coverageRead
+	d6, _ := coverageDef("coverage-6k", &seen6)
+	tr6 := wftest.New(d6, wftest.Cap(1), wftest.PagedPromptsIn(env6), wftest.WithTB(t)).Run(
+		wftest.SubmitAt("fcReview", fcOut{OK: true}),
+	)
+	if tr6.Terminal() != "fcFull" {
+		t.Fatalf("6 KiB terminal %q, want fcFull", tr6.Terminal())
+	}
+	pkt6 := firstPromptPacket(t, tr6)
+	if len(pkt6.Files) != 0 {
+		t.Fatalf("6 KiB spilled %d files, want 0 (bound values stay inline)", len(pkt6.Files))
+	}
+	for i, page := range pkt6.Pages {
+		if len(page) > env6.Bytes || strings.Count(page, "\n") > env6.Lines {
+			t.Errorf("6 KiB page %d exceeds envelope: %d bytes, %d lines", i+1, len(page), strings.Count(page, "\n"))
+		}
+	}
+	got3, got6 := lastRead(t, seen3), lastRead(t, seen6)
+	if !got6.ok || !got6.f.Prompt.Complete() {
+		t.Fatalf("6 KiB coverage = %+v, want complete", got6)
+	}
+
+	// Larger envelope also fits both inline values into a single page.
+	env16 := harness.PromptEnvelope{Bytes: 16 << 10, Lines: 300, Columns: 100}
+	var seen16 []coverageRead
+	d16, _ := coverageDef("coverage-16k", &seen16)
+	tr16 := wftest.New(d16, wftest.Cap(1), wftest.PagedPromptsIn(env16), wftest.WithTB(t)).Run(
+		wftest.SubmitAt("fcReview", fcOut{OK: true}),
+	)
+	if tr16.Terminal() != "fcFull" {
+		t.Fatalf("16 KiB terminal %q, want fcFull", tr16.Terminal())
+	}
+	pkt16 := firstPromptPacket(t, tr16)
+	if len(pkt16.Files) != 0 {
+		t.Fatalf("16 KiB spilled %d files, want 0", len(pkt16.Files))
+	}
+	got16 := lastRead(t, seen16)
+	if !got16.ok || !got16.f.Prompt.Complete() || got16.f.Prompt.Pages >= got3.f.Prompt.Pages {
+		t.Fatalf("16 KiB coverage = %+v, want complete with fewer pages than 3 KiB (%d)", got16, got3.f.Prompt.Pages)
+	}
+
+	// With three 5 KB bound values, 3 KiB spills all three while 6 KiB keeps
+	// them inline across a different page count.
+	triDef := func(name string) *wf.Def {
+		d := wf.New(name)
+		r := wf.NewAgent[fcReview, fcOut](d)
+		done := wf.NewTerminal[fcFull](d, wf.Success)
+		toDone := r.To(done, "done")
+		r.Spec(wf.PromptText("Review {{a}}, {{b}}, and {{c}}.",
+			wf.Bound("a", strings.Repeat("alpha constraint. ", 290)),
+			wf.Bound("b", strings.Repeat("bravo constraint. ", 290)),
+			wf.Bound("c", strings.Repeat("delta constraint. ", 290)),
+		), wf.Retry(wf.Const(1), toDone))
+		r.Then(toDone)
+		return d
+	}
+	trTri3 := wftest.New(triDef("tri-3k"), wftest.Cap(1), wftest.PagedPrompts(), wftest.WithTB(t)).Run(
+		wftest.SubmitAt("fcReview", fcOut{OK: true}),
+	)
+	trTri6 := wftest.New(triDef("tri-6k"), wftest.Cap(1), wftest.PagedPromptsIn(env6), wftest.WithTB(t)).Run(
+		wftest.SubmitAt("fcReview", fcOut{OK: true}),
+	)
+	pktTri3, pktTri6 := firstPromptPacket(t, trTri3), firstPromptPacket(t, trTri6)
+	if len(pktTri3.Files) != 3 || len(pktTri6.Files) != 0 {
+		t.Fatalf("tri spilled files: 3 KiB=%d (want 3), 6 KiB=%d (want 0)", len(pktTri3.Files), len(pktTri6.Files))
+	}
+	if len(pktTri3.Pages) == len(pktTri6.Pages) {
+		t.Fatalf("3 KiB and 6 KiB produced identical page counts (%d), want different page counts", len(pktTri3.Pages))
+	}
+
+	// Explicit Fetching(2) with PagedPromptsIn passes the configured envelope.
+	trFetch := wftest.New(triDef("tri-fetch-6k"), wftest.Cap(1), wftest.PagedPromptsIn(env6), wftest.WithTB(t)).Run(
+		wftest.SubmitAt("fcReview", fcOut{OK: true}).Fetching(2),
+	)
+	if pktFetch := firstPromptPacket(t, trFetch); len(pktFetch.Files) != 0 {
+		t.Fatalf("Fetching with 6 KiB spilled %d files, want 0", len(pktFetch.Files))
+	}
+
+	// Fuzz with PagedPromptsIn passes the configured envelope instead of 3 KiB.
+	var seenFuzz []coverageRead
+	dFuzz, _ := coverageDef("coverage-fuzz-16k", &seenFuzz)
+	fuzzGot := wftest.Fuzz(func() *wftest.Sim { return wftest.New(dFuzz, wftest.Cap(1), wftest.PagedPromptsIn(env16)) },
+		wftest.FuzzConfig{MaxSteps: 20, FailPercent: -1, SchemaPercent: -1})
+	if fuzzGot.Status.Terminal != "fcFull" {
+		t.Fatalf("fuzz ended at %q (%s), want fcFull\n%s", fuzzGot.Status.Terminal, fuzzGot.Status.Phase, fuzzGot)
+	}
+	if read := lastRead(t, seenFuzz); !read.ok || !read.f.Prompt.Complete() || read.f.Prompt.Pages >= got3.f.Prompt.Pages {
+		t.Fatalf("fuzz 16 KiB coverage = %+v, want complete with fewer pages than 3 KiB (%d)", read, got3.f.Prompt.Pages)
 	}
 }
