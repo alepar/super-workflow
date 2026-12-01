@@ -83,6 +83,14 @@ func (c *cli) resolveAssets(stateDir string, run RunID) (Assets, error) {
 		if err != nil {
 			return Assets{}, err
 		}
+		ws := c.workspace
+		if ws == "" {
+			ws = "."
+		}
+		if resolved := resolveWorkspaceAssets(d, ws); resolved != "" {
+			roots := assetRoots(d, resolved)
+			return Assets{Root: resolved, Roots: roots, def: d}, nil
+		}
 		roots := assetRoots(d, "")
 		return Assets{Root: roots[d.name], Roots: roots, def: d}, nil
 	}

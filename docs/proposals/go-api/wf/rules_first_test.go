@@ -78,13 +78,14 @@ func TestTheRulesGuideAndDoNotPolice(t *testing.T) {
 		"Move this run only with the workflow engine's verbs", "ordinary shell work (mkdir, reading files) is your own",
 		"Never edit or delete lock, journal or state files", "flags that bypass a sandbox or approvals",
 		"reach a refused permission or approval another way", "address another run's state",
+		"GitAuthority", "read-only .git", "--escalated",
 		"except through the engine's child dispatch",
 	} {
 		if !strings.Contains(wf.RulesForThisRun, want) {
 			t.Errorf("the coordinator's rules lack %q:\n%s", want, wf.RulesForThisRun)
 		}
 	}
-	for _, want := range []string{"start another agent CLI except through the child dispatch of the engine", "run your failed command with --reason saying what blocked you and what you need"} {
+	for _, want := range []string{"start another agent CLI except through the child dispatch of the engine", "GitAuthority git add/commit/rebase on read-only .git, via --escalated", "run your failed command with --reason saying what blocked you and what you need"} {
 		if !strings.Contains(wf.RulesForSpawnBrief, want) {
 			t.Errorf("the spawn brief's rules lack %q:\n%s", want, wf.RulesForSpawnBrief)
 		}

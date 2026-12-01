@@ -140,3 +140,228 @@ func TestCLIRemembersAssetRootAcrossCalls(t *testing.T) {
 	output := writeAllocated(t, instructions[0].Output, `"done"`)
 	call(0, "wf", "done", "pfA#1", "--output", output)
 }
+
+func TestCLIOmittedAssetsPrefersRepoLocalOverHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	globalDir := filepath.Join(home, ".agents", "skills")
+	if err := os.MkdirAll(globalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, globalDir, "prompt.md", "global")
+
+	makeDef := func() *wf.Def {
+		d := wf.New("repo-local-assets").Assets(globalDir)
+		a := wf.NewAgent[pfA, string](d)
+		end := wf.NewTerminal[pfEnd](d, wf.Success)
+		edge := a.To(end, "done")
+		d.OnFailure(wf.Blocked, end)
+		a.Spec(wf.PromptFile("{assets}/prompt.md"), wf.Retry(wf.Const(1), edge))
+		a.Then(edge)
+		return d
+	}
+
+	for _, tc := range []struct {
+		name     string
+		rel      string
+		wantText string
+	}{
+		{"agents-over-home", filepath.Join(".agents", "skills"), "repo-agents"},
+		{"claude-over-home", filepath.Join(".claude", "skills"), "repo-claude"},
+		{"fallback-home", "", "global"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := t.TempDir()
+			wantRoot := globalDir
+			if tc.rel != "" {
+				wantRoot = filepath.Join(ws, tc.rel)
+				if err := os.MkdirAll(wantRoot, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, wantRoot, "prompt.md", tc.wantText)
+			}
+			d := makeDef()
+			cfg := wf.MainConfig{Binary: "super", Defs: []wf.Registration{{Def: d}}}
+			state := filepath.Join(t.TempDir(), "state")
+			call := func(args ...string) string {
+				t.Helper()
+				var out, er bytes.Buffer
+				if code := wf.CLI(cfg, append(args, "--state-dir", state), &out, &er); code != 0 {
+					t.Fatalf("%v: exit %d: %s", args, code, &er)
+				}
+				return out.String()
+			}
+			// Verify ResolveAssets without a run resolves the same root.
+			resolved, _, err := wf.ResolveAssets(cfg, []string{"--state-dir", state, "--workspace", ws})
+			if err != nil || resolved.Root != wantRoot {
+				t.Fatalf("ResolveAssets = %q (%v), want %q", resolved.Root, err, wantRoot)
+			}
+			call("run", d.Name(), "--workspace", ws, "--run-id", "rl1")
+			var ins []wf.Instruction
+			if err := json.Unmarshal([]byte(call("wf", "next", "1", "--json")), &ins); err != nil || len(ins) != 1 {
+				t.Fatalf("next: %+v (%v)", ins, err)
+			}
+			out := call("wf", "prompt", ins[0].Name, "--json")
+			var fetched wf.PromptFetch
+			if err := json.Unmarshal([]byte(out), &fetched); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(fetched.Prompt, tc.wantText) {
+				t.Fatalf("prompt lacks %q:\n%s", tc.wantText, fetched.Prompt)
+			}
+			var st wf.RunStatus
+			if err := json.Unmarshal([]byte(call("wf", "status", "--json")), &st); err != nil {
+				t.Fatal(err)
+			}
+			if j := call("wf", "journal"); !strings.Contains(j, wantRoot) {
+				t.Fatalf("journal did not record asset root %q:\n%s", wantRoot, j)
+			}
+		})
+	}
+}
+
+func TestEmittedChildCommandsCarryRecordedAssets(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	globalDir := filepath.Join(home, ".agents", "skills")
+	if err := os.MkdirAll(globalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, globalDir, "prompt.md", "global")
+
+	ws := t.TempDir()
+	repoDir := filepath.Join(ws, ".agents", "skills")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, repoDir, "prompt.md", "repo-local")
+
+	d := wf.New("child-assets").Assets(globalDir)
+	a := wf.NewAgent[pfA, string](d)
+	end := wf.NewTerminal[pfEnd](d, wf.Success)
+	edge := a.To(end, "done")
+	d.OnFailure(wf.Blocked, end)
+	a.Spec(wf.PromptFile("{assets}/prompt.md"), wf.Retry(wf.Const(1), edge))
+	a.Then(edge)
+
+	cfg := wf.MainConfig{Binary: "super", Defs: []wf.Registration{{Def: d}}}
+	state := filepath.Join(t.TempDir(), "state")
+	call := func(args ...string) string {
+		t.Helper()
+		var out, er bytes.Buffer
+		if code := fixtureCLI(cfg, append(args, "--state-dir", state), &out, &er); code != 0 {
+			t.Fatalf("%v: exit %d: %s", args, code, &er)
+		}
+		return out.String()
+	}
+
+	call("run", d.Name(), "--workspace", ws, "--run-id", "ca1")
+	var ins []wf.Instruction
+	if err := json.Unmarshal([]byte(call("wf", "next", "1", "--json")), &ins); err != nil || len(ins) != 1 {
+		t.Fatalf("next without --assets: %+v (%v)", ins, err)
+	}
+	if !strings.Contains(ins[0].Brief, "--assets "+repoDir) {
+		t.Fatalf("emitted brief lacks --assets %s:\n%s", repoDir, ins[0].Brief)
+	}
+
+	// Simulate a sandboxed child with a different $HOME.
+	t.Setenv("HOME", t.TempDir())
+	tok := claimToken(t, ins[0])
+	out := call("wf", "prompt", "--claim", tok, "--assets", repoDir, "--json")
+	var fetched wf.PromptFetch
+	if err := json.Unmarshal([]byte(out), &fetched); err != nil {
+		t.Fatal(err)
+	}
+	for _, verb := range []string{"wf validate ", "wf done ", "wf failed "} {
+		idx := strings.Index(fetched.Prompt, verb)
+		if idx < 0 {
+			t.Fatalf("prompt lacks %q:\n%s", verb, fetched.Prompt)
+		}
+		line, _, _ := strings.Cut(fetched.Prompt[idx:], "\n")
+		if !strings.Contains(line, "--assets "+repoDir) {
+			t.Fatalf("%q line lacks --assets %s:\n%s", verb, repoDir, line)
+		}
+	}
+
+	outFile := writeAllocated(t, ins[0].Output, `"done"`)
+	call("wf", "validate", "--claim", tok, "--assets", repoDir)
+	call("wf", "done", "--claim", tok, "--assets", repoDir, "--output", outFile)
+}
+
+func TestCLIOmittedAssetsPreservesProjectDefAssetsUnderHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	ws := t.TempDir()
+	repoSkills := filepath.Join(ws, ".agents", "skills")
+	if err := os.MkdirAll(repoSkills, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, repoSkills, "prompt.md", "repo-local")
+
+	projectSkills := filepath.Join(home, "AleCode", "myproj", "skills")
+	claudeSkills := filepath.Join(home, ".claude", "skills")
+	agentsSkills := filepath.Join(home, ".agents", "skills")
+	for dir, body := range map[string]string{
+		projectSkills: "project-under-home",
+		claudeSkills:  "global-claude",
+		agentsSkills:  "global-agents",
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, dir, "prompt.md", body)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		declared string
+		wantRoot string
+		wantText string
+	}{
+		{"home-project-preserved", projectSkills, projectSkills, "project-under-home"},
+		{"home-dot-claude-overridden", claudeSkills, repoSkills, "repo-local"},
+		{"home-dot-agents-overridden", agentsSkills, repoSkills, "repo-local"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := wf.New("home-scope").Assets(tc.declared)
+			a := wf.NewAgent[pfA, string](d)
+			end := wf.NewTerminal[pfEnd](d, wf.Success)
+			edge := a.To(end, "done")
+			d.OnFailure(wf.Blocked, end)
+			a.Spec(wf.PromptFile("{assets}/prompt.md"), wf.Retry(wf.Const(1), edge))
+			a.Then(edge)
+
+			cfg := wf.MainConfig{Binary: "super", Defs: []wf.Registration{{Def: d}}}
+			state := filepath.Join(t.TempDir(), "state")
+			call := func(args ...string) string {
+				t.Helper()
+				var out, er bytes.Buffer
+				if code := wf.CLI(cfg, append(args, "--state-dir", state), &out, &er); code != 0 {
+					t.Fatalf("%v: exit %d: %s", args, code, &er)
+				}
+				return out.String()
+			}
+
+			resolved, _, err := wf.ResolveAssets(cfg, []string{"--state-dir", state, "--workspace", ws})
+			if err != nil || resolved.Root != tc.wantRoot {
+				t.Fatalf("ResolveAssets = %q (%v), want %q", resolved.Root, err, tc.wantRoot)
+			}
+			call("run", d.Name(), "--workspace", ws, "--run-id", "hs1")
+			var ins []wf.Instruction
+			if err := json.Unmarshal([]byte(call("wf", "next", "1", "--json")), &ins); err != nil || len(ins) != 1 {
+				t.Fatalf("next: %+v (%v)", ins, err)
+			}
+			out := call("wf", "prompt", ins[0].Name, "--json")
+			var fetched wf.PromptFetch
+			if err := json.Unmarshal([]byte(out), &fetched); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(fetched.Prompt, tc.wantText) {
+				t.Fatalf("prompt lacks %q:\n%s", tc.wantText, fetched.Prompt)
+			}
+			if j := call("wf", "journal"); !strings.Contains(j, tc.wantRoot) {
+				t.Fatalf("journal lacks expected asset root %q:\n%s", tc.wantRoot, j)
+			}
+		})
+	}
+}

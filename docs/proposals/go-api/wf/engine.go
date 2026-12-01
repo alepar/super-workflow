@@ -162,6 +162,10 @@ type EngineOptions struct {
 	// provenance.
 	manufactured *ManufacturedData
 	Delegations  map[string]string
+	// deferPostSubmit keeps child CLI `wf done` from running post-submission
+	// external effects, world snapshots, or downstream states (Compute, Command,
+	// Map joins); those run in the coordinator's next cycle.
+	deferPostSubmit bool
 }
 
 // Engine is the event-sourced Executor.
@@ -195,14 +199,15 @@ type Engine struct {
 	reg  *Adapters
 	opts EngineOptions
 
-	mu          sync.Mutex
-	defs        map[string]*Def
-	depthCache  map[*Def]*defDepths       // handOutOrder's critical depths, computed once per Def
-	searchedAt  map[string]time.Time      // resolveChildren: when each transcript root and session was last searched
-	stores      map[string]*snapshotStore // checkStoreSnapshot: each store's validated checkpoints
-	verbChecked map[string]bool           // ChildVerbCheck: the checks that passed in this process
-	endChecked  map[string]time.Time      // loseEndedChildren: each transcript's mtime when last read for its end marker
-	endPending  map[string]endPend        // loseEndedChildren: the transcripts that read EndIfSettled, by path
+	mu             sync.Mutex
+	defs           map[string]*Def
+	depthCache     map[*Def]*defDepths       // handOutOrder's critical depths, computed once per Def
+	searchedAt     map[string]time.Time      // resolveChildren: when each transcript root and session was last searched
+	stores         map[string]*snapshotStore // checkStoreSnapshot: each store's validated checkpoints
+	verbChecked    map[string]bool           // ChildVerbCheck: the checks that passed in this process
+	endChecked     map[string]time.Time      // loseEndedChildren: each transcript's mtime when last read for its end marker
+	endPending     map[string]endPend        // loseEndedChildren: the transcripts that read EndIfSettled, by path
+	recordedAssets map[RunID]string          // recorded top-level asset root per run (latest fold/migration)
 
 	// afterAppend, when set by a test, sees every record the cycle appends.
 	afterAppend func(c *cycle, rec JournalRecord)
@@ -774,6 +779,7 @@ func (e *Engine) withRunMode(run RunID, dry bool, check func([]JournalRecord) er
 			return err
 		}
 	}
+	e.setRecordedAssetRoot(c.run, c.recordedAssetRoot())
 	if !dry && c.firstRec.Roots != nil {
 		from, to := c.firstRec.Roots.Workspace, e.opts.Workspace
 		if from != "" && to != "" && !sameRealPath(from, to) {
@@ -825,6 +831,7 @@ func (e *Engine) readOnly(run RunID, strict bool, f func(c *cycle) error) error 
 			return err
 		}
 	}
+	e.setRecordedAssetRoot(c.run, c.recordedAssetRoot())
 	return f(c)
 }
 
@@ -1068,6 +1075,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 			_ = c.flushCache(err)
 			return "", nil, err
 		}
+		e.setRecordedAssetRoot(id, c.recordedAssetRoot())
 		if err := c.flushCache(nil); err != nil {
 			return "", nil, err
 		}
@@ -1205,6 +1213,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 	if err != nil {
 		return "", nil, err
 	}
+	e.setRecordedAssetRoot(id, c.recordedAssetRoot())
 	if dg := preflightDegraded(d.name, c.st.started.Detach); dg != nil {
 		if err := c.emitAs("", "", 0, JournalDegraded, 0, *dg); err != nil {
 			return "", nil, err
@@ -1831,10 +1840,126 @@ func (c *cycle) submit(s Submission) (SubmitResult, error) {
 	if err != nil || in == nil {
 		return res, err
 	}
-	c.driveAfterDecision(in)
+	if c.e.opts.deferPostSubmit {
+		c.advanceSubmitted(in)
+	} else {
+		c.driveAfterDecision(in)
+	}
 	in = c.current(in)
 	res.Next = in.Cur
 	return res, nil
+}
+
+// advanceSubmitted advances a child CLI done submission only through pure,
+// non-snapshot, non-effectful transitions into a Terminal (or up to a
+// non-Terminal target state without executing it). Cleanups, world snapshots,
+// edge external effects, downstream states (Compute, Command, Agent, Gate,
+// Wait, Map, Sub, SpawnGraph), and parent joins are deferred to next.
+func (c *cycle) advanceSubmitted(in *instance) {
+	if in == nil || in.Settled {
+		return
+	}
+	err := c.advanceSubmittedStep(in)
+	if err == nil {
+		return
+	}
+	unit := c.st.unitName(c.current(in))
+	if unit == "" {
+		unit = in.ID
+	}
+	text := fmt.Sprintf("run %s, unit %s: your result was recorded; the run hit an error afterwards that the coordinator must see: %v", c.run, unit, err)
+	if w := c.e.opts.Progress; w != nil {
+		fmt.Fprintln(w, text)
+	}
+	_ = c.emitAs("", "", 0, JournalNote, 0, NoteData{Text: text})
+}
+
+// advanceSubmittedStep advances only the submitted instance in (and settled
+// child -> parent propagation along its own ancestor chain) through pure,
+// non-snapshot, non-effectful transitions and pure states. Ready siblings and
+// any state with observations, commands, external effects, or snapshots stay
+// untouched until the coordinator's next cycle.
+func (c *cycle) advanceSubmittedStep(in *instance) error {
+	if c.st.untilUnit != nil || in == nil {
+		return nil
+	}
+	if err := c.haltAtBreakpoint(c.st.order...); err != nil {
+		return err
+	}
+	snapshotsActive := c.st.started != nil && c.st.started.Snapshots && len(c.e.reg.snapshotAdapters()) > 0
+	curID := in.ID
+	fromChild := false
+	for guard := 0; guard < 100000; guard++ {
+		if c.st.ended || c.st.paused {
+			return nil
+		}
+		inst := c.st.insts[curID]
+		if inst == nil {
+			return nil
+		}
+		if inst.Settled {
+			if inst.ID == "" {
+				return nil
+			}
+			curID = inst.Parent
+			fromChild = true
+			continue
+		}
+		before, instances := c.lastSeq, len(c.st.order)
+		var err error
+		switch inst.Phase {
+		case phaseTransition:
+			fromChild = false
+			if snapshotsActive || (inst.Pending != nil && planHasExternalEffects(inst.Pending.Plan)) {
+				return nil
+			}
+			err = c.transit(inst)
+		case phaseReady:
+			n := inst.node()
+			if n == nil {
+				return fmt.Errorf("%w: instance %q is at unknown state %q", ErrCorruptJournal, curID, inst.Cur)
+			}
+			allowed := n.kind.pureChildAdvance() || (fromChild && n.kind.pureChildExit(c, inst, n))
+			fromChild = false
+			if n.doneWhen != nil || !allowed {
+				return nil
+			}
+			var stopped, guarded bool
+			if stopped, err = c.budgetGate(inst, n); err == nil && !stopped {
+				if guarded, err = c.takeGuard(inst, n); err == nil && !guarded {
+					err = n.kind.execute(c, inst, n)
+				}
+			}
+		default:
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if c.lastSeq == before {
+			return nil
+		}
+		if inst.arrivalSeq > before {
+			if err := c.haltAtBreakpoint(curID); err != nil || c.st.breakpoint != nil {
+				return err
+			}
+		}
+		if err := c.haltAtBreakpoint(c.st.order[instances:]...); err != nil || c.st.breakpoint != nil {
+			return err
+		}
+	}
+	return errors.New("engine did not settle")
+}
+
+func planHasExternalEffects(p EdgePlan) bool {
+	for _, step := range p.Steps {
+		for _, ef := range step.Effects {
+			if ef.Kind != "inc" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // driveAfterDecision drives after a verb journaled its own decision for in
@@ -2250,10 +2375,50 @@ func (c *cycle) reloadWith(pre *prefolded, recs []JournalRecord) error {
 	if err := c.migrate(def); err != nil {
 		return err
 	}
+	c.e.setRecordedAssetRoot(c.run, c.recordedAssetRoot())
 	if err := c.loseForkOrphans(); err != nil {
 		return err
 	}
 	return c.bindSegment(c.caller)
+}
+
+func (e *Engine) setRecordedAssetRoot(run RunID, root string) {
+	if e == nil || run == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.recordedAssets == nil {
+		e.recordedAssets = map[RunID]string{}
+	}
+	e.recordedAssets[run] = root
+}
+
+func (e *Engine) recordedAssetRoot(run RunID) string {
+	if e == nil || run == "" {
+		return ""
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.recordedAssets[run]
+}
+
+// recordedAssetRoot returns the run's recorded top-level asset root when
+// non-empty and consistent across every recorded per-definition root.
+func (c *cycle) recordedAssetRoot() string {
+	if c == nil || c.st == nil || c.st.started == nil {
+		return ""
+	}
+	root := c.st.started.Assets
+	if root == "" {
+		return ""
+	}
+	for _, r := range c.st.started.AssetRoots {
+		if r != "" && r != root {
+			return ""
+		}
+	}
+	return root
 }
 
 // transit performs the chosen edge: external effects in order, then scope
@@ -2794,6 +2959,15 @@ func replayOf(in *instance, u *SubmittedData) Submission {
 }
 
 func (b base) execute(c *cycle, in *instance, n *node) error { return c.unsupported(in, n, b.name) }
+func (b base) pureChildAdvance() bool                        { return false }
+func (b base) pureChildExit(*cycle, *instance, *node) bool   { return false }
+func (k *terminalKind) pureChildAdvance() bool               { return true }
+func (k *subKind) pureChildAdvance() bool                    { return false }
+func (k *subKind) pureChildExit(c *cycle, in *instance, n *node) bool {
+	ch := c.st.insts[subChildID(in, n)]
+	return ch != nil && ch.Settled
+}
+func (k *mapKind) pureChildAdvance() bool { return k.src.obs == nil && !k.requery }
 
 func execOps(ops kindOps, b base, c *cycle, in *instance, n *node) error {
 	if ops == nil {

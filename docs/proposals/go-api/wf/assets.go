@@ -272,6 +272,74 @@ func effectiveAssets(d *Def, override string) string {
 	return abs
 }
 
+// resolveWorkspaceAssets prefers a repo-local skills directory under workspace
+// (.agents/skills, then .claude/skills) over an empty or $HOME/global declared
+// asset root when --assets is omitted, provided the candidate satisfies d's
+// declared asset references.
+func resolveWorkspaceAssets(d *Def, workspace string) string {
+	if workspace == "" {
+		return ""
+	}
+	if d != nil && d.assets != "" && !isGlobalAssetRoot(d.assets) {
+		return ""
+	}
+	for _, rel := range []string{filepath.Join(".agents", "skills"), filepath.Join(".claude", "skills")} {
+		candidate := filepath.Join(workspace, rel)
+		info, err := os.Stat(candidate)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		abs := effectiveAssets(nil, candidate)
+		if d != nil && len(assetProblems(d, assetRoots(d, abs))) > 0 {
+			continue
+		}
+		return abs
+	}
+	return ""
+}
+
+// isGlobalAssetRoot reports whether root points under a user-global config/tool
+// directory ($HOME/.claude, $HOME/.codex, $HOME/.agents, $HOME/.gemini,
+// $HOME/.config, $HOME/.local) or standard system install prefixes rather than
+// an intentional project or test asset path.
+func isGlobalAssetRoot(root string) bool {
+	if root == "" {
+		return false
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return false
+	}
+	abs = filepath.Clean(abs)
+	var homes []string
+	if h := os.Getenv("HOME"); h != "" {
+		if ha, err := filepath.Abs(h); err == nil {
+			homes = append(homes, filepath.Clean(ha))
+		}
+	}
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		if ha, err := filepath.Abs(h); err == nil {
+			ha = filepath.Clean(ha)
+			if !slices.Contains(homes, ha) {
+				homes = append(homes, ha)
+			}
+		}
+	}
+	var bases []string
+	for _, home := range homes {
+		for _, sub := range []string{".claude", ".codex", ".agents", ".gemini", ".config", ".local"} {
+			bases = append(bases, filepath.Join(home, sub))
+		}
+	}
+	bases = append(bases, "/usr", "/opt", "/etc")
+	for _, base := range bases {
+		if rel, err := filepath.Rel(base, abs); err == nil && filepath.IsLocal(rel) {
+			return true
+		}
+	}
+	return false
+}
+
 // lintServedAssets checks the selected root without mutating a definition shared by callers.
 func (d *Def) lintServedAssets(root string) []Problem {
 	return d.lintServedAssetRoots(assetRoots(d, root))

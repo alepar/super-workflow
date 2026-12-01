@@ -395,6 +395,14 @@ type stepKind interface {
 	// agent instruction, run a compute, end at a terminal). A kind the Engine
 	// does not run yet classes the step Blocked.
 	execute(c *cycle, in *instance, n *node) error
+	// pureChildAdvance reports whether the state executes purely in the
+	// journal without external observations, commands, or issuing units, so
+	// child CLI wf done may settle it without touching the external world.
+	pureChildAdvance() bool
+	// pureChildExit reports whether an already-spawned composite state may
+	// route a settled child's exit during child CLI wf done without starting
+	// a new child or reading observations.
+	pureChildExit(c *cycle, in *instance, n *node) bool
 }
 
 // RuleID names one lint rule. Callers (tests, bad/ examples) match on the rule

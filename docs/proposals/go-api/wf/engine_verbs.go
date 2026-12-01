@@ -576,6 +576,9 @@ func (e *Engine) DoneEscalated(run RunID, name string, s Submission, escalated [
 			if err := c.emit(in, JournalLateVote, 0, LateVoteData{Name: name, Output: s.Output, Tokens: s.Tokens, Normalized: s.Normalized}); err != nil {
 				return err
 			}
+			if c.e.opts.deferPostSubmit {
+				return nil
+			}
 			return c.drainCleanups()
 		}
 		tok, _ := c.st.tokenForName(name)
@@ -659,6 +662,10 @@ func (e *Engine) refuseMissingOutput(run RunID, name, path string, escalated []D
 		if in.Refusals > 0 && in.RefusalFP == missingOutputFP {
 			if res, err = c.refuse(in, in.node(), reasons, missingOutputFP); err != nil {
 				return err
+			}
+			if c.e.opts.deferPostSubmit {
+				c.advanceSubmitted(in)
+				return nil
 			}
 			return c.drive()
 		}

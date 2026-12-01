@@ -80,7 +80,7 @@ func bootstrap(rs RunStatus, stateDir, nextLine string) string {
 const RulesForAnyAgent = "Rules for this run. Move this run only with the workflow engine's verbs, the commands it prints; ordinary shell work (mkdir, reading files) is your own. " +
 	"By default run a printed command as printed, one per line, with no wait loop around it: the engine's commands wait by themselves. " +
 	"If a command refuses, say what blocked you and what you need: a child with its failed command; a coordinator goes on with next, and reports to the person who started the run when a command asks for a person. " +
-	"Never edit or delete lock, journal or state files (see the lock verb), use flags that bypass a sandbox or approvals, reach a refused permission or approval another way, or address another run's state."
+	"Never edit or delete lock, journal or state files (see the lock verb), use flags that bypass a sandbox or approvals, reach a refused permission or approval another way, or address another run's state — except GitAuthority git add/commit/rebase (no $(...)) on read-only .git, via --escalated."
 
 // whatThisRunDoes is the coordinator bootstrap's statement of the run's work
 // : an unattended run, the commands its coordinator runs, and the
@@ -113,7 +113,7 @@ func (c *cycle) rulesHead() string {
 // the same rules, short, since a coordinator reads every brief it is offered
 // and its tool output caps how many fit (a child that never fetched saw only
 // its brief). It holds no single quote: a pi brief is single-quoted.
-const RulesForSpawnBrief = "Rules for this run: do your assigned task with ordinary tools, and change workflow state only through the workflow commands you are given for this run. Never edit the lock, journal or state files of the workflow, bypass a sandbox or approvals, or start another agent CLI except through the child dispatch of the engine." +
+const RulesForSpawnBrief = "Rules for this run: do your assigned task with ordinary tools, and change workflow state only through the workflow commands you are given for this run. Never edit the lock, journal or state files of the workflow, bypass a sandbox or approvals (except GitAuthority git add/commit/rebase on read-only .git, via --escalated), or start another agent CLI except through the child dispatch of the engine." +
 	" If you are blocked, run your failed command with --reason saying what blocked you and what you need."
 
 // RulesForCoordinators are the coordinator's own rules: how it fans out

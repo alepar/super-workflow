@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### What changed
+
+- Named workflow binaries now defer post-submission external effects, observations, and snapshots from `wf done` to coordinator `wf next`. A child can submit its result from a smaller sandbox without running the coordinator’s Git operations.
+- New runs prefer an installed workspace skills tree over a global default when it satisfies all declared assets. Child commands include the run’s recorded asset root when the run uses a single root.
+
+### Upgrading
+
+- Keep the coordinator driving `wf next` after each submission. A successful `wf done` confirms the submission, and the coordinator runs any deferred work.
+- Pass `--assets <root>` at startup to select a particular tree. Resumes continue to use the recorded assets.
+
 ## v0.5.1
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`

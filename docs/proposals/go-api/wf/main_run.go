@@ -606,6 +606,7 @@ var Subcommands = []Subcommand{
 			}
 			return c.withEngine(row, stateDir, func(x Executor) int {
 				x.(*Engine).opts.operatorChild = c.operatorChild
+				x.(*Engine).opts.deferPostSubmit = c.cfg.named()
 				if err := x.(*Engine).prepareChild(run, "done", f); err != nil {
 					return c.fromError(row.Name, err)
 				}
@@ -2112,9 +2113,14 @@ func (c *cli) engine(stateDir string, opts EngineOptions) (Executor, error) {
 		return strings.Join(parts, " ")
 	}
 	if c.cfg.named() {
+		var eng *Engine
 		line := func(run RunID, verb string, args ...string) string {
-			if c.assets != "" {
-				args = append(args, "--assets", c.assets)
+			assets := c.assets
+			if assets == "" && run != "" && eng != nil && isChildAssetVerb(verb) {
+				assets = eng.recordedAssetRoot(run)
+			}
+			if assets != "" {
+				args = append(args, "--assets", assets)
 			}
 			if c.workspace != "" {
 				args = append(args, "--workspace", c.workspace)
@@ -2137,7 +2143,8 @@ func (c *cli) engine(stateDir string, opts EngineOptions) (Executor, error) {
 		opts.EffectRunner = c.cfg.EffectRunner
 		opts.Progress = c.stderr
 		opts.RunDir = func(run RunID) string { return filepath.Join(stateDir, "runs", string(run)) }
-		return NewEngine(c.fileJournal(stateDir), c.cfg.Adapters, opts), nil
+		eng = NewEngine(c.fileJournal(stateDir), c.cfg.Adapters, opts).(*Engine)
+		return eng, nil
 	}
 	opts.SubmitLine = func(run RunID, token string) string {
 		return strings.Join(append(base("submit", run), "--token", sink.Quote(token), "--output", "<file>"), " ")
@@ -2239,6 +2246,12 @@ func lineArg(s string) string {
 	return sink.Quote(s)
 }
 
+// isChildAssetVerb reports whether verb is an emitted child command that must
+// carry the run's resolved asset root so sandboxed children hash the same tree.
+func isChildAssetVerb(verb string) bool {
+	return verb == "prompt" || verb == "done" || verb == "validate" || verb == "failed"
+}
+
 // isSlot is a <lowercase> placeholder the reader fills in.
 func isSlot(s string) bool {
 	return len(s) > 2 && s[0] == '<' && s[len(s)-1] == '>' && strings.Trim(s[1:len(s)-1], "abcdefghijklmnopqrstuvwxyz") == ""
@@ -2329,6 +2342,13 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		cont = started
 	}
 	deriveAssets := effectiveAssets(d, c.assets)
+	var repoAssets string
+	if c.assets == "" && cont == nil {
+		repoAssets = resolveWorkspaceAssets(d, workspace)
+		if repoAssets != "" {
+			deriveAssets = repoAssets
+		}
+	}
 	if cont != nil && c.assets == "" && cont.Assets != "" {
 		deriveAssets = cont.Assets
 	}
@@ -2419,6 +2439,9 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		}
 		deriveAssets = pred.Assets
 		predRoots = (&cycle{e: &Engine{}, st: &runState{started: pred}}).selectedAssetRoots(d)
+	}
+	if live == "" && pred == nil && c.assets == "" && repoAssets != "" {
+		c.assets = repoAssets
 	}
 	roots := assetRoots(d, c.assets)
 	if predRoots != nil {
