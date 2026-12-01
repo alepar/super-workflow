@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## v0.5.2
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.5.2`. GitHub installs use the plugin tag
+`plugin-v0.5.2`. This release adds detached commands on macOS, improves
+paged prompt delivery, and records per-visit graph concurrency.
 
 ### What changed
 
