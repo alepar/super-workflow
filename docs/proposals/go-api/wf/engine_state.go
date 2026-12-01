@@ -281,6 +281,7 @@ type graphState struct {
 	Entry    int
 	Admitted bool
 	Meta     json.RawMessage            `json:",omitempty"`
+	Parallel int                        `json:",omitempty"`
 	Order    []string                   `json:",omitempty"`
 	Nodes    map[string]*graphNodeState `json:",omitempty"`
 	Edges    []EdgeSpec                 `json:",omitempty"`
@@ -841,6 +842,9 @@ func (st *runState) apply(r JournalRecord) error {
 			g.Admitted = true
 			if len(d.Meta) > 0 {
 				g.Meta = slices.Clone(d.Meta)
+			}
+			if d.Parallel > 0 {
+				g.Parallel = d.Parallel
 			}
 		}
 		if d.Trigger != "" {

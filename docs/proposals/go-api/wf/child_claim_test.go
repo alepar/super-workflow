@@ -248,3 +248,53 @@ func TestHermesChildAfterATruncatedBriefIsServed(t *testing.T) {
 		t.Fatalf("the fetch journaled %+v", got)
 	}
 }
+
+func TestEmptyCallerIdentityEmitsNoMismatchFriction(t *testing.T) {
+	empty := hn.Caller{Harness: "agy", FromEnv: true}
+	child1 := hn.Caller{Harness: "agy", Session: "parent", Agent: "child-1", Is: hn.IsChild, FromEnv: true}
+	child2 := hn.Caller{Harness: "agy", Session: "parent", Agent: "child-2", Is: hn.IsChild, FromEnv: true}
+
+	cases := []struct {
+		name         string
+		first, next  hn.Caller
+		wantMismatch bool
+	}{
+		{"empty owner and empty caller", empty, empty, false},
+		{"empty owner and identified caller", empty, child1, true},
+		{"identified owner and empty caller", child1, empty, true},
+		{"disagreeing identified callers", child1, child2, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := clAgentDef("empty-caller")
+			h := newHarness(t, d, nil)
+			run := h.run(d, nil)
+			e := h.e.(*wf.Engine)
+			ins, err := e.HandOutAs(run, 1, wf.Coordinator{Harness: "agy", Session: "parent"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			in := agentsOf(ins)[0]
+			token := claimToken(t, in)
+			if _, err := e.PromptFetchWhole(run, in.Name, token, tc.first); err != nil {
+				t.Fatalf("first fetch: %v", err)
+			}
+			if _, err := e.PromptFetchWhole(run, in.Name, token, tc.next); err != nil {
+				t.Fatalf("second fetch: %v", err)
+			}
+			var mismatches int
+			for _, r := range h.kind(run, wf.JournalDegraded) {
+				if strings.Contains(string(r.Data), string(wf.DegradedChildCaller)) {
+					mismatches++
+				}
+			}
+			want := 0
+			if tc.wantMismatch {
+				want = 1
+			}
+			if mismatches != want {
+				t.Fatalf("caller mismatches = %d, want %d (degraded: %+v)", mismatches, want, h.kind(run, wf.JournalDegraded))
+			}
+		})
+	}
+}

@@ -6,11 +6,14 @@
 
 - Named workflow binaries now defer post-submission external effects, observations, and snapshots from `wf done` to coordinator `wf next`. A child can submit its result from a smaller sandbox without running the coordinator’s Git operations.
 - New runs prefer an installed workspace skills tree over a global default when it satisfies all declared assets. Child commands include the run’s recorded asset root when the run uses a single root.
+- `wf.GraphSpec.Parallel` can set a SpawnGraph visit’s concurrency limit at admission without changing the definition hash. The engine records the limit for resume and replay. A zero or negative value uses the builder’s limit.
+- Child claims with no session or agent identity on either side no longer emit a mismatch when the harness and root agree. The claim token still binds the unit.
 
 ### Upgrading
 
 - Keep the coordinator driving `wf next` after each submission. A successful `wf done` confirms the submission, and the coordinator runs any deferred work.
 - Pass `--assets <root>` at startup to select a particular tree. Resumes continue to use the recorded assets.
+- Use an engine that supports `GraphSpec.Parallel` to drive runs that record a per-visit limit. Older engines ignore that journal field and use the static builder limit.
 
 ## v0.5.1
 

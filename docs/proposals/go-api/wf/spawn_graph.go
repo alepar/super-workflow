@@ -17,9 +17,10 @@ import (
 
 // GraphSpec is the initial bounded DAG returned by a SpawnGraph builder.
 type GraphSpec struct {
-	Nodes []NodeSpec
-	Edges []EdgeSpec
-	Meta  json.RawMessage `json:",omitempty"`
+	Nodes    []NodeSpec
+	Edges    []EdgeSpec
+	Meta     json.RawMessage `json:",omitempty"`
+	Parallel int             `json:",omitempty"`
 }
 
 // GraphDelta is an incremental bounded DAG expansion returned by OnNodeSettled.
@@ -685,9 +686,13 @@ func (o spawnGraphOps[S]) execute(c *cycle, in *instance, n *node) error {
 			held = append(held, ns.Writes)
 		}
 	}
+	parallel := k.parallel
+	if g != nil && g.Parallel > 0 {
+		parallel = g.Parallel
+	}
 	spawnedAny := false
 	for _, id := range g.Order {
-		if k.parallel > 0 && len(active) >= k.parallel {
+		if parallel > 0 && len(active) >= parallel {
 			break
 		}
 		if status[id] != GraphNodePending || !allUpstreamsCompleted(g, status, id) {
@@ -777,13 +782,18 @@ func (o spawnGraphOps[S]) admitInitial(c *cycle, in *instance, n *node, entry in
 	if err != nil {
 		return true, c.fail(in, n, Refused, []string{err.Error()}, err.Error())
 	}
+	parallel := 0
+	if spec.Parallel > 0 {
+		parallel = spec.Parallel
+	}
 	if err := c.emit(in, JournalGraphExpanded, 0, GraphExpandedData{
-		State: n.name,
-		Entry: entry,
-		Round: 0,
-		Meta:  spec.Meta,
-		Nodes: records,
-		Edges: spec.Edges,
+		State:    n.name,
+		Entry:    entry,
+		Round:    0,
+		Meta:     spec.Meta,
+		Parallel: parallel,
+		Nodes:    records,
+		Edges:    spec.Edges,
 	}); err != nil {
 		return true, err
 	}

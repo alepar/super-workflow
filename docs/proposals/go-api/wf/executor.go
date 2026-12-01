@@ -1360,16 +1360,17 @@ type GraphNodeRecord struct {
 }
 
 // GraphExpandedData is the payload of graph_expanded: Round 0 for the initial
-// GraphSpec admission (with optional Meta) or Round >= 1 for an OnNodeSettled
-// delta triggered by Trigger.
+// GraphSpec admission (with optional Meta and Parallel) or Round >= 1 for an
+// OnNodeSettled delta triggered by Trigger.
 type GraphExpandedData struct {
-	State   string
-	Entry   int
-	Round   int
-	Trigger string            `json:",omitempty"`
-	Meta    json.RawMessage   `json:",omitempty"`
-	Nodes   []GraphNodeRecord `json:",omitempty"`
-	Edges   []EdgeSpec        `json:",omitempty"`
+	State    string
+	Entry    int
+	Round    int
+	Trigger  string            `json:",omitempty"`
+	Meta     json.RawMessage   `json:",omitempty"`
+	Parallel int               `json:",omitempty"`
+	Nodes    []GraphNodeRecord `json:",omitempty"`
+	Edges    []EdgeSpec        `json:",omitempty"`
 }
 
 // GraphNodeDroppedData is the payload of graph_node_dropped: a pending node

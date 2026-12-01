@@ -25,6 +25,11 @@ func sameChild(owner *Claim, who harness.Caller) bool {
 	if owner == nil {
 		return true
 	}
+	if owner.Harness == who.Harness && owner.Root == who.Root &&
+		owner.Session == "" && owner.Agent == "" &&
+		who.Session == "" && who.Agent == "" {
+		return true
+	}
 	// Never across harnesses or roots. Claude currently exposes a shared
 	// parent session, and no child ID in its shell: the default compares an
 	// agent ID only when the harness supplied one. Codex and Hermes match by

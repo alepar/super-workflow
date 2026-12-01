@@ -726,3 +726,126 @@ func TestSpawnGraphCancelSiblingsReplayRewindAndSQLiteCache(t *testing.T) {
 		statusOf(t, st, wf.RunEnded, "sgDone")
 	})
 }
+
+func TestSpawnGraphSpecParallelOverride(t *testing.T) {
+	tmpl := sgChildDef("sg-spec-par-child")
+
+	buildDef := func(name string, staticPar, specPar int) *wf.Def {
+		d := wf.New(name)
+		g := wf.NewSpawnGraph[sgState](d, func(wf.Ctx) (wf.GraphSpec, error) {
+			return wf.GraphSpec{
+				Parallel: specPar,
+				Nodes: []wf.NodeSpec{
+					{ID: "n1", Template: "child", Input: sgIn{Key: "n1"}},
+					{ID: "n2", Template: "child", Input: sgIn{Key: "n2"}},
+					{ID: "n3", Template: "child", Input: sgIn{Key: "n3"}},
+					{ID: "n4", Template: "child", Input: sgIn{Key: "n4"}},
+				},
+			}, nil
+		})
+		g.Template("child", tmpl).Bounds(wf.GraphBounds{MaxNodes: 5, MaxDepth: 1}).Parallel(staticPar)
+		done := wf.NewTerminal[sgDone](d, wf.Success)
+		partial := wf.NewTerminal[sgPartial](d, wf.Partial)
+		g.Join(wf.AllOK(), g.To(done, "met"), g.To(partial, "partial"))
+		return d
+	}
+
+	t.Run("override and fallback", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			static, specPar int
+			wantBatch       int
+		}{
+			{"spec higher than static", 1, 3, 3},
+			{"spec lower than static", 5, 2, 2},
+			{"spec zero falls back to static", 2, 0, 2},
+			{"spec negative falls back to static", 2, -1, 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				d := buildDef("sg-par", tc.static, tc.specPar)
+				h := newHarness(t, d, nil)
+				run := h.run(d, nil)
+				ins := h.next(run)
+				if len(ins) != tc.wantBatch {
+					t.Fatalf("initial batch = %d, want %d", len(ins), tc.wantBatch)
+				}
+			})
+		}
+	})
+
+	t.Run("DefHash excludes GraphSpec.Parallel", func(t *testing.T) {
+		d1 := buildDef("sg-hash", 1, 2)
+		d2 := buildDef("sg-hash", 1, 4)
+		if d1.Hash() != d2.Hash() {
+			t.Fatalf("Def.Hash() changed across GraphSpec.Parallel: %s vs %s", d1.Hash(), d2.Hash())
+		}
+	})
+
+	t.Run("survives resume and replay", func(t *testing.T) {
+		d := buildDef("sg-par-resume", 1, 2)
+		dir := t.TempDir()
+		newEng := func() wf.Executor {
+			return wf.NewEngine(wf.FileJournal(dir), wf.NewAdapters(), wf.EngineOptions{
+				Defs: []*wf.Def{d},
+				RunDir: func(id wf.RunID) string {
+					return filepath.Join(dir, "runs", string(id))
+				},
+			})
+		}
+		e1 := newEng()
+		run, err := e1.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ins1, err := e1.Next(run, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ins1 = withoutEnded(ins1)
+		if len(ins1) != 2 {
+			t.Fatalf("initial batch = %d, want 2 (spec.Parallel overriding static Parallel(1))", len(ins1))
+		}
+		// Reopen a fresh Engine (simulating process restart/resume) and settle one node.
+		e2 := newEng()
+		if _, err := e2.Submit(run, wf.Submission{Token: ins1[0].Token, Child: ins1[0].Child, Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatal(err)
+		}
+		ins2, err := e2.Next(run, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ins2 = withoutEnded(ins2)
+		if len(ins2) != 2 {
+			t.Fatalf("resumed batch = %d, want 2 (remaining active + newly spawned)", len(ins2))
+		}
+		for len(ins2) > 0 {
+			for _, in := range ins2 {
+				if _, err := e2.Submit(run, wf.Submission{Token: in.Token, Child: in.Child, Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ins2, err = e2.Next(run, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ins2 = withoutEnded(ins2)
+		}
+		st, err := e2.Status(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statusOf(t, st, wf.RunEnded, "sgDone")
+
+		recs, err := wf.ReadJournal(dir, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep, err := wf.Replay(recs, d, "")
+		if err != nil {
+			t.Fatalf("Replay: %v", err)
+		}
+		if len(rep.Differences) != 0 || rep.Stop.Kind != "ended" || rep.Retraced == 0 {
+			t.Fatalf("Replay = %+v, want 0 differences and ended", rep)
+		}
+	})
+}
