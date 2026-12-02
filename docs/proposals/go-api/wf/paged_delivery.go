@@ -111,6 +111,19 @@ func (e *Engine) deliverPage(run RunID, name, claim string, who harness.Caller, 
 	}
 	var result PromptPage
 	err := e.withRun(run, func(c *cycle) error {
+		var err error
+		result, err = c.fetchPage(name, claim, who, req, deliver)
+		return err
+	})
+	return result, e.childClaimError(run, "prompt", err)
+}
+
+// fetchPage is deliverPage inside this cycle: the prompt verb calls it for
+// a child, the spawn verb for the child it is about to start (single-shot
+// delivery, one page in an envelope nothing overflows).
+func (c *cycle) fetchPage(name, claim string, who harness.Caller, req PromptPageRequest, deliver func(string) error) (PromptPage, error) {
+	var result PromptPage
+	err := func() error {
 		if !c.st.started.PagedPrompts {
 			return fmt.Errorf("%w: paged prompt delivery is not enabled for this run", ErrRejected)
 		}
@@ -190,8 +203,8 @@ func (e *Engine) deliverPage(run RunID, name, claim string, who harness.Caller, 
 			d.Claim = claim
 		}
 		return c.emit(in, JournalPromptFetched, 0, d)
-	})
-	return result, e.childClaimError(run, "prompt", err)
+	}()
+	return result, err
 }
 
 // feedFrame is the framing every page of a feed ends with: the command that

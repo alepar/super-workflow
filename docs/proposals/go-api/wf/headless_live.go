@@ -39,7 +39,7 @@ func (c *cycle) headlessLive(u *unit) bool {
 	switch c.e.headlessProcess().State(*hs) {
 	case HeadlessExited:
 		return false
-	case HeadlessUnknown:
+	case HeadlessUnknown, HeadlessPending:
 		return !c.pastFetchBound(u)
 	}
 	return true
@@ -88,10 +88,29 @@ func (c *cycle) loseGoneHeadless() error {
 		if hs == nil || !u.State.claimed() || u.Claim == nil || u.Recovery != nil || u.waveClaim() {
 			continue
 		}
-		if c.e.headlessProcess().State(*hs) != HeadlessExited {
-			continue // running, or unknown: the lease decides, not a guess
+		p := c.e.headlessProcess()
+		state := p.State(*hs)
+		if state == HeadlessPending || state == HeadlessDraining {
+			// A single-shot launch whose recovery would start another
+			// child. Pending: its spawn ended after the claim with no
+			// supervisor holding the launch; it is given up, so a
+			// supervisor that was only slow starts no child later (if one
+			// took it meanwhile, the stop reaches its child). Draining:
+			// its child exited and left processes of its group running;
+			// the stop has the supervisor end them, so the wait for the
+			// launch's exit makes progress.
+			_ = p.Stop(*hs)
+			state = p.State(*hs)
+		}
+		if state != HeadlessExited {
+			continue // running, draining, or unknown: the lease decides, not a guess
 		}
 		cause := fmt.Sprintf("the headless %s child of %s (pid %d) exited with no done or failed%s", hs.Harness, u.Name, hs.Pid, errTailText(hs.ErrLog))
+		if hs.Pid == 0 {
+			// A single-shot spawn's launch record with no process: the
+			// spawn ended after the claim and before it recorded a child.
+			cause = fmt.Sprintf("the spawn of the headless %s child of %s claimed the unit and recorded no started process%s", hs.Harness, u.Name, errTailText(hs.ErrLog))
+		}
 		if err := c.offerEnded(in, cause); err != nil {
 			return err
 		}

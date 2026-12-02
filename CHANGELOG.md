@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### What changed
+
+- `wf spawn --single-shot` claims the unit and sends the whole prompt to its headless child on stdin. Recovery waits for the supervisor to confirm that the process group is gone. The host supervisor supports single-shot mode on Linux and macOS.
+- Claude headless stdout logs now contain one JSON event per line.
+
+### Upgrading
+
+- Drive runs that used `--single-shot` with an engine that understands its launch records. A single-shot launch records `headless_started` before the child has a PID and again after the supervisor starts it. Update any tools that read Claude headless stdout as a single JSON object.
+
 ## v0.5.2
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`

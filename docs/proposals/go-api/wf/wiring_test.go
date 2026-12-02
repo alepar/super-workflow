@@ -198,6 +198,29 @@ var wiScenarios = map[string]func(w *wiEnv){
 	"fresh": func(w *wiEnv) {
 		w.start("agent-cli")
 	},
+	// spawnable: a unit of another harness is offered, and its launch is a
+	// program that reads its stdin and exits.
+	"spawnable": func(w *wiEnv) {
+		w.must("run", "family-codex", "--workspace", w.ws, "--run-id", "w1", `--headless-cmd=codex=["cat"]`)
+		w.vars["{claim}"] = w.instructions("next", "w1", "1", "--json")[0].Claim
+		// The child's supervisor writes under the state dir until the child
+		// has exited: wait for that before the test's directory is removed.
+		w.undo = append(w.undo, func() {
+			logs, _ := filepath.Glob(filepath.Join(w.state, "child-logs", "w1", "*.status"))
+			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+				exited := 0
+				for _, f := range logs {
+					var st struct{ Exited bool }
+					if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &st) == nil && st.Exited {
+						exited++
+					}
+				}
+				if exited == len(logs) {
+					return
+				}
+			}
+		})
+	},
 	"stopped": func(w *wiEnv) {
 		w.start("agent-cli")
 		w.must("stop", "w1", "--reason", "move")
@@ -355,6 +378,7 @@ var wiProbes = map[string]wiProbe{
 	"run --child-env-drop": {"none", "run family-codex --run-id w1 --child-env-drop HERDR_*", "run family-codex --run-id w1"},
 	"run --headless-cmd":   {"none", `run family-codex --run-id w1 --headless-cmd codex=["x","{model}"]`, "run family-codex --run-id w1"},
 	"spawn --claim":        {"fresh", "spawn w1 --claim 0123456789abcdef", "spawn w1"},
+	"spawn --single-shot":  {"spawnable", "spawn w1 --claim {claim} --single-shot", "spawn w1 --claim {claim}"},
 	"next --timeout":       {"claimed", "next w1 1 --timeout 100ms", "next w1 1 --timeout 300ms"},
 	"next --json":          {"agent", "next w1 1 --json", "next w1 1"},
 	"next --children":      {"fan-fresh", "next w1 all --children 1 --json", "next w1 all --json"},

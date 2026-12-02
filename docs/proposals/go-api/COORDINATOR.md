@@ -541,6 +541,25 @@ and sets `SUPER_WF_PARENT=<your harness>:<your session>`, which tells the
 child's own CLI it is your child. Children never start children: `spawn` from a
 child is refused, and so is a second `spawn` of a child still running.
 
+`workflow spawn ... --single-shot` puts the unit's whole prompt on the child's
+stdin in place of the brief. The spawn renders the prompt, claims the unit for
+the child it starts and records the fetch, so the child spends no turn reading
+its prompt; it finishes with the `done` and `failed` commands the prompt
+prints. A child that cannot be started after that claim gets the unit's
+recovery offer (section 7a) at once. The spawn records the launch before it
+claims the unit, so a spawn that is cut short after the claim is also offered
+for recovery, by the next command on the run, and does not wait out a lease.
+That command first gives the launch up, so a supervisor that was only slow
+starts no child afterwards; if a child did start, it is stopped and the offer
+comes once its supervisor has recorded that the child and every process of its
+group are gone. The same holds for a single-shot child that exits by itself
+without `done` or `failed`: tool processes it left running are stopped first,
+and its recovery offer comes when they are gone. `--single-shot` works on Linux
+and macOS, where the supervisor can list the child's process group; on any
+other system `spawn --single-shot` is refused before it claims anything, and
+the same command without the flag starts the child. A claude child's stdout log is its event stream,
+one JSON object a line (`--output-format stream-json --verbose`).
+
 At each segment's binding the engine checks every harness its definition can
 reach (a `harness_checked` record): the CLI is on PATH, `--version`, its own
 login check, and, for a Codex coordinator, that a Codex rule lets the spawn

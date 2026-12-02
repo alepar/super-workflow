@@ -1612,6 +1612,12 @@ type HarnessCheckedData struct {
 // and stdout files, and its supervisor's status file (HeadlessProcess),
 // through which every later verb reads its state and asks for its stop.
 // A record without Status (an earlier binary's) is judged by its pid.
+// A single-shot spawn marks its records SingleShot and writes two: before
+// it claims the unit, with no pid (the launch, pending until a supervisor
+// or a stop takes it), and again with the started process. The mark stays
+// on the later record, so every reader of the unit's child, a replay among
+// them, knows its recovery starts a child beside whatever this one left:
+// such a launch is exited only once its whole process group is gone.
 type HeadlessStartedData struct {
 	Name    string
 	Claim   string
@@ -1622,6 +1628,8 @@ type HeadlessStartedData struct {
 	ErrLog  string `json:",omitempty"`
 	Out     string `json:",omitempty"`
 	Status  string `json:",omitempty"`
+	// SingleShot: the spawn claimed the unit for this child (SpawnOptions).
+	SingleShot bool `json:",omitempty"`
 }
 
 // HandOutSpawn is the model and effort a hand-out spawned its child with.

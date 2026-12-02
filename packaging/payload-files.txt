@@ -180,7 +180,9 @@ docs/proposals/go-api/wf/harness_git.go
 docs/proposals/go-api/wf/harness_of.go
 docs/proposals/go-api/wf/harvest.go
 docs/proposals/go-api/wf/hash.go
+docs/proposals/go-api/wf/headless_group.go
 docs/proposals/go-api/wf/headless_live.go
+docs/proposals/go-api/wf/headless_proc_darwin.go
 docs/proposals/go-api/wf/headless_proc_linux.go
 docs/proposals/go-api/wf/headless_proc_other.go
 docs/proposals/go-api/wf/headless_supervisor.go

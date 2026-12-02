@@ -9,6 +9,9 @@ import (
 	"syscall"
 )
 
+// headlessGroupVerified: the supervisor lists a process group through /proc.
+var headlessGroupVerified = true // a var: a test seam
+
 // procStart is the kernel's start time of pid (field 22 of /proc/<pid>/stat,
 // in clock ticks since boot), 0 when it cannot be read.
 func procStart(pid int) uint64 {
@@ -50,12 +53,14 @@ func procLive(pid int, start uint64) bool {
 	return start == 0 || procStart(pid) == start
 }
 
-// groupMembers reports whether a process other than its leader belongs to
-// process group pgid.
-func groupMembers(pgid int) bool {
+// listGroupOS reports, from /proc, whether a process other than its leader
+// belongs to process group pgid. A zombie is no member: it runs nothing. ok
+// is false when /proc could not be listed: nothing was observed. A process
+// whose own stat cannot be read has just gone, and is no member.
+func listGroupOS(pgid int) (members, ok bool) {
 	ents, err := os.ReadDir("/proc")
 	if err != nil {
-		return false
+		return false, false
 	}
 	for _, e := range ents {
 		pid, err := strconv.Atoi(e.Name())
@@ -73,8 +78,8 @@ func groupMembers(pgid int) bool {
 		}
 		// After the command: state, ppid, pgrp.
 		if f := strings.Fields(s[i+1:]); len(f) > 2 && f[0] != "Z" && f[2] == strconv.Itoa(pgid) {
-			return true
+			return true, true
 		}
 	}
-	return false
+	return false, true
 }

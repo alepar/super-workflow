@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -97,6 +98,9 @@ func fakeHeadlessMain() int {
 		time.Sleep(time.Minute)
 		return 0
 	}
+	if os.Getenv("WF_TEST_FAKE_MODE") == "single" {
+		return fakeSingleShot(name, dir)
+	}
 	brief, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 	_, cmdline, _ := strings.Cut(strings.TrimSpace(brief), "&& ")
 	words := strings.Fields(cmdline) // the brief's words carry no quoting in these fixtures
@@ -146,6 +150,32 @@ func fakeHeadlessMain() int {
 }
 
 func must2(s string, _ error) string { return s }
+
+// fakeSingleShot is the fake child of a single-shot spawn: its stdin is the
+// whole prompt, kept in <name>.stdin. It fetches nothing: it writes the
+// result where the prompt says and runs the done command the prompt prints.
+func fakeSingleShot(name, dir string) int {
+	b, _ := io.ReadAll(os.Stdin)
+	text := string(b)
+	_ = os.WriteFile(filepath.Join(dir, name+".stdin"), b, 0o600)
+	out := strings.Trim(regexp.MustCompile(`\S+/out/\S+`).FindString(text), "`'\".,")
+	m := regexp.MustCompile(`(?m)(\S+) (done r1 --claim [0-9a-f]+ --state-dir \S+)`).FindStringSubmatch(text)
+	if out == "" || m == nil {
+		fmt.Fprintln(os.Stderr, "fake: no result path or done command in the prompt:", text)
+		return 4
+	}
+	if err := os.WriteFile(out, []byte(`{"OK":true}`), 0o600); err != nil {
+		fmt.Fprintln(os.Stderr, "fake:", err)
+		return 5
+	}
+	cmd := exec.Command(m[1], strings.Fields(strings.Trim(m[2], "`'\".,"))...)
+	cmd.Env = append(os.Environ(), "WF_TEST_CLI=1", "WF_TEST_FAMILY=1", "WF_TEST_FAKE_HEADLESS=0")
+	if o, err := cmd.CombinedOutput(); err != nil {
+		fmt.Fprintln(os.Stderr, "fake: done:", err, string(o))
+		return 6
+	}
+	return 0
+}
 
 // fakeExecpolicyCheck is `codex execpolicy check --rules F... CMD...` as
 // Codex decides it for one command: allow when a prefix_rule pattern of
@@ -456,6 +486,69 @@ func TestHeadlessPrimitiveCodexToClaude(t *testing.T) {
 	}
 	if strings.Contains(j, "child caller mismatch") {
 		t.Errorf("a correct headless child was noted as a caller mismatch:\n%s", j)
+	}
+}
+
+// Single-shot delivery: the spawn claims the unit and gives the child its
+// whole prompt on stdin, so the child fetches nothing and the run ends.
+func TestHeadlessSingleShot(t *testing.T) {
+	for name, paged := range map[string]bool{"unpaged": false, "paged": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newHeadlessE2E(t, "codex")
+			e.setupCodexRule()
+			t.Setenv("WF_TEST_FAKE_MODE", "single")
+			e.must("run", "family-claude", "--run-id", "r1", "--workspace", e.ws, fmt.Sprintf("--paged-prompts=%v", paged))
+			claim, _ := e.offer("claude")
+			out := e.must("spawn", "r1", "--claim", claim, "--single-shot")
+			if !strings.Contains(out, "started clAsk#1 on claude: pid ") {
+				t.Fatalf("spawn: %s", out)
+			}
+			j := e.waitJournal(`"run_ended"`)
+			if !strings.Contains(j, `"Outcome":"success"`) {
+				t.Fatalf("the run did not end in success:\n%s", j)
+			}
+			stdin, err := os.ReadFile(filepath.Join(e.fakes, "claude.stdin"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(stdin), "Say hello.") || strings.Contains(string(stdin), "You are a child agent for one unit of work. Run the command above") {
+				t.Errorf("the child's stdin is not its whole prompt:\n%s", stdin)
+			}
+			if n := strings.Count(j, `"prompt_fetched"`); n != 1 {
+				t.Errorf("want the spawn's one prompt_fetched, got %d:\n%s", n, j)
+			}
+			argv, _ := e.fake("claude")
+			if got := strings.Join(argv, " "); !strings.Contains(got, "--output-format stream-json --verbose") {
+				t.Errorf("claude argv does not stream its events: %s", got)
+			}
+			session := argv[slices.Index(argv, "--session-id")+1]
+			if !strings.Contains(j, `"Harness":"claude","Session":"coord-x","Agent":"`+session+`"},"KindName":"attempt_started"`) {
+				t.Errorf("the spawn did not claim the unit for its child (session %s):\n%s", session, j)
+			}
+			if strings.Contains(j, "child caller mismatch") {
+				t.Errorf("the child was noted as a caller mismatch:\n%s", j)
+			}
+		})
+	}
+}
+
+// A single-shot spawn whose child cannot start has claimed the unit: the
+// attempt is offered for recovery, not left claimed with no child.
+func TestHeadlessSingleShotStartFailure(t *testing.T) {
+	e := newHeadlessE2E(t, "codex")
+	e.setupCodexRule()
+	e.must("run", "family-claude", "--run-id", "r1", "--workspace", e.ws)
+	claim, _ := e.offer("claude")
+	// The CLI is gone by the spawn, and no other claude on PATH stands in.
+	if err := os.Remove(filepath.Join(e.fakes, "claude")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", e.fakes)
+	if code, out, _ := e.call("spawn", "r1", "--claim", claim, "--single-shot"); code == 0 {
+		t.Fatalf("spawn of a missing CLI succeeded: %s", out)
+	}
+	if j := e.journal(); !strings.Contains(j, "its headless child could not be started") {
+		t.Errorf("the claimed unit was not offered for recovery:\n%s", j)
 	}
 }
 

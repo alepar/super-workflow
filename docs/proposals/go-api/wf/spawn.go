@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -51,7 +52,9 @@ type HeadlessProcess interface {
 	// State is the recorded child's state now.
 	State(h HeadlessStartedData) HeadlessState
 	// Stop asks for the child's process group to be stopped and returns:
-	// TERM, then KILL after killGrace if any of it remains.
+	// TERM, then KILL after killGrace if any of it remains. A launch no
+	// supervisor holds yet is given up: no child is started for it later.
+	// The child may still run when Stop returns: State says when it exited.
 	Stop(h HeadlessStartedData) error
 	// Sandboxed is the per-command sandbox this process runs inside, "" for
 	// none: a child started from it would be confined by it.
@@ -64,12 +67,26 @@ type HeadlessState int
 const (
 	// HeadlessRunning: the child runs, by a fresh supervisor heartbeat.
 	HeadlessRunning HeadlessState = iota
-	// HeadlessExited: the child exited (or its status file is gone).
+	// HeadlessExited: the child exited (or its status file is gone). For a
+	// single-shot launch (HeadlessStartedData.SingleShot) it says more:
+	// nothing of the launch runs or can start any more.
 	HeadlessExited
 	// HeadlessUnknown: the heartbeat is stale and no exit was recorded (a
 	// suspended host, a killed supervisor). It counts as still running: the
 	// unit's lease, not a guess, decides what happens to it.
 	HeadlessUnknown
+	// HeadlessPending: a launch was recorded with no process (a single-shot
+	// spawn's first record) and no supervisor holds it yet. A supervisor may
+	// still take it and start the child, so it is not exited: Stop gives
+	// such a launch up, and only then does it read as exited.
+	HeadlessPending
+	// HeadlessDraining: the child of a single-shot launch exited and
+	// processes of its group still run, by its supervisor's word. Its work
+	// is over and it is not yet safe to start another child for the unit:
+	// Stop has the supervisor end the group, and the launch reads as exited
+	// once the group is gone. Only a record marked SingleShot reads so; any
+	// other record is exited when its child is, as before.
+	HeadlessDraining
 )
 
 // osProcess is the HeadlessProcess of the host: the spawn verb starts this
@@ -89,7 +106,24 @@ func (osProcess) State(h HeadlessStartedData) HeadlessState {
 		}
 		return HeadlessExited
 	}
-	return supervisedState(h.Status)
+	if h.Pid == 0 {
+		// A launch recorded before its process: until a supervisor or a
+		// Stop creates the status file, either may still take it.
+		if _, err := os.Stat(h.Status); errors.Is(err, os.ErrNotExist) {
+			return HeadlessPending
+		}
+	}
+	state := supervisedState(h.Status)
+	if h.SingleShot && state == HeadlessExited && !supervisedQuiet(h.Status) {
+		// The child exited and its supervisor has not said the group is
+		// gone: draining while that supervisor lives, unknown when it
+		// does not (the lease decides, not a guess).
+		if supervisorBeats(h.Status) {
+			return HeadlessDraining
+		}
+		return HeadlessUnknown
+	}
+	return state
 }
 
 // Stop writes the stop request the supervisor watches. A record from before
@@ -98,7 +132,10 @@ func (osProcess) Stop(h HeadlessStartedData) error {
 	if h.Status == "" {
 		return killGroup(h.Pid, h.Start)
 	}
-	return os.WriteFile(headlessStopPath(h.Status), []byte("stop\n"), 0o600)
+	if err := os.WriteFile(headlessStopPath(h.Status), []byte("stop\n"), 0o600); err != nil {
+		return err
+	}
+	return abandonHeadlessLaunch(h.Status)
 }
 
 // killGroup sends the process group of pid SIGTERM, then SIGKILL after
@@ -177,10 +214,30 @@ func spawnSandboxFix(coord string, ruled bool) string {
 // refused (children do not fan out), and so is a call from inside a
 // per-command sandbox, where the child would be confined and hang.
 func (e *Engine) Spawn(run RunID, claim string, co Coordinator, environ []string) (SpawnResult, error) {
+	return e.SpawnWith(run, claim, co, environ, SpawnOptions{})
+}
+
+// SpawnOptions are the choices of one spawn.
+type SpawnOptions struct {
+	// SingleShot gives the child its whole prompt on stdin in place of the
+	// brief that tells it to fetch one: the spawn renders the prompt, claims
+	// the unit for the child it starts and journals the fetch, so the child
+	// spends no turn reading its prompt. The child finishes with the same
+	// done and failed commands, which the prompt prints.
+	SingleShot bool
+}
+
+// SpawnWith is Spawn with options.
+func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []string, o SpawnOptions) (SpawnResult, error) {
 	var res SpawnResult
 	err := e.withRun(run, func(c *cycle) error {
 		if claim == "" {
 			return fmt.Errorf("%w: spawn: --claim is required", ErrRejected)
+		}
+		if o.SingleShot && !headlessGroupVerified && c.e.opts.HeadlessProcess == nil {
+			// Refused before anything is claimed: the unit stays offered,
+			// and the same command without the flag starts its child.
+			return fmt.Errorf("%w: spawn: --single-shot is not supported on %s: the child's supervisor cannot list a process group here, so it could not say when a child's tool processes are gone before the unit is restarted; run the spawn command without --single-shot", ErrRejected, runtime.GOOS)
 		}
 		if parent := envValue(environ, harness.ParentVar); parent != "" {
 			return fmt.Errorf("%w: spawn: this is a headless child of %s; a child does not start children", ErrRejected, parent)
@@ -211,7 +268,6 @@ func (e *Engine) Spawn(run RunID, claim string, co Coordinator, environ []string
 			return fmt.Errorf("%w: spawn: harness %s has no headless launch", ErrRejected, target)
 		}
 		d := c.dispatchForOffer(in, u, claim)
-		brief := c.brief(claim)
 		errLog := u.errLogOf(claim)
 		if errLog == "" {
 			errLog = c.childErrLog(claim)
@@ -224,18 +280,41 @@ func (e *Engine) Spawn(run RunID, claim string, co Coordinator, environ []string
 		if err := makeChildLogDir(c.e.opts.StateRoot, filepath.Dir(errLog)); err != nil {
 			return fmt.Errorf("spawn: create the child log directory: %w", err)
 		}
-		if err := os.WriteFile(briefFile, []byte(brief), 0o600); err != nil {
-			return fmt.Errorf("spawn: write the brief: %w", err)
-		}
 		session := hl.HeadlessSession(claim)
-		hs := harness.HeadlessSpawn{Model: d.Model, Effort: d.Effort, Session: session, Workspace: c.workspace(), StateDir: c.e.opts.StateRoot, WF: c.e.opts.Binary}
-		argv, err := headlessArgv(c.headless(), target, hl, hs, c.run, u.Name)
-		if err != nil {
-			return err
-		}
 		parent := u.HandSession
 		if parent == "" {
 			parent = "wf-" + claim // a sessionless coordinator: still never the child's own
+		}
+		started := HeadlessStartedData{Name: u.Name, Claim: claim, Harness: target, Session: session, ErrLog: errLog, Out: outFile, Status: statusFile, SingleShot: o.SingleShot}
+		brief := c.brief(claim)
+		if o.SingleShot {
+			// The launch is recorded before the claim, with no process yet:
+			// its status file does not exist, which reads as an exited
+			// child. So a spawn that ends anywhere between the claim and
+			// the record of the started process (a failed write, a killed
+			// verb) leaves a claimed unit whose child is gone, and the next
+			// cycle gives the launch up and offers its recovery
+			// (loseGoneHeadless) instead of waiting out its lease. A verb
+			// killed after the child started leaves the same record, and it
+			// names the status file the child's supervisor keeps: the child
+			// is read as running, and stopped, through it, though its pid
+			// was never journaled. A failure this call still sees is
+			// offered at once (spawnFailed).
+			if err := c.emit(in, JournalHeadlessStarted, 0, started); err != nil {
+				return err
+			}
+			var err error
+			if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}); err != nil {
+				return c.spawnFailed(in, o, started, err)
+			}
+		}
+		if err := os.WriteFile(briefFile, []byte(brief), 0o600); err != nil {
+			return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write the brief: %w", err))
+		}
+		hs := harness.HeadlessSpawn{Model: d.Model, Effort: d.Effort, Session: session, Workspace: c.workspace(), StateDir: c.e.opts.StateRoot, WF: c.e.opts.Binary}
+		argv, err := headlessArgv(c.headless(), target, hl, hs, c.run, u.Name)
+		if err != nil {
+			return c.spawnFailed(in, o, started, err)
 		}
 		env := append(childEnv(environ, c.headless(), target, hl), harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent, harness.ClaimVar+"="+claim)
 		dir := c.workspace()
@@ -244,18 +323,75 @@ func (e *Engine) Spawn(run RunID, claim string, co Coordinator, environ []string
 		}
 		pid, start, err := p.Start(argv, env, dir, briefFile, outFile, errLog, statusFile)
 		if err != nil {
-			return fmt.Errorf("%w: spawn: start %s: %v", ErrRejected, argv[0], err)
+			return c.spawnFailed(in, o, started, fmt.Errorf("%w: spawn: start %s: %v", ErrRejected, argv[0], err))
 		}
-		started := HeadlessStartedData{Name: u.Name, Claim: claim, Harness: target, Pid: pid, Start: start, Session: session, ErrLog: errLog, Out: outFile, Status: statusFile}
+		started.Pid, started.Start = pid, start
 		if err := c.emit(in, JournalHeadlessStarted, 0, started); err != nil {
-			_ = p.Stop(started) // unrecorded, it would run unwatched
-			return err
+			if !o.SingleShot {
+				_ = p.Stop(started) // unrecorded, it would run unwatched
+			}
+			return c.spawnFailed(in, o, started, err)
 		}
 		res = SpawnResult{Unit: u.Name, Harness: target, Pid: pid, Session: session, ErrLog: errLog}
 		return nil
 	})
 	return res, err
 }
+
+// singleShotPrompt is the whole prompt of the unit handed out with claim, as
+// its child who gets it on stdin: the fetch the child would have made, made
+// for it. A paged run serves its feed as one page in an envelope nothing
+// overflows, so the text is the same feed a fetching child reads.
+func (c *cycle) singleShotPrompt(name, claim string, who harness.Caller) (string, error) {
+	head := toolWorkdirAdvice(c.workspace())
+	if c.st.started.PagedPrompts {
+		page, err := c.fetchPage(name, claim, who, PromptPageRequest{Envelope: wholePromptEnvelope}, nil)
+		return head + page.Delivered, err
+	}
+	f, err := c.fetchPrompt(name, claim, who, true)
+	return head + f.Prompt, err
+}
+
+// wholePromptEnvelope is the envelope of a prompt read from a file or a
+// pipe: no tool output cap cuts it, so every prompt is one page.
+var wholePromptEnvelope = harness.PromptEnvelope{Bytes: 1 << 30, Lines: 1 << 30, Columns: 1 << 20}
+
+// spawnFailed is err from a spawn that recorded no running child. A
+// single-shot spawn recorded its launch, and may have claimed the unit, by
+// then. The launch is stopped: given up if no supervisor holds it, so none
+// starts a child for it later, else its child is asked to stop. Once the
+// launch reads as exited (for a single-shot launch: the child and every
+// process of its group gone, by its supervisor's word), a claimed unit's
+// attempt is offered for recovery at once. While it does not (a tool
+// process still being stopped, a supervisor that cannot be read), or when
+// the offer cannot be written, nothing is offered here: the launch record
+// has a later cycle offer it then.
+func (c *cycle) spawnFailed(in *instance, o SpawnOptions, launch HeadlessStartedData, err error) error {
+	if !o.SingleShot {
+		return err
+	}
+	p := c.e.headlessProcess()
+	_ = p.Stop(launch)
+	gone := false
+	for deadline := time.Now().Add(spawnStopWait); ; time.Sleep(headlessPoll / 4) {
+		if gone = p.State(launch) == HeadlessExited; gone || !time.Now().Before(deadline) {
+			break
+		}
+	}
+	u := in.Unit
+	if !gone || in.Settled || u == nil || !u.State.claimed() || u.Claim == nil || u.Recovery != nil {
+		return err
+	}
+	if e := c.offerEnded(in, "its headless child could not be started: "+err.Error()); e != nil {
+		return errors.Join(err, e)
+	}
+	return err
+}
+
+// spawnStopWait is how long a failed single-shot spawn waits for the child
+// it stopped to exit before it leaves the recovery offer to a later cycle
+// (a var: a test seam).
+var spawnStopWait = 2*killGrace + 2*time.Second
 
 // childEnv is the environment a child of harness target starts with, and
 // the one its preflight checks: environ with every harness's identity and

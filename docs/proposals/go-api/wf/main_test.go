@@ -964,7 +964,7 @@ usage: workflow <subcommand> [args]
   recover  --state-dir dir --assets dir --workspace dir answer a unit's recovery offer: resume (the same child continues, where the harness can), restart or give-up
   status   --state-dir dir --assets dir --workspace dir --json --full print one line per subagent unit and a totals line (--json: the RunStatus as JSON); from an agent's shell on a running run, one line that says to run next (--full: the whole view)
   heartbeat --state-dir dir --assets dir --workspace dir --session s --note text answer a stall: active <name> [--note <work you saw>], died <name>, or died --session <id> for a gone coordinator's orphans
-  spawn    --state-dir dir --assets dir --workspace dir --claim token start the headless child of a unit of another harness than the coordinator's, handed out with --claim (the command next prints for it); returns at once
+  spawn    --state-dir dir --assets dir --workspace dir --claim token --single-shot start the headless child of a unit of another harness than the coordinator's, handed out with --claim (the command next prints for it); returns at once
   explain  --state-dir dir --assets dir --workspace dir explain a unit with its transition, route, checks and effects
   journal  --state-dir dir --assets dir --workspace dir print the journal as JSON Lines
   lock     --state-dir dir --assets dir --workspace dir --json say whether a process holds the run's lock now, and who last held it (read without taking it)

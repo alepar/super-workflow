@@ -986,12 +986,13 @@ var Subcommands = []Subcommand{
 	},
 	{
 		Name:    "spawn",
-		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--claim token"},
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--claim token", "--single-shot"},
 		Summary: "start the headless child of a unit of another harness than the coordinator's, handed out with --claim (the command next prints for it); returns at once",
 		handle:  (*cli).drive,
 		subject: "run id",
 		define: func(fs *flag.FlagSet, f *flags) {
 			fs.StringVar(&f.claim, "claim", "", "the claim token next printed in the spawn command")
+			fs.BoolVar(&f.singleShot, "single-shot", false, "give the child its whole prompt on stdin, claimed for it here, in place of the brief that tells it to fetch one")
 		},
 		act: func(c *cli, row Subcommand, stateDir string, run RunID, f *flags) int {
 			if f.claim == "" {
@@ -1005,7 +1006,7 @@ var Subcommands = []Subcommand{
 				}
 			}
 			return c.withEngine(row, stateDir, func(x Executor) int {
-				res, err := x.(*Engine).Spawn(run, f.claim, co, environ)
+				res, err := x.(*Engine).SpawnWith(run, f.claim, co, environ, SpawnOptions{SingleShot: f.singleShot})
 				if err != nil {
 					return c.fromError(row.Name, err)
 				}
@@ -1433,6 +1434,7 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 // flags is what one run-driving subcommand accepts.
 type flags struct {
 	pagedPrompts                                                      bool
+	singleShot                                                        bool // spawn --single-shot
 	pagedPromptsSet                                                   bool // --paged-prompts was given, true or false
 	haltBefore                                                        []string
 	page                                                              int

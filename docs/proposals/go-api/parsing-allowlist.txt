@@ -307,8 +307,8 @@ call	wf/harvest.go	allocationRunDir	strings.Cut	1	F11 run dir recovered from pat
 call	wf/harvest.go	allocationRunDir	strings.LastIndex	1	F11 run dir recovered from paths
 call	wf/harvest.go	harvestRunDir	strings.LastIndex	1	F11 run dir recovered from paths
 call	wf/headless_live.go	errTailText	strings.Join	1	seed, unclassified
-call	wf/headless_proc_linux.go	groupMembers	strings.Fields	1	F12 /proc stat
-call	wf/headless_proc_linux.go	groupMembers	strings.LastIndexByte	1	F12 /proc stat
+call	wf/headless_proc_linux.go	listGroupOS	strings.Fields	1	F12 /proc stat
+call	wf/headless_proc_linux.go	listGroupOS	strings.LastIndexByte	1	F12 /proc stat
 call	wf/headless_proc_linux.go	procLive	strings.Fields	1	F12 /proc stat
 call	wf/headless_proc_linux.go	procLive	strings.LastIndexByte	1	F12 /proc stat
 call	wf/headless_proc_linux.go	procStart	strings.Fields	1	F12 /proc stat
@@ -515,7 +515,7 @@ call	wf/snapshot_trust.go	snapshotStore.trustedPacks	strings.Fields	1	F12 own tr
 call	wf/snapshot_trust.go	snapshotStore.trustedPacks	strings.HasPrefix	1	F12 own trust file
 call	wf/snapshot_trust.go	snapshotStore.trustedPacks	strings.HasSuffix	1	F12 own trust file
 call	wf/snapshot_trust.go	snapshotStore.trustedPacks	strings.Split	1	F12 own trust file
-call	wf/spawn.go	Engine.Spawn	strings.TrimSuffix	1	F7 spawn prefix, shell words
+call	wf/spawn.go	Engine.SpawnWith	strings.TrimSuffix	1	F7 spawn prefix, shell words
 call	wf/spawn.go	ParseHeadlessCmd	strings.Cut	1	F7 spawn prefix, shell words
 call	wf/spawn.go	ParseHeadlessCmd	strings.Join	1	F7 spawn prefix, shell words
 call	wf/spawn.go	envValue	strings.Cut	1	F7 spawn prefix, shell words

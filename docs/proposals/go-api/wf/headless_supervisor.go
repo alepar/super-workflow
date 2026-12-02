@@ -39,12 +39,20 @@ const headlessPoll = 200 * time.Millisecond
 // headlessStatus is the supervisor's status file: the child's pid and start
 // time once it runs, then its exit. Err is why the child could not start.
 type headlessStatus struct {
-	Pid    int       `json:",omitempty"`
-	Start  uint64    `json:",omitempty"`
-	Exited bool      `json:",omitempty"`
-	Code   int       `json:",omitempty"`
-	At     time.Time `json:",omitzero"`
-	Err    string    `json:",omitempty"`
+	// Starting: a supervisor holds the launch and has not started the child
+	// yet. Whoever creates the status file owns the launch (claimHeadlessLaunch).
+	Starting bool      `json:",omitempty"`
+	Pid      int       `json:",omitempty"`
+	Start    uint64    `json:",omitempty"`
+	Exited   bool      `json:",omitempty"`
+	Code     int       `json:",omitempty"`
+	At       time.Time `json:",omitzero"`
+	Err      string    `json:",omitempty"`
+	// Quiet: nothing of this launch runs or can start any more. The child
+	// exited and its process group is empty, or no child was ever started.
+	// Exited alone says only that the child itself exited: its tool
+	// processes may still run, while the supervisor stops them.
+	Quiet bool `json:",omitempty"`
 }
 
 // headlessAlivePath is the supervisor's heartbeat file, beside its status
@@ -116,7 +124,8 @@ func startSupervised(argv, env []string, dir, stdin, stdout, stderr, status stri
 
 // supervisedState is a supervised child's state from its supervisor's files:
 // exited when it recorded the exit or its status file is gone, running on a
-// fresh heartbeat, else unknown.
+// fresh heartbeat (a supervisor that holds the launch and has not started
+// the child yet among them), else unknown.
 func supervisedState(status string) HeadlessState {
 	st, err := readHeadlessStatus(status)
 	switch {
@@ -127,11 +136,26 @@ func supervisedState(status string) HeadlessState {
 	case st.Exited || st.Err != "":
 		return HeadlessExited
 	}
-	info, err := os.Stat(headlessAlivePath(status))
-	if err == nil && time.Since(info.ModTime()) <= headlessStaleBeats*headlessBeat {
+	if supervisorBeats(status) {
 		return HeadlessRunning
 	}
 	return HeadlessUnknown
+}
+
+// supervisorBeats reports whether the supervisor of status touched its
+// heartbeat file within the stale bound: it is still there.
+func supervisorBeats(status string) bool {
+	info, err := os.Stat(headlessAlivePath(status))
+	return err == nil && time.Since(info.ModTime()) <= headlessStaleBeats*headlessBeat
+}
+
+// supervisedQuiet reports whether the supervisor of status said nothing of
+// its launch runs or can start any more (headlessStatus.Quiet). It is the
+// supervisor's word alone: a reader that cannot see the child's pids, or a
+// supervisor that died before it said so, gets false.
+func supervisedQuiet(status string) bool {
+	st, err := readHeadlessStatus(status)
+	return err == nil && st.Quiet
 }
 
 func readHeadlessStatus(path string) (headlessStatus, error) {
@@ -166,6 +190,55 @@ func writeHeadlessStatus(path string, st headlessStatus) error {
 		return werr
 	}
 	return os.Rename(tmp.Name(), path)
+}
+
+// claimHeadlessLaunch creates the status file path holding st, and reports
+// false when it already exists. The file's creation is the fence of one
+// launch: a supervisor creates it before it starts the child, and a verb
+// that gives the launch up creates it instead (abandonHeadlessLaunch), so
+// exactly one of them holds the launch and a supervisor that comes second
+// starts nothing. The file is linked into place whole, so no reader sees it
+// empty.
+func claimHeadlessLaunch(path string, st headlessStatus) (bool, error) {
+	b, err := json.Marshal(st)
+	if err != nil {
+		return false, err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
+		return false, err
+	}
+	defer os.Remove(tmp.Name())
+	_, werr := tmp.Write(b)
+	if werr == nil {
+		werr = tmp.Sync()
+	}
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		return false, werr
+	}
+	switch err := os.Link(tmp.Name(), path); {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, os.ErrExist):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// headlessAbandoned is the Err of a launch given up before any supervisor
+// held it.
+const headlessAbandoned = "the launch was given up before its supervisor started a child"
+
+// abandonHeadlessLaunch gives up the launch of status if no supervisor holds
+// it yet: after it, a supervisor of that launch starts no child. It does
+// nothing to a launch a supervisor holds, which the stop request reaches.
+func abandonHeadlessLaunch(status string) error {
+	_, err := claimHeadlessLaunch(status, headlessStatus{Exited: true, Code: 127, At: time.Now(), Err: headlessAbandoned, Quiet: true})
+	return err
 }
 
 // touch sets path's modification time to now, creating it if need be.
@@ -237,8 +310,18 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "usage: %s --status <path> --dir <dir> --stdin <path> --stdout <path> --stderr <path> [--beat <d>] -- argv...\n", HeadlessSupervisorVerb)
 		return 2
 	}
+	// The launch is this supervisor's only once it created the status file:
+	// one given up meanwhile, or held by another supervisor, starts nothing.
+	_ = touch(headlessAlivePath(status))
+	if mine, err := claimHeadlessLaunch(status, headlessStatus{Starting: true}); err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, err)
+		return 2
+	} else if !mine {
+		fmt.Fprintf(stderr, "%s: the launch of %s is given up or held by another supervisor: starting nothing\n", HeadlessSupervisorVerb, status)
+		return 0
+	}
 	fail := func(err error) int {
-		if werr := writeHeadlessStatus(status, headlessStatus{Exited: true, Code: 127, At: time.Now(), Err: err.Error()}); werr != nil {
+		if werr := writeHeadlessStatus(status, headlessStatus{Exited: true, Code: 127, At: time.Now(), Err: err.Error(), Quiet: true}); werr != nil {
 			fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, werr)
 			return 2
 		}
@@ -280,12 +363,13 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 	tick := time.NewTicker(headlessPoll)
 	defer tick.Stop()
 	exited, lastBeat := false, time.Now()
+	var end headlessStatus
 	var termAt time.Time
 	for {
 		select {
 		case code := <-done:
 			exited = true
-			end := running
+			end = running
 			end.Exited, end.Code, end.At = true, code, time.Now()
 			if err := writeHeadlessStatus(status, end); err != nil {
 				fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, err)
@@ -293,6 +377,13 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 		case <-tick.C:
 		}
 		if exited && !groupMembers(pid) {
+			// The whole group is gone, by an observation that succeeded
+			// (groupMembers is true for a group that could not be
+			// observed): only now is the launch quiet.
+			end.Quiet = true
+			if err := writeHeadlessStatus(status, end); err != nil {
+				fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, err)
+			}
 			return 0
 		}
 		if now := time.Now(); now.Sub(lastBeat) >= beat {

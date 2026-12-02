@@ -386,9 +386,26 @@ func (e *Engine) promptFetch(run RunID, name, claim string, who harness.Caller, 
 	if err := e.ChildVerbCheck(run, "prompt", name, claim, who); err != nil {
 		return PromptFetch{}, e.childClaimError(run, "prompt", err)
 	}
-	var text string
 	var f PromptFetch
 	err := e.withRun(run, func(c *cycle) error {
+		var err error
+		f, err = c.fetchPrompt(name, claim, who, whole)
+		return err
+	})
+	if err != nil {
+		return PromptFetch{}, e.childClaimError(run, "prompt", err)
+	}
+	return f, nil
+}
+
+// fetchPrompt is a prompt fetch of an unpaged run inside this cycle: it
+// renders the unit's prompt, claims a handed unit for who and journals the
+// fetch. The prompt verb calls it for a child; the spawn verb calls it for
+// the child it is about to start (single-shot delivery).
+func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole bool) (PromptFetch, error) {
+	var text string
+	var f PromptFetch
+	err := func() error {
 		in, u, fetched, err := c.fetchable(name, claim, who)
 		if err != nil {
 			return err
@@ -476,9 +493,9 @@ func (e *Engine) promptFetch(run RunID, name, claim string, who harness.Caller, 
 			bind = claim
 		}
 		return c.emit(in, JournalPromptFetched, 0, PromptFetchedData{Name: name, Claim: bind, Caller: callerClaim(who), PromptDir: promptDir, Whole: whole, PromptHash: f.PromptHash, PromptShapeHash: f.PromptShapeHash})
-	})
+	}()
 	if err != nil {
-		return PromptFetch{}, e.childClaimError(run, "prompt", err)
+		return PromptFetch{}, err
 	}
 	f.Delivered = text
 	return f, nil

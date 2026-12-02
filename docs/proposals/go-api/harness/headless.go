@@ -138,6 +138,9 @@ func (codex) HeadlessLogin() ([]string, func([]byte, int) bool) {
 // the workflow binary, reads, and writes under the state dir. The user's own
 // settings still apply (their allow rules add to it). The brief goes on
 // stdin: --allowedTools is variadic and would swallow a trailing prompt.
+// Its stdout is the stream of its events, one JSON object a line, as it
+// works (print mode streams only with --verbose), so the log the spawn
+// verb keeps shows a running child.
 func (claude) HeadlessArgv(s HeadlessSpawn) []string {
 	argv := []string{"claude", "-p"}
 	if s.Model != "" {
@@ -149,7 +152,7 @@ func (claude) HeadlessArgv(s HeadlessSpawn) []string {
 	if s.Session != "" {
 		argv = append(argv, "--session-id", s.Session)
 	}
-	argv = append(argv, "--permission-mode", "dontAsk", "--add-dir", s.StateDir, "--output-format", "json", "--allowedTools")
+	argv = append(argv, "--permission-mode", "dontAsk", "--add-dir", s.StateDir, "--output-format", "stream-json", "--verbose", "--allowedTools")
 	if s.WF != "" {
 		argv = append(argv, "Bash("+s.WF+" *)")
 	}

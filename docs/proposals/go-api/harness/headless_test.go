@@ -55,7 +55,7 @@ func TestHeadlessArgvAsksForNativeProtections(t *testing.T) {
 	}
 	s.Model, s.Effort, s.Session = "fable", "high", "u-1"
 	got = strings.Join(harness.HeadlessFor("claude").HeadlessArgv(s), " ")
-	want = `claude -p --model fable --effort high --session-id u-1 --permission-mode dontAsk --add-dir /s --output-format json --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**)`
+	want = `claude -p --model fable --effort high --session-id u-1 --permission-mode dontAsk --add-dir /s --output-format stream-json --verbose --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**)`
 	if got != want {
 		t.Errorf("claude argv\n got %s\nwant %s", got, want)
 	}
