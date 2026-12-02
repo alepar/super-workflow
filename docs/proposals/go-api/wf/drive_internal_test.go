@@ -67,3 +67,27 @@ func TestResolveFamilyUnderAll(t *testing.T) {
 		}
 	}
 }
+
+// drive waits once after the first child of a shared prompt part, when more
+// children follow, and not for a part it started a child of a moment ago,
+// a child with no shared part, or a zero stagger.
+func TestDriveStaggersTheFirstChildOfASharedPart(t *testing.T) {
+	var slept []time.Duration
+	d := &RunDriver{Stagger: 4 * time.Second, Sleep: func(w time.Duration) { slept = append(slept, w) }}
+	d.stagger("sha256:a", true)  // first of a, siblings follow: wait
+	d.stagger("sha256:a", true)  // a is under way
+	d.stagger("", true)          // no shared part
+	d.stagger("sha256:b", false) // first of b, nothing follows in this step
+	d.stagger("sha256:b", true)  // b was started a moment ago
+	if len(slept) != 1 || slept[0] != 4*time.Second {
+		t.Errorf("slept %v, want one wait of 4s", slept)
+	}
+	d.warm["sha256:a"] = time.Now().Add(-2 * driveSharedWarm) // long ago: the cache is taken to be gone
+	if d.stagger("sha256:a", true); len(slept) != 2 {
+		t.Errorf("a part started long ago was not staggered again: %v", slept)
+	}
+	off := &RunDriver{Sleep: func(w time.Duration) { slept = append(slept, w) }}
+	if off.stagger("sha256:c", true); len(slept) != 2 {
+		t.Errorf("a zero stagger waited: %v", slept)
+	}
+}

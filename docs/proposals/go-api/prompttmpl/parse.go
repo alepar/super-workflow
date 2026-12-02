@@ -82,6 +82,10 @@ func parseIssue(code Code, pos Position, format string, args ...any) *Diagnostic
 type parser struct {
 	tokens   []token
 	sections map[string][]node
+	// depth counts the enclosing #if, #each and #match blocks; shared is
+	// set inside a #shared block.
+	depth  int
+	shared bool
 }
 
 // sequence leaves its terminating tag for the enclosing block. The owner of
@@ -138,6 +142,9 @@ func (p *parser) parseNode(t token, kw string, args tagReader, atRoot bool) (nod
 	case "#section":
 		n.kind = sectionNode
 		err = p.parseSection(&n, args, atRoot)
+	case "#shared":
+		n.kind = sharedNode
+		err = p.parseShared(&n, args)
 	case ">":
 		n.kind = includeNode
 		err = parseInclude(&n, args)
@@ -167,7 +174,32 @@ func (p *parser) parseNode(t token, kw string, args tagReader, atRoot bool) (nod
 	return n, err
 }
 
+// parseShared reads a #shared block. Every unit of a step gets the same
+// one, so it stands outside every conditional and loop, and never inside
+// another.
+func (p *parser) parseShared(n *node, args tagReader) *Diagnostic {
+	if err := noArguments(args, n.pos, "#shared"); err != nil {
+		return err
+	}
+	if p.depth != 0 || p.shared {
+		return parseIssue(Syntax, n.pos, "#shared cannot be inside #if, #each, #match or another #shared")
+	}
+	if !n.standalone {
+		return parseIssue(InvalidPlacement, n.pos, "#shared must occupy its own line")
+	}
+	p.shared = true
+	body, err := p.sequence(false)
+	p.shared = false
+	if err != nil {
+		return err
+	}
+	n.body = body
+	return p.close("/shared", n.pos, true)
+}
+
 func (p *parser) twoArms(n *node, close string) *Diagnostic {
+	p.depth++
+	defer func() { p.depth-- }()
 	var err *Diagnostic
 	n.body, err = p.sequence(false)
 	if err != nil {
@@ -250,6 +282,8 @@ func (p *parser) parseMatch(n *node, args tagReader) *Diagnostic {
 	} else if n.ref, err = parseReference(name, n.pos); err != nil {
 		return err
 	}
+	p.depth++
+	defer func() { p.depth-- }()
 	before, err := p.sequence(false)
 	if err != nil {
 		return err

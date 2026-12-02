@@ -368,6 +368,7 @@ var wiProbes = map[string]wiProbe{
 	"spawn --single-shot":     {"spawnable", "spawn w1 --claim {claim} --single-shot", "spawn w1 --claim {claim}"},
 	"drive --once":            {"headless-fresh", "drive w1 --poll 20ms --once", "drive w1 --poll 20ms"},
 	"drive --poll":            {"ended", "drive w1 --poll -1s", "drive w1"},
+	"drive --stagger":         {"ended", "drive w1 --stagger -1s", "drive w1"},
 	"drive --children":        {"ended", "drive w1 --children -1", "drive w1"},
 	"tail --json":             {"spawned", "tail w1 {name} --json", "tail w1 {name}"},
 	"next --timeout":          {"claimed", "next w1 1 --timeout 100ms", "next w1 1 --timeout 300ms"},

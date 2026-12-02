@@ -389,7 +389,7 @@ func (e *Engine) promptFetch(run RunID, name, claim string, who harness.Caller, 
 	var f PromptFetch
 	err := e.withRun(run, func(c *cycle) error {
 		var err error
-		f, err = c.fetchPrompt(name, claim, who, whole)
+		f, err = c.fetchPrompt(name, claim, who, whole, false)
 		return err
 	})
 	if err != nil {
@@ -402,7 +402,7 @@ func (e *Engine) promptFetch(run RunID, name, claim string, who harness.Caller, 
 // renders the unit's prompt, claims a handed unit for who and journals the
 // fetch. The prompt verb calls it for a child; the spawn verb calls it for
 // the child it is about to start (single-shot delivery).
-func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole bool) (PromptFetch, error) {
+func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, omitShared bool) (PromptFetch, error) {
 	var text string
 	var f PromptFetch
 	err := func() error {
@@ -440,13 +440,28 @@ func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole bool) 
 		if claim != "" {
 			args = append([]string{"--claim", claim}, args[1:]...)
 		}
-		if text, f.Inputs, err = p.renderPrompt(c, in, n, c.verbLine("done", args...), fetchTemplateTarget(in, u, claim)); err != nil {
+		target := fetchTemplateTarget(in, u, claim)
+		submit := c.verbLine("done", args...)
+		if text, f.Inputs, err = p.renderPrompt(c, in, n, submit, target); err != nil {
 			return refuse(err)
 		}
-		text += "\n\n" + c.childRules(name, output, claim) + "\n\n" + c.finishLine(name, output, claim) + "\n"
-		f.Prompt = text
+		tail := "\n\n" + c.childRules(name, output, claim) + "\n\n" + c.finishLine(name, output, claim) + "\n"
+		text += tail
+		// The hashes are of the unit's whole prompt, the shared part in
+		// place, however it is delivered: a replay, and any other fetch,
+		// renders that same text.
 		f.PromptHash = "sha256:" + hashBytes([]byte(text))
 		f.PromptShapeHash = c.promptShapeHash(in, text)
+		if omitShared {
+			// The caller delivers the template's #shared part itself: this
+			// child's prompt is the rest.
+			target.OmitShared = true
+			if text, _, err = p.renderPrompt(c, in, n, submit, target); err != nil {
+				return refuse(err)
+			}
+			text += tail
+		}
+		f.Prompt = text
 		runDir := ""
 		if output != "" { // a run dir exists: the unit has an allocated output
 			runDir = c.e.opts.RunDir(c.run)

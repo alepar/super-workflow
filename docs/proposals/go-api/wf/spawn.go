@@ -29,6 +29,7 @@ type SpawnResult struct {
 	Pid     int
 	Session string // the session id the launch named, "" when the CLI picks its own
 	ErrLog  string
+	Shared  string // HeadlessStartedData.Shared
 }
 
 // HeadlessProcess starts and checks the processes of headless children.
@@ -307,6 +308,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		}
 		started := HeadlessStartedData{Name: u.Name, Claim: claim, Harness: target, Session: session, ErrLog: errLog, Out: outFile, Status: statusFile, SingleShot: o.SingleShot}
 		brief := c.brief(claim)
+		systemFile := ""
 		if o.SingleShot {
 			// The launch is recorded before the claim, with no process yet:
 			// its status file does not exist, which reads as an exited
@@ -323,15 +325,26 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			if err := c.emit(in, JournalHeadlessStarted, 0, started); err != nil {
 				return err
 			}
+			// The part of the prompt the definition declared common to the
+			// unit's siblings goes to the child apart from the rest, where
+			// its launch has a place for it.
+			split := false
+			if runDir := c.e.opts.RunDir; runDir != nil && runDir(c.run) != "" && c.splitsPrompt(target) {
+				var err error
+				systemFile, started.Shared, split, err = c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), runDir(c.run), filepath.Join(runDir(c.run), "prompt", "shared"))
+				if err != nil {
+					return c.spawnFailed(in, o, started, fmt.Errorf("spawn: render the shared part of the prompt: %w", err))
+				}
+			}
 			var err error
-			if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}); err != nil {
+			if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}, split); err != nil {
 				return c.spawnFailed(in, o, started, err)
 			}
 		}
 		if err := os.WriteFile(briefFile, []byte(brief), 0o600); err != nil {
 			return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write the brief: %w", err))
 		}
-		hs := harness.HeadlessSpawn{Model: d.Model, Effort: d.Effort, Session: session, Workspace: c.workspace(), StateDir: c.e.opts.StateRoot, WF: c.e.opts.Binary, Writable: d.Writable}
+		hs := harness.HeadlessSpawn{Model: d.Model, Effort: d.Effort, Session: session, Workspace: c.workspace(), StateDir: c.e.opts.StateRoot, WF: c.e.opts.Binary, Writable: d.Writable, SystemFile: systemFile}
 		argv, err := headlessArgv(c.headless(), target, hl, hs, c.run, u.Name)
 		if err != nil {
 			return c.spawnFailed(in, o, started, err)
@@ -352,7 +365,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			}
 			return c.spawnFailed(in, o, started, err)
 		}
-		res = SpawnResult{Unit: u.Name, Harness: target, Pid: pid, Session: session, ErrLog: errLog}
+		res = SpawnResult{Unit: u.Name, Harness: target, Pid: pid, Session: session, ErrLog: errLog, Shared: started.Shared}
 		return nil
 	})
 	return res, err
@@ -362,14 +375,33 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 // its child who gets it on stdin: the fetch the child would have made, made
 // for it. A paged run serves its feed as one page in an envelope nothing
 // overflows, so the text is the same feed a fetching child reads.
-func (c *cycle) singleShotPrompt(name, claim string, who harness.Caller) (string, error) {
+func (c *cycle) singleShotPrompt(name, claim string, who harness.Caller, omitShared bool) (string, error) {
 	head := toolWorkdirAdvice(c.workspace())
 	if c.st.started.PagedPrompts {
 		page, err := c.fetchPage(name, claim, who, PromptPageRequest{Envelope: wholePromptEnvelope}, nil)
 		return head + page.Delivered, err
 	}
-	f, err := c.fetchPrompt(name, claim, who, true)
+	f, err := c.fetchPrompt(name, claim, who, true, omitShared)
 	return head + f.Prompt, err
+}
+
+// splitsPrompt reports whether the launch of a child of harness target
+// takes a prompt's #shared part apart from the prompt: the adapter's own
+// launch where its profile says so, a launch of the user's where it names
+// the placeholder. A paged run delivers every prompt whole, in pages.
+func (c *cycle) splitsPrompt(target string) bool {
+	if c.st.started.PagedPrompts {
+		return false
+	}
+	if cmd := c.headless().customCmd(target); cmd != nil {
+		for _, word := range cmd {
+			if strings.Contains(word, systemPlaceholder) {
+				return true
+			}
+		}
+		return false
+	}
+	return harness.HeadlessProfileFor(target).SystemFile
 }
 
 // wholePromptEnvelope is the envelope of a prompt read from a file or a
@@ -498,7 +530,7 @@ func headlessArgv(cfg *HeadlessConfig, target string, hl harness.Headless, s har
 		return hl.HeadlessArgv(s), nil
 	}
 	r := strings.NewReplacer("{workspace}", s.Workspace, "{state}", s.StateDir, "{run}", string(run), "{unit}", unit,
-		"{model}", s.Model, "{effort}", s.Effort, "{session}", s.Session, "{wf}", s.WF)
+		"{model}", s.Model, "{effort}", s.Effort, "{session}", s.Session, "{wf}", s.WF, systemPlaceholder, s.SystemFile)
 	out := make([]string, len(tmpl))
 	for i, a := range tmpl {
 		out[i] = r.Replace(a)

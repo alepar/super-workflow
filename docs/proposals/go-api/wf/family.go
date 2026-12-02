@@ -65,7 +65,12 @@ var defaultOther = map[string]string{"claude": "codex", "codex": "claude"}
 
 // headlessPlaceholders are the words a Cmd template may hold; spawn
 // replaces each with its value for the unit.
-var headlessPlaceholders = []string{"{workspace}", "{state}", "{run}", "{unit}", "{model}", "{effort}", "{session}", "{wf}"}
+var headlessPlaceholders = []string{"{workspace}", "{state}", "{run}", "{unit}", "{model}", "{effort}", "{session}", "{wf}", systemPlaceholder}
+
+// systemPlaceholder is the Cmd word replaced with the file of a prompt's
+// #shared part. A template that names it takes that part apart from the
+// prompt; one that does not gets the whole prompt on stdin.
+const systemPlaceholder = "{system}"
 
 // resolveFamily is the harness f names for a coordinator of harness coord:
 // "" for the coordinator's own (no hint, or a named harness equal to it),

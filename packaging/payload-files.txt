@@ -277,6 +277,7 @@ docs/proposals/go-api/wf/template_contract.go
 docs/proposals/go-api/wf/template_inputs.go
 docs/proposals/go-api/wf/template_models.go
 docs/proposals/go-api/wf/template_render.go
+docs/proposals/go-api/wf/template_shared.go
 docs/proposals/go-api/wf/types.go
 docs/proposals/go-api/wftest/agent_steps.go
 docs/proposals/go-api/wftest/calibrate.go

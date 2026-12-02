@@ -39,7 +39,93 @@ func (p *Program) RenderWith(source ValueSource, target Target) (Result, error) 
 	if err := r.flush(); err != nil {
 		return Result{}, err
 	}
-	return Result{Parts: r.parts, UnusedInputs: slices.Clone(p.unused)}, nil
+	return Result{Parts: r.parts, UnusedInputs: slices.Clone(p.unused), SharedSlots: r.omitted}, nil
+}
+
+// slotsIn adds the engine slots anywhere in nodes to kinds.
+func slotsIn(nodes []checkedNode, kinds []SlotKind) []SlotKind {
+	for _, ch := range nodes {
+		if ch.source.kind == slotNode && !slices.Contains(kinds, ch.source.slot.Kind) {
+			kinds = append(kinds, ch.source.slot.Kind)
+		}
+		kinds = slotsIn(ch.body, kinds)
+		kinds = slotsIn(ch.other, kinds)
+		for _, arm := range ch.arms {
+			kinds = slotsIn(arm, kinds)
+		}
+	}
+	return kinds
+}
+
+// RenderShared evaluates only the entry's #shared parts, in order, and
+// returns each run-supplied value apart from the text around it. It returns
+// nil for an entry without one. Target.OmitShared does not apply.
+func (p *Program) RenderShared(source ValueSource, target Target) ([]SharedPart, error) {
+	if !p.shared {
+		return nil, nil
+	}
+	target.OmitShared = false
+	r := renderer{
+		inputs:     p.inputs,
+		source:     source,
+		target:     target,
+		bound:      make(map[int]runtimeValue),
+		onlyShared: true,
+	}
+	if err := r.sharedOf(p.nodes); err != nil {
+		return nil, err
+	}
+	return r.shared, nil
+}
+
+// sharedOf renders the #shared blocks among nodes and in their sections:
+// the only places the parser lets one stand.
+func (r *renderer) sharedOf(nodes []checkedNode) error {
+	for _, ch := range nodes {
+		switch ch.source.kind {
+		case sectionNode:
+			if err := r.sharedOf(ch.body); err != nil {
+				return err
+			}
+		case sharedNode:
+			if err := r.nodes(ch.body, 0); err != nil {
+				return err
+			}
+			if err := r.flushShared(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// flushShared moves the text rendered so far to the shared parts.
+func (r *renderer) flushShared() error {
+	if err := r.flush(); err != nil {
+		return err
+	}
+	for _, part := range r.parts {
+		r.shared = append(r.shared, SharedPart{Text: part.Text, Slot: part.Slot})
+	}
+	r.parts = nil
+	return nil
+}
+
+// sharedData emits a run-supplied value of a #shared part as data, on a
+// line of its own, apart from the text before and after it.
+func (r *renderer) sharedData(n node, text string, isJSON bool) error {
+	if r.out.needsBlockBreak() {
+		eol := n.eol
+		if eol == "" {
+			eol = "\n"
+		}
+		r.out.literal(eol)
+	}
+	if err := r.flushShared(); err != nil {
+		return err
+	}
+	r.shared = append(r.shared, SharedPart{Data: &SharedData{Name: referenceName(n), Text: text, JSON: isJSON}})
+	return nil
 }
 
 type runtimeValue struct {
@@ -54,6 +140,10 @@ type renderer struct {
 	bound  map[int]runtimeValue
 	out    markdownOutput
 	parts  []Part
+	// onlyShared: this render is RenderShared's; shared are its parts.
+	onlyShared bool
+	shared     []SharedPart
+	omitted    []SlotKind // the slots of the #shared parts OmitShared left out
 
 	rawAuthor bool
 	lastLabel node
@@ -92,6 +182,14 @@ func (r *renderer) nodes(nodes []checkedNode, index int) error {
 				return err
 			}
 		case sectionNode:
+			if err := r.nodes(ch.body, index); err != nil {
+				return err
+			}
+		case sharedNode:
+			if r.target.OmitShared {
+				r.omitted = slotsIn(ch.body, r.omitted)
+				continue
+			}
 			if err := r.nodes(ch.body, index); err != nil {
 				return err
 			}
@@ -468,6 +566,9 @@ func (r *renderer) interpolate(ch checkedNode, value any, typ *Type) error {
 		if err != nil {
 			return renderProblem(n, InvalidValue, "encode JSON: %v", err)
 		}
+		if r.onlyShared {
+			return r.sharedData(n, string(out), true)
+		}
 		r.block(n, dataFence(string(out), "json"))
 		return nil
 	}
@@ -483,6 +584,9 @@ func (r *renderer) interpolate(ch checkedNode, value any, typ *Type) error {
 			return err
 		}
 	case AuthorText:
+		if r.onlyShared {
+			return r.sharedData(n, truncate(value.(string), n.limit), false)
+		}
 		return r.authorText(ch, truncate(value.(string), n.limit))
 	case Label:
 		if r.out.cursor.badLabel {
@@ -492,6 +596,9 @@ func (r *renderer) interpolate(ch checkedNode, value any, typ *Type) error {
 		r.out.label(inlineCode(value.(string)))
 		return nil
 	case UntrustedText:
+		if r.onlyShared {
+			return r.sharedData(n, truncate(value.(string), n.limit), false)
+		}
 		r.block(n, dataFence(truncate(value.(string), n.limit), ""))
 		return nil
 	default:

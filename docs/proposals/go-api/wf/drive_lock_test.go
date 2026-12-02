@@ -2,6 +2,7 @@ package wf_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -41,11 +42,43 @@ func (j *drJournal) Lock(run wf.RunID) (func(), error) {
 type drProc struct {
 	stream string
 	starts int
+	argv   []string // the last start's launch line
+	stdin  string   // and what its stdin file held
 }
 
-func (p *drProc) Start(_, _ []string, _, _, stdout, _, _ string) (int, uint64, error) {
+func (p *drProc) Start(argv, _ []string, _, stdin, stdout, _, _ string) (int, uint64, error) {
 	p.starts++
+	p.argv = argv
+	if b, err := os.ReadFile(stdin); err == nil {
+		p.stdin = string(b)
+	}
 	return 4000 + p.starts, 1, os.WriteFile(stdout, []byte(p.stream), 0o600)
+}
+
+// journalOf is the payloads of r's journal records of kind k.
+func journalOf(t *testing.T, r *drRig, k wf.JournalKind) []wf.HeadlessStartedData {
+	t.Helper()
+	unlock, err := r.j.Journal.Lock(r.d.Run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	recs, err := r.j.Records(r.d.Run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []wf.HeadlessStartedData
+	for _, rec := range recs {
+		if rec.Kind != k {
+			continue
+		}
+		var d wf.HeadlessStartedData
+		if err := json.Unmarshal(rec.Data, &d); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, d)
+	}
+	return out
 }
 func (p *drProc) State(wf.HeadlessStartedData) wf.HeadlessState { return wf.HeadlessExited }
 func (p *drProc) Stop(wf.HeadlessStartedData) error             { return nil }
@@ -64,6 +97,9 @@ type drRig struct {
 	e   *wf.Engine
 	d   *wf.RunDriver
 	out *bytes.Buffer
+
+	def    *wf.Def // set by spRig
+	runDir string
 }
 
 func newDrRig(t *testing.T, def *wf.Def, coord, stream string, opts wf.EngineOptions) *drRig {

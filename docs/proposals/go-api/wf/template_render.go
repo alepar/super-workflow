@@ -85,6 +85,9 @@ func assembleTemplate(n *node, t *checkedTemplate, section string, source prompt
 		}
 		return nil
 	}
+	for _, kind := range rendered.SharedSlots {
+		placed[kind] = true // filled where the shared part is delivered
+	}
 	for _, part := range rendered.Parts {
 		if part.Slot.Kind == 0 {
 			write(part.Text)

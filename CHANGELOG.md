@@ -10,6 +10,7 @@
 - `wf run --subscription-only` scrubs known billing overrides and requires the child's CLI to report a subscription login before launch. It currently supports the built-in Claude launch. Codex and custom launch commands are refused when the flag is set.
 - `wf run --headless <harness>` makes every agent unit a headless child. `wf drive` starts those children, answers delegated gates, and pauses when a person needs to decide. It restarts a child that failed to submit only when the child's CLI reported a normal turn end. `wf tail` shows the child's last tool call, message, and reported end.
 - `wf spawn` refuses to start a child after the run stops or ends.
+- Typed prompts can mark shared instructions with `{{#shared}}`. Compatible single-shot launches deliver them through a system-prompt file and keep run-supplied text and JSON in separate data files. Prompt hashes still cover the whole logical prompt for replay. `wf drive --stagger` controls the wait after starting the first child with a shared prompt in a batch.
 
 ### Upgrading
 

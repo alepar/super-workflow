@@ -15,6 +15,14 @@
 // #section declares a selectable part, and {{> file#section alias=input}}
 // includes part or all of another source against the same input environment.
 //
+// #shared marks a part of the entry that is the same for every unit of a
+// step: definition text a caller may deliver apart from the rest, for
+// example as a system prompt its sibling units share. Text supplied by a run
+// has no such standing, so a shared part takes it only as data: an untrusted
+// or author text on its own line, or @json, which Program.RenderShared
+// returns apart from the text around it. Inline it takes an enum or a
+// commit; of the engine slots, only @contract.
+//
 // Text kinds control placement. Label renders in a code span, UntrustedText
 // and @json occupy a top-level data block, and ShellWord and ShellWords render
 // as POSIX words at bare argument positions in a code fence.
@@ -176,9 +184,29 @@ type Values map[string]json.RawMessage
 type ValueSource func(name string) (json.RawMessage, bool, error)
 
 // Target supplies model selectors. An unmatched family or class uses the
-// template's default arm.
+// template's default arm. OmitShared leaves the #shared parts out of Render:
+// the caller delivers what RenderShared returns separately.
 type Target struct {
 	Family, Class string
+	OmitShared    bool
+}
+
+// SharedPart is one piece of an entry's #shared parts, in order: text, a
+// data value a run supplied, or the engine slot for the caller to fill.
+type SharedPart struct {
+	Text string
+	Data *SharedData
+	Slot Slot
+}
+
+// SharedData is a run-supplied value of a #shared part. It is data, never
+// instructions: the caller keeps it out of any instruction channel and
+// refers to it. Name is the reference the template used. Text is the value
+// itself, unfenced: indented JSON when JSON is set.
+type SharedData struct {
+	Name string
+	Text string
+	JSON bool
 }
 
 // SlotKind identifies an engine-provided block.
@@ -218,6 +246,10 @@ type Part struct {
 type Result struct {
 	Parts        []Part
 	UnusedInputs []string
+	// SharedSlots are the engine slots of the #shared parts Target.OmitShared
+	// left out: the caller fills them where it delivers those parts, and does
+	// not add them to this prompt.
+	SharedSlots []SlotKind
 }
 
 type nodeKind uint8
@@ -233,6 +265,7 @@ const (
 	eachNode
 	matchNode
 	sectionNode
+	sharedNode
 )
 
 type node struct {

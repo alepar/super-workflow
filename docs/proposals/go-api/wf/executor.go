@@ -1653,6 +1653,9 @@ type HeadlessStartedData struct {
 	Status  string `json:",omitempty"`
 	// SingleShot: the spawn claimed the unit for this child (SpawnOptions).
 	SingleShot bool `json:",omitempty"`
+	// Shared is the hash of the prompt's #shared part, when the child got
+	// that part apart from its prompt: children with the same hash share it.
+	Shared string `json:",omitempty"`
 }
 
 // HandOutSpawn is the model and effort a hand-out spawned its child with.
@@ -1715,7 +1718,9 @@ type PromptFetchedData struct {
 	Packet       *PromptPacket `json:",omitempty"`
 	PacketDigest string        `json:",omitempty"`
 	Page         int           `json:",omitempty"`
-	// PromptHash hashes the delivered body; PromptShapeHash ignores run-local identity.
+	// PromptHash hashes the unit's whole prompt, a template's #shared part in
+	// place even when a spawn delivered that part apart;
+	// PromptShapeHash ignores run-local identity.
 	PromptHash      string `json:",omitempty"`
 	PromptShapeHash string `json:",omitempty"`
 	Name            string

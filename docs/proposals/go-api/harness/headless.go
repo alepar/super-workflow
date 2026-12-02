@@ -56,6 +56,11 @@ type HeadlessSpawn struct {
 	// permission mode. False is the read-mostly child, which writes only
 	// under the state dir.
 	Writable bool
+	// SystemFile, when set, is a file of instruction text the definition
+	// declared common to the unit's siblings. The launch gives it to the
+	// CLI as system-prompt text, apart from the prompt on stdin. Only set
+	// for a harness whose HeadlessProfile.SystemFile says its launch does.
+	SystemFile string
 }
 
 // Headless is an adapter whose CLI can run one unit as a separate headless
@@ -101,6 +106,10 @@ type HeadlessProfile struct {
 	// stdout: how the child's turn ended and where it stopped. nil reads
 	// nothing.
 	Read func(stdout string) HeadlessReading
+	// SystemFile says that HeadlessArgv passes HeadlessSpawn.SystemFile to
+	// the CLI as system-prompt text. false: the launch has no such channel,
+	// and the child gets its whole prompt on stdin.
+	SystemFile bool
 }
 
 // headlessProfiles are the registered profiles by canonical harness name.
@@ -111,7 +120,8 @@ var headlessProfiles = map[string]HeadlessProfile{
 			s, ok := claudeAuthStatus(out, exit)
 			return ok && s.AuthMethod == claudeSubscription
 		},
-		Read: claudeHeadlessRead,
+		Read:       claudeHeadlessRead,
+		SystemFile: true,
 	},
 	// codex: `codex login status` says which kind of login it found only
 	// in a line written for people, so no SubscriptionLogin.
@@ -257,6 +267,9 @@ func (claude) HeadlessArgv(s HeadlessSpawn) []string {
 	}
 	if s.Session != "" {
 		argv = append(argv, "--session-id", s.Session)
+	}
+	if s.SystemFile != "" {
+		argv = append(argv, "--append-system-prompt-file", s.SystemFile)
 	}
 	mode := "dontAsk"
 	if s.Writable {

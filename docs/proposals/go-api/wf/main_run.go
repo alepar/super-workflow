@@ -1021,13 +1021,14 @@ var Subcommands = []Subcommand{
 	},
 	{
 		Name:    "drive",
-		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--children k", "--poll d", "--once"},
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--children k", "--poll d", "--stagger d", "--once"},
 		Summary: "coordinate <run> as a program, for a run whose every agent unit is a headless child (run --headless): start each ready unit's child, restart a child that ended without reporting, give delegated gate answers, and stop when the run ends (exit 0 on success, 7 otherwise) or waits on a person (exit 10: answer, then drive again)",
 		handle:  (*cli).drive,
 		subject: "run id",
 		define: func(fs *flag.FlagSet, f *flags) {
 			fs.IntVar(&f.children, "children", 0, "how many children run at once (0: no limit of the driver's own)")
 			fs.DurationVar(&f.poll, "poll", 0, "how often to ask the run what is next (default 2s)")
+			fs.DurationVar(&f.stagger, "stagger", DefaultDriveStagger, "how long to wait after starting the first child of a shared prompt part before starting its siblings (0: start them together)")
 			fs.BoolVar(&f.once, "once", false, "act on what is ready now and return, without waiting for the run to end")
 		},
 		act: (*cli).driveRun,
@@ -1489,6 +1490,7 @@ type flags struct {
 	children                                           int
 	poll                                               time.Duration // drive's --poll
 	once                                               bool          // drive's --once
+	stagger                                            time.Duration
 	since                                              int64
 	timeout                                            time.Duration
 	exit                                               int

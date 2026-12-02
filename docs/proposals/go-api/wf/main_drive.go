@@ -25,6 +25,17 @@ const exitPaused = 10
 // DefaultDrivePoll is how often drive asks the run for what is next.
 const DefaultDrivePoll = 2 * time.Second
 
+// DefaultDriveStagger is how long drive waits after it starts the first
+// child with a given shared prompt part before it starts another child: a
+// provider's prompt cache serves the part to the siblings only once the
+// first request is under way, and siblings started together would each pay
+// to write it.
+const DefaultDriveStagger = 4 * time.Second
+
+// driveSharedWarm is how long after such a start drive takes the shared
+// part to be cached still, and starts its siblings without waiting.
+const driveSharedWarm = 4 * time.Minute
+
 // DriveLockRetries is how many steps in a row may find the run's lock held
 // by another verb before a drive gives up with that error. Each of them
 // already waited the journal's own bounded time for the lock.
@@ -91,6 +102,13 @@ type RunDriver struct {
 	Environ     []string  // the children's environment
 	SingleShot  bool      // start children with their whole prompt
 	Out         io.Writer // progress and pauses, for people
+	// Stagger is the wait after the first child of a shared prompt part,
+	// when the step has more children to start; 0 starts them together.
+	// Sleep does the waiting: nil is time.Sleep.
+	Stagger time.Duration
+	Sleep   func(time.Duration)
+
+	warm map[string]time.Time // when the first child of each shared part was started
 
 	shown   string        // the status view last printed
 	locked  int           // steps in a row that found the run locked
@@ -124,7 +142,10 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 		}
 		return false
 	}
+	// more is how many units this step may still start after the current one.
+	more := 0
 	spawn := func(in Instruction) {
+		more--
 		var res SpawnResult
 		ok := act(in, "its child could not be started", func() (err error) {
 			res, err = e.SpawnWith(d.Run, in.Claim, d.Coordinator, d.Environ, SpawnOptions{SingleShot: d.SingleShot})
@@ -133,12 +154,14 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 		switch {
 		case ok:
 			fmt.Fprintf(out, "started %s on %s: pid %d\n", res.Unit, res.Harness, res.Pid)
+			d.stagger(res.Shared, more > 0)
 		case locked:
 			d.pending = append(d.pending, in) // handed to this driver: not offered again
 		}
 	}
 	waiting := d.pending
 	d.pending = nil
+	more = len(waiting)
 	for _, in := range waiting {
 		spawn(in)
 	}
@@ -148,6 +171,12 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 		locked, ins = true, nil
 	case err != nil:
 		return DriveGoing, err
+	}
+	more = 0
+	for _, in := range ins {
+		if in.Kind == InstructionAgent && in.Spawn != "" {
+			more++
+		}
 	}
 	for _, in := range ins {
 		switch in.Kind {
@@ -204,13 +233,38 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 	return DriveGoing, nil
 }
 
+// stagger waits after the start of the first child whose prompt has the
+// shared part shared, when more children follow in this step: its siblings
+// then find the part cached. A part started within driveSharedWarm is
+// taken to be cached still.
+func (d *RunDriver) stagger(shared string, more bool) {
+	if shared == "" || d.Stagger <= 0 {
+		return
+	}
+	if at, ok := d.warm[shared]; ok && time.Since(at) < driveSharedWarm {
+		return
+	}
+	if d.warm == nil {
+		d.warm = map[string]time.Time{}
+	}
+	d.warm[shared] = time.Now()
+	if !more {
+		return
+	}
+	if d.Sleep != nil {
+		d.Sleep(d.Stagger)
+		return
+	}
+	time.Sleep(d.Stagger)
+}
+
 // driveRun is the drive verb: a RunDriver stepped every --poll until the
 // drive is over, with a fresh engine (and its own lock budget) per step.
 func (c *cli) driveRun(row Subcommand, stateDir string, run RunID, f *flags) int {
-	if f.children < 0 || f.poll < 0 {
-		return c.failf(exitUsage, "%s: --children and --poll must be 0 or more", row.Name)
+	if f.children < 0 || f.poll < 0 || f.stagger < 0 {
+		return c.failf(exitUsage, "%s: --children, --poll and --stagger must be 0 or more", row.Name)
 	}
-	d := &RunDriver{Run: run, Coordinator: envCoordinator(c.env), Environ: os.Environ(), SingleShot: headlessGroupVerified, Out: c.stdout}
+	d := &RunDriver{Run: run, Coordinator: envCoordinator(c.env), Environ: os.Environ(), SingleShot: headlessGroupVerified, Out: c.stdout, Stagger: f.stagger}
 	d.Coordinator.Children = f.children
 	d.Coordinator.OutBytes, d.Coordinator.OutLines = 0, 0 // a program's hand-out: no tool output limit
 	poll := f.poll

@@ -542,7 +542,9 @@ second writable root, and its claude child runs with `--permission-mode auto`,
 where Claude's own classifier decides each tool call. The engine adds
 no containment. `run --headless-cmd harness=JSON-argv` replaces a harness's
 launch (placeholders `{workspace} {state} {run} {unit} {model} {effort}
-{session} {wf}`); `run --family-home harness=dir` gives it another login home;
+{session} {wf} {system}`; a launch that names `{system}` gets there the file
+of a prompt's shared part, and one that does not gets the whole prompt on
+stdin); `run --family-home harness=dir` gives it another login home;
 `run --child-env-drop NAME` (a trailing `*` matches a prefix) scrubs more of
 the environment; `run --subscription-only` scrubs the variables that switch a
 child's CLI to metered billing (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
@@ -571,7 +573,11 @@ on one thing only: the final event of the child's own event stream, parsed,
 says its CLI ended the turn normally. A reported limit, a failed turn, a
 stream that is missing, empty or cut short, a launch of your own
 (`--headless-cmd`) and every other recovery offer are left to a person. A
-spawn of a run that was stopped or has ended is refused. A run lock held by another verb is not a
+spawn of a run that was stopped or has ended is refused. When a child's prompt has a shared part delivered apart (a template's
+`#shared` block, on a harness that takes system-prompt text), drive waits
+`--stagger` (default 4s, 0 for none) after starting the first such child
+before it starts the siblings in the same poll, so they find the part cached.
+A run lock held by another verb is not a
 pause: drive tries the same action again at its next poll, and gives up with
 the lock's error after 5 polls in a row. It ends when the run ends
 (exit 0 on success, 7 otherwise) or when something needs a person or a

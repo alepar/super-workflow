@@ -735,6 +735,18 @@ A paged run delivers the rendered template as text, with a data block that
 fits no page in a file. Typed templates reject the deprecated `wf.Reference`
 qualifier.
 
+Put the text every unit of a step gets between `{{#shared}}` and `{{/shared}}`,
+each on its own line and outside any `#if`, `#each` or `#match`. By default it
+renders in place. A headless child started with its whole prompt
+(`spawn --single-shot`, `drive`) on a harness whose launch takes system-prompt
+text (claude) gets it apart from the prompt, as a file its sibling units
+share, so the provider's prompt cache can serve it to them. Only your own text
+goes there. Inline, a shared part takes an enum or a commit; text a run
+supplies (an untrusted or author text on its own line, `{{@json name}}`) is
+written to a file of its own and named by path, never placed in the system
+text. Of the engine blocks only `{{@contract}}` may stand in it. Any other
+child gets the whole prompt as before.
+
 Use `{{#match @model}}` to match `claude`, `gpt`, `gemini` or `open`. Use
 `{{#match @class}}` to match `light`, `standard`, `strong` or `top`. Both
 matches require `{{#otherwise}}`. The engine selects arms using the concrete

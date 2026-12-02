@@ -13,7 +13,11 @@ type Program struct {
 	nodes  []checkedNode
 	inputs []string
 	unused []string
+	shared bool
 }
+
+// HasShared reports whether the entry declares a #shared part.
+func (p *Program) HasShared() bool { return p.shared }
 
 type checkedNode struct {
 	source      node
@@ -36,9 +40,12 @@ type checkScope struct {
 	names   map[string]resolvedRef
 	present []resolvedRef
 	loop    bool
+	// shared: inside a #shared block. included: inside an include.
+	shared, included bool
 }
 
 type checker struct {
+	shared   bool // the entry has a #shared block
 	set      *Set
 	targets  map[string][]string
 	visiting map[Entry]bool
@@ -98,7 +105,7 @@ func (s *Set) Check(entry Entry, schema Schema) (*Program, []Diagnostic) {
 	if len(c.problems) != 0 {
 		return nil, c.problems
 	}
-	return &Program{nodes: body, inputs: inputs, unused: unused}, nil
+	return &Program{nodes: body, inputs: inputs, unused: unused, shared: c.shared}, nil
 }
 
 func (c *checker) issue(code Code, pos Position, message string, args ...any) {
@@ -244,6 +251,9 @@ func (c *checker) checkNode(n node, scope checkScope, state *markdownState) (che
 		if len(il.ref.fields) != 0 {
 			kind := il.ref.field().Type.Kind
 			c.checkPlacement(n, kind, il.placement)
+			if scope.shared {
+				c.checkShared(n, kind, il.placement)
+			}
 			switch {
 			case kind == Label && n.kind == valueNode:
 				state.feedLabel()
@@ -268,6 +278,9 @@ func (c *checker) checkNode(n node, scope checkScope, state *markdownState) (che
 		if !blockPosition(p) {
 			c.issue(InvalidPlacement, n.pos, "an engine slot must occupy a top-level line outside code")
 		}
+		if scope.shared && n.slot.Kind != ContractSlot {
+			c.issue(InvalidPlacement, n.pos, "a shared part takes no engine slot but @contract: the others differ for each unit")
+		}
 		bit := slotBit(n.slot.Kind)
 		slots = slotFlow{may: bit, must: bit}
 		state.feedValue()
@@ -281,8 +294,39 @@ func (c *checker) checkNode(n node, scope checkScope, state *markdownState) (che
 		il, slots = c.checkInclude(il, scope, state)
 	case sectionNode:
 		il.body, *state, slots = c.block(n.body, scope, *state, n.pos)
+	case sharedNode:
+		if scope.included {
+			c.issue(InvalidPlacement, n.pos, "#shared belongs to the entry template, not to an include")
+		}
+		if !blockPosition(state.placement(n)) {
+			c.issue(InvalidPlacement, n.pos, "#shared must occupy a top-level line outside code")
+		}
+		inner := scope
+		inner.shared = true
+		il.body, *state, slots = c.block(n.body, inner, *state, n.pos)
+		c.shared = true
 	}
 	return il, slots
+}
+
+// checkShared holds a value of a #shared block to the block's rule: text a
+// run supplied enters it only as data on a line of its own, which
+// RenderShared returns apart from the instructions around it. A value of a
+// closed form (an enum's declared word, a commit) may stand inline: the
+// renderer checks each against its form, and neither can carry prose. An id
+// is any one token its producer chose, so it is not one of them.
+func (c *checker) checkShared(n node, kind Kind, p placement) {
+	switch {
+	case n.kind == jsonNode || kind == UntrustedText:
+		// Already a top-level data block (checkPlacement).
+	case kind == AuthorText:
+		if !blockPosition(p) {
+			c.issue(InvalidPlacement, n.pos, "in a shared part, author text must occupy a top-level line of its own: it is delivered as data")
+		}
+	case kind == Enum, kind == Commit:
+	default:
+		c.issue(InvalidPlacement, n.pos, "a shared part cannot hold a value of kind %s inline: text a run supplies is data there; use it outside #shared", kind)
+	}
 }
 
 func blockPosition(p placement) bool {
@@ -525,6 +569,7 @@ func (c *checker) checkInclude(il checkedNode, scope checkScope, state *markdown
 		return il, slotFlow{}
 	}
 	inner := scope
+	inner.included = true
 	inner.names = maps.Clone(scope.names)
 	for _, alias := range n.aliases {
 		r := c.resolve(alias.ref, scope, n.pos, false)
