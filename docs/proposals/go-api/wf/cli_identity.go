@@ -113,7 +113,7 @@ func init() { _, hasValidate = findRow("validate") }
 // A child's verbs are not among them either: its claim token binds it to
 // its unit, so a claimed child of an earlier harness segment finishes under
 // its own.
-var drivingVerbs = map[string]bool{"next": true, "recover": true, "heartbeat": true, "started": true}
+var drivingVerbs = map[string]bool{"next": true, "recover": true, "heartbeat": true, "started": true, "drive": true}
 
 // driverMismatch is why this call is refused on run (J1): the run is driven
 // from the harness of its first coordinator call, and this call's

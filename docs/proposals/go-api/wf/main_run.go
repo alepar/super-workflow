@@ -329,7 +329,7 @@ var Subcommands = []Subcommand{
 	{Name: "version", Flags: []string{"--json"}, Summary: "print this binary's build stamp: engine and workflow source, Go toolchain, journal format (--json: the BuildStamp)", handle: version},
 	{
 		Name:    "run",
-		Flags:   []string{"--param k=v", "--options file", "--workspace dir", "--state-dir dir", "--assets dir", "--run-id id", "--snapshots", "--paged-prompts", "--halt-before STATE[,STATE]", "--model-map key=model[,key=model]", "--budget turns=N,tokens=N,wall=D", "--delegate gate=value", "--harness h", "--continue run", "--family coord=harness", "--family-home harness=dir", "--child-env-drop NAME[*]", "--subscription-only", "--headless-cmd harness=JSON-argv"},
+		Flags:   []string{"--param k=v", "--options file", "--workspace dir", "--state-dir dir", "--assets dir", "--run-id id", "--snapshots", "--paged-prompts", "--halt-before STATE[,STATE]", "--model-map key=model[,key=model]", "--budget turns=N,tokens=N,wall=D", "--delegate gate=value", "--harness h", "--continue run", "--family coord=harness", "--family-home harness=dir", "--child-env-drop NAME[*]", "--headless harness", "--subscription-only", "--headless-cmd harness=JSON-argv"},
 		Summary: "start or resume a run of <def>; prints the RunID on stdout and the coordinator bootstrap on stderr",
 		handle:  (*cli).drive,
 		subject: "definition name",
@@ -1020,6 +1020,31 @@ var Subcommands = []Subcommand{
 		},
 	},
 	{
+		Name:    "drive",
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--children k", "--poll d", "--once"},
+		Summary: "coordinate <run> as a program, for a run whose every agent unit is a headless child (run --headless): start each ready unit's child, restart a child that ended without reporting, give delegated gate answers, and stop when the run ends (exit 0 on success, 7 otherwise) or waits on a person (exit 10: answer, then drive again)",
+		handle:  (*cli).drive,
+		subject: "run id",
+		define: func(fs *flag.FlagSet, f *flags) {
+			fs.IntVar(&f.children, "children", 0, "how many children run at once (0: no limit of the driver's own)")
+			fs.DurationVar(&f.poll, "poll", 0, "how often to ask the run what is next (default 2s)")
+			fs.BoolVar(&f.once, "once", false, "act on what is ready now and return, without waiting for the run to end")
+		},
+		act: (*cli).driveRun,
+	},
+	{
+		Name:    "tail",
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--json"},
+		Summary: "print where a unit's headless child is by its own CLI's event stream: its last tool call and message, and how its turn ended if it has (--json: the UnitTail)",
+		handle:  (*cli).drive,
+		subject: "run id",
+		Args:    []string{"unit"},
+		define: func(fs *flag.FlagSet, f *flags) {
+			fs.BoolVar(&f.json, "json", false, "print the UnitTail as JSON")
+		},
+		act: (*cli).tailRun,
+	},
+	{
 		Name:    "explain",
 		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir"},
 		Summary: "explain a unit with its transition, route, checks and effects",
@@ -1462,6 +1487,8 @@ type flags struct {
 	optionsJSON                                        json.RawMessage // the options themselves, as a manufacture script gives them
 	effect                                             int64
 	children                                           int
+	poll                                               time.Duration // drive's --poll
+	once                                               bool          // drive's --once
 	since                                              int64
 	timeout                                            time.Duration
 	exit                                               int

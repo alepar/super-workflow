@@ -535,6 +535,9 @@ type UnitStatus struct {
 	Harness  string `json:",omitempty"`
 	Pid      int    `json:",omitempty"`
 	StartErr string `json:",omitempty"`
+	// Stream is the file a headless child's CLI writes its event stream
+	// to (its stdout), once the child was started: what tail reads.
+	Stream string `json:",omitempty"`
 }
 
 // JournalKind is the closed set of journal record kinds.
@@ -979,6 +982,10 @@ type RecoveryView struct {
 	// CLI says the turn ended (turn-ended, error or limit; absent when the
 	// stream holds no final event), the CLI's word for it, and for a limit
 	// when it resets, where the CLI says.
+	// Headless is the harness of the headless child this offer is about,
+	// when the offer is of a child the engine started that ended without
+	// done or failed; "" for every other offer (a native child, a failure).
+	Headless    string            `json:"headless,omitempty"`
 	Stream      string            `json:"stream,omitempty"`
 	Ended       string            `json:"ended,omitempty"`
 	EndDetail   string            `json:"endDetail,omitempty"`
@@ -1001,6 +1008,7 @@ type RecoveryOfferedData struct {
 	LastMessage string `json:",omitempty"`
 	// Stream, Ended, EndDetail and LimitResets: a headless child's own
 	// report, as RecoveryView documents them.
+	Headless    string    `json:",omitempty"`
 	Stream      string    `json:",omitempty"`
 	Ended       string    `json:",omitempty"`
 	EndDetail   string    `json:",omitempty"`

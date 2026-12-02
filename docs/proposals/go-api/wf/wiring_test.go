@@ -201,26 +201,11 @@ var wiScenarios = map[string]func(w *wiEnv){
 	// spawnable: a unit of another harness is offered, and its launch is a
 	// program that reads its stdin and exits.
 	"spawnable": func(w *wiEnv) {
-		w.must("run", "family-codex", "--workspace", w.ws, "--run-id", "w1", `--headless-cmd=codex=["cat"]`)
-		w.vars["{claim}"] = w.instructions("next", "w1", "1", "--json")[0].Claim
-		// The child's supervisor writes under the state dir until the child
-		// has exited: wait for that before the test's directory is removed.
-		w.undo = append(w.undo, func() {
-			logs, _ := filepath.Glob(filepath.Join(w.state, "child-logs", "w1", "*.status"))
-			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-				exited := 0
-				for _, f := range logs {
-					var st struct{ Exited bool }
-					if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &st) == nil && st.Exited {
-						exited++
-					}
-				}
-				if exited == len(logs) {
-					return
-				}
-			}
-		})
+		wiHeadlessFresh(w)
+		in := w.instructions("next", "w1", "1", "--json")[0]
+		w.vars["{claim}"], w.vars["{name}"] = in.Claim, in.Name
 	},
+	"headless-fresh": wiHeadlessFresh,
 	"stopped": func(w *wiEnv) {
 		w.start("agent-cli")
 		w.must("stop", "w1", "--reason", "move")
@@ -377,9 +362,14 @@ var wiProbes = map[string]wiProbe{
 	"run --family-home":       {"none", "run family-codex --run-id w1 --family-home codex=/h", "run family-codex --run-id w1"},
 	"run --child-env-drop":    {"none", "run family-codex --run-id w1 --child-env-drop HERDR_*", "run family-codex --run-id w1"},
 	"run --subscription-only": {"none", "run family-claude --run-id w1 --subscription-only", "run family-claude --run-id w1"},
+	"run --headless":          {"none", "run family-none --run-id w1 --headless claude", "run family-none --run-id w1"},
 	"run --headless-cmd":      {"none", `run family-codex --run-id w1 --headless-cmd codex=["x","{model}"]`, "run family-codex --run-id w1"},
 	"spawn --claim":           {"fresh", "spawn w1 --claim 0123456789abcdef", "spawn w1"},
 	"spawn --single-shot":     {"spawnable", "spawn w1 --claim {claim} --single-shot", "spawn w1 --claim {claim}"},
+	"drive --once":            {"headless-fresh", "drive w1 --poll 20ms --once", "drive w1 --poll 20ms"},
+	"drive --poll":            {"ended", "drive w1 --poll -1s", "drive w1"},
+	"drive --children":        {"ended", "drive w1 --children -1", "drive w1"},
+	"tail --json":             {"spawned", "tail w1 {name} --json", "tail w1 {name}"},
 	"next --timeout":          {"claimed", "next w1 1 --timeout 100ms", "next w1 1 --timeout 300ms"},
 	"next --json":             {"agent", "next w1 1 --json", "next w1 1"},
 	"next --children":         {"fan-fresh", "next w1 all --children 1 --json", "next w1 all --json"},
@@ -678,6 +668,7 @@ func TestStatusSchemaRoundTrips(t *testing.T) {
 		"InstanceStatus.Reason":          "needs a halted instance; TestDefaultUnavailableBackoffBounded covers it",
 		"RecoveryView.Transcript":        "needs a child transcript that ended without done (F1); TestEndedChildIsOfferedForRecovery covers it",
 		"RecoveryView.LastTool":          "needs a child transcript that ended without done (F1); TestEndedChildIsOfferedForRecovery covers it",
+		"RecoveryView.Headless":          "needs a headless child that ended without done; TestDriveRestartsOnlyOnAParsedNormalEnd acts on it",
 		"RecoveryView.Stream":            "needs a headless child that ended without done; TestHeadlessRecoveryOfferCarriesTheChildsReportedEnd covers it",
 		"RecoveryView.Ended":             "needs a headless child that ended without done; TestHeadlessRecoveryOfferCarriesTheChildsReportedEnd covers it",
 		"RecoveryView.EndDetail":         "needs a headless child that ended without done; TestHeadlessRecoveryOfferCarriesTheChildsReportedEnd covers it",
@@ -701,6 +692,7 @@ func TestStatusSchemaRoundTrips(t *testing.T) {
 		"UnitStatus.Harness":             "needs a unit on another harness; TestHeadlessStatusShowsChildHarness covers it",
 		"UnitStatus.Pid":                 "needs a started headless child; TestHeadlessStatusShowsChildHarness covers it",
 		"UnitStatus.StartErr":            "needs a headless child that exited before fetching; TestHeadlessStatusShowsChildHarness covers it",
+		"UnitStatus.Stream":              "needs a started headless child; TestDriveRestartsAnEndedChildThenLeavesItToAPerson reads it through tail",
 		"RunStatus.Children":             "needs a family hint and a bound segment; TestHeadlessStatusShowsChildHarness covers it",
 		"HarnessCheckedData.Harness":     "needs a family hint and a bound segment; TestHeadlessStatusShowsChildHarness covers it",
 		"HarnessCheckedData.Coordinator": "as Harness",
@@ -1099,4 +1091,36 @@ func wiPagedScenario(w *wiEnv) {
 	in := w.instructions("next", "w1", "1", "--json")[0]
 	w.vars["{name}"], w.vars["{claim}"] = in.Name, claimToken(w.t, in)
 	w.must("prompt", "w1", "--claim", w.vars["{claim}"])
+}
+
+// "spawned" is "spawnable" with its child started, named {name}.
+func init() {
+	spawnable := wiScenarios["spawnable"]
+	wiScenarios["spawned"] = func(w *wiEnv) {
+		spawnable(w)
+		w.must("spawn", "w1", "--claim", w.vars["{claim}"])
+	}
+}
+
+// wiHeadlessFresh starts a run whose one unit is a headless codex child
+// launched as cat, with nothing handed out yet.
+func wiHeadlessFresh(w *wiEnv) {
+	w.must("run", "family-codex", "--workspace", w.ws, "--run-id", "w1", `--headless-cmd=codex=["cat"]`)
+	// The child's supervisor writes under the state dir until the child
+	// has exited: wait for that before the test's directory is removed.
+	w.undo = append(w.undo, func() {
+		logs, _ := filepath.Glob(filepath.Join(w.state, "child-logs", "w1", "*.status"))
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			exited := 0
+			for _, f := range logs {
+				var st struct{ Exited bool }
+				if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &st) == nil && st.Exited {
+					exited++
+				}
+			}
+			if exited == len(logs) {
+				return
+			}
+		}
+	})
 }

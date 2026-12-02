@@ -32,7 +32,31 @@ func clFamilyDef(name string, f wf.Family, tier wf.Tier, more ...wf.DispatchOpti
 	a.Spec(wf.PromptText("Say hello."), wf.Retry[clAsk](wf.Const(1), a.To(gaveUp, "gave up")))
 	next := a.To(done, "ok")
 	a.Route(func(clAnswer, wf.Ctx) wf.Edge[clAsk] { return next }, next)
-	a.Dispatch(append([]wf.DispatchOption{wf.OnFamily(f), wf.ModelTier(tier)}, more...)...)
+	opts := []wf.DispatchOption{wf.ModelTier(tier)}
+	if f != noFamily {
+		opts = append(opts, wf.OnFamily(f))
+	}
+	a.Dispatch(append(opts, more...)...)
+	return d
+}
+
+// noFamily makes clFamilyDef's state hint no family at all.
+const noFamily = wf.Family("\x00none")
+
+type (
+	drGate struct{}
+	drYes  struct{}
+	drNo   struct{}
+)
+
+// drGateDef is one gate a run's starter may delegate.
+func drGateDef() *wf.Def {
+	d := wf.New("gate-answerable")
+	ans := wf.NewEnum(d, "dr-ans", "yes", "no")
+	g := wf.NewGate[drGate](d, "Proceed?", ans, wf.PolicyAnswerable)
+	yes := wf.NewTerminal[drYes](d, wf.Success)
+	no := wf.NewTerminal[drNo](d, wf.Stopped)
+	g.Answers(wf.On("yes", g.To(yes, "yes")), wf.On("no", g.To(no, "no")))
 	return d
 }
 
@@ -44,6 +68,8 @@ func familyDefs() []wf.Registration {
 		{Def: clFamilyDef("family-codex", wf.FamilyNamed("codex"), wf.TierTop)},
 		{Def: clFamilyDef("family-claude", wf.FamilyNamed("claude"), wf.TierTop)},
 		{Def: clFamilyDef("family-other", wf.FamilyOther, wf.TierStrong)},
+		{Def: clFamilyDef("family-none", noFamily, wf.TierTop)},
+		{Def: drGateDef()},
 		{Def: clFamilyDef("family-codex-writable", wf.FamilyNamed("codex"), wf.TierTop, wf.Writable())},
 		{Def: clFamilyDef("family-claude-writable", wf.FamilyNamed("claude"), wf.TierTop, wf.Writable())},
 	}
@@ -102,6 +128,7 @@ func fakeHeadlessMain() int {
 		}
 	}
 	if os.Getenv("WF_TEST_FAKE_MODE") == "exit-before" {
+		fmt.Print(os.Getenv("WF_TEST_FAKE_STREAM"))
 		fmt.Fprintln(os.Stderr, "fake: leaving before the prompt")
 		return 0
 	}

@@ -716,9 +716,6 @@ func (c *cycle) resolveDynamicNodeTier(in *instance, d DispatchHints, coord stri
 // harness. A family that resolves to coord is an ordinary subagent. A
 // FamilyOther with no other family for coord is ErrUnavailable.
 func (c *cycle) resolveDispatch(h DispatchHints, coord string, sm SegmentModels) (DispatchHints, error) {
-	if h.Family == "" {
-		return spawnDispatch(h, coord, sm), nil
-	}
 	target, ok := resolveFamily(h.Family, coord, c.headless())
 	switch {
 	case !ok:

@@ -44,7 +44,7 @@ func (c *cycle) recoveryInstruction(in *instance) (Instruction, bool) {
 	case in.Unit != nil && in.Unit.Recovery != nil && in.Unit.State.claimed() && !in.Settled:
 		o := in.Unit.Recovery
 		v = RecoveryView{Unit: o.Unit, Cause: o.Cause, Transcript: o.Transcript, LastTool: o.LastTool, LastMessage: o.LastMessage,
-			Stream: o.Stream, Ended: o.Ended, EndDetail: o.EndDetail, LimitResets: o.LimitResets,
+			Headless: o.Headless, Stream: o.Stream, Ended: o.Ended, EndDetail: o.EndDetail, LimitResets: o.LimitResets,
 			Result: o.Result, Resume: o.Resume, Commands: map[string]string{
 				RecoveryRestart: l("recover", o.Unit, RecoveryRestart),
 				RecoveryGiveUp:  l("recover", o.Unit, RecoveryGiveUp),
@@ -163,6 +163,9 @@ func (c *cycle) offerEnded(in *instance, cause string) error {
 		tool, msg = t.Tail(u.Claim.Transcript)
 	}
 	d := RecoveryOfferedData{Unit: u.Name, Cause: cause, Transcript: u.Claim.Transcript, LastTool: tool, LastMessage: msg}
+	if hs := headlessOf(u); hs != nil {
+		d.Headless = hs.Harness
+	}
 	if hs := headlessOf(u); hs != nil && hs.Out != "" && c.headless().customCmd(hs.Harness) == nil {
 		// A headless child: its own CLI's event stream says how it ended.
 		// A launch of the user's own writes a stream nobody here knows.

@@ -359,7 +359,7 @@ these fields.
 - `deadline`: timed gates only, when the gate takes its timeout edge; `retryAfterSeconds` counts down to it.
 - `terminal`, `outcome`, `cause`: `ended` only, the terminal the run reached, its outcome and why (the last failed observation or effect error on the path into it, else the label of the edge into it). It is the single element `next` returns once the run has ended; `next` then exits 7. Stop.
 - `holds`: `waiting` only, one entry per held unit: `child` (absent for the run itself), `name`, `state`, `cause` and `fix`, the whole `retry` command that releases it once its cause is cleared (the prompt says to clear the cause, then prints that command on its own line). It is the single element `next` returns while the run's only remaining work is held units; the run is `blocked`, never `ended`.
-- `recovery`: `recovery` only (section 7a): `unit`, `cause`, `restarts` (restarts left for this unit in the run, for a spent budget), for a child that ended without done also `transcript`, `lastTool`, `lastMessage`, `result` (its result file written or missing), for a headless child `stream` (its CLI's event stream on stdout), `ended` (how its CLI says the turn ended: `turn-ended`, `error` or `limit`; absent when the stream holds no final event), `endDetail` (the CLI's own word for it) and `limitResets` (when a refusing usage limit resets, where the CLI says: a restart before then ends the same way) and, where your harness can continue a child, `resume` (the harness call carrying the fixer text); and `commands`, the `workflow recover` line of each choice that applies.
+- `recovery`: `recovery` only (section 7a): `unit`, `cause`, `restarts` (restarts left for this unit in the run, for a spent budget), for a child that ended without done also `transcript`, `lastTool`, `lastMessage`, `result` (its result file written or missing), for a headless child `headless` (its harness: the offer is of a child the engine started), `stream` (its CLI's event stream on stdout, where the launch was the engine's own), `ended` (how its CLI says the turn ended: `turn-ended`, `error` or `limit`; absent when the stream holds no final event), `endDetail` (the CLI's own word for it) and `limitResets` (when a refusing usage limit resets, where the CLI says: a restart before then ends the same way) and, where your harness can continue a child, `resume` (the harness call carrying the fixer text); and `commands`, the `workflow recover` line of each choice that applies.
 - `resume`: `ended` only, when the entry gives one: the command that continues the work as a successor run (`run` on an ended run never reopens it; it starts `<run>.2`, carrying the records over). The successor keeps the ended run's start inputs that the call omits: its asset selection (the selected root and each definition's root, with params derived from assets derived from that selection), snapshots, paged prompts, model map, options, delegations and workspace (a flag the call names wins), so the printed command runs as printed, from any directory. It names the run it continues (`--continue <run>`): params are derived from that run's recorded assets, never this call's default tree, and params whose run key differs from the one that run's recorded params give are refused before any run is created or attached. A rewind fork continues its own chain (`<fork>.2`, with the fork as predecessor), never its source's. A run found at a chain's next id that records another predecessor is another run: the call is refused, naming both.
 - `advice`: set on every instruction but `ended` and the holds-only `waiting` once the run has stepped down to detach none mid-run: the bootstrap's `detach: none` line. `next` prints it once after the instructions. Long commands now run inside `next`; give it your longest tool timeout.
 
@@ -558,6 +558,31 @@ there, before the unit is claimed. The spawn verb always scrubs every harness's 
 and sets `SUPER_WF_PARENT=<your harness>:<your session>`, which tells the
 child's own CLI it is your child. Children never start children: `spawn` from a
 child is refused, and so is a second `spawn` of a child still running.
+
+`run --headless <harness>` makes every agent unit of the run a headless child,
+for a coordinator that is a program and has no subagents of its own. A state
+that names no family runs on `<harness>`; a named family runs headless even
+when it is your own harness; "other" means the other family of `<harness>`.
+`workflow drive <run>` is that program: it starts each ready unit's child with
+`spawn --single-shot`, gives the answers the run's starter delegated, and
+prints one line per started child and a short status block when something
+changes. It restarts a headless child that ended without `done` or `failed`
+on one thing only: the final event of the child's own event stream, parsed,
+says its CLI ended the turn normally. A reported limit, a failed turn, a
+stream that is missing, empty or cut short, a launch of your own
+(`--headless-cmd`) and every other recovery offer are left to a person. A
+spawn of a run that was stopped or has ended is refused. A run lock held by another verb is not a
+pause: drive tries the same action again at its next poll, and gives up with
+the lock's error after 5 polls in a row. It ends when the run ends
+(exit 0 on success, 7 otherwise) or when something needs a person or a
+coordinator's judgment: a gate nobody delegated, a reserved gate, a recovery
+offer of a failed unit, a child that cannot be started. Then it prints the
+instruction and exits 10; answer it with the command shown and run `drive`
+again. It keeps no state of its own, so an interrupted drive is started again
+with the same command. `workflow tail <run> <unit>` prints where a unit's
+headless child is by its own CLI's event stream: its last tool call and
+message, and how its turn ended (`--json`: `unit`, `state`, `harness`, `pid`,
+`stream`, `lastTool`, `lastMessage`, `ended`, `endDetail`, `limitResets`).
 
 `workflow spawn ... --single-shot` puts the unit's whole prompt on the child's
 stdin in place of the brief. The spawn renders the prompt, claims the unit for

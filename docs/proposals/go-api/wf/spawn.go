@@ -234,6 +234,14 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if claim == "" {
 			return fmt.Errorf("%w: spawn: --claim is required", ErrRejected)
 		}
+		// Under the run's lock: a stop or an end committed since the unit
+		// was handed out leaves its claim in place, and starts no child.
+		switch {
+		case c.st.ended:
+			return fmt.Errorf("%w: spawn: the run has ended; no child is started", ErrRejected)
+		case c.st.paused:
+			return fmt.Errorf("%w: spawn: the run is stopped; no child is started until a person resumes it", ErrRejected)
+		}
 		if o.SingleShot && !headlessGroupVerified && c.e.opts.HeadlessProcess == nil {
 			// Refused before anything is claimed: the unit stays offered,
 			// and the same command without the flag starts its child.

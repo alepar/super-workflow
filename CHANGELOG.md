@@ -8,10 +8,13 @@
 - Claude headless stdout logs now contain one JSON event per line.
 - `wf.Writable()` selects a writable launch for a headless step. Headless recovery offers can show the CLI's reported end, last tool call, and last message.
 - `wf run --subscription-only` scrubs known billing overrides and requires the child's CLI to report a subscription login before launch. It currently supports the built-in Claude launch. Codex and custom launch commands are refused when the flag is set.
+- `wf run --headless <harness>` makes every agent unit a headless child. `wf drive` starts those children, answers delegated gates, and pauses when a person needs to decide. It restarts a child that failed to submit only when the child's CLI reported a normal turn end. `wf tail` shows the child's last tool call, message, and reported end.
+- `wf spawn` refuses to start a child after the run stops or ends.
 
 ### Upgrading
 
 - Drive runs that used `--single-shot` with an engine that understands its launch records. A single-shot launch records `headless_started` before the child has a PID and again after the supervisor starts it. Update any tools that read Claude headless stdout as a single JSON object.
+- Use an engine that understands `--headless` to continue a run started with that option. Older engines ignore the setting and resolve agent families as before.
 
 ## v0.5.2
 

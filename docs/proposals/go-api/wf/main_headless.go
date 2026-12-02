@@ -56,6 +56,14 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		f.headless.EnvDrop = append(f.headless.EnvDrop, v)
 		return nil
 	})
+	fs.Func("headless", "harness: run every agent unit as a headless child, for a coordinator that is a program (drive): a state that names no family runs on this harness, and a named family runs headless even when it is yours", func(v string) error {
+		h := normalizeHarness(v)
+		if harness.HeadlessFor(h) == nil {
+			return fmt.Errorf("harness %q has no headless launch", v)
+		}
+		f.headless.All = h
+		return nil
+	})
 	fs.BoolVar(&f.headless.SubscriptionOnly, "subscription-only", false, "keep headless children on their harness's subscription login: scrub the API-key and provider variables that switch a CLI to metered billing, and refuse every child harness whose own login check does not prove a subscription login (codex, and any --headless-cmd launch, among them)")
 	fs.Func("headless-cmd", "harness=JSON-argv: the launch of that harness's headless children in place of its default; placeholders "+strings.Join(headlessPlaceholders, " "), func(v string) error {
 		h, argv, err := ParseHeadlessCmd(v)
@@ -72,7 +80,7 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 
 // orNil is cfg, or nil when it sets nothing.
 func (cfg HeadlessConfig) orNil() *HeadlessConfig {
-	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 && !cfg.SubscriptionOnly {
+	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 && !cfg.SubscriptionOnly && cfg.All == "" {
 		return nil
 	}
 	return &cfg

@@ -43,6 +43,12 @@ type HeadlessConfig struct {
 	// harness that cannot prove one, or a launch of the user's own (Cmd),
 	// is unavailable.
 	SubscriptionOnly bool `json:",omitempty"`
+	// All, when set, makes every agent unit of the run a headless child,
+	// for a coordinator with no subagents of its own (a driver program):
+	// a state that names no family runs on harness All, a named family
+	// runs headless even when it is the coordinator's own harness, and
+	// FamilyOther is All's other family, not the coordinator's.
+	All string `json:",omitempty"`
 }
 
 // customCmd is the run's own launch of harness h's children, nil when it
@@ -63,13 +69,24 @@ var headlessPlaceholders = []string{"{workspace}", "{state}", "{run}", "{unit}",
 
 // resolveFamily is the harness f names for a coordinator of harness coord:
 // "" for the coordinator's own (no hint, or a named harness equal to it),
-// the named harness, or FamilyOther's mapping. ok is false when f is
+// the named harness, or FamilyOther's mapping. Under HeadlessConfig.All it
+// is never "": see there. ok is false when f is
 // FamilyOther and coord has no other family.
 func resolveFamily(f Family, coord string, cfg *HeadlessConfig) (target string, ok bool) {
 	coord = normalizeHarness(coord)
+	all := ""
+	if cfg != nil {
+		all = normalizeHarness(cfg.All)
+	}
+	if all != "" {
+		// Every unit is a headless child (HeadlessConfig.All): the
+		// harness "own" and "other" are relative to is All, and no
+		// resolution is the coordinator's own subagent.
+		coord = all
+	}
 	switch f {
 	case "":
-		return "", true
+		return all, true
 	case FamilyOther:
 		other := defaultOther[coord]
 		if cfg != nil {
@@ -86,14 +103,15 @@ func resolveFamily(f Family, coord string, cfg *HeadlessConfig) (target string, 
 		}
 		return other, true
 	}
-	if t := normalizeHarness(string(f)); t != coord {
+	if t := normalizeHarness(string(f)); t != coord || all != "" {
 		return t, true
 	}
 	return "", true
 }
 
 // familyStates are the families hinted by def's agent states and the
-// states of its children, each with the tiers its states use.
+// states of its children, each with the tiers its states use; "" is the
+// states that hint none.
 func familyStates(def *Def) map[Family][]Tier {
 	out := map[Family]map[Tier]bool{}
 	seen := map[*Def]bool{}
@@ -109,9 +127,6 @@ func familyStates(def *Def) map[Family][]Tier {
 				continue
 			}
 			h := hintsOf(k.dispatch)
-			if h.Family == "" {
-				continue
-			}
 			if out[h.Family] == nil {
 				out[h.Family] = map[Tier]bool{}
 			}
