@@ -267,6 +267,18 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if hl == nil {
 			return fmt.Errorf("%w: spawn: harness %s has no headless launch", ErrRejected, target)
 		}
+		// The environment the child starts with. A subscription-only run
+		// proves the login against it now, before anything is claimed or
+		// started, whatever an earlier preflight saw.
+		env := childEnv(environ, c.headless(), target, hl)
+		dir := c.workspace()
+		if dir == "" {
+			dir = c.e.opts.StateRoot
+		}
+		verified, err := subscriptionLaunch(c.headless(), target, hl, env, dir)
+		if err != nil {
+			return fmt.Errorf("%w: spawn: %v", ErrRejected, err)
+		}
 		d := c.dispatchForOffer(in, u, claim)
 		errLog := u.errLogOf(claim)
 		if errLog == "" {
@@ -311,16 +323,16 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if err := os.WriteFile(briefFile, []byte(brief), 0o600); err != nil {
 			return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write the brief: %w", err))
 		}
-		hs := harness.HeadlessSpawn{Model: d.Model, Effort: d.Effort, Session: session, Workspace: c.workspace(), StateDir: c.e.opts.StateRoot, WF: c.e.opts.Binary}
+		hs := harness.HeadlessSpawn{Model: d.Model, Effort: d.Effort, Session: session, Workspace: c.workspace(), StateDir: c.e.opts.StateRoot, WF: c.e.opts.Binary, Writable: d.Writable}
 		argv, err := headlessArgv(c.headless(), target, hl, hs, c.run, u.Name)
 		if err != nil {
 			return c.spawnFailed(in, o, started, err)
 		}
-		env := append(childEnv(environ, c.headless(), target, hl), harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent, harness.ClaimVar+"="+claim)
-		dir := c.workspace()
-		if dir == "" {
-			dir = c.e.opts.StateRoot
+		if verified != "" {
+			// The program whose login was proven is the one started.
+			argv[0] = verified
 		}
+		env = append(env, harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent, harness.ClaimVar+"="+claim)
 		pid, start, err := p.Start(argv, env, dir, briefFile, outFile, errLog, statusFile)
 		if err != nil {
 			return c.spawnFailed(in, o, started, fmt.Errorf("%w: spawn: start %s: %v", ErrRejected, argv[0], err))
@@ -393,6 +405,61 @@ func (c *cycle) spawnFailed(in *instance, o SpawnOptions, launch HeadlessStarted
 // (a var: a test seam).
 var spawnStopWait = 2*killGrace + 2*time.Second
 
+// subscriptionLaunch enforces a run's SubscriptionOnly at the spawn itself:
+// it returns the absolute path of the program to start, whose login it has
+// just proven a subscription as the child would run it: in dir, the
+// directory the child starts in (a CLI's settings can be scoped to a
+// directory and supply credentials), with env, the child's own
+// environment, normalized as its supervisor normalizes it. "" with
+// no error is a run that did not ask. It refuses what it cannot prove: a
+// launch of the user's own, a harness whose login check proves no login
+// kind, a program not on env's PATH, a login that is not a subscription.
+// A preflight proves the same earlier, for the hand-out; this is the one
+// that binds, since PATH or the login home may differ by now, and an
+// Engine with no HeadlessCheck has no preflight at all.
+func subscriptionLaunch(cfg *HeadlessConfig, target string, hl harness.Headless, env []string, dir string) (string, error) {
+	if cfg == nil || !cfg.SubscriptionOnly {
+		return "", nil
+	}
+	const asked = "the run asked for --subscription-only"
+	if cfg.customCmd(target) != nil {
+		return "", fmt.Errorf("%s, and %s children start with a launch of the run's own (--headless-cmd), whose login nothing here can check", asked, target)
+	}
+	proves := harness.HeadlessProfileFor(target).SubscriptionLogin
+	login, _ := hl.HeadlessLogin()
+	launch := hl.HeadlessArgv(harness.HeadlessSpawn{})
+	if proves == nil || len(login) == 0 || len(launch) == 0 || login[0] != launch[0] {
+		return "", fmt.Errorf("%s, and %s's login check does not prove which kind of login its children run on", asked, target)
+	}
+	bin := executableOn(envValue(env, "PATH"), launch[0])
+	if bin == "" {
+		return "", fmt.Errorf("%s, and %s is not on the child's PATH, so its login cannot be checked", asked, launch[0])
+	}
+	login[0] = bin
+	if out, code := loginCheck(login, env, dir); !proves(out, code) {
+		return "", fmt.Errorf("%s, and %s (run as the child would run it, in %s) does not report a subscription login (exit %d): log in to %s with your subscription, or start a run without --subscription-only", asked, bin, dir, code, target)
+	}
+	return bin, nil
+}
+
+// loginCheck runs a login check (a var: a test seam).
+var loginCheck = runCheckIn
+
+// executableOn is the absolute path of the first executable file named
+// name in the directories of the PATH value path; "" when there is none.
+func executableOn(path, name string) string {
+	for _, dir := range filepath.SplitList(path) {
+		if !filepath.IsAbs(dir) {
+			continue // a relative entry would resolve against whoever runs it
+		}
+		p := filepath.Join(dir, name)
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0 {
+			return p
+		}
+	}
+	return ""
+}
+
 // childEnv is the environment a child of harness target starts with, and
 // the one its preflight checks: environ with every harness's identity and
 // the run's EnvDrop names scrubbed, and its configured login home set.
@@ -400,6 +467,9 @@ func childEnv(environ []string, cfg *HeadlessConfig, target string, hl harness.H
 	drop := harness.HeadlessScrub()
 	if cfg != nil {
 		drop = append(drop, cfg.EnvDrop...)
+		if cfg.SubscriptionOnly {
+			drop = append(drop, harness.HeadlessBilling()...)
+		}
 	}
 	env := harness.ScrubbedEnv(environ, drop)
 	if cfg != nil && cfg.Homes[target] != "" {

@@ -56,6 +56,7 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		f.headless.EnvDrop = append(f.headless.EnvDrop, v)
 		return nil
 	})
+	fs.BoolVar(&f.headless.SubscriptionOnly, "subscription-only", false, "keep headless children on their harness's subscription login: scrub the API-key and provider variables that switch a CLI to metered billing, and refuse every child harness whose own login check does not prove a subscription login (codex, and any --headless-cmd launch, among them)")
 	fs.Func("headless-cmd", "harness=JSON-argv: the launch of that harness's headless children in place of its default; placeholders "+strings.Join(headlessPlaceholders, " "), func(v string) error {
 		h, argv, err := ParseHeadlessCmd(v)
 		if err != nil {
@@ -71,7 +72,7 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 
 // orNil is cfg, or nil when it sets nothing.
 func (cfg HeadlessConfig) orNil() *HeadlessConfig {
-	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 {
+	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 && !cfg.SubscriptionOnly {
 		return nil
 	}
 	return &cfg
@@ -82,11 +83,19 @@ const headlessCheckTimeout = 20 * time.Second
 
 // runCheck runs argv with childenv.Command's part of env and returns its stdout and exit status (-1
 // when it did not run to an exit).
-func runCheck(argv, env []string) ([]byte, int) {
+func runCheck(argv, env []string) ([]byte, int) { return runCheckIn(argv, env, "") }
+
+// runCheckIn is runCheck in directory dir with the environment a headless
+// child started there gets (the supervisor's own normalization): what the
+// program answers as that child would run it. "" is the caller's directory.
+func runCheckIn(argv, env []string, dir string) ([]byte, int) {
 	ctx, cancel := context.WithTimeout(context.Background(), headlessCheckTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env = childenv.For(childenv.Command, env)
+	if dir != "" {
+		cmd.Dir, cmd.Env = dir, childenv.InDir(cmd.Env, dir)
+	}
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	err := cmd.Run()
@@ -124,6 +133,14 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 		return d
 	}
 	env := childEnv(os.Environ(), cfg, child, hl) // what the child itself gets
+	subscriptionOnly := cfg != nil && cfg.SubscriptionOnly
+	if custom && subscriptionOnly {
+		// Nothing here can say which account a launch of the user's own
+		// bills: refused, not assumed.
+		d.Why = fmt.Sprintf("the run asked for --subscription-only, and %s children start with a launch of your own (--headless-cmd), whose login nothing here can check", child)
+		d.Fix = fmt.Sprintf("start the run without --headless-cmd %s=..., or without --subscription-only", child)
+		return d
+	}
 	if custom {
 		// A launch of the user's own (a wrapper, a container) takes no
 		// --version or login check of the harness's: its program exists.
@@ -139,9 +156,25 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 	}
 	login, ok := hl.HeadlessLogin()
 	login[0] = bin
-	if out, code := runCheck(login, env); !ok(out, code) {
-		d.Why, d.Fix = fmt.Sprintf("%s is not logged in (%s exited %d)", child, strings.Join(login, " "), code), fmt.Sprintf("log in to %s yourself (its own login command), or pass run --family-home %s=<its login home>", child, child)
+	ran := strings.Join(login, " ")
+	out, code := runCheck(login, env)
+	if !ok(out, code) {
+		d.Why, d.Fix = fmt.Sprintf("%s is not logged in (%s exited %d)", child, ran, code), fmt.Sprintf("log in to %s yourself (its own login command), or pass run --family-home %s=<its login home>", child, child)
 		return d
+	}
+	if subscriptionOnly {
+		// Strict mode fails closed: a login whose kind the CLI's public
+		// check does not prove is refused, never assumed a subscription.
+		switch proves := harness.HeadlessProfileFor(child).SubscriptionLogin; {
+		case proves == nil:
+			d.Why = fmt.Sprintf("the run asked for --subscription-only, and %s's login check (%s) does not say which kind of login it found", child, ran)
+			d.Fix = fmt.Sprintf("start the run without --subscription-only to run %s children on the login it has", child)
+			return d
+		case !proves(out, code):
+			d.Why = fmt.Sprintf("%s is logged in, but not with a subscription (%s), and the run asked for --subscription-only", child, ran)
+			d.Fix = fmt.Sprintf("log in to %s with your subscription, pass run --family-home %s=<a login home that is>, or start the run without --subscription-only", child, child)
+			return d
+		}
 	}
 	if why, fix := c.codexRuleIfCoordinator(coord, spawn); why != "" {
 		d.Why, d.Fix = why, fix

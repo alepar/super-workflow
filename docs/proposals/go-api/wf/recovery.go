@@ -44,6 +44,7 @@ func (c *cycle) recoveryInstruction(in *instance) (Instruction, bool) {
 	case in.Unit != nil && in.Unit.Recovery != nil && in.Unit.State.claimed() && !in.Settled:
 		o := in.Unit.Recovery
 		v = RecoveryView{Unit: o.Unit, Cause: o.Cause, Transcript: o.Transcript, LastTool: o.LastTool, LastMessage: o.LastMessage,
+			Stream: o.Stream, Ended: o.Ended, EndDetail: o.EndDetail, LimitResets: o.LimitResets,
 			Result: o.Result, Resume: o.Resume, Commands: map[string]string{
 				RecoveryRestart: l("recover", o.Unit, RecoveryRestart),
 				RecoveryGiveUp:  l("recover", o.Unit, RecoveryGiveUp),
@@ -90,8 +91,14 @@ func resumeNoteOf(a harness.Adapter) string {
 // after it; "" prints none.
 func recoveryText(v RecoveryView, resumeNote string) string {
 	s := fmt.Sprintf("Recover unit %s: %s.", v.Unit, v.Cause)
-	if v.Transcript != "" {
-		s += "\nIts transcript: " + v.Transcript + "."
+	if v.Transcript != "" || v.Stream != "" {
+		if v.Transcript != "" {
+			s += "\nIts transcript: " + v.Transcript + "."
+		}
+		if v.Stream != "" {
+			s += "\nIts output stream: " + v.Stream + "."
+		}
+		s += headlessEndText(v)
 		if v.LastTool != "" {
 			s += "\nIts last tool call: " + v.LastTool
 		}
@@ -101,7 +108,11 @@ func recoveryText(v RecoveryView, resumeNote string) string {
 		if v.Result != "" {
 			s += "\nIts result file: " + v.Result + "."
 		}
-		s += "\nDecide on this evidence (read the transcript's end if you need more): resume when the child was close to done, restart when its work is not worth keeping, give up when the unit cannot succeed."
+		if v.Resume != "" {
+			s += "\nDecide on this evidence (read the transcript's end if you need more): resume when the child was close to done, restart when its work is not worth keeping, give up when the unit cannot succeed."
+		} else {
+			s += "\nDecide on this evidence (read the end of that file if you need more): restart when another attempt can succeed, give up when the unit cannot."
+		}
 	} else if v.GiveUp != "" {
 		s += fmt.Sprintf("\nThat is what stopped the unit and what it said it needs; the state has no route for it, so it is yours to decide. Restart starts a fresh attempt that is shown this cause (%d left for this unit in the run); give up %s.", v.Restarts, v.GiveUp)
 	} else {
@@ -119,6 +130,28 @@ func recoveryText(v RecoveryView, resumeNote string) string {
 	return s
 }
 
+// headlessEndText is the line of a recovery instruction that says how a
+// headless child's own CLI reported its end; "" when it reported none.
+func headlessEndText(v RecoveryView) string {
+	detail := ""
+	if v.EndDetail != "" {
+		detail = " (" + v.EndDetail + ")"
+	}
+	switch harness.HeadlessEnd(v.Ended) {
+	case harness.HeadlessEndTurn:
+		return "\nIts CLI finished its turn normally" + detail + ": the child stopped by its own choice, without reporting."
+	case harness.HeadlessEndError:
+		return "\nIts CLI reported that the turn failed" + detail + "."
+	case harness.HeadlessEndLimit:
+		s := "\nIts CLI reported that its account's usage limit refused the turn" + detail
+		if !v.LimitResets.IsZero() {
+			s += "; the limit resets at " + v.LimitResets.Format(time.RFC3339)
+		}
+		return s + ". A restart before the limit resets ends the same way."
+	}
+	return ""
+}
+
 // offerEnded journals the recovery offer of in's claimed unit, whose child
 // ended without done or failed (F1), with the engine's reading of where it
 // stopped.
@@ -130,6 +163,18 @@ func (c *cycle) offerEnded(in *instance, cause string) error {
 		tool, msg = t.Tail(u.Claim.Transcript)
 	}
 	d := RecoveryOfferedData{Unit: u.Name, Cause: cause, Transcript: u.Claim.Transcript, LastTool: tool, LastMessage: msg}
+	if hs := headlessOf(u); hs != nil && hs.Out != "" && c.headless().customCmd(hs.Harness) == nil {
+		// A headless child: its own CLI's event stream says how it ended.
+		// A launch of the user's own writes a stream nobody here knows.
+		r := harness.HeadlessProfileFor(hs.Harness).ReadStream(hs.Out)
+		if _, err := os.Stat(hs.Out); err == nil {
+			d.Stream = hs.Out
+		}
+		d.Ended, d.EndDetail, d.LimitResets = string(r.End), r.Detail, r.ResetsAt
+		if r.LastTool != "" || r.LastMessage != "" {
+			d.LastTool, d.LastMessage = r.LastTool, r.LastMessage
+		}
+	}
 	if u.Output != "" {
 		d.Result = "missing"
 		if p, err := c.unitOutputPath(u); err == nil {

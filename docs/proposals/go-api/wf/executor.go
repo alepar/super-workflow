@@ -969,11 +969,20 @@ type RefusedData struct {
 // reading of its end, for a child that ended without done) and one literal
 // command per choice that applies, keyed resume, restart and give-up.
 type RecoveryView struct {
-	Unit        string            `json:"unit"`
-	Cause       string            `json:"cause"`
-	Transcript  string            `json:"transcript,omitempty"`
-	LastTool    string            `json:"lastTool,omitempty"`
-	LastMessage string            `json:"lastMessage,omitempty"`
+	Unit        string `json:"unit"`
+	Cause       string `json:"cause"`
+	Transcript  string `json:"transcript,omitempty"`
+	LastTool    string `json:"lastTool,omitempty"`
+	LastMessage string `json:"lastMessage,omitempty"`
+	// Stream, Ended, EndDetail and LimitResets are a headless child's own
+	// report (harness.HeadlessReading): its stdout event stream, how its
+	// CLI says the turn ended (turn-ended, error or limit; absent when the
+	// stream holds no final event), the CLI's word for it, and for a limit
+	// when it resets, where the CLI says.
+	Stream      string            `json:"stream,omitempty"`
+	Ended       string            `json:"ended,omitempty"`
+	EndDetail   string            `json:"endDetail,omitempty"`
+	LimitResets time.Time         `json:"limitResets,omitzero"`
 	Result      string            `json:"result,omitempty"`   // the allocated result file: written or missing
 	Restarts    int               `json:"restarts,omitempty"` // restarts left for this unit in the run (an exhaustion offer)
 	Resume      string            `json:"resume,omitempty"`   // the harness call that continues the child with the fixer text
@@ -990,8 +999,14 @@ type RecoveryOfferedData struct {
 	Transcript  string `json:",omitempty"`
 	LastTool    string `json:",omitempty"`
 	LastMessage string `json:",omitempty"`
-	Result      string `json:",omitempty"`
-	Resume      string `json:",omitempty"`
+	// Stream, Ended, EndDetail and LimitResets: a headless child's own
+	// report, as RecoveryView documents them.
+	Stream      string    `json:",omitempty"`
+	Ended       string    `json:",omitempty"`
+	EndDetail   string    `json:",omitempty"`
+	LimitResets time.Time `json:",omitzero"`
+	Result      string    `json:",omitempty"`
+	Resume      string    `json:",omitempty"`
 }
 
 // RecoveryAnsweredData is the payload of recovery_answered: the

@@ -51,6 +51,11 @@ type HeadlessSpawn struct {
 	Workspace string // the run's workspace: the child reads it
 	StateDir  string // the run's state dir: the child writes its result under it
 	WF        string // the workflow binary the brief's commands run
+	// Writable asks for a child that changes the workspace (an implementer):
+	// it writes there and runs commands under its CLI's own automatic
+	// permission mode. False is the read-mostly child, which writes only
+	// under the state dir.
+	Writable bool
 }
 
 // Headless is an adapter whose CLI can run one unit as a separate headless
@@ -58,8 +63,9 @@ type HeadlessSpawn struct {
 // harness. The child is confined by its own CLI's native protections only:
 // the argv asks for them, and the engine adds no containment of its own.
 type Headless interface {
-	// HeadlessArgv is the default launch of a read-mostly child: it reads
-	// anything, writes only under the state dir, never prompts.
+	// HeadlessArgv is the default launch of a child that never prompts: a
+	// read-mostly one, which reads anything and writes only under the
+	// state dir, or with s.Writable one that also changes the workspace.
 	HeadlessArgv(s HeadlessSpawn) []string
 	// HeadlessSession is the session id a launch for claim names, or "" when
 	// the CLI chooses its own (the child then reports it at its first fetch).
@@ -74,6 +80,81 @@ type Headless interface {
 	// HeadlessLogin is the CLI's public login check: the argv to run and
 	// whether its output and exit status say logged in.
 	HeadlessLogin() (argv []string, ok func(stdout []byte, exit int) bool)
+}
+
+// HeadlessProfile is what a headless harness adds to its Headless launch,
+// registered by name (RegisterHeadlessProfile) so the Headless method set
+// stays as adapters already implement it. Every field is optional: the
+// zero profile scrubs nothing, proves no subscription and reads no stream.
+type HeadlessProfile struct {
+	// Billing are the environment names (a trailing * matches a prefix)
+	// that make the CLI bill a metered API account or another provider
+	// instead of the user's subscription login. A subscription-only run
+	// scrubs them from every child.
+	Billing []string
+	// SubscriptionLogin says whether the output and exit status of the
+	// HeadlessLogin command prove a subscription login. nil: the CLI's
+	// public login check does not say which kind of login it found, and a
+	// subscription-only run refuses the harness.
+	SubscriptionLogin func(stdout []byte, exit int) bool
+	// Read reads the stdout stream HeadlessArgv's launch writes, at path
+	// stdout: how the child's turn ended and where it stopped. nil reads
+	// nothing.
+	Read func(stdout string) HeadlessReading
+}
+
+// headlessProfiles are the registered profiles by canonical harness name.
+var headlessProfiles = map[string]HeadlessProfile{
+	"claude": {
+		Billing: []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"},
+		SubscriptionLogin: func(out []byte, exit int) bool {
+			s, ok := claudeAuthStatus(out, exit)
+			return ok && s.AuthMethod == claudeSubscription
+		},
+		Read: claudeHeadlessRead,
+	},
+	// codex: `codex login status` says which kind of login it found only
+	// in a line written for people, so no SubscriptionLogin.
+	"codex": {Billing: []string{"CODEX_API_KEY", "OPENAI_API_KEY"}, Read: codexHeadlessRead},
+}
+
+// RegisterHeadlessProfile sets the profile of the registered Headless
+// adapter named name, for a binary that supplies its own adapter. Like
+// Register it is for package initialization only: it refuses a name with
+// no Headless adapter, one that already has a profile (a built-in's is
+// never replaced), and any call after the registry was first read.
+func RegisterHeadlessProfile(name string, p HeadlessProfile) error {
+	if registryRead.Load() {
+		return fmt.Errorf("harness: RegisterHeadlessProfile(%q) after the registry was read; register from an init function", name)
+	}
+	if name != Canonical(name) {
+		return fmt.Errorf("harness: RegisterHeadlessProfile(%q): the name is not canonical", name)
+	}
+	if _, taken := headlessProfiles[name]; taken {
+		return fmt.Errorf("harness: RegisterHeadlessProfile(%q): it already has a profile", name)
+	}
+	for _, a := range registry {
+		if _, ok := a.(Headless); ok && a.Name() == name {
+			headlessProfiles[name] = p
+			return nil
+		}
+	}
+	return fmt.Errorf("harness: RegisterHeadlessProfile(%q): no registered adapter of that name has a headless launch", name)
+}
+
+// HeadlessProfileFor is the named harness's profile; the zero profile when
+// it has none.
+func HeadlessProfileFor(name string) HeadlessProfile {
+	registryRead.Store(true)
+	return headlessProfiles[Canonical(name)]
+}
+
+// ReadStream is p.Read(stdout), the zero reading when the profile reads none.
+func (p HeadlessProfile) ReadStream(stdout string) HeadlessReading {
+	if p.Read == nil {
+		return HeadlessReading{}
+	}
+	return p.Read(stdout)
 }
 
 // HeadlessFor is the named harness's Headless, or nil when it has none.
@@ -97,6 +178,21 @@ func HeadlessScrub() []string {
 	return out
 }
 
+// HeadlessBilling is every headless harness's Billing, in registry order:
+// what a subscription-only run scrubs from each child beside
+// HeadlessScrub, so no child of any harness is billed to a metered account
+// its coordinator's environment names.
+func HeadlessBilling() []string {
+	registryRead.Store(true)
+	var out []string
+	for _, a := range registry {
+		if _, ok := a.(Headless); ok {
+			out = append(out, headlessProfiles[a.Name()].Billing...)
+		}
+	}
+	return out
+}
+
 // newUUID is a random version 4 UUID.
 func newUUID() string {
 	var b [16]byte
@@ -108,10 +204,17 @@ func newUUID() string {
 
 // codex: `codex exec` in its own workspace-write sandbox rooted at the state
 // dir (the workspace stays readable, not writable), approvals never, so no
-// command can escalate; its commands have no network. The rollout id is the
-// child's own thread, which Codex chooses.
+// command can escalate; its commands have no network. A writable child's
+// sandbox is rooted at the workspace instead, with the state dir added as a
+// second writable root. The rollout id is the child's own thread, which
+// Codex chooses.
 func (codex) HeadlessArgv(s HeadlessSpawn) []string {
-	argv := []string{"codex", "exec", "--skip-git-repo-check", "-s", "workspace-write", "-c", `approval_policy="never"`, "-C", s.StateDir}
+	argv := []string{"codex", "exec", "--skip-git-repo-check", "-s", "workspace-write", "-c", `approval_policy="never"`}
+	if s.Writable && s.Workspace != "" {
+		argv = append(argv, "-C", s.Workspace, "--add-dir", s.StateDir)
+	} else {
+		argv = append(argv, "-C", s.StateDir)
+	}
 	if s.Model != "" {
 		argv = append(argv, "-m", s.Model)
 	}
@@ -137,7 +240,10 @@ func (codex) HeadlessLogin() ([]string, func([]byte, int) bool) {
 // prompting, every tool call the allow list does not name. The allow list is
 // the workflow binary, reads, and writes under the state dir. The user's own
 // settings still apply (their allow rules add to it). The brief goes on
-// stdin: --allowedTools is variadic and would swallow a trailing prompt.
+// stdin: --allowedTools is variadic and would swallow a trailing prompt. A
+// writable child runs in the auto permission mode instead: Claude's own
+// classifier decides each tool call the allow list does not name, still
+// without prompting.
 // Its stdout is the stream of its events, one JSON object a line, as it
 // works (print mode streams only with --verbose), so the log the spawn
 // verb keeps shows a running child.
@@ -152,7 +258,11 @@ func (claude) HeadlessArgv(s HeadlessSpawn) []string {
 	if s.Session != "" {
 		argv = append(argv, "--session-id", s.Session)
 	}
-	argv = append(argv, "--permission-mode", "dontAsk", "--add-dir", s.StateDir, "--output-format", "stream-json", "--verbose", "--allowedTools")
+	mode := "dontAsk"
+	if s.Writable {
+		mode = "auto"
+	}
+	argv = append(argv, "--permission-mode", mode, "--add-dir", s.StateDir, "--output-format", "stream-json", "--verbose", "--allowedTools")
 	if s.WF != "" {
 		argv = append(argv, "Bash("+s.WF+" *)")
 	}
@@ -178,12 +288,27 @@ func (claude) HeadlessIdentity() []string {
 
 func (claude) HeadlessHome() string { return "CLAUDE_CONFIG_DIR" }
 
+// claudeSubscription is the authMethod `claude auth status` reports for a
+// claude.ai subscription login.
+const claudeSubscription = "claude.ai"
+
+// claudeAuth is what `claude auth status` prints, the fields read.
+type claudeAuth struct {
+	LoggedIn   bool   `json:"loggedIn"`
+	AuthMethod string `json:"authMethod"`
+}
+
+// claudeAuthStatus parses `claude auth status`; ok is a logged-in status.
+func claudeAuthStatus(out []byte, exit int) (claudeAuth, bool) {
+	var s claudeAuth
+	ok := exit == 0 && json.Unmarshal(bytes.TrimSpace(out), &s) == nil && s.LoggedIn
+	return s, ok
+}
+
 func (claude) HeadlessLogin() ([]string, func([]byte, int) bool) {
 	return []string{"claude", "auth", "status"}, func(out []byte, exit int) bool {
-		var s struct {
-			LoggedIn bool `json:"loggedIn"`
-		}
-		return exit == 0 && json.Unmarshal(bytes.TrimSpace(out), &s) == nil && s.LoggedIn
+		_, ok := claudeAuthStatus(out, exit)
+		return ok
 	}
 }
 

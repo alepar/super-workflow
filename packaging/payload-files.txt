@@ -68,6 +68,7 @@ docs/proposals/go-api/harness/exec_claim.go
 docs/proposals/go-api/harness/fanout.go
 docs/proposals/go-api/harness/harness.go
 docs/proposals/go-api/harness/headless.go
+docs/proposals/go-api/harness/headless_stream.go
 docs/proposals/go-api/harness/opencode.go
 docs/proposals/go-api/harness/pi.go
 docs/proposals/go-api/harness/prompt_envelope.go

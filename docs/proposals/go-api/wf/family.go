@@ -35,6 +35,23 @@ type HeadlessConfig struct {
 	// Cmd maps a child harness to a JSON-argv launch template that replaces
 	// the adapter's default; placeholders as headlessPlaceholders lists.
 	Cmd map[string][]string `json:",omitempty"`
+	// SubscriptionOnly keeps every child on its harness's subscription
+	// login: the names that switch a CLI to a metered API account or
+	// another provider (harness.HeadlessBilling) are scrubbed from its
+	// environment, and the preflight offers a harness only when its login
+	// check proves a subscription (HeadlessProfile.SubscriptionLogin); a
+	// harness that cannot prove one, or a launch of the user's own (Cmd),
+	// is unavailable.
+	SubscriptionOnly bool `json:",omitempty"`
+}
+
+// customCmd is the run's own launch of harness h's children, nil when it
+// has none (cfg may be nil).
+func (cfg *HeadlessConfig) customCmd(h string) []string {
+	if cfg == nil {
+		return nil
+	}
+	return cfg.Cmd[h]
 }
 
 // defaultOther is FamilyOther's resolution with no configuration.

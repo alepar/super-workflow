@@ -22,7 +22,7 @@ import (
 
 // clFamilyDef is clAgentDef's one agent on another harness than the
 // coordinator's (OnFamily) at a tier: the cross-harness primitive.
-func clFamilyDef(name string, f wf.Family, tier wf.Tier) *wf.Def {
+func clFamilyDef(name string, f wf.Family, tier wf.Tier, more ...wf.DispatchOption) *wf.Def {
 	d := wf.New(name)
 	a := wf.NewAgent[clAsk, clAnswer](d)
 	done := wf.NewTerminal[clDone](d, wf.Success)
@@ -32,7 +32,7 @@ func clFamilyDef(name string, f wf.Family, tier wf.Tier) *wf.Def {
 	a.Spec(wf.PromptText("Say hello."), wf.Retry[clAsk](wf.Const(1), a.To(gaveUp, "gave up")))
 	next := a.To(done, "ok")
 	a.Route(func(clAnswer, wf.Ctx) wf.Edge[clAsk] { return next }, next)
-	a.Dispatch(wf.OnFamily(f), wf.ModelTier(tier))
+	a.Dispatch(append([]wf.DispatchOption{wf.OnFamily(f), wf.ModelTier(tier)}, more...)...)
 	return d
 }
 
@@ -44,6 +44,8 @@ func familyDefs() []wf.Registration {
 		{Def: clFamilyDef("family-codex", wf.FamilyNamed("codex"), wf.TierTop)},
 		{Def: clFamilyDef("family-claude", wf.FamilyNamed("claude"), wf.TierTop)},
 		{Def: clFamilyDef("family-other", wf.FamilyOther, wf.TierStrong)},
+		{Def: clFamilyDef("family-codex-writable", wf.FamilyNamed("codex"), wf.TierTop, wf.Writable())},
+		{Def: clFamilyDef("family-claude-writable", wf.FamilyNamed("claude"), wf.TierTop, wf.Writable())},
 	}
 }
 
@@ -71,7 +73,16 @@ func fakeHeadlessMain() int {
 		}
 		return 0
 	case "auth status":
-		fmt.Printf("{\"loggedIn\": %v}\n", os.Getenv("WF_TEST_FAKE_LOGIN") != "no")
+		method := "claude.ai"
+		if os.Getenv("WF_TEST_FAKE_LOGIN") == "api-key" {
+			method = "api_key"
+		}
+		// WF_TEST_FAKE_LOGIN_DIR: a directory whose own settings log the
+		// CLI in another way, as a project's settings file can.
+		if d := os.Getenv("WF_TEST_FAKE_LOGIN_DIR"); d != "" && must2(os.Getwd()) == d && os.Getenv("PWD") == d {
+			method = "api_key"
+		}
+		fmt.Printf("{\"loggedIn\": %v, \"authMethod\": %q}\n", os.Getenv("WF_TEST_FAKE_LOGIN") != "no", method)
 		return 0
 	}
 	if len(args) > 2 && args[0] == "execpolicy" && args[1] == "check" {
@@ -125,6 +136,8 @@ func fakeHeadlessMain() int {
 		}
 	}
 	if os.Getenv("WF_TEST_FAKE_MODE") == "exit" {
+		// WF_TEST_FAKE_STREAM is what its CLI's event stream says on stdout.
+		fmt.Print(os.Getenv("WF_TEST_FAKE_STREAM"))
 		fmt.Fprintln(os.Stderr, "fake: leaving without done")
 		return 0
 	}
@@ -435,6 +448,193 @@ func TestHeadlessPrimitiveClaudeToCodex(t *testing.T) {
 	}
 }
 
+// A state the definition declares writable starts its child with the
+// harness's writable launch: the workspace is the child's writable root,
+// and the state dir stays writable beside it. Every other state keeps the
+// read-mostly launch (the two primitives above).
+func TestHeadlessWritableStateStartsAWritableChild(t *testing.T) {
+	t.Run("codex", func(t *testing.T) {
+		e := newHeadlessE2E(t, "claude")
+		e.must("run", "family-codex-writable", "--run-id", "r1", "--workspace", e.ws)
+		claim, _ := e.offer("codex")
+		e.must("spawn", "r1", "--claim", claim)
+		if j := e.waitJournal(`"run_ended"`); !strings.Contains(j, `"Outcome":"success"`) {
+			t.Fatalf("the run did not end in success:\n%s", j)
+		}
+		argv, _ := e.fake("codex")
+		if got := strings.Join(argv, " "); !strings.Contains(got, "-s workspace-write") || !strings.Contains(got, "-C "+e.ws+" --add-dir "+e.state) {
+			t.Errorf("the codex child's sandbox is not rooted at the workspace with the state dir added: %s", got)
+		}
+	})
+	t.Run("claude", func(t *testing.T) {
+		e := newHeadlessE2E(t, "codex")
+		e.setupCodexRule()
+		e.must("run", "family-claude-writable", "--run-id", "r1", "--workspace", e.ws)
+		claim, _ := e.offer("claude")
+		e.must("spawn", "r1", "--claim", claim)
+		if j := e.waitJournal(`"run_ended"`); !strings.Contains(j, `"Outcome":"success"`) {
+			t.Fatalf("the run did not end in success:\n%s", j)
+		}
+		argv, _ := e.fake("claude")
+		if got := strings.Join(argv, " "); !strings.Contains(got, "--permission-mode auto") || strings.Contains(got, "dontAsk") {
+			t.Errorf("the claude child is not in the auto permission mode: %s", got)
+		}
+	})
+}
+
+// run --subscription-only: the variables that switch a child's CLI to a
+// metered API account are scrubbed from the child, every harness's, not its
+// own alone; without the flag they are handed on as before.
+func TestHeadlessSubscriptionOnlyScrubsBillingOverrides(t *testing.T) {
+	billing := []string{"OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"}
+	for _, only := range []bool{true, false} {
+		t.Run(fmt.Sprintf("subscription-only %v", only), func(t *testing.T) {
+			e := newHeadlessE2E(t, "codex")
+			e.setupCodexRule()
+			for _, k := range billing {
+				t.Setenv(k, "metered")
+			}
+			args := []string{"run", "family-claude", "--run-id", "r1", "--workspace", e.ws}
+			if only {
+				args = append(args, "--subscription-only")
+			}
+			e.must(args...)
+			claim, _ := e.offer("claude")
+			e.must("spawn", "r1", "--claim", claim)
+			if j := e.waitJournal(`"run_ended"`); !strings.Contains(j, `"Outcome":"success"`) {
+				t.Fatalf("the run did not end in success:\n%s", j)
+			}
+			_, env := e.fake("claude")
+			for _, k := range billing {
+				if envNamed(env, k) == only {
+					t.Errorf("%s in the child's environment: %v, with --subscription-only %v", k, !only, only)
+				}
+			}
+			if !hasEnv(env, "CODEX_HOME="+e.coord["CODEX_HOME"]) {
+				t.Errorf("the scrub removed a login home it must keep")
+			}
+		})
+	}
+}
+
+// subscriptionOnlyRefusal starts a run of def under --subscription-only
+// (plus more) for a coordinator and returns its journal after one next,
+// which must offer no spawn.
+func subscriptionOnlyRefusal(t *testing.T, coordinator, def string, more ...string) string {
+	t.Helper()
+	e := newHeadlessE2E(t, coordinator)
+	if coordinator == "codex" {
+		e.setupCodexRule()
+	}
+	e.must(append([]string{"run", def, "--run-id", "r1", "--workspace", e.ws, "--subscription-only"}, more...)...)
+	if out := e.must("next", "r1", "--timeout", "2s"); strings.Contains(out, "spawn r1") {
+		t.Fatalf("a %s unit was offered under --subscription-only:\n%s", def, out)
+	}
+	j := e.journal()
+	if !strings.Contains(j, `"Available":false`) || !strings.Contains(j, `"ClassName":"unavailable"`) {
+		t.Errorf("the child harness was not recorded unavailable:\n%s", j)
+	}
+	return j
+}
+
+// run --subscription-only fails closed. The preflight, which runs only the
+// fake CLIs' login commands (nothing reaches a network), refuses: a claude
+// login its status reports as another kind; a codex login, whose status
+// proves no kind; and a launch of the user's own, whose login nothing here
+// can check. Without the flag each of the three is offered as before.
+func TestHeadlessSubscriptionOnlyFailsClosed(t *testing.T) {
+	t.Run("claude on another login", func(t *testing.T) {
+		t.Setenv("WF_TEST_FAKE_LOGIN", "api-key")
+		j := subscriptionOnlyRefusal(t, "codex", "family-claude")
+		for _, want := range []string{"claude is logged in, but not with a subscription", "without --subscription-only"} {
+			if !strings.Contains(j, want) {
+				t.Errorf("journal lacks %q:\n%s", want, j)
+			}
+		}
+		e := newHeadlessE2E(t, "codex")
+		e.setupCodexRule()
+		e.must("run", "family-claude", "--run-id", "r1", "--workspace", e.ws)
+		e.offer("claude")
+	})
+	t.Run("codex login kind unproven", func(t *testing.T) {
+		j := subscriptionOnlyRefusal(t, "claude", "family-codex")
+		if want := "codex's login check ("; !strings.Contains(j, want) || !strings.Contains(j, "does not say which kind of login it found") {
+			t.Errorf("journal does not say codex's login kind is unproven:\n%s", j)
+		}
+		e := newHeadlessE2E(t, "claude")
+		e.must("run", "family-codex", "--run-id", "r1", "--workspace", e.ws)
+		e.offer("codex")
+	})
+	t.Run("custom launch", func(t *testing.T) {
+		custom := `claude=["claude","-p"]`
+		j := subscriptionOnlyRefusal(t, "codex", "family-claude", "--headless-cmd", custom)
+		if !strings.Contains(j, "a launch of your own (--headless-cmd), whose login nothing here can check") {
+			t.Errorf("journal does not refuse the custom launch:\n%s", j)
+		}
+		e := newHeadlessE2E(t, "codex")
+		e.setupCodexRule()
+		e.must("run", "family-claude", "--run-id", "r1", "--workspace", e.ws, "--headless-cmd", custom)
+		e.offer("claude")
+	})
+}
+
+// The login context changes after the preflight: the hand-out saw a
+// subscription login and offered the unit, and by the spawn the child's
+// CLI reports another kind. The spawn proves the login again, as the child
+// would run it, and refuses before it claims or starts anything.
+func TestHeadlessSubscriptionOnlySpawnRechecksTheLogin(t *testing.T) {
+	e := newHeadlessE2E(t, "codex")
+	e.setupCodexRule()
+	e.must("run", "family-claude", "--run-id", "r1", "--workspace", e.ws, "--subscription-only")
+	claim, _ := e.offer("claude")
+	t.Setenv("WF_TEST_FAKE_LOGIN", "api-key")
+	code, _, errs := e.call("spawn", "r1", "--claim", claim, "--single-shot")
+	if code == 0 || !strings.Contains(errs, "does not report a subscription login") {
+		t.Fatalf("the spawn was not refused (%d): %s", code, errs)
+	}
+	if _, err := os.Stat(filepath.Join(e.fakes, "claude.json")); err == nil {
+		t.Error("a child was started on a login that is not a subscription")
+	}
+	if j := e.journal(); strings.Contains(j, `"headless_started"`) || strings.Contains(j, `"attempt_started"`) {
+		t.Errorf("the refused spawn claimed or recorded a launch:\n%s", j)
+	}
+	// The login is a subscription again: the same command starts the child.
+	t.Setenv("WF_TEST_FAKE_LOGIN", "")
+	t.Setenv("WF_TEST_FAKE_MODE", "single")
+	e.must("spawn", "r1", "--claim", claim, "--single-shot")
+	if j := e.waitJournal(`"run_ended"`); !strings.Contains(j, `"Outcome":"success"`) {
+		t.Fatalf("the run did not end in success:\n%s", j)
+	}
+}
+
+// The proof is made where the child starts, not where the engine was
+// called: a CLI's settings can be scoped to a directory. Here the login is
+// a subscription in the caller's directory, which the preflight sees, and
+// another kind in the run's workspace, where the child would start. The
+// spawn refuses.
+func TestHeadlessSubscriptionOnlyProvesTheLoginInTheLaunchDirectory(t *testing.T) {
+	e := newHeadlessE2E(t, "codex")
+	e.setupCodexRule()
+	ws, err := filepath.EvalSymlinks(e.ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.ws = ws
+	t.Setenv("WF_TEST_FAKE_LOGIN_DIR", e.ws)
+	e.must("run", "family-claude", "--run-id", "r1", "--workspace", e.ws, "--subscription-only")
+	claim, _ := e.offer("claude") // the caller's directory: a subscription
+	code, _, errs := e.call("spawn", "r1", "--claim", claim)
+	if code == 0 || !strings.Contains(errs, "in "+e.ws+") does not report a subscription login") {
+		t.Fatalf("the spawn was not refused for the login of its launch directory (%d): %s", code, errs)
+	}
+	if _, err := os.Stat(filepath.Join(e.fakes, "claude.json")); err == nil {
+		t.Error("a child was started in a directory whose login is not a subscription")
+	}
+	if j := e.journal(); strings.Contains(j, `"headless_started"`) || strings.Contains(j, `"attempt_started"`) {
+		t.Errorf("the refused spawn claimed or recorded a launch:\n%s", j)
+	}
+}
+
 // The primitive, Codex to Claude: the same through a codex coordinator,
 // whose launch needs the Codex rule (the fake execpolicy allows it here).
 func TestHeadlessPrimitiveCodexToClaude(t *testing.T) {
@@ -608,6 +808,47 @@ func TestHeadlessChildExitWithoutDoneOffersRecovery(t *testing.T) {
 	j := e.journal()
 	if !strings.Contains(j, `"recovery_offered"`) || strings.Contains(j, `"Resume":"`) {
 		t.Errorf("want a recovery offer with no resume line:\n%s", j)
+	}
+}
+
+// A headless child's recovery offer carries what the child's own CLI said
+// on its event stream: how the turn ended, when a refusing limit resets,
+// and where the child stopped, with the stream's path to read more. The
+// instruction says a restart before the limit resets ends the same way.
+func TestHeadlessRecoveryOfferCarriesTheChildsReportedEnd(t *testing.T) {
+	e := newHeadlessE2E(t, "codex")
+	e.setupCodexRule()
+	t.Setenv("WF_TEST_FAKE_MODE", "exit")
+	t.Setenv("WF_TEST_FAKE_STREAM", strings.Join([]string{
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"make"}},{"type":"text","text":"Building."}]}}`,
+		`{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1796731200}}`,
+		`{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error"}`,
+	}, "\n")+"\n")
+	e.must("run", "family-claude", "--run-id", "r1", "--workspace", e.ws)
+	claim, _ := e.offer("claude")
+	e.must("spawn", "r1", "--claim", claim)
+	deadline := time.Now().Add(60 * time.Second)
+	var out string
+	for time.Now().Before(deadline) {
+		out = e.must("next", "r1", "--timeout", "1s")
+		if strings.Contains(out, "exited with no done or failed") {
+			break
+		}
+	}
+	for _, want := range []string{"Its output stream: ", ".stdout.", "Its CLI reported that its account's usage limit refused the turn (success api_error); the limit resets at 2026-12-08T12:00:00Z. A restart before the limit resets ends the same way.",
+		`Its last tool call: Bash {"command":"make"}`, "Its last message: Building.", "restart when another attempt can succeed"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the recovery instruction lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "resume when the child was close to done") {
+		t.Errorf("a headless child's offer speaks of a resume it does not have:\n%s", out)
+	}
+	j := e.journal()
+	for _, want := range []string{`"Ended":"limit"`, `"EndDetail":"success api_error"`, `"LimitResets":"2026-12-08T12:00:00Z"`, `"Stream":"`} {
+		if !strings.Contains(j, want) {
+			t.Errorf("the journal lacks %s", want)
+		}
 	}
 }
 

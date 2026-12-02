@@ -58,6 +58,7 @@ func (j *ssJournal) Append(r JournalRecord) error {
 // of the state later.
 type ssProcess struct {
 	started, stopped int
+	argv             []string // of the last start
 	givenUp          bool
 	leaderExited     bool
 	tools            int
@@ -69,6 +70,7 @@ func (p *ssProcess) Start(argv, env []string, dir, stdin, stdout, stderr, status
 		return 0, 0, errors.New(headlessAbandoned)
 	}
 	p.started++
+	p.argv = argv
 	if p.onStart != nil {
 		p.onStart()
 	}
@@ -110,7 +112,7 @@ type ssRun struct {
 	claim string
 }
 
-func newSSRun(t *testing.T) *ssRun {
+func newSSRun(t *testing.T, more ...func(*EngineOptions)) *ssRun {
 	t.Helper()
 	d := New("single-shot")
 	a := NewAgent[ssAsk, ssAnswer](d)
@@ -125,10 +127,14 @@ func newSSRun(t *testing.T) *ssRun {
 
 	r := &ssRun{j: &ssJournal{Journal: MemJournal()}, p: &ssProcess{}, co: Coordinator{Harness: "codex", Session: "s1"}}
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
-	r.e = NewEngine(r.j, NewAdapters(), EngineOptions{
+	opts := EngineOptions{
 		Defs: []*Def{d}, RunID: "r1", Clock: func() time.Time { return now }, StateRoot: t.TempDir(), Harness: "codex",
 		HeadlessProcess: r.p,
-	}).(*Engine)
+	}
+	for _, f := range more {
+		f(&opts)
+	}
+	r.e = NewEngine(r.j, NewAdapters(), opts).(*Engine)
 	id, err := r.e.Run(d, nil, nil)
 	if err != nil {
 		t.Fatal(err)

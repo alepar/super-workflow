@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"maps"
 	"slices"
 	"testing"
 )
@@ -160,4 +161,54 @@ func TestCanonicalNames(t *testing.T) {
 			t.Errorf("Canonical(%q) = %q, want %q", in, got, want)
 		}
 	}
+}
+
+// fakeHeadless is fakeAdapter with the Headless method set as adapters have
+// always implemented it.
+type fakeHeadless struct{ fakeAdapter }
+
+func (fakeHeadless) HeadlessArgv(HeadlessSpawn) []string { return []string{"fake"} }
+func (fakeHeadless) HeadlessSession(string) string       { return "" }
+func (fakeHeadless) HeadlessIdentity() []string          { return []string{"FAKE_SESSION"} }
+func (fakeHeadless) HeadlessHome() string                { return "FAKE_HOME" }
+func (fakeHeadless) HeadlessLogin() ([]string, func([]byte, int) bool) {
+	return []string{"fake", "login"}, func([]byte, int) bool { return true }
+}
+
+// An adapter a binary registers with the original Headless methods is
+// still found by HeadlessFor, with or without a profile. Its profile adds
+// the billing names a subscription-only run scrubs; with none it proves no
+// subscription and reads no stream.
+func TestRegisteredHeadlessAdapterKeepsItsLaunchAndTakesAProfile(t *testing.T) {
+	withFreshRegistry(t, func() {
+		savedProfiles := maps.Clone(headlessProfiles)
+		t.Cleanup(func() { headlessProfiles = savedProfiles })
+		if err := Register(fakeHeadless{fakeAdapter{Generic{name: "fake"}, []string{"FAKE_SESSION"}}}); err != nil {
+			t.Fatal(err)
+		}
+		for name, why := range map[string]string{"claude": "a built-in's profile is never replaced", "pi": "pi has no headless launch", "Fake": "the name is not canonical"} {
+			if err := RegisterHeadlessProfile(name, HeadlessProfile{}); err == nil {
+				t.Errorf("RegisterHeadlessProfile(%q) must be refused: %s", name, why)
+			}
+		}
+		if err := RegisterHeadlessProfile("fake", HeadlessProfile{Billing: []string{"FAKE_API_KEY"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := RegisterHeadlessProfile("fake", HeadlessProfile{}); err == nil {
+			t.Error("a second profile for the same adapter must be refused")
+		}
+		if HeadlessFor("fake") == nil {
+			t.Fatal("the registered adapter lost its headless launch")
+		}
+		if got := HeadlessBilling(); !slices.Contains(got, "FAKE_API_KEY") || !slices.Contains(got, "ANTHROPIC_API_KEY") || !slices.Contains(got, "OPENAI_API_KEY") {
+			t.Errorf("HeadlessBilling = %v", got)
+		}
+		p := HeadlessProfileFor("fake")
+		if p.SubscriptionLogin != nil || p.ReadStream("/nonexistent") != (HeadlessReading{}) {
+			t.Errorf("a profile that sets neither proves a login or reads a stream: %+v", p)
+		}
+		if err := RegisterHeadlessProfile("codex", HeadlessProfile{}); err == nil {
+			t.Error("RegisterHeadlessProfile after the registry was read must be refused")
+		}
+	})
 }

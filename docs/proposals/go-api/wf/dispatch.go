@@ -55,6 +55,10 @@ type DispatchHints struct {
 	// coordinator's own, FamilyOther, or a named harness. On an instruction
 	// it is the resolved harness, set only when it is not the coordinator's.
 	Family Family `json:"family,omitempty"`
+	// Writable says the state's units change the workspace. A unit started
+	// as a headless child gets its harness's writable launch
+	// (harness.HeadlessSpawn.Writable) in place of the read-mostly one.
+	Writable bool `json:"writable,omitempty"`
 }
 
 // String is the canonical form that render and the hash read: fixed field
@@ -79,6 +83,9 @@ func (h DispatchHints) String() string {
 	if h.Family != "" {
 		parts = append(parts, "family="+string(h.Family))
 	}
+	if h.Writable {
+		parts = append(parts, "writable")
+	}
 	return strings.Join(parts, " ")
 }
 
@@ -91,6 +98,7 @@ const (
 	dispatchStallAfter
 	dispatchTier
 	dispatchFamily
+	dispatchWritable
 )
 
 // Tier is an abstract model tier.
@@ -159,6 +167,13 @@ func OnFamily(f Family) DispatchOption {
 	return DispatchOption{field: dispatchFamily, value: string(f)}
 }
 
+// Writable declares that the agent state's units change the workspace (an
+// implementer, not a scout or a judge). It is the definition's own fact
+// about the step: a headless child of the state is started writable, under
+// its CLI's automatic permission mode, where every other child may write
+// only under the run's state dir.
+func Writable() DispatchOption { return DispatchOption{field: dispatchWritable} }
+
 // hintsOf folds the options; a repeated option is a lint problem, so which of
 // its values wins does not matter.
 func hintsOf(opts []DispatchOption) DispatchHints {
@@ -177,6 +192,8 @@ func hintsOf(opts []DispatchOption) DispatchHints {
 			h.Tier = Tier(o.value)
 		case dispatchFamily:
 			h.Family = Family(o.value)
+		case dispatchWritable:
+			h.Writable = true
 		}
 	}
 	return h
@@ -220,6 +237,7 @@ func lintDispatch(n *node, opts []DispatchOption) []Problem {
 			if o.dur <= 0 {
 				out = append(out, n.problem(RuleDispatchHint, "stall-after must be positive"))
 			}
+		case dispatchWritable:
 		default:
 			out = append(out, n.problem(RuleDispatchHint, "zero DispatchOption"))
 		}

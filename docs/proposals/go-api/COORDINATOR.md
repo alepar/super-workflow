@@ -304,6 +304,10 @@ these fields.
   than yours (section 4a): that harness's name. Its `model` and `effort` are
   that harness's, from its own tier table and the `--model-map` keys qualified
   with its name (`codex.top=...`).
+- `dispatch.writable`: agent only, true when the definition declares that the
+  state's units change the workspace. The spawn verb reads it for a headless
+  child's launch; for a unit you start as your own subagent it is a fact about
+  the step, nothing to pass on.
 - `spawn`: agent only, with `dispatch.family`: the spawn verb's command line,
   which starts the unit's child as a headless process of that harness. Run it
   as printed in place of your sub-agent tool; it returns at once.
@@ -355,7 +359,7 @@ these fields.
 - `deadline`: timed gates only, when the gate takes its timeout edge; `retryAfterSeconds` counts down to it.
 - `terminal`, `outcome`, `cause`: `ended` only, the terminal the run reached, its outcome and why (the last failed observation or effect error on the path into it, else the label of the edge into it). It is the single element `next` returns once the run has ended; `next` then exits 7. Stop.
 - `holds`: `waiting` only, one entry per held unit: `child` (absent for the run itself), `name`, `state`, `cause` and `fix`, the whole `retry` command that releases it once its cause is cleared (the prompt says to clear the cause, then prints that command on its own line). It is the single element `next` returns while the run's only remaining work is held units; the run is `blocked`, never `ended`.
-- `recovery`: `recovery` only (section 7a): `unit`, `cause`, `restarts` (restarts left for this unit in the run, for a spent budget), for a child that ended without done also `transcript`, `lastTool`, `lastMessage`, `result` (its result file written or missing) and, where your harness can continue a child, `resume` (the harness call carrying the fixer text); and `commands`, the `workflow recover` line of each choice that applies.
+- `recovery`: `recovery` only (section 7a): `unit`, `cause`, `restarts` (restarts left for this unit in the run, for a spent budget), for a child that ended without done also `transcript`, `lastTool`, `lastMessage`, `result` (its result file written or missing), for a headless child `stream` (its CLI's event stream on stdout), `ended` (how its CLI says the turn ended: `turn-ended`, `error` or `limit`; absent when the stream holds no final event), `endDetail` (the CLI's own word for it) and `limitResets` (when a refusing usage limit resets, where the CLI says: a restart before then ends the same way) and, where your harness can continue a child, `resume` (the harness call carrying the fixer text); and `commands`, the `workflow recover` line of each choice that applies.
 - `resume`: `ended` only, when the entry gives one: the command that continues the work as a successor run (`run` on an ended run never reopens it; it starts `<run>.2`, carrying the records over). The successor keeps the ended run's start inputs that the call omits: its asset selection (the selected root and each definition's root, with params derived from assets derived from that selection), snapshots, paged prompts, model map, options, delegations and workspace (a flag the call names wins), so the printed command runs as printed, from any directory. It names the run it continues (`--continue <run>`): params are derived from that run's recorded assets, never this call's default tree, and params whose run key differs from the one that run's recorded params give are refused before any run is created or attached. A rewind fork continues its own chain (`<fork>.2`, with the fork as predecessor), never its source's. A run found at a chain's next id that records another predecessor is another run: the call is refused, naming both.
 - `advice`: set on every instruction but `ended` and the holds-only `waiting` once the run has stepped down to detach none mid-run: the bootstrap's `detach: none` line. `next` prints it once after the instructions. Long commands now run inside `next`; give it your longest tool timeout.
 
@@ -531,12 +535,26 @@ with the unit's brief on stdin, in its own process session, and prints
 CLI's protections only: a codex child runs in Codex's workspace-write sandbox
 rooted at the state dir, with approvals never; a claude child runs with
 `--permission-mode dontAsk` and an allow list of the engine's own binary, reads,
-and writes under the state dir (your own settings still apply). The engine adds
+and writes under the state dir (your own settings still apply). A unit of a
+state its definition declares writable (`wf.Writable()`) changes the workspace:
+its codex child's sandbox is rooted at the workspace with the state dir as a
+second writable root, and its claude child runs with `--permission-mode auto`,
+where Claude's own classifier decides each tool call. The engine adds
 no containment. `run --headless-cmd harness=JSON-argv` replaces a harness's
 launch (placeholders `{workspace} {state} {run} {unit} {model} {effort}
 {session} {wf}`); `run --family-home harness=dir` gives it another login home;
 `run --child-env-drop NAME` (a trailing `*` matches a prefix) scrubs more of
-the environment. The spawn verb always scrubs every harness's session identity
+the environment; `run --subscription-only` scrubs the variables that switch a
+child's CLI to metered billing (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+`ANTHROPIC_PROFILE`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
+`CODEX_API_KEY`, `OPENAI_API_KEY`) and offers a child only when its harness's
+own login check proves a subscription: a claude child when `claude auth status`
+reports a claude.ai login. It fails closed for the rest: a codex child is
+unavailable under it, because `codex login status` does not say which kind of
+login it found, and so is any harness started with your own `--headless-cmd`.
+`spawn` proves the login again in the child's own environment and starts the
+very program it checked, so a login that changed since the hand-out is refused
+there, before the unit is claimed. The spawn verb always scrubs every harness's session identity
 and sets `SUPER_WF_PARENT=<your harness>:<your session>`, which tells the
 child's own CLI it is your child. Children never start children: `spawn` from a
 child is refused, and so is a second `spawn` of a child still running.

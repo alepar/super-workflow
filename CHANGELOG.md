@@ -6,6 +6,8 @@
 
 - `wf spawn --single-shot` claims the unit and sends the whole prompt to its headless child on stdin. Recovery waits for the supervisor to confirm that the process group is gone. The host supervisor supports single-shot mode on Linux and macOS.
 - Claude headless stdout logs now contain one JSON event per line.
+- `wf.Writable()` selects a writable launch for a headless step. Headless recovery offers can show the CLI's reported end, last tool call, and last message.
+- `wf run --subscription-only` scrubs known billing overrides and requires the child's CLI to report a subscription login before launch. It currently supports the built-in Claude launch. Codex and custom launch commands are refused when the flag is set.
 
 ### Upgrading
 

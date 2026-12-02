@@ -59,10 +59,26 @@ func TestHeadlessArgvAsksForNativeProtections(t *testing.T) {
 	if got != want {
 		t.Errorf("claude argv\n got %s\nwant %s", got, want)
 	}
-	for _, bad := range []string{"bypass", "dangerously", "--full-auto", "--bare"} {
+	// A writable child: the workspace is writable too, still with no prompt
+	// and none of the switches that turn the CLI's own protections off.
+	w := s
+	w.Writable = true
+	got = strings.Join(harness.HeadlessFor("codex").HeadlessArgv(w), " ")
+	want = `codex exec --skip-git-repo-check -s workspace-write -c approval_policy="never" -C /w --add-dir /s -m fable -c model_reasoning_effort=high --json -`
+	if got != want {
+		t.Errorf("writable codex argv\n got %s\nwant %s", got, want)
+	}
+	got = strings.Join(harness.HeadlessFor("claude").HeadlessArgv(w), " ")
+	want = `claude -p --model fable --effort high --session-id u-1 --permission-mode auto --add-dir /s --output-format stream-json --verbose --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**)`
+	if got != want {
+		t.Errorf("writable claude argv\n got %s\nwant %s", got, want)
+	}
+	for _, bad := range []string{"bypass", "dangerously", "--full-auto", "--bare", "danger-full-access"} {
 		for _, h := range []string{"claude", "codex"} {
-			if a := strings.Join(harness.HeadlessFor(h).HeadlessArgv(s), " "); strings.Contains(a, bad) {
-				t.Errorf("%s argv holds %q: %s", h, bad, a)
+			for _, spawn := range []harness.HeadlessSpawn{s, w} {
+				if a := strings.Join(harness.HeadlessFor(h).HeadlessArgv(spawn), " "); strings.Contains(a, bad) {
+					t.Errorf("%s argv holds %q: %s", h, bad, a)
+				}
 			}
 		}
 	}
@@ -94,9 +110,52 @@ func TestHeadlessLoginChecks(t *testing.T) {
 	if !ok([]byte(`{"loggedIn": true, "authMethod": "claude.ai"}`+"\n"), 0) || ok([]byte(`{"loggedIn": false}`), 0) || ok([]byte(`{"loggedIn": true}`), 1) || ok([]byte("not json"), 0) {
 		t.Error("claude login parse")
 	}
+	if !ok([]byte(`{"loggedIn": true, "authMethod": "api_key"}`), 0) {
+		t.Error("the plain claude check takes any login")
+	}
+	sub := harness.HeadlessProfileFor("claude").SubscriptionLogin
+	if !sub([]byte(`{"loggedIn": true, "authMethod": "claude.ai"}`), 0) || sub([]byte(`{"loggedIn": true, "authMethod": "api_key"}`), 0) || sub([]byte(`{"loggedIn": true}`), 0) || sub([]byte(`{"loggedIn": false, "authMethod": "claude.ai"}`), 0) {
+		t.Error("the subscription-only claude check wants a logged-in claude.ai login")
+	}
 	argv, ok = harness.HeadlessFor("codex").HeadlessLogin()
 	if strings.Join(argv, " ") != "codex login status" || !ok(nil, 0) || ok(nil, 1) {
 		t.Errorf("codex login check %v", argv)
+	}
+	// Codex's login check proves no login kind; neither does a harness
+	// with no profile. A subscription-only run refuses both.
+	for _, h := range []string{"codex", "pi", "no-such-harness"} {
+		if harness.HeadlessProfileFor(h).SubscriptionLogin != nil {
+			t.Errorf("%s claims to prove a subscription login", h)
+		}
+	}
+	if got := harness.HeadlessProfileFor("no-such-harness").ReadStream("/nonexistent"); got != (harness.HeadlessReading{}) {
+		t.Errorf("a harness with no profile reads %+v", got)
+	}
+}
+
+// legacyHeadless has the Headless method set as it was before profiles: an
+// adapter a binary registered against it still is a Headless.
+type legacyHeadless struct{ harness.Generic }
+
+func (legacyHeadless) HeadlessArgv(harness.HeadlessSpawn) []string { return []string{"x"} }
+func (legacyHeadless) HeadlessSession(string) string               { return "" }
+func (legacyHeadless) HeadlessIdentity() []string                  { return nil }
+func (legacyHeadless) HeadlessHome() string                        { return "X_HOME" }
+func (legacyHeadless) HeadlessLogin() ([]string, func([]byte, int) bool) {
+	return []string{"x", "login"}, func([]byte, int) bool { return true }
+}
+
+var _ harness.Headless = legacyHeadless{}
+
+// The billing overrides of every headless harness, scrubbed together under
+// subscription-only; the login homes and the subscription token stay.
+func TestHeadlessBillingScrub(t *testing.T) {
+	in := []string{"ANTHROPIC_API_KEY=a", "ANTHROPIC_AUTH_TOKEN=t", "ANTHROPIC_PROFILE=p", "CLAUDE_CODE_USE_BEDROCK=1", "CLAUDE_CODE_USE_VERTEX=1",
+		"CODEX_API_KEY=c", "OPENAI_API_KEY=o", "CLAUDE_CODE_OAUTH_TOKEN=sub", "CLAUDE_CONFIG_DIR=/p", "CODEX_HOME=/c", "PATH=/bin"}
+	got := harness.ScrubbedEnv(in, harness.HeadlessBilling())
+	want := []string{"CLAUDE_CODE_OAUTH_TOKEN=sub", "CLAUDE_CONFIG_DIR=/p", "CODEX_HOME=/c", "PATH=/bin"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %v\nwant %v", got, want)
 	}
 }
 
