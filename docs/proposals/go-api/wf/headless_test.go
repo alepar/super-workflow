@@ -573,7 +573,7 @@ func TestHeadlessSubscriptionOnlyFailsClosed(t *testing.T) {
 	t.Run("claude on another login", func(t *testing.T) {
 		t.Setenv("WF_TEST_FAKE_LOGIN", "api-key")
 		j := subscriptionOnlyRefusal(t, "codex", "family-claude")
-		for _, want := range []string{"claude is logged in, but not with a subscription", "without --subscription-only"} {
+		for _, want := range []string{"claude is logged in, but not with a subscription", "with --subscription-only=false"} {
 			if !strings.Contains(j, want) {
 				t.Errorf("journal lacks %q:\n%s", want, j)
 			}

@@ -153,7 +153,7 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 		// Nothing here can say which account a launch of the user's own
 		// bills: refused, not assumed.
 		d.Why = fmt.Sprintf("the run asked for --subscription-only, and %s children start with a launch of your own (--headless-cmd), whose login nothing here can check", child)
-		d.Fix = fmt.Sprintf("start the run without --headless-cmd %s=..., or without --subscription-only", child)
+		d.Fix = fmt.Sprintf("start the run without --headless-cmd %s=..., or with --subscription-only=false", child)
 		return d
 	}
 	if custom {
@@ -183,11 +183,11 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 		switch proves := harness.HeadlessProfileFor(child).SubscriptionLogin; {
 		case proves == nil:
 			d.Why = fmt.Sprintf("the run asked for --subscription-only, and %s's login check (%s) does not say which kind of login it found", child, ran)
-			d.Fix = fmt.Sprintf("start the run without --subscription-only to run %s children on the login it has", child)
+			d.Fix = fmt.Sprintf("start the run with --subscription-only=false to run %s children on the login it has", child)
 			return d
 		case !proves(out, code):
 			d.Why = fmt.Sprintf("%s is logged in, but not with a subscription (%s), and the run asked for --subscription-only", child, ran)
-			d.Fix = fmt.Sprintf("log in to %s with your subscription, pass run --family-home %s=<a login home that is>, or start the run without --subscription-only", child, child)
+			d.Fix = fmt.Sprintf("log in to %s with your subscription, pass run --family-home %s=<a login home that is>, or start the run with --subscription-only=false", child, child)
 			return d
 		}
 	}

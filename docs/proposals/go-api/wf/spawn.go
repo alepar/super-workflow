@@ -486,7 +486,7 @@ func subscriptionLaunch(cfg *HeadlessConfig, target string, hl harness.Headless,
 	}
 	login[0] = bin
 	if out, code := loginCheck(login, env, dir); !proves(out, code) {
-		return "", fmt.Errorf("%s, and %s (run as the child would run it, in %s) does not report a subscription login (exit %d): log in to %s with your subscription, or start a run without --subscription-only", asked, bin, dir, code, target)
+		return "", fmt.Errorf("%s, and %s (run as the child would run it, in %s) does not report a subscription login (exit %d): log in to %s with your subscription, or start a run with --subscription-only=false", asked, bin, dir, code, target)
 	}
 	return bin, nil
 }
