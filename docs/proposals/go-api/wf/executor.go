@@ -538,6 +538,9 @@ type UnitStatus struct {
 	// Stream is the file a headless child's CLI writes its event stream
 	// to (its stdout), once the child was started: what tail reads.
 	Stream string `json:",omitempty"`
+	// Handle is the name its headless child carries in the run's
+	// HandleEnv variable (HeadlessStartedData.Handle).
+	Handle string `json:",omitempty"`
 }
 
 // JournalKind is the closed set of journal record kinds.
@@ -1653,6 +1656,9 @@ type HeadlessStartedData struct {
 	Status  string `json:",omitempty"`
 	// SingleShot: the spawn claimed the unit for this child (SpawnOptions).
 	SingleShot bool `json:",omitempty"`
+	// Handle is the name the child was started with in the run's HandleEnv
+	// variable (HeadlessConfig), "" when the run sets none.
+	Handle string `json:",omitempty"`
 	// Shared is the hash of the prompt's #shared part, when the child got
 	// that part apart from its prompt: children with the same hash share it.
 	Shared string `json:",omitempty"`

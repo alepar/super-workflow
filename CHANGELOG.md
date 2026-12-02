@@ -11,6 +11,7 @@
 - `wf run --headless <harness>` makes every agent unit a headless child. `wf drive` starts those children, answers delegated gates, and pauses when a person needs to decide. It restarts a child that failed to submit only when the child's CLI reported a normal turn end. `wf tail` shows the child's last tool call, message, and reported end.
 - `wf spawn` refuses to start a child after the run stops or ends.
 - Typed prompts can mark shared instructions with `{{#shared}}`. Compatible single-shot launches deliver them through a system-prompt file and keep run-supplied text and JSON in separate data files. Prompt hashes still cover the whole logical prompt for replay. `wf drive --stagger` controls the wait after starting the first child with a shared prompt in a batch.
+- `wf run --child-handle-env NAME` gives each headless child a fresh handle through a caller-chosen environment variable. The journal and `wf status --json` show the handle. Workflow integrations can resolve it to their tool's identifier.
 
 ### Upgrading
 

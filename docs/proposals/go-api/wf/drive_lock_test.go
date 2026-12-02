@@ -43,12 +43,13 @@ type drProc struct {
 	stream string
 	starts int
 	argv   []string // the last start's launch line
+	env    []string // and its environment
 	stdin  string   // and what its stdin file held
 }
 
-func (p *drProc) Start(argv, _ []string, _, stdin, stdout, _, _ string) (int, uint64, error) {
+func (p *drProc) Start(argv, env []string, _, stdin, stdout, _, _ string) (int, uint64, error) {
 	p.starts++
-	p.argv = argv
+	p.argv, p.env = argv, env
 	if b, err := os.ReadFile(stdin); err == nil {
 		p.stdin = string(b)
 	}

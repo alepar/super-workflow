@@ -279,7 +279,22 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		// The environment the child starts with. A subscription-only run
 		// proves the login against it now, before anything is claimed or
 		// started, whatever an earlier preflight saw.
-		env := childEnv(environ, c.headless(), target, hl)
+		if err := c.headless().problem(); err != nil {
+			return fmt.Errorf("spawn: %w", err)
+		}
+		session := hl.HeadlessSession(claim)
+		parent := u.HandSession
+		if parent == "" {
+			parent = "wf-" + claim // a sessionless coordinator: still never the child's own
+		}
+		handle := ""
+		if cfg := c.headless(); cfg != nil && cfg.HandleEnv != "" {
+			handle = newHandle()
+		}
+		// Everything the child will have, its bindings and handle included:
+		// the check below sees what the child gets, and nothing is added
+		// after it.
+		env := append(childEnv(environ, c.headless(), target, hl, handle), harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent, harness.ClaimVar+"="+claim)
 		dir := c.workspace()
 		if dir == "" {
 			dir = c.e.opts.StateRoot
@@ -301,12 +316,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if err := makeChildLogDir(c.e.opts.StateRoot, filepath.Dir(errLog)); err != nil {
 			return fmt.Errorf("spawn: create the child log directory: %w", err)
 		}
-		session := hl.HeadlessSession(claim)
-		parent := u.HandSession
-		if parent == "" {
-			parent = "wf-" + claim // a sessionless coordinator: still never the child's own
-		}
-		started := HeadlessStartedData{Name: u.Name, Claim: claim, Harness: target, Session: session, ErrLog: errLog, Out: outFile, Status: statusFile, SingleShot: o.SingleShot}
+		started := HeadlessStartedData{Handle: handle, Name: u.Name, Claim: claim, Harness: target, Session: session, ErrLog: errLog, Out: outFile, Status: statusFile, SingleShot: o.SingleShot}
 		brief := c.brief(claim)
 		systemFile := ""
 		if o.SingleShot {
@@ -353,7 +363,6 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			// The program whose login was proven is the one started.
 			argv[0] = verified
 		}
-		env = append(env, harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent, harness.ClaimVar+"="+claim)
 		pid, start, err := p.Start(argv, env, dir, briefFile, outFile, errLog, statusFile)
 		if err != nil {
 			return c.spawnFailed(in, o, started, fmt.Errorf("%w: spawn: start %s: %v", ErrRejected, argv[0], err))
@@ -503,10 +512,13 @@ func executableOn(path, name string) string {
 // childEnv is the environment a child of harness target starts with, and
 // the one its preflight checks: environ with every harness's identity and
 // the run's EnvDrop names scrubbed, and its configured login home set.
-func childEnv(environ []string, cfg *HeadlessConfig, target string, hl harness.Headless) []string {
+func childEnv(environ []string, cfg *HeadlessConfig, target string, hl harness.Headless, handle string) []string {
 	drop := harness.HeadlessScrub()
 	if cfg != nil {
 		drop = append(drop, cfg.EnvDrop...)
+		if cfg.HandleEnv != "" {
+			drop = append(drop, cfg.HandleEnv) // the coordinator's own, if any: the child gets its own
+		}
 		if cfg.SubscriptionOnly {
 			drop = append(drop, harness.HeadlessBilling()...)
 		}
@@ -514,6 +526,9 @@ func childEnv(environ []string, cfg *HeadlessConfig, target string, hl harness.H
 	env := harness.ScrubbedEnv(environ, drop)
 	if cfg != nil && cfg.Homes[target] != "" {
 		env = append(harness.ScrubbedEnv(env, []string{hl.HeadlessHome()}), hl.HeadlessHome()+"="+cfg.Homes[target])
+	}
+	if cfg != nil && cfg.HandleEnv != "" && handle != "" {
+		env = append(env, cfg.HandleEnv+"="+handle)
 	}
 	return env
 }

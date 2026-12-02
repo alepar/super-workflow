@@ -203,6 +203,19 @@ func HeadlessBilling() []string {
 	return out
 }
 
+// HeadlessReserved is every environment name a child's launch owns: what
+// HeadlessScrub and HeadlessBilling list, and each headless harness's
+// login home. A run may not put a value of its own under one of them.
+func HeadlessReserved() []string {
+	out := append(HeadlessScrub(), HeadlessBilling()...)
+	for _, a := range registry {
+		if h, ok := a.(Headless); ok {
+			out = append(out, h.HeadlessHome())
+		}
+	}
+	return out
+}
+
 // newUUID is a random version 4 UUID.
 func newUUID() string {
 	var b [16]byte

@@ -618,6 +618,13 @@ func newClaimToken() string {
 	return hex.EncodeToString(b)
 }
 
+// newHandle mints the name one headless child carries in the run's
+// HandleEnv variable: new for every start, so a restarted child is never
+// taken for the one before it.
+func newHandle() string {
+	return "wf-" + newClaimToken()
+}
+
 // handOut journals handed_out for in and returns its paged instruction. A unit
 // whose hand-out window expired unclaimed keeps its name; each hand-out mints a
 // fresh claim token. The brief is computed and checked first (briefProblem): a

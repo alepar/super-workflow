@@ -546,7 +546,12 @@ launch (placeholders `{workspace} {state} {run} {unit} {model} {effort}
 of a prompt's shared part, and one that does not gets the whole prompt on
 stdin); `run --family-home harness=dir` gives it another login home;
 `run --child-env-drop NAME` (a trailing `*` matches a prefix) scrubs more of
-the environment; `run --subscription-only` scrubs the variables that switch a
+the environment; `run --child-handle-env NAME` starts each child with that
+variable set to a handle of its own, new at every start and shown as
+`Handle` in `status --json`, for a tool that seats or addresses a process
+by a name in its environment (herdr-threads reads `HERDR_THREADS_SEAT_NAME`;
+drop the coordinator's own pane identity with `--child-env-drop` when you
+use it); `run --subscription-only` scrubs the variables that switch a
 child's CLI to metered billing (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
 `ANTHROPIC_PROFILE`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
 `CODEX_API_KEY`, `OPENAI_API_KEY`) and offers a child only when its harness's

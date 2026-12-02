@@ -1,9 +1,13 @@
 package wf
 
 import (
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
 // drive restarts on one thing only: a headless child the engine started
@@ -89,5 +93,20 @@ func TestDriveStaggersTheFirstChildOfASharedPart(t *testing.T) {
 	off := &RunDriver{Sleep: func(w time.Duration) { slept = append(slept, w) }}
 	if off.stagger("sha256:c", true); len(slept) != 2 {
 		t.Errorf("a zero stagger waited: %v", slept)
+	}
+}
+
+// childEnv is the one environment both the login check and the child get:
+// it holds the handle, and a billing variable named in the coordinator's
+// environment is gone from a subscription-only child with the handle set.
+func TestChildEnvHoldsTheHandleTheCheckSees(t *testing.T) {
+	hl := harness.HeadlessFor("claude")
+	cfg := &HeadlessConfig{HandleEnv: "SEAT_NAME", SubscriptionOnly: true}
+	env := childEnv([]string{"SEAT_NAME=mine", "ANTHROPIC_API_KEY=k", "KEEP=1"}, cfg, "claude", hl, "wf-1")
+	if !slices.Equal(env, []string{"KEEP=1", "SEAT_NAME=wf-1"}) {
+		t.Errorf("childEnv = %q", env)
+	}
+	if err := (&HeadlessConfig{HandleEnv: "ANTHROPIC_API_KEY"}).problem(); !errors.Is(err, ErrRejected) {
+		t.Errorf("a billing variable as the handle variable: %v", err)
 	}
 }

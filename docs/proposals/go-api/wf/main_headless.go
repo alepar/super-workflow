@@ -56,6 +56,13 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		f.headless.EnvDrop = append(f.headless.EnvDrop, v)
 		return nil
 	})
+	fs.Func("child-handle-env", "NAME: start every headless child with this environment variable set to a name of its own, minted by the engine and shown in status, for a tool that seats or addresses processes by such a name", func(v string) error {
+		if err := (&HeadlessConfig{HandleEnv: v}).problem(); err != nil {
+			return err
+		}
+		f.headless.HandleEnv = v
+		return nil
+	})
 	fs.Func("headless", "harness: run every agent unit as a headless child, for a coordinator that is a program (drive): a state that names no family runs on this harness, and a named family runs headless even when it is yours", func(v string) error {
 		h := normalizeHarness(v)
 		if harness.HeadlessFor(h) == nil {
@@ -80,7 +87,7 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 
 // orNil is cfg, or nil when it sets nothing.
 func (cfg HeadlessConfig) orNil() *HeadlessConfig {
-	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 && !cfg.SubscriptionOnly && cfg.All == "" {
+	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 && !cfg.SubscriptionOnly && cfg.All == "" && cfg.HandleEnv == "" {
 		return nil
 	}
 	return &cfg
@@ -140,7 +147,7 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 		d.Why, d.Fix = fmt.Sprintf("%s is not on PATH", argv[0]), fmt.Sprintf("install the %s CLI, or pass run --headless-cmd %s=<JSON argv>", child, child)
 		return d
 	}
-	env := childEnv(os.Environ(), cfg, child, hl) // what the child itself gets
+	env := childEnv(os.Environ(), cfg, child, hl, newHandle()) // what the child itself gets, a handle like its own included
 	subscriptionOnly := cfg != nil && cfg.SubscriptionOnly
 	if custom && subscriptionOnly {
 		// Nothing here can say which account a launch of the user's own

@@ -77,7 +77,7 @@ func (c *cycle) statusUnits(rs *RunStatus, now time.Time) {
 		if u.ChildHarness != "" {
 			us.Harness = u.ChildHarness
 			if hs := headlessOf(u); hs != nil {
-				us.Pid, us.Stream = hs.Pid, hs.Out
+				us.Pid, us.Stream, us.Handle = hs.Pid, hs.Out, hs.Handle
 				if u.State == UnitHanded && !c.e.recordedReplay && c.e.headlessProcess().State(*hs) == HeadlessExited {
 					us.StartErr = strings.TrimPrefix(errTailText(hs.ErrLog), "; its stderr ends: ")
 					if us.StartErr == "" {

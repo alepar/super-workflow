@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
@@ -49,6 +50,57 @@ type HeadlessConfig struct {
 	// runs headless even when it is the coordinator's own harness, and
 	// FamilyOther is All's other family, not the coordinator's.
 	All string `json:",omitempty"`
+	// HandleEnv, when set, is an environment variable every headless child
+	// is started with, holding a name the engine mints for that child
+	// (HeadlessStartedData.Handle): an identity of its own for a tool
+	// that seats or addresses processes by a name in their environment.
+	// The engine gives the name no meaning.
+	HandleEnv string `json:",omitempty"`
+}
+
+// problem is what makes cfg unusable, nil when nothing does. A nil cfg has
+// none. The handle variable must be a variable name that the launch does
+// not own (harness.HeadlessReserved): under one of those the handle would
+// replace the child's binding to its unit, its harness identity or login
+// home, or put back a billing variable a subscription-only run removed.
+// Nor may it be one the child's supervisor sets or drops at launch (PWD,
+// what childenv drops for a command), where the handle would not arrive,
+// or PATH or HOME, by which the program and its login are found.
+func (cfg *HeadlessConfig) problem() error {
+	if cfg == nil || cfg.HandleEnv == "" {
+		return nil
+	}
+	if !validEnvName(cfg.HandleEnv) {
+		return fmt.Errorf("%w: the child handle variable %q is not an environment variable name", ErrRejected, cfg.HandleEnv)
+	}
+	if slices.Contains(handleEnvLaunchNames, cfg.HandleEnv) || childenv.Drops(childenv.Command, cfg.HandleEnv) {
+		return fmt.Errorf("%w: the child handle variable %s is one the start of a child sets, drops or resolves the program by: name another", ErrRejected, cfg.HandleEnv)
+	}
+	if len(harness.ScrubbedEnv([]string{cfg.HandleEnv + "=x"}, harness.HeadlessReserved())) == 0 {
+		return fmt.Errorf("%w: the child handle variable %s is one the launch of a headless child owns (its unit binding, harness identity, login home or billing): name another", ErrRejected, cfg.HandleEnv)
+	}
+	return nil
+}
+
+// handleEnvLaunchNames are the names the start of a child sets (PWD, by
+// childenv.InDir) or finds the program and its login home by.
+var handleEnvLaunchNames = []string{"PWD", "PATH", "HOME"}
+
+// validEnvName reports whether s can name an environment variable: ASCII
+// letters, digits and underscores, not starting with a digit.
+func validEnvName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		switch {
+		case r == '_', r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z':
+		case r >= '0' && r <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // customCmd is the run's own launch of harness h's children, nil when it

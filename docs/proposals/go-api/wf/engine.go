@@ -1129,6 +1129,9 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		}
 	}
 	headlessCfg := e.opts.Headless
+	if err := headlessCfg.problem(); err != nil {
+		return "", nil, err
+	}
 	childModels, err := childTables(d, harness, modelMap, headlessCfg)
 	if err != nil {
 		return "", nil, err
