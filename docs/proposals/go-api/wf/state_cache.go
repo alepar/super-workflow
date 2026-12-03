@@ -60,6 +60,7 @@ type cachedTurnState struct {
 
 type cachedRunMeta struct {
 	HarnessChecks        map[string]HarnessCheckedData
+	Seeds                []HeadlessSeedData `json:",omitempty"`
 	CheckedSegment       int64
 	Forked               bool
 	Cleanups             map[int64]queuedCleanup
@@ -114,6 +115,7 @@ type cachedInstance struct {
 func encodeRunMeta(st *runState) ([]byte, error) {
 	m := cachedRunMeta{
 		HarnessChecks:        st.harnessChecks,
+		Seeds:                st.seeds,
 		CheckedSegment:       st.checkedSegment,
 		Forked:               st.forked,
 		Cleanups:             st.cleanups,
@@ -197,6 +199,7 @@ func decodeRunMeta(raw []byte, def *Def) (*runState, error) {
 		def:                  def,
 		insts:                map[string]*instance{},
 		harnessChecks:        m.HarnessChecks,
+		seeds:                m.Seeds,
 		checkedSegment:       m.CheckedSegment,
 		forked:               m.Forked,
 		cleanups:             m.Cleanups,

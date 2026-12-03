@@ -623,6 +623,9 @@ const (
 	// JournalGraphNodeDropped marks a pending SpawnGraph node dropped because
 	// an upstream dependency did not succeed or sibling failure cancelled it.
 	JournalGraphNodeDropped
+	// JournalHeadlessSeeded is a seed session started to hold a prompt's
+	// shared part for sibling headless children to fork (HeadlessSeedData).
+	JournalHeadlessSeeded
 )
 
 var journalKindNames = [...]string{
@@ -641,6 +644,7 @@ var journalKindNames = [...]string{
 	JournalHeadlessStarted:        "headless_started",
 	JournalGraphExpanded:          "graph_expanded",
 	JournalGraphNodeDropped:       "graph_node_dropped",
+	JournalHeadlessSeeded:         "headless_seeded",
 	JournalUntilUnitBound:         "until_unit_bound",
 	JournalWorldSnapshot:          "world_snapshot",
 	JournalRunStarted:             "run_started",
@@ -1662,6 +1666,38 @@ type HeadlessStartedData struct {
 	// Shared is the hash of the prompt's #shared part, when the child got
 	// that part apart from its prompt: children with the same hash share it.
 	Shared string `json:",omitempty"`
+	// Seed is the seed session the child was started as a copy of
+	// (HeadlessSeedData.Session), "" for a child with a session of its own.
+	Seed string `json:",omitempty"`
+}
+
+// HeadlessSeedData is one seed session: a headless session that was sent a
+// prompt's shared part and nothing else, for sibling children to be started
+// as copies of, so each reads that part from cache. Shared, Harness, Model,
+// Effort, Workspace, Program and Home say which children can be its copies:
+// a child whose launch differs in any of them shares no cached prefix with
+// it, or cannot find its session. A seed is written twice: Reserved, under
+// the run's lock before its process starts, and again when its turn ended.
+// A seed left Reserved (its starter died, or could not record the end) is
+// never copied and never started again: the run pays for one seed of a
+// part at most. OK is whether the seed ended cleanly in one turn without
+// calling a tool (HeadlessFork.SeedOK); the children of a seed that did not
+// get the part the way they would have without one. Detail is the CLI's
+// own word for how the seed's turn ended, shown and never parsed.
+type HeadlessSeedData struct {
+	Shared    string // the hash of the shared part (HeadlessStartedData.Shared)
+	Harness   string
+	Model     string `json:",omitempty"`
+	Effort    string `json:",omitempty"`
+	Workspace string `json:",omitempty"`
+	Program   string // the CLI's executable, an absolute path
+	Home      string `json:",omitempty"` // the value of the CLI's login home variable, "" when unset
+	Session   string
+	Reserved  bool   `json:",omitempty"`
+	OK        bool   `json:",omitempty"`
+	Detail    string `json:",omitempty"`
+	Out       string `json:",omitempty"`
+	ErrLog    string `json:",omitempty"`
 }
 
 // HandOutSpawn is the model and effort a hand-out spawned its child with.
@@ -1896,6 +1932,7 @@ var JournalPayloads = map[JournalKind]reflect.Type{
 	JournalHeadlessStarted:        reflect.TypeFor[HeadlessStartedData](),
 	JournalGraphExpanded:          reflect.TypeFor[GraphExpandedData](),
 	JournalGraphNodeDropped:       reflect.TypeFor[GraphNodeDroppedData](),
+	JournalHeadlessSeeded:         reflect.TypeFor[HeadlessSeedData](),
 	JournalResumed:                reflect.TypeFor[ResumedData](),
 	JournalNote:                   reflect.TypeFor[NoteData](),
 	JournalRouteOffCandidates:     reflect.TypeFor[RouteOffCandidatesData](),

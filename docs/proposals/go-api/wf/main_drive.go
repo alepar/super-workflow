@@ -107,6 +107,17 @@ type RunDriver struct {
 	// Sleep does the waiting: nil is time.Sleep.
 	Stagger time.Duration
 	Sleep   func(time.Duration)
+	// ForkMin is how many units of one hand-out must share a prompt part
+	// for a seed session to be started for them first (Engine.SeedShared);
+	// 0 starts none.
+	ForkMin int
+	// NoSystemFile and NoUserTurn turn off the two other ways a child is
+	// given its whole prompt at its start (SpawnOptions): the shared part
+	// in a file apart, and the whole prompt on stdin. With both off and
+	// ForkMin 0, every child fetches its prompt.
+	NoSystemFile, NoUserTurn bool
+
+	seeds []string // the seed sessions this driver started
 
 	warm map[string]time.Time // when the first child of each shared part was started
 
@@ -148,13 +159,15 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 		more--
 		var res SpawnResult
 		ok := act(in, "its child could not be started", func() (err error) {
-			res, err = e.SpawnWith(d.Run, in.Claim, d.Coordinator, d.Environ, SpawnOptions{SingleShot: d.SingleShot})
+			res, err = e.SpawnWith(d.Run, in.Claim, d.Coordinator, d.Environ, SpawnOptions{SingleShot: d.SingleShot, Seeds: d.seeds, NoSystemFile: d.NoSystemFile, NoUserTurn: d.NoUserTurn})
 			return err
 		})
 		switch {
 		case ok:
 			fmt.Fprintf(out, "started %s on %s: pid %d\n", res.Unit, res.Harness, res.Pid)
-			d.stagger(res.Shared, more > 0)
+			if res.Seed == "" { // a copy of a seed reads the part from cache whenever it starts
+				d.stagger(res.Shared, more > 0)
+			}
 		case locked:
 			d.pending = append(d.pending, in) // handed to this driver: not offered again
 		}
@@ -173,9 +186,25 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 		return DriveGoing, err
 	}
 	more = 0
+	var claims []string
 	for _, in := range ins {
 		if in.Kind == InstructionAgent && in.Spawn != "" {
 			more++
+			claims = append(claims, in.Claim)
+		}
+	}
+	if d.SingleShot && d.ForkMin > 0 {
+		// A seed that cannot be started or recorded costs its units nothing:
+		// each still gets its whole prompt.
+		seeds, err := e.SeedShared(d.Run, claims, d.ForkMin, d.Coordinator, d.Environ)
+		d.seeds = append(d.seeds, seeds...)
+		switch {
+		case errors.Is(err, ErrRunLocked):
+			locked = true
+		case err != nil:
+			return DriveGoing, err
+		case len(seeds) > 0:
+			fmt.Fprintf(out, "seeded %d shared prompt part(s)\n", len(seeds))
 		}
 	}
 	for _, in := range ins {
@@ -261,10 +290,13 @@ func (d *RunDriver) stagger(shared string, more bool) {
 // driveRun is the drive verb: a RunDriver stepped every --poll until the
 // drive is over, with a fresh engine (and its own lock budget) per step.
 func (c *cli) driveRun(row Subcommand, stateDir string, run RunID, f *flags) int {
-	if f.children < 0 || f.poll < 0 || f.stagger < 0 {
-		return c.failf(exitUsage, "%s: --children, --poll and --stagger must be 0 or more", row.Name)
+	if f.children < 0 || f.poll < 0 || f.stagger < 0 || f.forkMin < 0 {
+		return c.failf(exitUsage, "%s: --children, --poll, --stagger and --fork-min must be 0 or more", row.Name)
 	}
-	d := &RunDriver{Run: run, Coordinator: envCoordinator(c.env), Environ: os.Environ(), SingleShot: headlessGroupVerified, Out: c.stdout, Stagger: f.stagger}
+	d := &RunDriver{Run: run, Coordinator: envCoordinator(c.env), Environ: os.Environ(), SingleShot: headlessGroupVerified, Out: c.stdout, Stagger: f.stagger, ForkMin: f.forkMin, NoSystemFile: !f.systemFile, NoUserTurn: !f.driveSingleShot}
+	if !f.seedFork {
+		d.ForkMin = 0
+	}
 	d.Coordinator.Children = f.children
 	d.Coordinator.OutBytes, d.Coordinator.OutLines = 0, 0 // a program's hand-out: no tool output limit
 	poll := f.poll

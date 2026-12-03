@@ -1,7 +1,11 @@
 package harness
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
+	"io"
+	"os"
 	"strings"
 	"time"
 )
@@ -159,4 +163,116 @@ func codexHeadlessRead(stdout string) HeadlessReading {
 		}
 	})
 	return r
+}
+
+// claudeSeedClose ends a seed session's first turn: the model has the
+// shared text and does nothing with it yet.
+const claudeSeedClose = "\nThe text above is shared context for a task that follows in a later message. Do nothing with it yet and call no tools: reply with exactly `READY` and nothing else.\n"
+
+// claudeSeedAgain is the seed's second turn. A copy does not read the
+// first turn of its seed from cache as the seed sent it (the CLI sends a
+// session's opening message differently when it replays it), but it does
+// read what the second turn's request cached: the opening message as
+// replayed, shared text included.
+const claudeSeedAgain = "Reply with exactly `READY` once more and nothing else. Call no tools."
+
+// claudeSeedPrompt is the seed's stdin: its two turns as the user messages
+// of the CLI's stream-json input, one a line.
+func claudeSeedPrompt(shared string) string {
+	var b strings.Builder
+	for _, text := range []string{shared + claudeSeedClose, claudeSeedAgain} {
+		var m struct {
+			Type    string `json:"type"`
+			Message struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"message"`
+		}
+		m.Type, m.Message.Role, m.Message.Content = "user", "user", text
+		line, _ := json.Marshal(m) // strings only: cannot fail
+		b.Write(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// claudeSeedNowhere scopes the seed's allow rules to a path nothing has.
+const claudeSeedNowhere = "//wf-seed-none/**"
+
+// claudeSeedGuard is what the seed's own session-start hook writes to its
+// stderr: seen in the stream, it shows the seed's settings' hooks ran.
+const claudeSeedGuard = "wf-seed-guard"
+
+// claudeSeedSettings is the seed launch's own settings: a hook that
+// refuses every tool call before it runs (a PreToolUse command that exits
+// 2 blocks the call), and one at session start that only marks the stream.
+const claudeSeedSettings = `{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"exit 2"}]}],` +
+	`"SessionStart":[{"hooks":[{"type":"command","command":"echo ` + claudeSeedGuard + ` >&2"}]}]}}`
+
+// claudeSeedOK: every line of the stream is an event; the session says it
+// ran in the mode that denies what is not allowed, and that the seed's own
+// session-start hook ran, so its tool-refusing hook was in force; no event
+// is a tool call or its result; and there are exactly two result events,
+// one for each message it was sent, each a success after one turn.
+func claudeSeedOK(stdout string) bool {
+	file, err := os.Open(stdout)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	r := bufio.NewReader(file)
+	results, denies, guarded := 0, false, false
+	for {
+		line, err := r.ReadBytes('\n')
+		if err == io.EOF {
+			// What follows the last newline is an event cut short.
+			return results == 2 && guarded && len(bytes.TrimSpace(line)) == 0
+		}
+		if err != nil {
+			return false // not wholly read
+		}
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var e struct {
+			Type    string `json:"type"`
+			Message struct {
+				Content []struct {
+					Type string `json:"type"`
+				} `json:"content"`
+			} `json:"message"`
+			Subtype        string `json:"subtype"`
+			IsError        bool   `json:"is_error"`
+			NumTurns       int    `json:"num_turns"`
+			PermissionMode string `json:"permissionMode"`
+			HookEvent      string `json:"hook_event"`
+			Stderr         string `json:"stderr"`
+			ExitCode       *int   `json:"exit_code"`
+		}
+		if json.Unmarshal(line, &e) != nil {
+			return false
+		}
+		for _, c := range e.Message.Content {
+			if c.Type == "tool_use" || c.Type == "tool_result" {
+				return false
+			}
+		}
+		switch {
+		case e.Type == "system" && e.Subtype == "init":
+			if e.PermissionMode != "dontAsk" {
+				return false
+			}
+			denies = true
+		case e.Type == "system" && e.Subtype == "hook_response" && e.HookEvent == "SessionStart":
+			if strings.TrimSpace(e.Stderr) == claudeSeedGuard && e.ExitCode != nil && *e.ExitCode == 0 && results == 0 {
+				guarded = true
+			}
+		case e.Type == "result":
+			// Each turn names its mode before it ends.
+			if !denies || !guarded || e.Subtype != "success" || e.IsError || e.NumTurns != 1 {
+				return false
+			}
+			results, denies = results+1, false
+		}
+	}
 }

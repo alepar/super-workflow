@@ -1,8 +1,10 @@
 package harness_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -98,5 +100,85 @@ func TestCodexHeadlessRead(t *testing.T) {
 		if got := read(stream(t, c.lines...)); got != c.want {
 			t.Errorf("%s:\n got %+v\nwant %+v", name, got, c.want)
 		}
+	}
+}
+
+// A seed launch names the tools a copy's allow list adds, so both send the
+// same tools, but for a path that does not exist: it allows nothing,
+// whatever kind of child it is a seed for, and its own hook refuses every
+// tool call. Its stdin is two user messages.
+func TestClaudeSeedLaunchRefusesEveryToolCall(t *testing.T) {
+	h := harness.HeadlessFor("claude")
+	want := []string{"--allowedTools", "Grep(//wf-seed-none/**)", "Glob(//wf-seed-none/**)"}
+	for _, writable := range []bool{false, true} {
+		argv := h.HeadlessArgv(harness.HeadlessSpawn{Seed: true, Writable: writable, Session: "s", StateDir: "/state", WF: "/bin/wf", Workspace: "/ws"})
+		mode, settings, input := "", "", ""
+		for i, a := range argv[:len(argv)-1] {
+			switch a {
+			case "--permission-mode":
+				mode = argv[i+1]
+			case "--settings":
+				settings = argv[i+1]
+			case "--input-format":
+				input = argv[i+1]
+			}
+		}
+		var s struct {
+			Hooks struct {
+				PreToolUse []struct {
+					Matcher string
+					Hooks   []struct{ Type, Command string }
+				}
+			}
+		}
+		if err := json.Unmarshal([]byte(settings), &s); err != nil || len(s.Hooks.PreToolUse) != 1 || s.Hooks.PreToolUse[0].Matcher != "*" || s.Hooks.PreToolUse[0].Hooks[0].Command != "exit 2" {
+			t.Errorf("writable %v: the seed's settings refuse no tool call: %q (%v)", writable, settings, err)
+		}
+		if mode != "dontAsk" || input != "stream-json" || !slices.Equal(argv[slices.Index(argv, "--allowedTools"):], want) {
+			t.Errorf("writable %v: the seed's launch: %q", writable, argv)
+		}
+	}
+	var texts []string
+	for _, line := range strings.Split(strings.TrimSpace(harness.HeadlessProfileFor("claude").Fork.SeedPrompt("SHARED")), "\n") {
+		var m struct {
+			Type    string
+			Message struct{ Role, Content string }
+		}
+		if err := json.Unmarshal([]byte(line), &m); err != nil || m.Type != "user" || m.Message.Role != "user" {
+			t.Fatalf("the seed's stdin line %q: %v", line, err)
+		}
+		texts = append(texts, m.Message.Content)
+	}
+	if len(texts) != 2 || !strings.HasPrefix(texts[0], "SHARED") || strings.Contains(texts[1], "SHARED") {
+		t.Errorf("the seed's two messages: %q", texts)
+	}
+}
+
+// A real seed's stream of two turns (claude 2.1.335, captured 2026-12-03
+// and cut down to the fields a reader may use) is accepted, with a hook of
+// the user's own running beside the seed's; without the seed's guard line
+// it is not.
+func TestClaudeSeedOKReadsARealStream(t *testing.T) {
+	const file = "testdata/seed/claude-ready.jsonl"
+	ok := harness.HeadlessProfileFor("claude").Fork.SeedOK
+	if !ok(file) {
+		t.Fatalf("%s is not accepted", file)
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept []string
+	for _, line := range strings.SplitAfter(string(raw), "\n") {
+		if !strings.Contains(line, "wf-seed-guard") {
+			kept = append(kept, line)
+		}
+	}
+	unguarded := filepath.Join(t.TempDir(), "s.jsonl")
+	if err := os.WriteFile(unguarded, []byte(strings.Join(kept, "")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != strings.Count(string(raw), "\n") || ok(unguarded) {
+		t.Errorf("a stream without the seed's guard is accepted (%d lines kept)", len(kept))
 	}
 }

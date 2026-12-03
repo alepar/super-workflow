@@ -42,9 +42,16 @@ func (j *drJournal) Lock(run wf.RunID) (func(), error) {
 type drProc struct {
 	stream string
 	starts int
-	argv   []string // the last start's launch line
-	env    []string // and its environment
-	stdin  string   // and what its stdin file held
+	argv   []string   // the last start's launch line
+	env    []string   // and its environment
+	stdin  string     // and what its stdin file held
+	argvs  [][]string // every start's launch line
+	stdins []string   // and stdin
+	// onStart, when set, runs at the nth start, before it returns.
+	onStart func(n int)
+	// state, when set, is what State says.
+	state func() wf.HeadlessState
+	stops int // Stop calls
 }
 
 func (p *drProc) Start(argv, env []string, _, stdin, stdout, _, _ string) (int, uint64, error) {
@@ -52,6 +59,10 @@ func (p *drProc) Start(argv, env []string, _, stdin, stdout, _, _ string) (int, 
 	p.argv, p.env = argv, env
 	if b, err := os.ReadFile(stdin); err == nil {
 		p.stdin = string(b)
+	}
+	p.argvs, p.stdins = append(p.argvs, argv), append(p.stdins, p.stdin)
+	if p.onStart != nil {
+		p.onStart(p.starts)
 	}
 	return 4000 + p.starts, 1, os.WriteFile(stdout, []byte(p.stream), 0o600)
 }
@@ -81,9 +92,14 @@ func journalOf(t *testing.T, r *drRig, k wf.JournalKind) []wf.HeadlessStartedDat
 	}
 	return out
 }
-func (p *drProc) State(wf.HeadlessStartedData) wf.HeadlessState { return wf.HeadlessExited }
-func (p *drProc) Stop(wf.HeadlessStartedData) error             { return nil }
-func (p *drProc) Sandboxed() string                             { return "" }
+func (p *drProc) State(wf.HeadlessStartedData) wf.HeadlessState {
+	if p.state != nil {
+		return p.state()
+	}
+	return wf.HeadlessExited
+}
+func (p *drProc) Stop(wf.HeadlessStartedData) error { p.stops++; return nil }
+func (p *drProc) Sandboxed() string                 { return "" }
 
 const (
 	drTurnEnded = `{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed"}` + "\n"

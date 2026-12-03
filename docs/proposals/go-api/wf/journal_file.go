@@ -417,6 +417,17 @@ func setLockDeadline(j Journal, until time.Time) {
 	}
 }
 
+// lockDeadline is the deadline setLockDeadline gave j, zero for none.
+func lockDeadline(j Journal) time.Time {
+	switch x := j.(type) {
+	case *fileJournal:
+		return x.until
+	case *rootedJournal:
+		return lockDeadline(x.Journal)
+	}
+	return time.Time{}
+}
+
 // setLockOwner makes j's lock record name what the verb runs for, its long
 // lock waits print their progress line to progress (nil: none), and every
 // record it appends is noted in committed (nil: none). A journal that is not

@@ -74,6 +74,7 @@ docs/proposals/go-api/harness/pi.go
 docs/proposals/go-api/harness/prompt_envelope.go
 docs/proposals/go-api/harness/testdata/hermes/cross-task/first.log
 docs/proposals/go-api/harness/testdata/hermes/cross-task/second.log
+docs/proposals/go-api/harness/testdata/seed/claude-ready.jsonl
 docs/proposals/go-api/harness/testdata/started/claude-child.jsonl
 docs/proposals/go-api/harness/testdata/started/codex-v2-child-1.jsonl
 docs/proposals/go-api/harness/testdata/started/hermes-child.log
@@ -252,6 +253,7 @@ docs/proposals/go-api/wf/run_path.go
 docs/proposals/go-api/wf/schema.go
 docs/proposals/go-api/wf/schema_view.go
 docs/proposals/go-api/wf/scratch.go
+docs/proposals/go-api/wf/seed.go
 docs/proposals/go-api/wf/segment_models.go
 docs/proposals/go-api/wf/send_back.go
 docs/proposals/go-api/wf/snapshot_adapter.go

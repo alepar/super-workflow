@@ -61,6 +61,33 @@ type HeadlessSpawn struct {
 	// CLI as system-prompt text, apart from the prompt on stdin. Only set
 	// for a harness whose HeadlessProfile.SystemFile says its launch does.
 	SystemFile string
+	// Seed marks the launch of a seed session: one that holds a prompt's
+	// shared part for sibling children to fork (HeadlessProfile.Fork). Its
+	// stdin is HeadlessFork.SeedPrompt, and Session names it. The launch
+	// must leave the session unable to run any tool, Writable or not.
+	Seed bool
+	// ForkOf, when set, is the session of a seed: the launch starts the
+	// child as a copy of that session, with Session as the copy's own id,
+	// and the prompt on stdin as its next turn. Only set for a harness
+	// whose HeadlessProfile.Fork is set.
+	ForkOf string
+}
+
+// HeadlessFork is how a CLI starts sibling children as copies of one seed
+// session, so that each reads from cache what the seed already sent.
+// HeadlessArgv launches both: the seed (HeadlessSpawn.Seed) and each copy
+// (HeadlessSpawn.ForkOf).
+type HeadlessFork struct {
+	// SeedPrompt is the stdin of the seed launch for the text shared: the
+	// text and whatever of the CLI's own ends the seed's turns with nothing
+	// done, in the form its launch reads. That framing is launch framing of this CLI, not a
+	// workflow's instruction.
+	SeedPrompt func(shared string) string
+	// SeedOK reads the whole stdout stream the seed launch wrote, at path
+	// stdout: whether it shows, from first event to last, a seed that ended
+	// cleanly and called no tool. Anything else is false: a
+	// stream that is missing, cut short or not wholly read among them.
+	SeedOK func(stdout string) bool
 }
 
 // Headless is an adapter whose CLI can run one unit as a separate headless
@@ -110,6 +137,9 @@ type HeadlessProfile struct {
 	// the CLI as system-prompt text. false: the launch has no such channel,
 	// and the child gets its whole prompt on stdin.
 	SystemFile bool
+	// Fork is set when HeadlessArgv can start children as copies of a seed
+	// session. nil: every child of this harness starts a session of its own.
+	Fork *HeadlessFork
 }
 
 // headlessProfiles are the registered profiles by canonical harness name.
@@ -122,6 +152,7 @@ var headlessProfiles = map[string]HeadlessProfile{
 		},
 		Read:       claudeHeadlessRead,
 		SystemFile: true,
+		Fork:       &HeadlessFork{SeedPrompt: claudeSeedPrompt, SeedOK: claudeSeedOK},
 	},
 	// codex: `codex login status` says which kind of login it found only
 	// in a line written for people, so no SubscriptionLogin.
@@ -278,8 +309,16 @@ func (claude) HeadlessArgv(s HeadlessSpawn) []string {
 	if s.Effort != "" {
 		argv = append(argv, "--effort", s.Effort)
 	}
+	if s.ForkOf != "" {
+		argv = append(argv, "--resume", s.ForkOf, "--fork-session")
+	}
 	if s.Session != "" {
 		argv = append(argv, "--session-id", s.Session)
+	}
+	if s.Seed || s.ForkOf != "" {
+		// The seed and its copies must send the same prefix: without the
+		// per-machine sections, which a copy could render differently.
+		argv = append(argv, "--exclude-dynamic-system-prompt-sections")
 	}
 	if s.SystemFile != "" {
 		argv = append(argv, "--append-system-prompt-file", s.SystemFile)
@@ -287,6 +326,22 @@ func (claude) HeadlessArgv(s HeadlessSpawn) []string {
 	mode := "dontAsk"
 	if s.Writable {
 		mode = "auto"
+	}
+	if s.Seed {
+		// A seed is sent the tools its copies are, or the copies could
+		// not read its turns from cache: the tools lead what is cached,
+		// and naming Grep and Glob in the allow list below adds them. So
+		// the seed names them too, for a path that does not exist: its
+		// launch allows it nothing. The user's own settings may still
+		// allow tools, so a hook of its own refuses every tool call
+		// before it runs. Its stream reports its hooks and its tool
+		// calls, so claudeSeedOK can see that this session ran the hook
+		// and called no tool: an installation that runs only its
+		// organization's hooks yields a seed nothing copies.
+		// Its stdin is its two turns (claudeSeedPrompt).
+		return append(argv, "--settings", claudeSeedSettings, "--include-hook-events", "--input-format", "stream-json",
+			"--permission-mode", "dontAsk", "--add-dir", s.StateDir, "--output-format", "stream-json", "--verbose",
+			"--allowedTools", "Grep("+claudeSeedNowhere+")", "Glob("+claudeSeedNowhere+")")
 	}
 	argv = append(argv, "--permission-mode", mode, "--add-dir", s.StateDir, "--output-format", "stream-json", "--verbose", "--allowedTools")
 	if s.WF != "" {

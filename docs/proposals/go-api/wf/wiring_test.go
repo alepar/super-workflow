@@ -206,6 +206,27 @@ var wiScenarios = map[string]func(w *wiEnv){
 		w.vars["{claim}"], w.vars["{name}"] = in.Claim, in.Name
 	},
 	"headless-fresh": wiHeadlessFresh,
+	// A run whose one unit is a claude child with a shared prompt part,
+	// with fake CLIs on PATH.
+	"shared-claude": func(w *wiEnv) {
+		bin, err := os.Executable()
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		fakes := w.t.TempDir()
+		for _, name := range []string{"codex", "claude"} {
+			script := fmt.Sprintf("#!/bin/sh\nWF_TEST_FAKE_HEADLESS=1 WF_TEST_FAKE_NAME=%s exec %q \"$@\"\n", name, bin)
+			if err := os.WriteFile(filepath.Join(fakes, name), []byte(script), 0o755); err != nil {
+				w.t.Fatal(err)
+			}
+		}
+		w.t.Setenv("PATH", fakes+string(os.PathListSeparator)+os.Getenv("PATH"))
+		w.t.Setenv("WF_TEST_FAKE_DIR", fakes)
+		w.t.Setenv("WF_TEST_FAKE_MODE", "exit-before")
+		w.cfg.Defs = append(w.cfg.Defs, wf.Registration{Def: spDef(w.t, "shared-claude", "claude")})
+		w.must("run", "shared-claude", "--workspace", w.ws, "--run-id", "w1", "--headless", "codex")
+		wiChildrenExit(w)
+	},
 	"stopped": func(w *wiEnv) {
 		w.start("agent-cli")
 		w.must("stop", "w1", "--reason", "move")
@@ -370,6 +391,10 @@ var wiProbes = map[string]wiProbe{
 	"drive --once":            {"headless-fresh", "drive w1 --poll 20ms --once", "drive w1 --poll 20ms"},
 	"drive --poll":            {"ended", "drive w1 --poll -1s", "drive w1"},
 	"drive --stagger":         {"ended", "drive w1 --stagger -1s", "drive w1"},
+	"drive --fork-min":        {"ended", "drive w1 --fork-min -1", "drive w1"},
+	"drive --single-shot":     {"headless-fresh", "drive w1 --poll 20ms --once --single-shot=false", "drive w1 --poll 20ms --once"},
+	"drive --system-file":     {"shared-claude", "drive w1 --poll 20ms --once --fork-min 0 --system-file=false", "drive w1 --poll 20ms --once --fork-min 0"},
+	"drive --seed-fork":       {"shared-claude", "drive w1 --poll 20ms --once --fork-min 1 --seed-fork=false", "drive w1 --poll 20ms --once --fork-min 1"},
 	"drive --children":        {"ended", "drive w1 --children -1", "drive w1"},
 	"tail --json":             {"spawned", "tail w1 {name} --json", "tail w1 {name}"},
 	"next --timeout":          {"claimed", "next w1 1 --timeout 100ms", "next w1 1 --timeout 300ms"},
@@ -1109,6 +1134,11 @@ func init() {
 // launched as cat, with nothing handed out yet.
 func wiHeadlessFresh(w *wiEnv) {
 	w.must("run", "family-codex", "--workspace", w.ws, "--run-id", "w1", `--headless-cmd=codex=["cat"]`)
+	wiChildrenExit(w)
+}
+
+// wiChildrenExit waits, when the scenario is over, for the run's children.
+func wiChildrenExit(w *wiEnv) {
 	// The child's supervisor writes under the state dir until the child
 	// has exited: wait for that before the test's directory is removed.
 	w.undo = append(w.undo, func() {

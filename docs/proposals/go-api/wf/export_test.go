@@ -156,3 +156,10 @@ func SetBuildInfo(bi *debug.BuildInfo) (restore func()) {
 	readBuildInfo = func() (*debug.BuildInfo, bool) { return bi, bi != nil }
 	return func() { readBuildInfo = old }
 }
+
+// SeedShared's test seams: its time limit, and a failure of the cycle
+// after a seed's start.
+var (
+	SeedWait       = &seedWait
+	SeedAfterStart = &seedAfterStart
+)

@@ -582,6 +582,35 @@ spawn of a run that was stopped or has ended is refused. When a child's prompt h
 `#shared` block, on a harness that takes system-prompt text), drive waits
 `--stagger` (default 4s, 0 for none) after starting the first such child
 before it starts the siblings in the same poll, so they find the part cached.
+Drive gives each child its prompt by the first of three ways its harness has:
+as a copy of a seed session that holds the shared part, with the shared part
+in a file apart, or whole on stdin. All three are on, and each is turned off by
+itself: `--seed-fork=false`, `--system-file=false`, `--single-shot=false`. A
+child none of them serves is started with the brief that tells it to fetch its
+prompt, as `spawn` without `--single-shot` does. Where the
+children's harness can copy a session (Claude) and at least `--fork-min` units
+(default 3, where a seed starts to pay) of one
+hand-out share a part, drive first starts one seed session that is sent the part and then one short
+message more, replying one word to each (a copy reads from cache what the
+second request stored, not the first), then starts each such child as a copy of it: the copies read the
+part from cache whenever they start, so there is no wait. Units are counted
+together only when their children are launched alike: same part, harness,
+model, effort, workspace, program and login home. A unit whose child may
+change the workspace is never counted, and only a unit's first child is a
+copy: one started again gets the part in full. The seed is launched to run
+no tool: its launch allows it none (it names the two search tools a copy's
+allow list adds, for a path that does not exist, because both must send the
+same tools for the copies to read from cache), and its own hook refuses every
+tool call, including one your own settings would allow. Its stream must show that mode and
+that hook having run, so on an installation that runs only its
+organization's hooks no seed is ever copied. Such an installation still pays for each seed's two short turns: turn seeds off there with `--seed-fork=false`. A seed is reserved in the
+journal and started under one hold of the run's lock, so a stopped run
+starts none and a run pays for one seed of a part at most; one that does
+not end cleanly, or whose end was never recorded, is not
+copied, and its units get the part as they would without one. Seeding
+takes 40s at most, or half the hand-out window if that is less, lock waits
+included; then the children start either way. Only the drive that started a seed copies
+it: another drive, a fork of the run and a `spawn` by hand do not.
 A run lock held by another verb is not a
 pause: drive tries the same action again at its next poll, and gives up with
 the lock's error after 5 polls in a row. It ends when the run ends

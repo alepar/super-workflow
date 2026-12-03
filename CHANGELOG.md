@@ -11,12 +11,14 @@
 - `wf run --headless <harness>` makes every agent unit a headless child. `wf drive` starts those children, answers delegated gates, and pauses when a person needs to decide. It restarts a child that failed to submit only when the child's CLI reported a normal turn end. `wf tail` shows the child's last tool call, message, and reported end.
 - `wf spawn` refuses to start a child after the run stops or ends.
 - Typed prompts can mark shared instructions with `{{#shared}}`. Compatible single-shot launches deliver them through a system-prompt file and keep run-supplied text and JSON in separate data files. Prompt hashes still cover the whole logical prompt for replay. `wf drive --stagger` controls the wait after starting the first child with a shared prompt in a batch.
+- When at least three compatible Claude children share prompt instructions, `wf drive` can start two short turns in a seed session and fork the children from it. The driver tries seed-and-fork, shared system-file delivery, and whole-prompt stdin before falling back to child fetch. Set `--seed-fork=false`, `--system-file=false`, or `--single-shot=false` to disable each approach independently.
 - `wf run --child-handle-env NAME` gives each headless child a fresh handle through a caller-chosen environment variable. The journal and `wf status --json` show the handle. Workflow integrations can resolve it to their tool's identifier.
 
 ### Upgrading
 
 - Drive runs that used `--single-shot` with an engine that understands its launch records. A single-shot launch records `headless_started` before the child has a PID and again after the supervisor starts it. Update any tools that read Claude headless stdout as a single JSON object.
 - Use an engine that understands `--headless` to continue a run started with that option. Older engines ignore the setting and resolve agent families as before.
+- Update journal consumers before reading runs that use seed-and-fork. The journal records seed reservations and results as `headless_seeded` events, and forked `headless_started` events name the seed session.
 
 ## v0.5.2
 

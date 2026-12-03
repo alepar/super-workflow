@@ -1021,13 +1021,17 @@ var Subcommands = []Subcommand{
 	},
 	{
 		Name:    "drive",
-		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--children k", "--poll d", "--stagger d", "--once"},
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--children k", "--poll d", "--stagger d", "--seed-fork", "--system-file", "--single-shot", "--fork-min n", "--once"},
 		Summary: "coordinate <run> as a program, for a run whose every agent unit is a headless child (run --headless): start each ready unit's child, restart a child that ended without reporting, give delegated gate answers, and stop when the run ends (exit 0 on success, 7 otherwise) or waits on a person (exit 10: answer, then drive again)",
 		handle:  (*cli).drive,
 		subject: "run id",
 		define: func(fs *flag.FlagSet, f *flags) {
 			fs.IntVar(&f.children, "children", 0, "how many children run at once (0: no limit of the driver's own)")
 			fs.DurationVar(&f.poll, "poll", 0, "how often to ask the run what is next (default 2s)")
+			fs.BoolVar(&f.seedFork, "seed-fork", true, "start children that share a prompt part as copies of one seed session that holds it, where their harness can and --fork-min units of a hand-out share it. The seed is sent the tools its copies have and is kept from using them by its permission mode and its own hook, which its stream confirms only after its two short model calls: turn this off where settings forbid a session's own hooks")
+			fs.BoolVar(&f.systemFile, "system-file", true, "give a child the shared part of its prompt in a file apart from the rest, where its harness has a place for one, and start its siblings --stagger later")
+			fs.BoolVar(&f.driveSingleShot, "single-shot", true, "give a child its whole prompt on stdin when it is started; off, a child whose shared part goes by neither a seed nor a file fetches its prompt itself. The three are tried in this order for each child, and a child none of them serves fetches its prompt")
+			fs.IntVar(&f.forkMin, "fork-min", DefaultForkMin, "how many units of one hand-out must share a prompt part for --seed-fork to start a seed for them (default 3, where a seed starts to pay; 0: never)")
 			fs.DurationVar(&f.stagger, "stagger", DefaultDriveStagger, "how long to wait after starting the first child of a shared prompt part before starting its siblings (0: start them together)")
 			fs.BoolVar(&f.once, "once", false, "act on what is ready now and return, without waiting for the run to end")
 		},
@@ -1490,6 +1494,8 @@ type flags struct {
 	children                                           int
 	poll                                               time.Duration // drive's --poll
 	once                                               bool          // drive's --once
+	forkMin                                            int
+	seedFork, systemFile, driveSingleShot              bool // drive's --seed-fork, --system-file, --single-shot
 	stagger                                            time.Duration
 	since                                              int64
 	timeout                                            time.Duration

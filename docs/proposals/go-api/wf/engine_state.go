@@ -35,6 +35,8 @@ type runState struct {
 	// harnessChecks is the latest preflight of each child harness
 	// (harness_checked), keyed by harness.
 	harnessChecks map[string]HarnessCheckedData
+	// seeds are the run's seed sessions (headless_seeded), oldest first.
+	seeds []HeadlessSeedData
 	// checkedSegment is the start of the segment the latest harness_checked
 	// was journaled in: a bound segment without one (a crash between its
 	// coordinator record and its preflight) checks on its next call.
@@ -1090,6 +1092,8 @@ func (st *runState) apply(r JournalRecord) error {
 		}
 	case *PostDoneMutationData:
 		// An audit record: nothing to fold.
+	case *HeadlessSeedData:
+		st.seeds = append(st.seeds, *d)
 	case *HarnessCheckedData:
 		if st.harnessChecks == nil {
 			st.harnessChecks = map[string]HarnessCheckedData{}

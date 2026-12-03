@@ -1,6 +1,8 @@
 package wftest_test
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	hn "github.com/alepar/super-workflow/docs/proposals/go-api/harness"
@@ -125,4 +127,81 @@ func TestMissedPreflightRunsOnTheNextCall(t *testing.T) {
 	if n != 1 {
 		t.Errorf("harness_checked records: %d, want 1", n)
 	}
+}
+
+// seedProc is a HeadlessProcess whose seed sessions end their turn at once
+// and whose children stay alive.
+type seedProc struct{ starts *int }
+
+func (p seedProc) Start(_, _ []string, _, _, stdout, _, _ string) (int, uint64, error) {
+	*p.starts++
+	return 4000 + *p.starts, 1, os.WriteFile(stdout, []byte(`{"type":"system","subtype":"hook_response","hook_event":"SessionStart","stderr":"wf-seed-guard","exit_code":0}`+"\n"+`{"type":"system","subtype":"init","permissionMode":"dontAsk"}`+"\n"+`{"type":"result","subtype":"success","is_error":false,"num_turns":1}`+"\n"+`{"type":"system","subtype":"init","permissionMode":"dontAsk"}`+"\n"+`{"type":"result","subtype":"success","is_error":false,"num_turns":1}`+"\n"), 0o600)
+}
+func (seedProc) State(h wf.HeadlessStartedData) wf.HeadlessState {
+	if h.Claim == "" { // a seed: no unit's child
+		return wf.HeadlessExited
+	}
+	return wf.HeadlessRunning
+}
+func (seedProc) Stop(wf.HeadlessStartedData) error { return nil }
+func (seedProc) Sandboxed() string                 { return "" }
+
+// seedRun is headlessRun for an agent whose template declares a shared part.
+func seedRun(t *testing.T, crash bool) *drv {
+	starts := 0
+	state, assets := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(assets, "a.tmpl.md"), []byte("{{#shared}}\n# Role\n\nThe same for every unit.\n\n{{@contract form=types}}\n{{/shared}}\nDo it.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := wf.New("cr-seed").Version(1)
+	a := wf.NewAgent[crA, crOut](d)
+	done := wf.NewTerminal[crDone](d, wf.Success)
+	next := a.To(done, "done")
+	a.Spec(wf.PromptTemplate("{assets}/a.tmpl.md"), wf.Retry[crA](wf.Const(2), next))
+	a.Route(func(crOut, wf.Ctx) wf.Edge[crA] { return next }, next)
+	a.Dispatch(wf.OnFamily(wf.FamilyNamed("claude")), wf.ModelTier(wf.TierLight))
+	d.Assets(assets)
+	return newDrv(t, crash, d, nil, func(o *wf.EngineOptions) {
+		o.StateRoot = state
+		o.RunDir = func(run wf.RunID) string { return filepath.Join(state, "runs", string(run)) }
+		o.HeadlessProcess = seedProc{&starts}
+		o.HeadlessCheck = func(child, coord string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+			return wf.HarnessCheckedData{Available: true, Version: child + " 1.0"}
+		}
+	})
+}
+
+// A crash right after a seed session's reservation, before its process
+// starts: the restarted engine keeps the reservation and starts no seed
+// for it, and the run finishes as uncrashed.
+func init() {
+	crashPoints[wf.JournalHeadlessSeeded] = scenario(wf.JournalHeadlessSeeded, seedRun, func(h *drv) {
+		e := func() *wf.Engine { return h.e.(*wf.Engine) }
+		wave, err := e().HandOutAs(h.id, 1, crCodex)
+		h.must(err)
+		units := agentUnits(wave)
+		var claims []string
+		for _, in := range units {
+			claims = append(claims, claimOf(h.t, in))
+		}
+		bin := h.t.TempDir()
+		h.must(os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\n"), 0o755))
+		env := []string{"PATH=" + bin}
+		seeds := func() (n int) {
+			for _, r := range h.records() {
+				if r.Kind == wf.JournalHeadlessSeeded {
+					n++
+				}
+			}
+			return n
+		}
+		h.at(wf.JournalHeadlessSeeded, func() { _, _ = e().SeedShared(h.id, claims, 1, crCodex, env) })
+		before := seeds()
+		again, err := e().SeedShared(h.id, claims, 1, crCodex, env)
+		h.must(err)
+		if before == 0 || len(again) != 0 || seeds() != before {
+			h.t.Errorf("%d seed records, then %d and %d more seeds ready: want the reservation kept", before, seeds(), len(again))
+		}
+		h.finishHeadless(units, false)
+	})
 }

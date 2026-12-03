@@ -30,6 +30,7 @@ type SpawnResult struct {
 	Session string // the session id the launch named, "" when the CLI picks its own
 	ErrLog  string
 	Shared  string // HeadlessStartedData.Shared
+	Seed    string // HeadlessStartedData.Seed
 }
 
 // HeadlessProcess starts and checks the processes of headless children.
@@ -226,6 +227,19 @@ type SpawnOptions struct {
 	// spends no turn reading its prompt. The child finishes with the same
 	// done and failed commands, which the prompt prints.
 	SingleShot bool
+	// Seeds are the seed sessions (HeadlessSeedData.Session) the caller
+	// started itself and so knows to exist still: a single-shot child whose
+	// shared prompt part one of them holds is started as its copy. A seed
+	// the run journaled but the caller does not name is never copied.
+	Seeds []string
+	// NoSystemFile keeps the shared part of a single-shot child's prompt in
+	// the prompt, where its launch would have taken it in a file apart.
+	NoSystemFile bool
+	// NoUserTurn starts a single-shot child only where its shared prompt
+	// part reaches it by a seed session or a file apart from its prompt.
+	// Any other child gets the brief that tells it to fetch its prompt, as
+	// without SingleShot.
+	NoUserTurn bool
 }
 
 // SpawnWith is Spawn with options.
@@ -316,9 +330,45 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if err := makeChildLogDir(c.e.opts.StateRoot, filepath.Dir(errLog)); err != nil {
 			return fmt.Errorf("spawn: create the child log directory: %w", err)
 		}
-		started := HeadlessStartedData{Handle: handle, Name: u.Name, Claim: claim, Harness: target, Session: session, ErrLog: errLog, Out: outFile, Status: statusFile, SingleShot: o.SingleShot}
+		started := HeadlessStartedData{Handle: handle, Name: u.Name, Claim: claim, Harness: target, Session: session, ErrLog: errLog, Out: outFile, Status: statusFile}
 		brief := c.brief(claim)
-		systemFile := ""
+		systemFile, forkOf := "", ""
+		// The part of the prompt the definition declared common to the
+		// unit's siblings goes to a single-shot child apart from the rest,
+		// where its launch has a place for it: only when a file or a seed
+		// of this caller's may carry it, since rendering it writes files.
+		// Nothing is claimed or recorded yet. A part that cannot be
+		// rendered or written is left in the prompt, whose own rendering
+		// reports what is wrong with the template.
+		split := false
+		if runDir := c.e.opts.RunDir; o.SingleShot && (!o.NoSystemFile || len(o.Seeds) > 0) && runDir != nil && runDir(c.run) != "" && c.splitsPrompt(target) {
+			var err error
+			systemFile, started.Shared, split, err = c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), runDir(c.run), filepath.Join(runDir(c.run), "prompt", "shared"))
+			if err != nil {
+				systemFile, started.Shared, split = "", "", false
+			}
+			// A seed session that holds the part: the child is started
+			// as a copy of it, and is given the part by neither file
+			// nor prompt.
+			// Only a unit's first child is one: a child started again
+			// may be so because the copy could not find its seed.
+			if split && c.forks(target) != nil && !d.Writable && u.firstChild(claim) {
+				want := HeadlessSeedData{Shared: started.Shared, Harness: target, Model: d.Model, Effort: d.Effort, Workspace: c.workspace(), Program: verified, Home: envValue(env, hl.HeadlessHome())}
+				if want.Program == "" {
+					want.Program = executableOn(envValue(env, "PATH"), hl.HeadlessArgv(harness.HeadlessSpawn{})[0])
+				}
+				if seed, _ := c.st.seedOf(want); seed.OK && slices.Contains(o.Seeds, seed.Session) {
+					systemFile, forkOf, started.Seed = "", seed.Session, seed.Session
+				}
+			}
+			if forkOf == "" && o.NoSystemFile {
+				systemFile, started.Shared, split = "", "", false
+			}
+		}
+		if o.NoUserTurn && systemFile == "" && forkOf == "" {
+			o.SingleShot, started.Shared = false, ""
+		}
+		started.SingleShot = o.SingleShot
 		if o.SingleShot {
 			// The launch is recorded before the claim, with no process yet:
 			// its status file does not exist, which reads as an exited
@@ -331,20 +381,12 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			// names the status file the child's supervisor keeps: the child
 			// is read as running, and stopped, through it, though its pid
 			// was never journaled. A failure this call still sees is
-			// offered at once (spawnFailed).
-			if err := c.emit(in, JournalHeadlessStarted, 0, started); err != nil {
+			// offered at once (spawnFailed). The part and the seed are
+			// recorded with the started process, as they always were.
+			pending := started
+			pending.Shared, pending.Seed = "", ""
+			if err := c.emit(in, JournalHeadlessStarted, 0, pending); err != nil {
 				return err
-			}
-			// The part of the prompt the definition declared common to the
-			// unit's siblings goes to the child apart from the rest, where
-			// its launch has a place for it.
-			split := false
-			if runDir := c.e.opts.RunDir; runDir != nil && runDir(c.run) != "" && c.splitsPrompt(target) {
-				var err error
-				systemFile, started.Shared, split, err = c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), runDir(c.run), filepath.Join(runDir(c.run), "prompt", "shared"))
-				if err != nil {
-					return c.spawnFailed(in, o, started, fmt.Errorf("spawn: render the shared part of the prompt: %w", err))
-				}
 			}
 			var err error
 			if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}, split); err != nil {
@@ -354,7 +396,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if err := os.WriteFile(briefFile, []byte(brief), 0o600); err != nil {
 			return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write the brief: %w", err))
 		}
-		hs := harness.HeadlessSpawn{Model: d.Model, Effort: d.Effort, Session: session, Workspace: c.workspace(), StateDir: c.e.opts.StateRoot, WF: c.e.opts.Binary, Writable: d.Writable, SystemFile: systemFile}
+		hs := harness.HeadlessSpawn{Model: d.Model, Effort: d.Effort, Session: session, Workspace: c.workspace(), StateDir: c.e.opts.StateRoot, WF: c.e.opts.Binary, Writable: d.Writable, SystemFile: systemFile, ForkOf: forkOf}
 		argv, err := headlessArgv(c.headless(), target, hl, hs, c.run, u.Name)
 		if err != nil {
 			return c.spawnFailed(in, o, started, err)
@@ -374,7 +416,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			}
 			return c.spawnFailed(in, o, started, err)
 		}
-		res = SpawnResult{Unit: u.Name, Harness: target, Pid: pid, Session: session, ErrLog: errLog, Shared: started.Shared}
+		res = SpawnResult{Unit: u.Name, Harness: target, Pid: pid, Session: session, ErrLog: errLog, Shared: started.Shared, Seed: started.Seed}
 		return nil
 	})
 	return res, err
