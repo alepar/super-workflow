@@ -61,10 +61,13 @@ including retries, re-entry, and failed producers.
 | Inline or bounded repair | `wf.Checkf` on submission when evidence exists then; `wf.Reject` / `wf.RejectOf` or `SendBack(target, label, reasons, max, fallback)` for late judgments. Separate `wf.Unavailable` faults from completed negative results. |
 | Bounded recovery & preconditions | `wf.Attempts(n, exhausted)` (includes initial attempt), `wf.Retry`, `wf.MaxVisits` for re-entry, and `OnFailures(..., wf.Blocked, wf.Unavailable, wf.Uncertain)` so agents can report `failed --class blocked`. |
 | Bounded dynamic sub-DAG | `wf.NewSpawnGraph[S](d, fn)` with `.Templates(...)`, `.Bounds(wf.GraphBounds{...})`, optional `.OnNodeSettled(...)`, `.Join(wf.AllSettled(), met, partial)`, read via `wf.GraphJoined(c, g)` + `wf.DecodeNodeResult`. |
+| Step that changes the workspace | Add `wf.Writable()` to the agent state's `Dispatch(...)` to request a writable headless launch. Declare it on steps that write to the workspace. The harness enforces its own permissions. |
+| Per-visit `SpawnGraph` concurrency | Set `wf.GraphSpec.Parallel` in the builder's returned spec. It does not change the definition hash; zero or less uses the builder's limit. |
+| Prompt text every unit of a step shares | `{{#shared}}` ... `{{/shared}}` in the step's typed template, so sibling children can read it from the provider's prompt cache. |
 | Delivered result with work outstanding | `PartialWhen` on a success terminal; a child ending `Partial` settles `Accepted`. Read readiness at parent via `wf.ChildOutcome` or yielded fields. |
 
 Read [Workflow recovery, contracts, and verification](workflow-checks.md) for `SpawnGraph`
-composition, typed contracts, single immutable assessment design, write coordination, and
+composition, shared prompt parts, typed contracts, single immutable assessment design, write coordination, and
 verification checks.
 
 ## Build a one-off

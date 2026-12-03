@@ -34,6 +34,16 @@ definition and reusable protocol or state handling in the engine.
 Use synthetic fixtures to exercise behavior in tests. Include the
 verification commands and results when handing off a change.
 
+### Keep the authoring skill current
+
+The authoring skill (`skills/super-workflow/SKILL.md` and `workflow-checks.md`) teaches
+agents to write workflow definitions. A change that adds or alters something a workflow
+author uses updates the skill in the same change: a builder API, a dispatch or step
+option, prompt template syntax, a lint, a `wftest` helper, or a rule for how a
+definition must be written. Say in the handoff which skill text changed, or that the
+change has nothing an author acts on. Runner flags, journal shapes and driving protocol
+belong in the engine guide and `COORDINATOR.md`, not in the skill.
+
 ### Text that is parsed
 
 - Decide whether a string is prose or data. Prose is shown to a reader and never parsed.

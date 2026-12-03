@@ -29,6 +29,28 @@ simulations. Keep inputs and generated files in their run or workspace paths.
 Prefer `wf.PromptTemplate("{assets}/step.tmpl.md", inputs...)` for non-trivial prompts so
 `wf prompt check` and `wf prompt render` validate placeholders, `wf.BoundPath` /
 `wf.BoundCommit` / `wf.BoundBranch` / `wf.ShellBound`, and contracts offline.
+A new run prefers a skills tree installed in the workspace over the global default when
+that tree holds every declared asset; pass `--assets` to pick one.
+
+## Share prompt text between sibling units
+
+When several units of one step run at once (a `Map` item, a `SpawnGraph` node), put the
+text they all get between `{{#shared}}` and `{{/shared}}` in the step's typed template:
+the role, the rules, the reference material and `{{@contract}}`. Keep what differs for
+each unit (its item, its lane, its inputs) after the block. A headless child on a harness
+that supports shared delivery can get the shared part apart from the rest, so its siblings
+can reuse the provider's prompt cache. Other children get the whole prompt in
+place, unchanged.
+
+- Write each marker on a line by itself, outside any `#if`, `#each` or `#match`.
+- Only your own text goes in the block. Inline it takes an enum or a commit; text a run
+  supplies (an untrusted or author text, `{{@json name}}`) is written to a file and named
+  by path. `{{@contract}}` is the only engine block allowed there.
+- The larger and more identical the shared part, the more siblings save. Text that
+  varies by unit inside the block gives each unit a part of its own and saves nothing.
+
+The engine guide's prompt template section has the full rules. Check the split with
+`wf prompt check` and `wf prompt render`.
 
 ## Compose Sub, Map, and SpawnGraph
 
@@ -59,6 +81,10 @@ Prefer `wf.PromptTemplate("{assets}/step.tmpl.md", inputs...)` for non-trivial p
     `wf.GraphResult` (`Completed`, `Failed`, `Dropped`, `SourceError`, `ByID`) in a
     downstream `Compute` via `wf.GraphJoined(c, g)` and decode typed node outputs with
     `wf.DecodeNodeResult[R](node)`. See `examples/spawngraph/def.go`.
+- **Per-visit concurrency (`SpawnGraph`):** Set `Parallel` on the returned `wf.GraphSpec` when
+  the right limit depends on the visit (the size of the plan, a parameter). The engine
+  records it for resume and replay, and the definition hash does not change. Zero or less
+  keeps the limit the builder declared.
 - **Join semantics (`Map` and `SpawnGraph`):** `AllSettled` waits for children to settle,
   then takes the `partial` edge on a source failure or sibling cancellation (under
   `Map`, also if any child failed). `AllOK` requires every item/node to succeed for `met`.
@@ -80,6 +106,10 @@ Prefer `wf.PromptTemplate("{assets}/step.tmpl.md", inputs...)` for non-trivial p
   and structured tokens (`form.Mint`, `form.RepoPath`, `form.CommitID`, `form.BranchName`)
   and `sink` renderers instead of string concatenation, `Split`/`Cut`, regexes, or ad-hoc
   scratch JSON files.
+- **Large contracts and paged prompts:** A typed template's `## Output Contract` fence
+  that fits no page of a paged run is written to a run file and replaced by a line naming
+  it, so a large output type no longer fails with `PromptOverflowError`. A fenced block you
+  wrote yourself that fits no page is still refused; lint (`author-fence`) reports it.
 - **Single immutable `RunAssessment` pipeline:** Compute readiness, status summaries,
   final report fields, and terminal outcome in one pure `Compute` step from typed facts
   (`wf.OutputOf`, `wf.Joined`, `wf.GraphJoined`, declared `Observes`). Downstream gates,
@@ -134,6 +164,8 @@ before adopting a live journal.
 | Journal relocation | `wftest.Check` runs `wf.CheckJournalRelocation`. Supply realistic roots and bound paths, fix any reported journal field, and re-run the consumer. |
 | Structure and hash | Compare baseline and candidate renders and hashes before adopting a live journal. |
 | Scripted paths and `SpawnGraph` | Drive representative results, adapter faults, and node outcomes (`wftest.SubmitAt`, `wftest.SubmitNode`, `wftest.FailNode`) into the real graph; assert route, terminal, dropped nodes, required evidence, and side effects. |
+| Paged delivery | Give the simulation `wftest.Cap(n)` and `wftest.PagedPrompts()` for the 3 KiB default, or use `wftest.PagedPromptsIn(env)` with a harness's own `harness.PromptEnvelope`. |
+| Writable steps | Confirm every state that changes the workspace declares `wf.Writable()` and read-only states omit it. |
 | Live eval | Verify that a real harness and model produce usable results, recover within bounds, and leave expected receipts; attribute failures to task, workflow, engine, or setup from the journal. |
 
 Use `wftest.Check(factory, cfg)` with a fresh simulator and world per call. Start with
