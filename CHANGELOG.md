@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## v0.6.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.6.0`. GitHub installs use the plugin tag
+`plugin-v0.6.0`. This release adds a headless workflow driver, shared prompt
+delivery and Claude seed-and-fork, and refreshes the workflow authoring guide.
 
 ### What changed
 
@@ -13,6 +18,7 @@
 - Typed prompts can mark shared instructions with `{{#shared}}`. Compatible single-shot launches deliver them through a system-prompt file and keep run-supplied text and JSON in separate data files. Prompt hashes still cover the whole logical prompt for replay. `wf drive --stagger` controls the wait after starting the first child with a shared prompt in a batch.
 - When at least three compatible Claude children share prompt instructions, `wf drive` can start two short turns in a seed session and fork the children from it. The driver tries seed-and-fork, shared system-file delivery, and whole-prompt stdin before falling back to child fetch. Set `--seed-fork=false`, `--system-file=false`, or `--single-shot=false` to disable each approach independently.
 - `wf run --child-handle-env NAME` gives each headless child a fresh handle through a caller-chosen environment variable. The journal and `wf status --json` show the handle. Workflow integrations can resolve it to their tool's identifier.
+- The authoring skill covers shared prompt parts, writable dispatch, per-visit graph concurrency, paged contracts, and simulation options.
 
 ### Upgrading
 
