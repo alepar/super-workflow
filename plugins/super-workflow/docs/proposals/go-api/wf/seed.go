@@ -1,0 +1,302 @@
+package wf
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+)
+
+// DefaultForkMin is drive's --fork-min when the flag is not given: three
+// units, where a seed starts to pay (below it the seed's own turns cost
+// more than its copies save). A seed is sent with the same tool definitions
+// as its copies, because those lead the prefix the copies read from cache,
+// so nothing can take its tools away before its model calls: it is kept
+// from using them by its permission mode and its own hook, and whether
+// that held is known only from its stream afterwards. drive's
+// --seed-fork=false is for where that is not acceptable.
+const DefaultForkMin = 3
+
+// seedWait is how long SeedShared may take in all: its wait for the run's
+// lock, its seeds' turns and the record of their ends. It is capped at
+// half the hand-out window, so the units the seeds were started for are
+// still theirs to spawn afterwards.
+var seedWait = 40 * time.Second
+
+// seedAfterStart, when set, runs after each seed's start, under the lock,
+// and fails the cycle with what it returns (a test seam).
+var seedAfterStart func() error
+
+// sameLaunch reports whether a child launched as d describes can be a copy
+// of seed s: every field that shapes the prefix the two send, and where
+// the CLI keeps the session.
+func (s HeadlessSeedData) sameLaunch(d HeadlessSeedData) bool {
+	return s.Shared == d.Shared && s.Harness == d.Harness && s.Model == d.Model && s.Effort == d.Effort && s.Workspace == d.Workspace && s.Program == d.Program && s.Home == d.Home
+}
+
+// seedOf is the run's seed for a launch like want, and whether one was
+// reserved at all; its latest record wins.
+func (st *runState) seedOf(want HeadlessSeedData) (HeadlessSeedData, bool) {
+	for i := len(st.seeds) - 1; i >= 0; i-- {
+		if st.seeds[i].sameLaunch(want) {
+			return st.seeds[i], true
+		}
+	}
+	return HeadlessSeedData{}, false
+}
+
+// firstChild reports whether claim is the unit's one offer of its first
+// attempt, with no retired unit before it: the child started for it is the
+// first anything started for this piece of work.
+func (u *unit) firstChild(claim string) bool {
+	return u.Attempt <= 1 && u.Predecessor == "" && len(u.Offered) == 1 && u.Offered[0] == claim
+}
+
+// forks reports whether a child of harness target can be started as a copy
+// of a seed session: the adapter's own launch, where its profile says so.
+// A launch of the user's own, and a paged run, never fork.
+func (c *cycle) forks(target string) *harness.HeadlessFork {
+	if c.st.started.PagedPrompts || c.headless().customCmd(target) != nil {
+		return nil
+	}
+	return harness.HeadlessProfileFor(target).Fork
+}
+
+// seedLaunch is a reserved seed session, started under the lock that
+// reserved it.
+type seedLaunch struct {
+	data HeadlessSeedData
+	fork *harness.HeadlessFork
+	env  []string
+	dir  string
+	proc HeadlessStartedData // "" Status: its start failed, and data.Detail says how
+}
+
+// withRunBy is withRun whose wait for the run's lock ends at by, where the
+// journal's lock waits at all; a wait the engine was already given a
+// shorter limit for keeps it.
+func (e *Engine) withRunBy(run RunID, by time.Time, f func(c *cycle) error) error {
+	if prev := lockDeadline(e.j); prev.IsZero() || by.Before(prev) {
+		setLockDeadline(e.j, by)
+		defer setLockDeadline(e.j, prev)
+	}
+	return e.withRun(run, f)
+}
+
+// SeedShared starts a seed session for every prompt part that at least min
+// of the units handed out with claims share and the run has reserved no
+// seed for, waits for them to end, and records each. It returns the
+// sessions of those that ended ready to be copied: SpawnOptions.Seeds.
+//
+// A unit counts once, by its current claim, and only when its first child
+// is still to be started; it counts with the units whose children would be
+// launched alike (HeadlessSeedData). Units whose harness cannot fork, whose
+// prompt has no shared part, or whose child may change the workspace count
+// for nothing.
+//
+// Each seed is reserved in the journal and started under one hold of the
+// run's lock, as a unit's child is: a stop or an end committed before it
+// starts no seed, and no other caller starts one for the same launch. A
+// seed whose end is never recorded (a crash, a lock held too long) stays
+// reserved: its units get their prompt as they would without a seed, and
+// no second seed is paid for.
+//
+// The whole call ends within seedWait, lock waits included: a seed still
+// running then is stopped, and an end the lock did not let it record by
+// then is left unrecorded. An error is the engine's own, a held run lock
+// among them; the units are then started as they would be without seeds.
+func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator, environ []string) ([]string, error) {
+	if min <= 0 || len(claims) < min {
+		return nil, nil
+	}
+	wait := seedWait
+	if w := e.opts.HandOutWindow / 2; w > 0 && w < wait {
+		wait = w
+	}
+	from := time.Now()
+	// No seed is reserved or started after startBy: one started later
+	// would have no time for its turn.
+	by, turnBy, startBy := from.Add(wait), from.Add(wait*3/4), from.Add(wait/4)
+	var launches []*seedLaunch
+	p := e.headlessProcess()
+	err := e.withRunBy(run, by, func(c *cycle) error {
+		runDir := c.e.opts.RunDir
+		if c.st.ended || c.st.paused || runDir == nil || runDir(c.run) == "" || p.Sandboxed() != "" || c.headless().problem() != nil {
+			return nil
+		}
+		type group struct {
+			n          int
+			first      seedLaunch
+			sharedFile string
+		}
+		var groups []*group
+		seen := map[string]bool{}
+		for _, claim := range claims {
+			if !time.Now().Before(startBy) {
+				return nil // each unit's login check and render take time
+			}
+			in, u, ok := c.st.unitByName(c.unitByClaim(claim))
+			if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstChild(claim) || seen[u.Name] {
+				continue
+			}
+			seen[u.Name] = true
+			target := u.ChildHarness
+			fork, hl := c.forks(target), harness.HeadlessFor(target)
+			d := c.dispatchForOffer(in, u, claim)
+			if fork == nil || hl == nil || d.Writable {
+				continue
+			}
+			sharedDir := filepath.Join(runDir(c.run), "prompt", "shared")
+			file, hash, _, ok, err := c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), runDir(c.run), sharedDir)
+			if err != nil || !ok {
+				continue // the unit's own spawn reports a prompt that does not render
+			}
+			dir := c.workspace()
+			if dir == "" {
+				dir = c.e.opts.StateRoot
+			}
+			parent := u.HandSession
+			if parent == "" {
+				parent = "wf-" + claim
+			}
+			env := append(childEnv(environ, c.headless(), target, hl, ""), harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent)
+			program, err := subscriptionLaunch(c.headless(), target, hl, env, dir)
+			if err != nil {
+				continue // the unit's own spawn reports the login
+			}
+			if program == "" {
+				prog := hl.HeadlessArgv(c.headless().applySpawn(target, harness.HeadlessSpawn{}))[0]
+				if b := c.headless().bin(target); b != "" {
+					prog = b
+				}
+				program = executableOn(envValue(env, "PATH"), prog)
+			}
+			if program == "" {
+				continue
+			}
+			data := HeadlessSeedData{Shared: hash, Harness: target, Model: d.Model, Effort: d.Effort, Workspace: c.workspace(), Program: program, Home: envValue(env, hl.HeadlessHome())}
+			if _, reserved := c.st.seedOf(data); reserved {
+				continue
+			}
+			i := 0
+			for ; i < len(groups) && !groups[i].first.data.sameLaunch(data); i++ {
+			}
+			if i < len(groups) {
+				groups[i].n++
+				continue
+			}
+			groups = append(groups, &group{n: 1, first: seedLaunch{data: data, fork: fork, env: env, dir: dir}, sharedFile: file})
+		}
+		for _, g := range groups {
+			if g.n < min {
+				continue
+			}
+			if !time.Now().Before(startBy) {
+				break
+			}
+			l := g.first
+			hl := harness.HeadlessFor(l.data.Harness)
+			if l.data.Session = hl.HeadlessSession(""); l.data.Session == "" {
+				continue // the CLI names its own sessions: there is none to copy by name
+			}
+			argv := hl.HeadlessArgv(c.headless().applySpawn(l.data.Harness, harness.HeadlessSpawn{Model: l.data.Model, Effort: l.data.Effort, Session: l.data.Session, Workspace: c.workspace(), StateDir: c.e.opts.StateRoot, WF: c.e.opts.Binary, Seed: true}))
+			argv[0] = l.data.Program
+			base := filepath.Join(runDir(c.run), "prompt", "shared", "seed-"+l.data.Session)
+			l.data.Out, l.data.ErrLog = base+".stdout", base+".stderr"
+			l.data.Reserved = true
+			if err := c.emitAs("", "", 0, JournalHeadlessSeeded, 0, l.data); err != nil {
+				return err
+			}
+			// Started under the lock that reserved it: nothing stops the
+			// run between the two.
+			launches = append(launches, &l)
+			shared, err := os.ReadFile(g.sharedFile)
+			if err == nil {
+				err = os.WriteFile(base+".brief", []byte(l.fork.SeedPrompt(string(shared))), 0o600)
+			}
+			if err != nil {
+				l.data.Detail = err.Error()
+				continue
+			}
+			pid, start, err := p.Start(argv, l.env, l.dir, base+".brief", l.data.Out, l.data.ErrLog, base+".status")
+			if err != nil {
+				l.data.Detail = fmt.Sprintf("start %s: %v", argv[0], err)
+				continue
+			}
+			l.proc = HeadlessStartedData{Harness: l.data.Harness, Pid: pid, Start: start, Session: l.data.Session, ErrLog: l.data.ErrLog, Out: l.data.Out, Status: base + ".status", SingleShot: true}
+			if seedAfterStart != nil {
+				if err := seedAfterStart(); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		// A later reservation or the cycle's own end failed: every seed
+		// already started is stopped. Its reservation, if it was written,
+		// stands, so it is never copied and never started again.
+		for _, l := range launches {
+			if l.proc.Status != "" {
+				_ = p.Stop(l.proc)
+			}
+		}
+		return nil, err
+	}
+	if len(launches) == 0 {
+		return nil, nil
+	}
+	for _, l := range launches {
+		l.data.Reserved = false
+		if l.proc.Status == "" {
+			continue
+		}
+		for p.State(l.proc) != HeadlessExited {
+			if !time.Now().Before(turnBy) {
+				_ = p.Stop(l.proc)
+				l.data.Detail = "the seed did not end its turn in time"
+				break
+			}
+			time.Sleep(headlessPoll / 4)
+		}
+		if l.data.Detail != "" {
+			continue
+		}
+		if read := harness.HeadlessProfileFor(l.data.Harness).Read; read != nil {
+			l.data.Detail = read(l.data.Out).Detail
+		}
+		l.data.OK = l.fork.SeedOK(l.data.Out)
+	}
+	var ready []string
+	err = ErrRunLocked
+	for errors.Is(err, ErrRunLocked) {
+		// One hold records every end. Under a lock that does not wait, it
+		// is asked for again until the call's time is up.
+		err = e.withRunBy(run, by, func(c *cycle) error {
+			for _, l := range launches {
+				if err := c.emitAs("", "", 0, JournalHeadlessSeeded, 0, l.data); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil && !time.Now().Before(by) {
+			break
+		}
+		if err != nil {
+			time.Sleep(headlessPoll / 4)
+		}
+	}
+	if err != nil {
+		return nil, err // the seeds stay reserved: never copied, never started again
+	}
+	for _, l := range launches {
+		if l.data.OK {
+			ready = append(ready, l.data.Session)
+		}
+	}
+	return ready, nil
+}
