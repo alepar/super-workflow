@@ -896,14 +896,20 @@ var Subcommands = []Subcommand{
 	},
 	{
 		Name:    "recover",
-		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir"},
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--class name", "--note text", "--resume-text text"},
 		Summary: "answer a unit's recovery offer: resume (the same child continues, where the harness can), restart or give-up",
 		handle:  (*cli).drive,
 		subject: "run id",
 		Args:    []string{"name", "choice"},
+		define: func(fs *flag.FlagSet, f *flags) {
+			fs.StringVar(&f.class, "class", "", "with give-up: override the failure outcome class (blocked, unavailable, rejected, refused, uncertain or stale)")
+			fs.StringVar(&f.note, "note", "", "with restart: operator prompt amendment journaled and shown to the restarted attempt")
+			fs.StringVar(&f.resumeText, "resume-text", "", "with resume: extra operator text journaled and shown to the resumed child")
+		},
 		act: func(c *cli, row Subcommand, stateDir string, run RunID, f *flags) int {
 			return c.withEngine(row, stateDir, func(x Executor) int {
-				if err := x.Recover(run, f.args[0], f.args[1]); err != nil {
+				opts := RecoverOptions{Class: f.class, PromptNote: f.note, ResumeText: f.resumeText}
+				if err := x.(*Engine).RecoverWith(run, f.args[0], f.args[1], opts); err != nil {
 					return c.fromError(row.Name, err)
 				}
 				return exitOK
@@ -1021,7 +1027,7 @@ var Subcommands = []Subcommand{
 	},
 	{
 		Name:    "drive",
-		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--children k", "--poll d", "--stagger d", "--seed-fork", "--system-file", "--single-shot", "--fork-min n", "--once"},
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--children k", "--poll d", "--stagger d", "--seed-fork", "--system-file", "--single-shot", "--fork-min n", "--once", "--json"},
 		Summary: "coordinate <run> as a program, for a run whose every agent unit is a headless child (run --headless): start each ready unit's child, restart a child that ended without reporting, give delegated gate answers, and stop when the run ends (exit 0 on success, 7 otherwise) or waits on a person (exit 10: answer, then drive again)",
 		handle:  (*cli).drive,
 		subject: "run id",
@@ -1034,6 +1040,7 @@ var Subcommands = []Subcommand{
 			fs.IntVar(&f.forkMin, "fork-min", DefaultForkMin, "how many units of one hand-out must share a prompt part for --seed-fork to start a seed for them (default 3, where a seed starts to pay; 0: never)")
 			fs.DurationVar(&f.stagger, "stagger", DefaultDriveStagger, "how long to wait after starting the first child of a shared prompt part before starting its siblings (0: start them together)")
 			fs.BoolVar(&f.once, "once", false, "act on what is ready now and return, without waiting for the run to end")
+			fs.BoolVar(&f.json, "json", false, "print pause and terminal reports as JSON")
 		},
 		act: (*cli).driveRun,
 	},
@@ -1482,7 +1489,7 @@ type flags struct {
 	assets                                                            string
 	args                                                              []string // the row's positional arguments, in Subcommand.Args order
 	stateDir, child, token, output, usage, reason, gate, value, class string
-	harness, session, agent, transcript, claim, note                  string
+	harness, session, agent, transcript, claim, note, resumeText      string
 	context                                                           ContextMode
 	workspace, options, modelMap, budget                              string
 	// runID (--run-id) and cont (--continue) are run ids, parsed when the

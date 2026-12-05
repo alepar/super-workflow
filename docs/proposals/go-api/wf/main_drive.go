@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -88,6 +89,26 @@ const (
 	DrivePaused
 )
 
+// DrivePause is the structured report emitted when RunDriver pauses on an
+// instruction that needs a person or coordinator judgment.
+type DrivePause struct {
+	Subject  string        `json:"subject"`
+	Reason   string        `json:"reason"`
+	Kind     string        `json:"kind"`
+	Unit     string        `json:"unit,omitempty"`
+	State    string        `json:"state,omitempty"`
+	Prompt   string        `json:"prompt,omitempty"`
+	Recovery *RecoveryView `json:"recovery,omitempty"`
+}
+
+// DriveEndedReport is the structured report emitted when RunDriver reaches
+// a terminal state with JSON enabled.
+type DriveEndedReport struct {
+	Ended    bool    `json:"ended"`
+	Outcome  Outcome `json:"outcome"`
+	Terminal string  `json:"terminal"`
+}
+
 // RunDriver is a coordinator that is a program: each Step asks the run what
 // is next and acts on it. It holds no state of the run, only what it last
 // printed and the spawns a held lock made it put off.
@@ -102,6 +123,11 @@ type RunDriver struct {
 	Environ     []string  // the children's environment
 	SingleShot  bool      // start children with their whole prompt
 	Out         io.Writer // progress and pauses, for people
+	// JSON emits structured JSON reports (DrivePause / DriveEndedReport) to
+	// Out and suppresses human-readable progress lines.
+	JSON bool
+	// Paused holds the structured pause reports collected during the latest Step.
+	Paused []DrivePause
 	// Stagger is the wait after the first child of a shared prompt part,
 	// when the step has more children to start; 0 starts them together.
 	// Sleep does the waiting: nil is time.Sleep.
@@ -133,11 +159,29 @@ type RunDriver struct {
 // error is returned. Any other error is the engine's.
 func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 	out := d.Out
+	d.Paused = nil
 	locked := false
 	paused := false
 	pause := func(in Instruction, why string) {
 		paused = true
-		fmt.Fprintf(out, "paused at %s: %s. Answer it, then run this command again.\n%s\n", instructionSubject(in), why, in.Prompt)
+		p := DrivePause{
+			Subject:  instructionSubject(in),
+			Reason:   why,
+			Kind:     string(in.Kind),
+			Unit:     in.Name,
+			State:    in.State,
+			Prompt:   in.Prompt,
+			Recovery: in.Recovery,
+		}
+		if p.Unit == "" && in.Recovery != nil {
+			p.Unit = in.Recovery.Unit
+		}
+		d.Paused = append(d.Paused, p)
+		if d.JSON {
+			_ = json.NewEncoder(out).Encode(p)
+			return
+		}
+		fmt.Fprintf(out, "paused at %s: %s. Answer it, then run this command again.\n%s\n", p.Subject, why, in.Prompt)
 	}
 	// act runs one action; false means the run was locked and nothing was
 	// done, or the action was refused (and the pause is printed).
@@ -164,7 +208,9 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 		})
 		switch {
 		case ok:
-			fmt.Fprintf(out, "started %s on %s: pid %d\n", res.Unit, res.Harness, res.Pid)
+			if !d.JSON {
+				fmt.Fprintf(out, "started %s on %s: pid %d\n", res.Unit, res.Harness, res.Pid)
+			}
 			if res.Seed == "" { // a copy of a seed reads the part from cache whenever it starts
 				d.stagger(res.Shared, more > 0)
 			}
@@ -204,7 +250,9 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 		case err != nil:
 			return DriveGoing, err
 		case len(seeds) > 0:
-			fmt.Fprintf(out, "seeded %d shared prompt part(s)\n", len(seeds))
+			if !d.JSON {
+				fmt.Fprintf(out, "seeded %d shared prompt part(s)\n", len(seeds))
+			}
 		}
 	}
 	for _, in := range ins {
@@ -223,7 +271,9 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 				continue
 			}
 			if act(in, "its recovery was refused", func() error { return e.Recover(d.Run, v.Unit, choice) }) {
-				fmt.Fprintf(out, "%s %s: %s\n", choice, v.Unit, v.Cause)
+				if !d.JSON {
+					fmt.Fprintf(out, "%s %s: %s\n", choice, v.Unit, v.Cause)
+				}
 			}
 		case InstructionHumanGate:
 			if !in.Delegated {
@@ -232,13 +282,19 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 			}
 			answer := GateAnswer{Gate: in.State, Child: in.Child, Visit: in.Visit, Value: in.DelegatedAnswer}
 			if act(in, "its delegated answer was refused", func() error { return e.AnswerVisit(d.Run, answer) }) {
-				fmt.Fprintf(out, "answered %s: %s (delegated)\n", in.State, in.DelegatedAnswer)
+				if !d.JSON {
+					fmt.Fprintf(out, "answered %s: %s (delegated)\n", in.State, in.DelegatedAnswer)
+				}
 			}
 		case InstructionWait:
 			// A timer or a backoff: a later step finds it due.
 		case InstructionEnded:
-			d.status(e)
-			fmt.Fprintf(out, "ended: %s at %s\n", in.Outcome, in.Terminal)
+			if d.JSON {
+				_ = json.NewEncoder(out).Encode(DriveEndedReport{Ended: true, Outcome: in.Outcome, Terminal: in.Terminal})
+			} else {
+				d.status(e)
+				fmt.Fprintf(out, "ended: %s at %s\n", in.Outcome, in.Terminal)
+			}
 			if in.Outcome == Success {
 				return DriveSucceeded, nil
 			}
@@ -248,7 +304,9 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 			pause(in, "it needs a person")
 		}
 	}
-	d.status(e)
+	if !d.JSON {
+		d.status(e)
+	}
 	switch {
 	case paused:
 		return DrivePaused, nil
@@ -293,7 +351,7 @@ func (c *cli) driveRun(row Subcommand, stateDir string, run RunID, f *flags) int
 	if f.children < 0 || f.poll < 0 || f.stagger < 0 || f.forkMin < 0 {
 		return c.failf(exitUsage, "%s: --children, --poll, --stagger and --fork-min must be 0 or more", row.Name)
 	}
-	d := &RunDriver{Run: run, Coordinator: envCoordinator(c.env), Environ: os.Environ(), SingleShot: headlessGroupVerified, Out: c.stdout, Stagger: f.stagger, ForkMin: f.forkMin, NoSystemFile: !f.systemFile, NoUserTurn: !f.driveSingleShot}
+	d := &RunDriver{Run: run, Coordinator: envCoordinator(c.env), Environ: os.Environ(), SingleShot: headlessGroupVerified, Out: c.stdout, JSON: f.json, Stagger: f.stagger, ForkMin: f.forkMin, NoSystemFile: !f.systemFile, NoUserTurn: !f.driveSingleShot}
 	if !f.seedFork {
 		d.ForkMin = 0
 	}

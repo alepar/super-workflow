@@ -222,6 +222,12 @@ func (c *cycle) promptPreamble(in *instance, n *node) string {
 	if why := previousBlocked(in); why != nil {
 		b.WriteString(attemptNote("The attempt before yours ended blocked", why, "The unit was started again with that known: if the same thing still blocks you, run failed again saying what you need."))
 	}
+	if in.Attempt > 1 && in.RecoveryNote != "" {
+		b.WriteString(attemptNote("Operator recovery note for this restart", []string{in.RecoveryNote}, "Follow this guidance."))
+	}
+	if in.Unit != nil && in.Unit.ResumeText != "" {
+		b.WriteString(attemptNote("Operator resume note", []string{in.Unit.ResumeText}, "Continue from where you left off with this guidance."))
+	}
 	return b.String()
 }
 

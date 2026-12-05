@@ -236,6 +236,8 @@ type instance struct {
 	// Both clear when the retried record lands.
 	RecoveryAnswer   string `json:",omitempty"`
 	RecoveryRecorded bool   `json:",omitempty"`
+	RecoveryNote     string `json:",omitempty"` // restart: operator prompt amendment for the next attempt
+	RecoveryClass    string `json:",omitempty"` // give-up: operator-chosen OutcomeClass override
 	// CapPending is the reason of a lost cap journaled with no refused
 	// record after it yet (finishLostCaps); the refused record clears it.
 	CapPending   string         `json:",omitempty"`
@@ -574,6 +576,7 @@ func (st *runState) apply(r JournalRecord) error {
 		}
 	case *AcceptedData:
 		in.LastRefusal, in.LastFailure, in.LastBlocked = nil, nil, nil
+		in.RecoveryNote, in.RecoveryClass = "", ""
 		in.accept(r.State, d.Output, d.Computed)
 		if !d.Computed {
 			in.acceptCoverage(r.State)
@@ -723,6 +726,7 @@ func (st *runState) apply(r JournalRecord) error {
 		in.Attempt, in.Spent, in.FPs = 1, 0, nil
 		in.Refusals, in.RefusalFP, in.LastRefusal, in.LastFailure = 0, "", nil, nil
 		in.LastBlocked = nil
+		in.RecoveryNote, in.RecoveryClass = "", ""
 		in.Exhausted, in.Reissued = "", false
 		in.Recovery, in.RecoveryUsed, in.Stales = false, false, 0
 		in.Token, in.Issued, in.Pending, in.Backoff, in.Undecided = "", nil, nil, nil, nil
@@ -967,6 +971,7 @@ func (st *runState) apply(r JournalRecord) error {
 		in.Reason, in.Settled, in.Class, in.LastFail = "", false, 0, 0
 		in.Exhausted = ""
 		in.RecoveryAnswer, in.RecoveryRecorded = "", false
+		in.RecoveryClass = ""
 		if in.Recovery {
 			// The coordinator answered the visit's recovery offer.
 			in.Recovery, in.RecoveryUsed = false, true
@@ -1154,15 +1159,25 @@ func (st *runState) apply(r JournalRecord) error {
 			// An exhaustion offer's answer: applied by the next drive
 			// (applyRecoveryAnswers) until its retried record lands.
 			in.RecoveryAnswer, in.RecoveryRecorded = d.Choice, false
+			in.RecoveryClass = d.Class
+			if d.Choice == RecoveryRestart {
+				in.RecoveryNote = d.PromptNote
+			}
 			break
 		}
 		if in.Unit == nil || in.Unit.Recovery == nil || in.Unit.Name != d.Unit {
 			return corrupt(r, "recovery_answered for %q, which has no open recovery offer", d.Unit)
 		}
 		in.Unit.RecoveryCause = in.Unit.Recovery.Cause
+		in.Unit.RecoveryEnded = in.Unit.Recovery.Ended
+		in.Unit.RecoveryClass = d.Class
 		in.Unit.Recovery, in.Unit.RecoveryAnswer = nil, d.Choice
+		if d.Choice == RecoveryRestart {
+			in.RecoveryNote = d.PromptNote
+		}
 		if d.Choice == RecoveryResume {
 			in.Unit.ResumedAt = d.Mtime
+			in.Unit.ResumeText = d.ResumeText
 		}
 	default:
 		if ok, err := st.applyUnit(r, in, data); ok {
@@ -1435,6 +1450,7 @@ func (in *instance) failed(st *runState, class OutcomeClass, d RefusedData) {
 		// A halt that follows an answered offer is the coordinator's give-up
 		// of a failure with no edge to take: the answer is carried out.
 		in.RecoveryAnswer, in.RecoveryRecorded = "", false
+		in.RecoveryClass = ""
 		switch {
 		case d.Recovery && d.Exhausted == "":
 			in.LastBlocked = d.Reasons

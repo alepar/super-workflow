@@ -45,6 +45,7 @@ func (c *cycle) recoveryInstruction(in *instance) (Instruction, bool) {
 		o := in.Unit.Recovery
 		v = RecoveryView{Unit: o.Unit, Cause: o.Cause, Transcript: o.Transcript, LastTool: o.LastTool, LastMessage: o.LastMessage,
 			Headless: o.Headless, Stream: o.Stream, Ended: o.Ended, EndDetail: o.EndDetail, LimitResets: o.LimitResets,
+			ExitCode: o.ExitCode, ErrLog: o.ErrLog, StreamTail: o.StreamTail,
 			Result: o.Result, Resume: o.Resume, Commands: map[string]string{
 				RecoveryRestart: l("recover", o.Unit, RecoveryRestart),
 				RecoveryGiveUp:  l("recover", o.Unit, RecoveryGiveUp),
@@ -91,12 +92,18 @@ func resumeNoteOf(a harness.Adapter) string {
 // after it; "" prints none.
 func recoveryText(v RecoveryView, resumeNote string) string {
 	s := fmt.Sprintf("Recover unit %s: %s.", v.Unit, v.Cause)
-	if v.Transcript != "" || v.Stream != "" {
+	if v.Transcript != "" || v.Stream != "" || v.ErrLog != "" || v.ExitCode != nil {
 		if v.Transcript != "" {
 			s += "\nIts transcript: " + v.Transcript + "."
 		}
 		if v.Stream != "" {
 			s += "\nIts output stream: " + v.Stream + "."
+		}
+		if v.ErrLog != "" {
+			s += "\nIts stderr log: " + v.ErrLog + "."
+		}
+		if v.ExitCode != nil {
+			s += "\nIts exit code: " + strconv.Itoa(*v.ExitCode) + "."
 		}
 		s += headlessEndText(v)
 		if v.LastTool != "" {
@@ -104,6 +111,12 @@ func recoveryText(v RecoveryView, resumeNote string) string {
 		}
 		if v.LastMessage != "" {
 			s += "\nIts last message: " + v.LastMessage
+		}
+		if len(v.StreamTail) > 0 {
+			s += "\nIts stream tail:"
+			for _, line := range v.StreamTail {
+				s += "\n  " + line
+			}
 		}
 		if v.Result != "" {
 			s += "\nIts result file: " + v.Result + "."
@@ -165,14 +178,28 @@ func (c *cycle) offerEnded(in *instance, cause string) error {
 	d := RecoveryOfferedData{Unit: u.Name, Cause: cause, Transcript: u.Claim.Transcript, LastTool: tool, LastMessage: msg}
 	if hs := headlessOf(u); hs != nil {
 		d.Headless = hs.Harness
+		if hs.Status != "" {
+			if st, err := readHeadlessStatus(hs.Status); err == nil && st.Exited {
+				code := st.Code
+				d.ExitCode = &code
+			}
+		}
+		if hs.ErrLog != "" {
+			if _, err := os.Stat(hs.ErrLog); err == nil {
+				d.ErrLog = hs.ErrLog
+			}
+		}
+		if hs.Out != "" {
+			if _, err := os.Stat(hs.Out); err == nil {
+				d.Stream = hs.Out
+				d.StreamTail = errLogExcerpt(hs.Out)
+			}
+		}
 	}
 	if hs := headlessOf(u); hs != nil && hs.Out != "" && c.headless().customCmd(hs.Harness) == nil {
 		// A headless child: its own CLI's event stream says how it ended.
 		// A launch of the user's own writes a stream nobody here knows.
 		r := harness.HeadlessProfileFor(hs.Harness).ReadStream(hs.Out)
-		if _, err := os.Stat(hs.Out); err == nil {
-			d.Stream = hs.Out
-		}
 		d.Ended, d.EndDetail, d.LimitResets = string(r.End), r.Detail, r.ResetsAt
 		if r.LastTool != "" || r.LastMessage != "" {
 			d.LastTool, d.LastMessage = r.LastTool, r.LastMessage
@@ -218,12 +245,33 @@ func (c *cycle) unitOutputPath(u *unit) (string, error) {
 // offer of the named unit (its current or last attempt's name, or the
 // instance's qualified state).
 func (e *Engine) Recover(run RunID, unit, choice string) error {
+	return e.RecoverWith(run, unit, choice, RecoverOptions{})
+}
+
+// RecoverWith answers the recovery offer of the named unit with optional
+// operator overrides (Class for give-up, PromptNote for restart, ResumeText
+// for resume).
+func (e *Engine) RecoverWith(run RunID, unit, choice string, opts RecoverOptions) error {
 	return e.withRun(run, func(c *cycle) error {
 		if err := c.checkSegment("recover", c.e.opts.caller); err != nil {
 			return err
 		}
 		if c.st.ended {
 			return fmt.Errorf("%w: run %s already ended", ErrRejected, run)
+		}
+		if opts.Class != "" {
+			if choice != RecoveryGiveUp {
+				return fmt.Errorf("%w: --class applies only to %s, not %q", ErrRejected, RecoveryGiveUp, choice)
+			}
+			if _, err := parseRecoveryOutcomeClass(opts.Class); err != nil {
+				return err
+			}
+		}
+		if opts.PromptNote != "" && choice != RecoveryRestart {
+			return fmt.Errorf("%w: --note applies only to %s, not %q", ErrRejected, RecoveryRestart, choice)
+		}
+		if opts.ResumeText != "" && choice != RecoveryResume {
+			return fmt.Errorf("%w: --resume-text applies only to %s, not %q", ErrRejected, RecoveryResume, choice)
 		}
 		for _, id := range c.st.order {
 			in := c.st.insts[id]
@@ -234,14 +282,14 @@ func (e *Engine) Recover(run RunID, unit, choice string) error {
 				if err := c.checkUntilUnitMutation(in); err != nil {
 					return err
 				}
-				return c.recoverEnded(in, choice)
+				return c.recoverEnded(in, choice, opts)
 			}
 			if _, ok := c.recoveryInstruction(in); ok && in.Recovery {
 				if (in.Unit != nil && in.Unit.Name == unit) || c.st.qualified(in) == unit {
 					if err := c.checkUntilUnitMutation(in); err != nil {
 						return err
 					}
-					return c.recoverExhausted(in, choice)
+					return c.recoverExhausted(in, choice, opts)
 				}
 			}
 		}
@@ -249,11 +297,30 @@ func (e *Engine) Recover(run RunID, unit, choice string) error {
 	})
 }
 
+// parseRecoveryOutcomeClass parses a --class override for recovery give-up.
+func parseRecoveryOutcomeClass(s string) (OutcomeClass, error) {
+	switch s {
+	case Blocked.String():
+		return Blocked, nil
+	case Unavailable.String():
+		return Unavailable, nil
+	case Rejected.String():
+		return Rejected, nil
+	case Refused.String():
+		return Refused, nil
+	case Uncertain.String():
+		return Uncertain, nil
+	case Stale.String():
+		return Stale, nil
+	}
+	return 0, fmt.Errorf("%w: unknown recovery failure class %q (want blocked, unavailable, rejected, refused, uncertain or stale)", ErrRejected, s)
+}
+
 // recoverExhausted answers an exhaustion offer: it journals the choice
 // (recovery_answered), and applyRecoveryAnswers records it and journals the
 // retried that carries it out (restart: one more attempt; give up: the
 // exhausted or stalled edge), now or, after a crash, on the next drive.
-func (c *cycle) recoverExhausted(in *instance, choice string) error {
+func (c *cycle) recoverExhausted(in *instance, choice string, opts RecoverOptions) error {
 	if choice != RecoveryRestart && choice != RecoveryGiveUp {
 		return fmt.Errorf("%w: an exhaustion offer is answered restart or give-up, not %q", ErrRejected, choice)
 	}
@@ -264,7 +331,8 @@ func (c *cycle) recoverExhausted(in *instance, choice string) error {
 	if in.Unit != nil && in.Unit.Name != "" {
 		name = in.Unit.Name
 	}
-	if err := c.emit(in, JournalRecoveryAnswered, 0, RecoveryAnsweredData{Unit: name, Choice: choice}); err != nil {
+	d := RecoveryAnsweredData{Unit: name, Choice: choice, Class: opts.Class, PromptNote: opts.PromptNote}
+	if err := c.emit(in, JournalRecoveryAnswered, 0, d); err != nil {
 		return err
 	}
 	return c.drive()
@@ -288,7 +356,13 @@ func (c *cycle) applyExhaustedAnswer(in *instance) error {
 				return err
 			}
 		}
-		return c.emit(in, JournalRefused, in.LastFail, RefusedData{Reasons: append(slices.Clone(in.LastBlocked), gaveUpReason), Halt: true})
+		class := in.LastFail
+		if in.RecoveryClass != "" {
+			if parsed, err := parseRecoveryOutcomeClass(in.RecoveryClass); err == nil {
+				class = parsed
+			}
+		}
+		return c.emit(in, JournalRefused, class, RefusedData{Reasons: append(slices.Clone(in.LastBlocked), gaveUpReason), Halt: true})
 	}
 	if in.RecoveryAnswer == RecoveryGiveUp {
 		p, err := c.stopPlan(in)
@@ -312,10 +386,10 @@ const gaveUpReason = "the coordinator gave up"
 // recoverEnded answers the offer of a child that ended without done: it
 // journals the choice (recovery_answered), and applyRecoveryAnswers records
 // it and acts on it, now or, after a crash, on the next drive.
-func (c *cycle) recoverEnded(in *instance, choice string) error {
+func (c *cycle) recoverEnded(in *instance, choice string, opts RecoverOptions) error {
 	u := in.Unit
 	o := u.Recovery
-	d := RecoveryAnsweredData{Unit: u.Name, Choice: choice}
+	d := RecoveryAnsweredData{Unit: u.Name, Choice: choice, Class: opts.Class, PromptNote: opts.PromptNote, ResumeText: opts.ResumeText}
 	switch choice {
 	case RecoveryResume:
 		if o.Resume == "" {
@@ -336,7 +410,7 @@ func (c *cycle) recoverEnded(in *instance, choice string) error {
 
 // applyRecoveryAnswers records and carries out each journaled ended-child
 // answer not yet applied: the degraded record, then the loss (restart) or
-// the Blocked failure (give up); resume needs nothing more.
+// the failure route (give up); resume needs nothing more.
 func (c *cycle) applyRecoveryAnswers() error {
 	for _, id := range slices.Clone(c.st.order) {
 		in := c.st.insts[id]
@@ -351,7 +425,20 @@ func (c *cycle) applyRecoveryAnswers() error {
 			continue
 		}
 		choice, cause := u.RecoveryAnswer, u.RecoveryCause
-		action := map[string]string{RecoveryResume: "resume: the same child continues", RecoveryRestart: "restart: offered again", RecoveryGiveUp: "give up: its Blocked route"}[choice]
+		giveUpClass := Blocked
+		if harness.HeadlessEnd(u.RecoveryEnded) == harness.HeadlessEndLimit {
+			giveUpClass = Unavailable
+		}
+		if u.RecoveryClass != "" {
+			if parsed, err := parseRecoveryOutcomeClass(u.RecoveryClass); err == nil {
+				giveUpClass = parsed
+			}
+		}
+		action := map[string]string{
+			RecoveryResume:  "resume: the same child continues",
+			RecoveryRestart: "restart: offered again",
+			RecoveryGiveUp:  "give up: its " + giveUpClass.String() + " route",
+		}[choice]
 		if !u.RecoveryRecorded {
 			if err := c.emit(in, JournalDegraded, 0, DegradedData{Unit: u.Name, Kind: DegradedRecovery, Cause: cause, Action: action}); err != nil {
 				return err
@@ -363,7 +450,7 @@ func (c *cycle) applyRecoveryAnswers() error {
 				return err
 			}
 		case RecoveryGiveUp:
-			if err := c.failAs(in, in.node(), Blocked, []string{cause + "; " + gaveUpReason}, "", failGaveUp); err != nil {
+			if err := c.failAs(in, in.node(), giveUpClass, []string{cause + "; " + gaveUpReason}, "", failGaveUp); err != nil {
 				return err
 			}
 		}

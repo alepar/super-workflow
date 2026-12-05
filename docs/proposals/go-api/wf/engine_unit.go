@@ -164,10 +164,13 @@ type unit struct {
 	// end is not offered again before the child writes.
 	RecoveryAnswer string `json:",omitempty"`
 	RecoveryCause  string `json:",omitempty"` // the answered offer's cause
+	RecoveryEnded  string `json:",omitempty"` // the answered offer's headless end kind (e.g. "limit")
+	RecoveryClass  string `json:",omitempty"` // give-up: operator-chosen OutcomeClass override
 	// RecoveryRecorded: the answer's degraded record is journaled; the
 	// answer stays pending until its loss or failure is.
 	RecoveryRecorded bool   `json:",omitempty"`
 	ResumedAt        string `json:",omitempty"`
+	ResumeText       string `json:",omitempty"` // resume: extra operator text for the resumed child
 }
 
 type unitClaim struct {

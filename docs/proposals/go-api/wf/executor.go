@@ -997,6 +997,9 @@ type RecoveryView struct {
 	Ended       string            `json:"ended,omitempty"`
 	EndDetail   string            `json:"endDetail,omitempty"`
 	LimitResets time.Time         `json:"limitResets,omitzero"`
+	ExitCode    *int              `json:"exitCode,omitempty"`
+	ErrLog      string            `json:"errLog,omitempty"`
+	StreamTail  []string          `json:"streamTail,omitempty"`
 	Result      string            `json:"result,omitempty"`   // the allocated result file: written or missing
 	Restarts    int               `json:"restarts,omitempty"` // restarts left for this unit in the run (an exhaustion offer)
 	Resume      string            `json:"resume,omitempty"`   // the harness call that continues the child with the fixer text
@@ -1013,13 +1016,16 @@ type RecoveryOfferedData struct {
 	Transcript  string `json:",omitempty"`
 	LastTool    string `json:",omitempty"`
 	LastMessage string `json:",omitempty"`
-	// Stream, Ended, EndDetail and LimitResets: a headless child's own
-	// report, as RecoveryView documents them.
+	// Stream, Ended, EndDetail, LimitResets, ExitCode, ErrLog and StreamTail:
+	// a headless child's own report, as RecoveryView documents them.
 	Headless    string    `json:",omitempty"`
 	Stream      string    `json:",omitempty"`
 	Ended       string    `json:",omitempty"`
 	EndDetail   string    `json:",omitempty"`
 	LimitResets time.Time `json:",omitzero"`
+	ExitCode    *int      `json:",omitempty"`
+	ErrLog      string    `json:",omitempty"`
+	StreamTail  []string  `json:",omitempty"`
 	Result      string    `json:",omitempty"`
 	Resume      string    `json:",omitempty"`
 }
@@ -1028,9 +1034,27 @@ type RecoveryOfferedData struct {
 // coordinator's choice for an ended child's offer (RecoveryResume,
 // RecoveryRestart or RecoveryGiveUp). A degraded record names it too.
 type RecoveryAnsweredData struct {
-	Unit   string
-	Choice string
-	Mtime  string `json:",omitempty"` // resume: the transcript's mtime at the answer
+	Unit       string
+	Choice     string
+	Mtime      string `json:",omitempty"` // resume: the transcript's mtime at the answer
+	Class      string `json:",omitempty"` // give-up: operator-chosen OutcomeClass override
+	PromptNote string `json:",omitempty"` // restart: operator amendment surfaced in the restarted attempt's prompt
+	ResumeText string `json:",omitempty"` // resume: extra operator text surfaced to the resumed child
+}
+
+// RecoverOptions are optional operator inputs to Engine.RecoverWith when
+// answering a unit's recovery offer.
+type RecoverOptions struct {
+	// Class overrides the OutcomeClass taken on RecoveryGiveUp (e.g. "blocked",
+	// "unavailable", "rejected", "refused", "uncertain", "stale"). Empty uses
+	// the default (Unavailable for HeadlessEndLimit, Blocked otherwise).
+	Class string
+	// PromptNote is a journaled operator amendment surfaced in the restarted
+	// attempt's prompt when answering RecoveryRestart.
+	PromptNote string
+	// ResumeText is extra operator text journaled and surfaced to the resumed
+	// child when answering RecoveryResume.
+	ResumeText string
 }
 
 // The recovery choices.

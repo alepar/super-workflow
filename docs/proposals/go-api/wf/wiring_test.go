@@ -309,6 +309,13 @@ var wiScenarios = map[string]func(w *wiEnv){
 		w.must("dev", "started", "w1", in.Name, "--session", "s1", "--agent", "a1")
 		w.must("done", "w1", in.Name, "--output", writeAllocated(w.t, in.Output, `{"OK":true}`))
 	},
+	"recovery": func(w *wiEnv) {
+		w.start("agent-cli")
+		in := w.instructions("next", "w1", "1", "--json")[0]
+		w.must("dev", "started", "w1", in.Name, "--session", "s1", "--agent", "a1")
+		w.legacyAppend(wf.JournalRecoveryOffered, "clAsk", 1, 0, wf.RecoveryOfferedData{Unit: in.Name, Cause: "ended", Resume: "resume-call"})
+		w.vars["{name}"] = in.Name
+	},
 }
 
 var (
@@ -401,6 +408,10 @@ var wiProbes = map[string]wiProbe{
 	"drive --system-file":          {"shared-claude", "drive w1 --poll 20ms --once --fork-min 0 --system-file=false", "drive w1 --poll 20ms --once --fork-min 0"},
 	"drive --seed-fork":            {"shared-claude", "drive w1 --poll 20ms --once --fork-min 1 --seed-fork=false", "drive w1 --poll 20ms --once --fork-min 1"},
 	"drive --children":             {"ended", "drive w1 --children -1", "drive w1"},
+	"drive --json":                 {"ended", "drive w1 --json", "drive w1"},
+	"recover --class":              {"recovery", "recover w1 {name} give-up --class unavailable", "recover w1 {name} give-up"},
+	"recover --note":               {"recovery", "recover w1 {name} restart --note amend", "recover w1 {name} restart"},
+	"recover --resume-text":        {"recovery", "recover w1 {name} resume --resume-text extra", "recover w1 {name} resume"},
 	"tail --json":                  {"spawned", "tail w1 {name} --json", "tail w1 {name}"},
 	"next --timeout":               {"claimed", "next w1 1 --timeout 100ms", "next w1 1 --timeout 300ms"},
 	"next --json":                  {"agent", "next w1 1 --json", "next w1 1"},
@@ -705,6 +716,9 @@ func TestStatusSchemaRoundTrips(t *testing.T) {
 		"RecoveryView.Ended":             "needs a headless child that ended without done; TestHeadlessRecoveryOfferCarriesTheChildsReportedEnd covers it",
 		"RecoveryView.EndDetail":         "needs a headless child that ended without done; TestHeadlessRecoveryOfferCarriesTheChildsReportedEnd covers it",
 		"RecoveryView.LimitResets":       "needs a headless child that ended without done; TestHeadlessRecoveryOfferCarriesTheChildsReportedEnd covers it",
+		"RecoveryView.ExitCode":          "needs a headless child that ended without done; TestHeadlessRecoveryOfferCarriesTypedPauseReport covers it",
+		"RecoveryView.ErrLog":            "needs a headless child that ended without done; TestHeadlessRecoveryOfferCarriesTypedPauseReport covers it",
+		"RecoveryView.StreamTail":        "needs a headless child that ended without done; TestHeadlessRecoveryOfferCarriesTypedPauseReport covers it",
 		"RecoveryView.LastMessage":       "needs a child transcript that ended without done (F1); TestEndedChildIsOfferedForRecovery covers it",
 		"RecoveryView.Result":            "needs a child transcript that ended without done (F1); TestEndedChildIsOfferedForRecovery covers it",
 		"RecoveryView.Resume":            "needs a child transcript that ended without done (F1); TestEndedChildIsOfferedForRecovery covers it",
