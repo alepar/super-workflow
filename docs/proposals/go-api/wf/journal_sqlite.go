@@ -718,14 +718,16 @@ func sqliteInstanceLastAt(q sqlQuerier, maxSeq int64) (map[string]time.Time, err
 // payloads (it reads only their kind/instance/at).
 func sqliteQueryUnitHistoryEvents(q sqlQuerier) ([]JournalRecord, error) {
 	rows, err := q.Query(`SELECT seq, kind, instance_id, state, attempt, at,
-		CASE WHEN kind IN (?, ?, ?, ?, ?, ?) THEN data ELSE X'' END
+		CASE WHEN kind IN (?, ?, ?, ?, ?, ?, ?) THEN data ELSE X'' END
 		FROM events
-		WHERE kind IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		WHERE kind IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ORDER BY seq ASC`,
 		int(JournalHandedOut), int(JournalAttemptStarted), int(JournalMetadataAttached),
 		int(JournalAttemptLost), int(JournalWithdrawn), int(JournalLateVote),
+		int(JournalHeadlessStarted),
 		int(JournalHandedOut), int(JournalAttemptStarted), int(JournalMetadataAttached),
 		int(JournalAttemptLost), int(JournalWithdrawn), int(JournalLateVote),
+		int(JournalHeadlessStarted),
 		int(JournalAccepted), int(JournalRefused), int(JournalRouteOffCandidates),
 		int(JournalPromptOffCandidates), int(JournalBackoffScheduled), int(JournalChildSettled),
 	)

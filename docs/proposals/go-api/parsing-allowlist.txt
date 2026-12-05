@@ -119,7 +119,6 @@ call	harness/harness.go	numberLines	strings.TrimSuffix	1	H-A..H-I harness reader
 call	harness/harness.go	oneLineCut	strings.Fields	1	H-A..H-I harness readers
 call	harness/harness.go	oneLineCut	strings.Join	1	H-A..H-I harness readers
 call	harness/harness.go	spawnArgs	strings.Join	1	H-A..H-I harness readers
-call	harness/harness.go	tailLines	bytes.Split	1	H-A..H-I harness readers
 call	harness/harness.go	tomlMaxThreads	fmt.Sscanf	1	H-I config scalar, line-based TOML
 call	harness/harness.go	tomlMaxThreads	strings.Cut	1	H-I config scalar, line-based TOML
 call	harness/harness.go	tomlMaxThreads	strings.HasPrefix	1	H-I config scalar, line-based TOML

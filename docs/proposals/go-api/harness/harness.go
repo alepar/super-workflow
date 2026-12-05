@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -905,36 +906,48 @@ func (Generic) ChildrenDieWithCoordinator() bool { return false }
 // are all it looks at.
 const tailWindow = 256 << 10
 
-// tailLines calls f with each whole line of the last tailWindow bytes of the
-// file at path, in order; false when it cannot be read.
-func tailLines(path string, f func([]byte)) bool {
+// tailLinesWindow calls f with each whole line of the last tailWindow bytes of
+// the file at path, in order. ok is false when the file cannot be read;
+// truncated is true when the file is larger than tailWindow.
+func tailLinesWindow(path string, f func([]byte)) (ok, truncated bool) {
 	file, err := os.Open(path)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return false
+		return false, false
 	}
-	off := info.Size() - tailWindow
-	if off < 0 {
-		off = 0
-	}
-	buf := make([]byte, info.Size()-off)
-	if _, err := file.ReadAt(buf, off); err != nil && len(buf) > 0 {
-		return false
-	}
-	lines := bytes.Split(buf, []byte("\n"))
-	if off > 0 && len(lines) > 0 {
-		lines = lines[1:] // the window cut the first line
-	}
-	for _, l := range lines {
-		if len(bytes.TrimSpace(l)) > 0 {
-			f(l)
+	if off := info.Size() - tailWindow; off > 0 {
+		truncated = true
+		if _, err := file.Seek(off, io.SeekStart); err != nil {
+			return false, false
 		}
 	}
-	return true
+	r := bufio.NewReader(file)
+	if truncated {
+		// The window cut the first line: discard the partial prefix.
+		if _, err := r.ReadBytes('\n'); err != nil {
+			return true, true
+		}
+	}
+	for {
+		line, err := r.ReadBytes('\n')
+		if len(bytes.TrimSpace(line)) > 0 {
+			f(line)
+		}
+		if err != nil {
+			return true, truncated
+		}
+	}
+}
+
+// tailLines calls f with each whole line of the last tailWindow bytes of the
+// file at path, in order; false when it cannot be read.
+func tailLines(path string, f func([]byte)) bool {
+	ok, _ := tailLinesWindow(path, f)
+	return ok
 }
 
 // Ended: the transcript's last record is the tool result marked
@@ -998,7 +1011,7 @@ func oneLineCut(s string) string {
 // Tail: the last assistant message's tool_use (name and input) and text.
 func (claude) Tail(transcript string) (string, string) {
 	var tool, msg string
-	tailLines(transcript, func(line []byte) {
+	parse := func(line []byte) {
 		var e struct {
 			Type    string `json:"type"`
 			Message struct {
@@ -1023,14 +1036,18 @@ func (claude) Tail(transcript string) (string, string) {
 				}
 			}
 		}
-	})
+	}
+	if ok, truncated := tailLinesWindow(transcript, parse); ok && truncated && (tool == "" || msg == "") {
+		tool, msg = "", ""
+		eachLine(transcript, parse)
+	}
 	return tool, msg
 }
 
 // Tail: the last function_call (name and arguments) and assistant message.
 func (codex) Tail(transcript string) (string, string) {
 	var tool, msg string
-	tailLines(transcript, func(line []byte) {
+	parse := func(line []byte) {
 		var e struct {
 			Type    string `json:"type"`
 			Payload struct {
@@ -1058,7 +1075,11 @@ func (codex) Tail(transcript string) (string, string) {
 				msg = oneLineCut(s)
 			}
 		}
-	})
+	}
+	if ok, truncated := tailLinesWindow(transcript, parse); ok && truncated && (tool == "" || msg == "") {
+		tool, msg = "", ""
+		eachLine(transcript, parse)
+	}
 	return tool, msg
 }
 

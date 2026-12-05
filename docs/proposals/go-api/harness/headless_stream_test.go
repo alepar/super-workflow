@@ -30,6 +30,11 @@ const (
 	claudeAllowed   = `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1796731200,"rateLimitType":"seven_day"}}`
 	claudeRejected  = `{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1796731200,"rateLimitType":"five_hour"}}`
 	claudeSuccess   = `{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","api_error_status":null,"num_turns":3}`
+	claudeWithUsage = `{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"Final summary.","usage":{"input_tokens":120,"cache_creation_input_tokens":80,"cache_read_input_tokens":5000,"output_tokens":45}}`
+	claudeServerUse = `{"type":"assistant","message":{"role":"assistant","content":[{"type":"server_tool_use","name":"web_search","input":{"query":"go 1.26"}}]}}`
+	claudeTaskProg  = `{"type":"system","subtype":"task_progress","last_tool_name":"Grep","description":"searching tests"}`
+	claudeTopError  = `{"type":"error","error":{"message":"overloaded_error"}}`
+	claudeErrList   = `{"type":"result","is_error":true,"errors":["budget exceeded"]}`
 	claudeMaxTurns  = `{"type":"result","subtype":"error_max_turns","is_error":true,"terminal_reason":"max_turns","api_error_status":null}`
 	claudeRefused   = `{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","api_error_status":null}`
 	claudeHTTP429   = `{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"api_error","api_error_status":429}`
@@ -59,6 +64,18 @@ func TestClaudeHeadlessRead(t *testing.T) {
 			harness.HeadlessReading{End: harness.HeadlessEndTurn, Detail: "success completed"}},
 		"lines that are not events": {[]string{"warning: something", `{"type":`, claudeSuccess},
 			harness.HeadlessReading{End: harness.HeadlessEndTurn, Detail: "success completed"}},
+		"result usage excludes cache reads and falls back to result text": {[]string{claudeInit, claudeTool, claudeWithUsage},
+			harness.HeadlessReading{End: harness.HeadlessEndTurn, Detail: "success completed", LastTool: `Bash {"command":"go test ./..."}`, LastMessage: "I will run the tests.", Tokens: 245}},
+		"result text fills empty last message": {[]string{claudeInit, claudeWithUsage},
+			harness.HeadlessReading{End: harness.HeadlessEndTurn, Detail: "success completed", LastMessage: "Final summary.", Tokens: 245}},
+		"server_tool_use and task_progress": {[]string{claudeInit, claudeServerUse, claudeTaskProg},
+			harness.HeadlessReading{LastTool: "Grep searching tests"}},
+		"server_tool_use alone": {[]string{claudeInit, claudeServerUse},
+			harness.HeadlessReading{LastTool: `web_search {"query":"go 1.26"}`}},
+		"top-level error event": {[]string{claudeInit, claudeTopError},
+			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "overloaded_error"}},
+		"result errors fallback": {[]string{claudeInit, claudeErrList},
+			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "budget exceeded"}},
 	} {
 		if got := read(stream(t, c.lines...)); got != c.want {
 			t.Errorf("%s:\n got %+v\nwant %+v", name, got, c.want)
@@ -75,20 +92,34 @@ func TestClaudeHeadlessRead(t *testing.T) {
 func TestCodexHeadlessRead(t *testing.T) {
 	read := harness.HeadlessProfileFor("codex").ReadStream
 	const (
-		started   = `{"type":"thread.started","thread_id":"t"}`
-		turn      = `{"type":"turn.started"}`
-		cmd       = `{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"bash -lc 'go test ./...'","aggregated_output":"ok","exit_code":0,"status":"completed"}}`
-		msg       = `{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"Tests pass.\nDone."}}`
-		completed = `{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":2}}`
-		failed    = `{"type":"turn.failed","error":{"message":"stream disconnected"}}`
-		errEvent  = `{"type":"error","message":"usage limit reached"}`
+		started    = `{"type":"thread.started","thread_id":"t"}`
+		turn       = `{"type":"turn.started"}`
+		cmd        = `{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"bash -lc 'go test ./...'","aggregated_output":"ok","exit_code":0,"status":"completed"}}`
+		msg        = `{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"Tests pass.\nDone."}}`
+		fileChg    = `{"type":"item.completed","item":{"id":"i3","type":"file_change","changes":[{"path":"wf/engine.go","kind":"update"}]}}`
+		webSearch  = `{"type":"item.updated","item":{"id":"i4","type":"web_search","query":"codex jsonl"}}`
+		reasoning  = `{"type":"item.completed","item":{"id":"i5","type":"reasoning","text":"Checking edge cases."}}`
+		itemErr    = `{"type":"item.completed","item":{"id":"i6","type":"error","message":"tool timed out"}}`
+		completed  = `{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":2}}`
+		completed2 = `{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":30,"output_tokens":25}}`
+		overCached = `{"type":"turn.completed","usage":{"input_tokens":5,"cached_input_tokens":20,"output_tokens":7}}`
+		failed     = `{"type":"turn.failed","error":{"message":"stream disconnected"}}`
+		errEvent   = `{"type":"error","message":"usage limit reached"}`
 	)
 	for name, c := range map[string]struct {
 		lines []string
 		want  harness.HeadlessReading
 	}{
 		"a turn that ended normally": {[]string{started, turn, cmd, msg, completed},
-			harness.HeadlessReading{End: harness.HeadlessEndTurn, LastTool: "bash -lc 'go test ./...'", LastMessage: "Tests pass. Done."}},
+			harness.HeadlessReading{End: harness.HeadlessEndTurn, LastTool: "bash -lc 'go test ./...'", LastMessage: "Tests pass. Done.", Tokens: 8}},
+		"multiple turns accumulate usage": {[]string{started, turn, cmd, completed, turn, fileChg, msg, completed2},
+			harness.HeadlessReading{End: harness.HeadlessEndTurn, LastTool: "file_change update wf/engine.go", LastMessage: "Tests pass. Done.", Tokens: 103}},
+		"cached exceeding input is clamped to zero": {[]string{started, turn, overCached},
+			harness.HeadlessReading{End: harness.HeadlessEndTurn, Tokens: 7}},
+		"web_search and reasoning items": {[]string{started, turn, webSearch, reasoning},
+			harness.HeadlessReading{LastTool: "web_search codex jsonl", LastMessage: "Checking edge cases."}},
+		"error item updates last message": {[]string{started, turn, itemErr},
+			harness.HeadlessReading{LastMessage: "tool timed out"}},
 		"killed mid-turn": {[]string{started, turn, cmd},
 			harness.HeadlessReading{LastTool: "bash -lc 'go test ./...'"}},
 		"a failed turn": {[]string{started, turn, cmd, failed},
@@ -101,6 +132,50 @@ func TestCodexHeadlessRead(t *testing.T) {
 			t.Errorf("%s:\n got %+v\nwant %+v", name, got, c.want)
 		}
 	}
+}
+
+// A single tool_result or output line larger than the 256 KiB tail window
+// must not erase LastTool, LastMessage, or earlier turn token usage, and
+// falling back to a full scan must not double-count tokens.
+func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
+	huge := strings.Repeat("x", 300<<10)
+	t.Run("claude", func(t *testing.T) {
+		toolResult := `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"` + huge + `"}]}}`
+		p := stream(t, claudeInit, claudeTool, toolResult, claudeWithUsage)
+		got := harness.HeadlessProfileFor("claude").ReadStream(p)
+		want := harness.HeadlessReading{
+			End:         harness.HeadlessEndTurn,
+			Detail:      "success completed",
+			LastTool:    `Bash {"command":"go test ./..."}`,
+			LastMessage: "I will run the tests.",
+			Tokens:      245,
+		}
+		if got != want {
+			t.Fatalf("claude with >256KiB tool_result:\n got %+v\nwant %+v", got, want)
+		}
+	})
+	t.Run("codex", func(t *testing.T) {
+		hugeCmd := `{"type":"item.completed","item":{"id":"i9","type":"command_execution","command":"cat big.log","aggregated_output":"` + huge + `","exit_code":0,"status":"completed"}}`
+		p := stream(t,
+			`{"type":"thread.started","thread_id":"t"}`,
+			`{"type":"turn.started"}`,
+			`{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Before huge output."}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":10,"output_tokens":5}}`,
+			`{"type":"turn.started"}`,
+			hugeCmd,
+			`{"type":"turn.completed","usage":{"input_tokens":80,"cached_input_tokens":20,"output_tokens":15}}`,
+		)
+		got := harness.HeadlessProfileFor("codex").ReadStream(p)
+		want := harness.HeadlessReading{
+			End:         harness.HeadlessEndTurn,
+			LastTool:    "cat big.log",
+			LastMessage: "Before huge output.",
+			Tokens:      45 + 75,
+		}
+		if got != want {
+			t.Fatalf("codex with >256KiB output:\n got %+v\nwant %+v", got, want)
+		}
+	})
 }
 
 // A seed launch names the tools a copy's allow list adds, so both send the

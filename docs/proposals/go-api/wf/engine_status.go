@@ -382,6 +382,9 @@ func (c *cycle) settledUnits(lastAt map[string]time.Time) []settledUnit {
 		state         UnitState
 		session, note string
 		harness       string // the child's harness when not the coordinator's
+		pid           int
+		stream        string
+		handle        string
 		context       ContextMode
 		settled       bool
 		order         int
@@ -398,7 +401,7 @@ func (c *cycle) settledUnits(lastAt map[string]time.Time) []settledUnit {
 	}
 	for _, r := range c.queryUnitHistoryEvents() {
 		switch r.Kind {
-		case JournalHandedOut, JournalAttemptStarted, JournalMetadataAttached, JournalAttemptLost, JournalWithdrawn, JournalLateVote:
+		case JournalHandedOut, JournalAttemptStarted, JournalMetadataAttached, JournalAttemptLost, JournalWithdrawn, JournalLateVote, JournalHeadlessStarted:
 			d, err := decodeData(r)
 			if err != nil {
 				continue
@@ -455,6 +458,13 @@ func (c *cycle) settledUnits(lastAt map[string]time.Time) []settledUnit {
 				if i := byName[d.Name]; i != nil && !i.settled {
 					i.settled, i.end, i.state = true, r.At, UnitDone
 				}
+			case *HeadlessStartedData:
+				if i := byName[d.Name]; i != nil {
+					if d.Harness != "" {
+						i.harness = d.Harness
+					}
+					i.pid, i.stream, i.handle = d.Pid, d.Out, d.Handle
+				}
 			}
 		case JournalAccepted, JournalCompletedByObservation, JournalTransition:
 			end(r.Instance, r, UnitDone)
@@ -480,7 +490,7 @@ func (c *cycle) settledUnits(lastAt map[string]time.Time) []settledUnit {
 		if in != nil && i.note == "" && in.Settled && in.halted() {
 			i.note = in.Reason // the halt its spawner absorbed
 		}
-		u := UnitStatus{Name: name, State: i.state.String(), Class: c.st.classOf(c.st.names[name]), Attempt: i.attempt, Session: i.session, Note: i.note, Harness: i.harness}
+		u := UnitStatus{Name: name, State: i.state.String(), Class: c.st.classOf(c.st.names[name]), Attempt: i.attempt, Session: i.session, Note: i.note, Harness: i.harness, Pid: i.pid, Stream: i.stream, Handle: i.handle}
 		u.PromptCoverage = delivery[name]
 		if !i.started.IsZero() {
 			u.Context = i.context.display()

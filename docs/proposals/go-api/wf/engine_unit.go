@@ -438,9 +438,10 @@ func (st *runState) tokenForName(name string) (string, bool) {
 // endedUnit is what a retired name keeps: its final state and claim, so a late
 // wf started can still attach metadata to it.
 type endedUnit struct {
-	State   string
-	Claim   unitClaim
-	Backoff bool // old engines could journal liveness after this retirement
+	State    string
+	Claim    unitClaim
+	Headless *HeadlessStartedData `json:",omitempty"`
+	Backoff  bool                 // old engines could journal liveness after this retirement
 }
 
 // retire takes a unit's name out of use for good. A unit that was claimed and
@@ -452,7 +453,7 @@ func (st *runState) retire(u *unit, state string) {
 	st.initIndex()
 	st.retired[u.Name] = true
 	if state != "" && u.Claim != nil {
-		st.endedUnits[u.Name] = endedUnit{State: state, Claim: *u.Claim}
+		st.endedUnits[u.Name] = endedUnit{State: state, Claim: *u.Claim, Headless: headlessOf(u)}
 	}
 }
 

@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
 // headlessInert: this cycle must neither read nor signal headless child
@@ -142,4 +144,45 @@ func (c *cycle) killAllHeadless() {
 			c.killHeadless(in.Unit)
 		}
 	}
+}
+
+// harvestHeadlessUsage attaches token usage read from the public stdout stream
+// of each ended headless unit whose child process has exited, when no usage
+// has been recorded for that unit yet.
+func (c *cycle) harvestHeadlessUsage() error {
+	if c.headlessInert() || len(c.st.endedUnits) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(c.st.endedUnits))
+	for name := range c.st.endedUnits {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if c.st.unitTokens[name] != 0 {
+			continue
+		}
+		end := c.st.endedUnits[name]
+		hs := end.Headless
+		if hs == nil || hs.Out == "" || c.headless().customCmd(hs.Harness) != nil {
+			continue
+		}
+		in := c.st.insts[c.st.names[name].Instance]
+		if in == nil || !c.untilUnitAllows(in) {
+			continue
+		}
+		if c.e.headlessProcess().State(*hs) != HeadlessExited {
+			continue
+		}
+		r := harness.HeadlessProfileFor(hs.Harness).ReadStream(hs.Out)
+		if r.Tokens <= 0 {
+			continue
+		}
+		d := lateAttach(name, end.State, unitClaim{})
+		d.Tokens = r.Tokens
+		if err := c.emit(in, JournalMetadataAttached, 0, d); err != nil {
+			return err
+		}
+	}
+	return nil
 }

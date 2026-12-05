@@ -55,14 +55,19 @@ func TestHeadlessChildCarriesAMintedHandle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		wantUnit := recs[len(recs)-1].Name
+		foundUnit := false
 		var shown []string
 		for _, u := range st.Units {
 			if u.Handle != "" {
 				shown = append(shown, u.Handle)
 			}
+			if u.Name == wantUnit && u.Handle == handle {
+				foundUnit = true
+			}
 		}
-		if !slices.Equal(shown, []string{handle}) {
-			t.Errorf("start %d: status shows the handles %q, want %s", start, shown, handle)
+		if !foundUnit || len(shown) != start {
+			t.Errorf("start %d: status shows handles %q (found %s=%s: %v), want %d handles including %s", start, shown, wantUnit, handle, foundUnit, start, handle)
 		}
 	}
 }
