@@ -31,21 +31,23 @@ import (
 // Does not: execute anything itself; Run drives wf.Engine.
 // Extend by: a new knob is an Option constructor.
 type Sim struct {
-	journalCheck func([]wf.JournalRecord, wf.PathRoots)
-	workspace    string
-	assets       string
-	def          *wf.Def
-	options      any
-	params       map[string]string
-	world        *World
-	tb           testing.TB
-	runner       wf.EffectRunner
-	clock        func() time.Time // WithClock: the engine's clock for wave play
-	cap          int              // Cap: the paged coordinator's harness cap; 0 is wave play
-	recover      string           // WithRecovery: how the simulated coordinator answers a recovery offer no Recover step names
-	recoverSet   bool
-	paged        bool // PagedPrompts: the run starts with paged prompt delivery
-	envelope     harness.PromptEnvelope
+	journalCheck    func([]wf.JournalRecord, wf.PathRoots)
+	workspace       string
+	assets          string
+	def             *wf.Def
+	options         any
+	params          map[string]string
+	world           *World
+	tb              testing.TB
+	runner          wf.EffectRunner
+	clock           func() time.Time // WithClock: the engine's clock for wave play
+	cap             int              // Cap: the paged coordinator's harness cap; 0 is wave play
+	recover         string           // WithRecovery: how the simulated coordinator answers a recovery offer no Recover step names
+	recoverSet      bool
+	paged           bool // PagedPrompts: the run starts with paged prompt delivery
+	envelope        harness.PromptEnvelope
+	headlessHarness string        // WithHeadless: coordinator harness name
+	headless        *FakeHeadless // WithHeadless: in-process headless process stub
 }
 
 // Option configures a Sim. It is sealed: build one with the With constructors.
@@ -918,13 +920,14 @@ func (w *World) CheckResultAt(ws string, at wf.EffectContext, e wf.ExternalEffec
 // Trace is what a run did: the states visited, the journal and the terminal
 // reached. It is filled by Run from the journal.
 type Trace struct {
-	runDir      string
-	route       []string
-	journal     []wf.JournalRecord
-	terminal    string
-	sessions    []string
-	crashed     []wf.JournalKind
-	validations []Validation
+	runDir           string
+	route            []string
+	journal          []wf.JournalRecord
+	terminal         string
+	sessions         []string
+	crashed          []wf.JournalKind
+	validations      []Validation
+	headlessLaunches []HeadlessLaunch
 }
 
 // Run plays steps against the definition on the real engine and returns the
@@ -956,6 +959,16 @@ func (s *Sim) Run(steps ...Step) *Trace {
 	} else if s.paged {
 		r.fail("PagedPrompts needs Cap(n): the paged coordinator fetches the pages")
 		return r.trace()
+	} else if s.headlessHarness != "" {
+		r.fail("WithHeadless needs Cap(n): the simulated coordinator spawns headless units")
+		return r.trace()
+	}
+	if s.headlessHarness != "" {
+		if s.headless != nil {
+			r.hl = s.headless
+		} else {
+			r.hl = NewFakeHeadless()
+		}
 	}
 	for i, st := range steps {
 		if st.fetchSet && !s.paged {
@@ -1017,10 +1030,11 @@ type runner struct {
 	reg   *wf.Adapters
 	e     wf.Executor
 	id    wf.RunID
-	dead  bool         // the engine crashed and awaits Resume
-	stop  bool         // a failure was reported
-	dir   string       // the run's result directory, with an effect runner
-	pc    *coordinator // the paged coordinator, with Cap
+	dead  bool          // the engine crashed and awaits Resume
+	stop  bool          // a failure was reported
+	dir   string        // the run's result directory, with an effect runner
+	pc    *coordinator  // the paged coordinator, with Cap
+	hl    *FakeHeadless // the headless process stub, with WithHeadless
 	// validations are the ValidateAt verdicts, in script order.
 	validations []Validation
 }
@@ -1037,6 +1051,13 @@ func (r *runner) engine() wf.Executor {
 	opts.PagedPrompts = r.s.paged
 	if r.pc != nil {
 		opts.Clock, opts.TranscriptMtime = r.pc.now, r.pc.mtime
+	}
+	if r.hl != nil {
+		opts.StateRoot = r.dir
+		opts.HeadlessProcess = r.hl
+		opts.HeadlessCheck = func(child, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+			return wf.HarnessCheckedData{Available: true, Version: child + " 1.0"}
+		}
 	}
 	return wf.NewEngine(r.j, r.reg, opts)
 }
@@ -1300,6 +1321,9 @@ func (r *runner) trace() *Trace {
 	if r.pc != nil {
 		t.sessions = slices.Clone(r.pc.sessions)
 	}
+	if r.hl != nil {
+		t.headlessLaunches = r.hl.Launches()
+	}
 	t.crashed = r.cj.Fired()
 	t.validations = slices.Clone(r.validations)
 	t.route = routeOf(wf.Inspect(r.s.def), recs)
@@ -1439,6 +1463,10 @@ func (t *Trace) Crashes() []wf.JournalKind { return t.crashed }
 // Sessions lists the coordinator session ids the run used, in order; empty
 // without Cap.
 func (t *Trace) Sessions() []string { return t.sessions }
+
+// HeadlessLaunches returns the headless child launches recorded during the
+// run, in start order; nil without WithHeadless.
+func (t *Trace) HeadlessLaunches() []HeadlessLaunch { return slices.Clone(t.headlessLaunches) }
 
 // AssertRoute fails tb unless the states visited, qualified for children, are
 // exactly states.

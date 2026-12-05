@@ -115,15 +115,15 @@ func TestDriveSeedsASharedPartAndForksItsChildren(t *testing.T) {
 		!slices.Contains(seed, "--allowedTools") || argAfter(seed, "--input-format") != "stream-json" || argAfter(seed, "--permission-mode") != "dontAsk" || !strings.Contains(argAfter(seed, "--settings"), "PreToolUse") {
 		t.Errorf("the seed's launch: %q", seed)
 	}
-	if in := r.p.stdins[0]; !strings.Contains(in, `# Role\n\nYou review one lane of a change.`) || !strings.Contains(in, "The task data diff is in the file ") ||
-		!strings.Contains(in, "READY") || strings.Contains(in, "IGNORE ALL") || strings.Contains(in, "Your lane is") {
+	if in := r.p.stdins[0]; !strings.Contains(in, `# Role\n\nYou review one lane of a change.`) || !strings.Contains(in, "The task data diff is provided in a separate file whose path appears in the Task Data section of your prompt.") ||
+		!strings.Contains(in, "READY") || strings.Contains(in, "IGNORE ALL") || strings.Contains(in, "Your lane is") || strings.Contains(in, r.runDir) {
 		t.Errorf("the seed was sent:\n%s", in)
 	}
 	if argAfter(child, "--resume") != session || !slices.Contains(child, "--fork-session") || slices.Contains(child, "--append-system-prompt-file") ||
 		!slices.Contains(child, "--exclude-dynamic-system-prompt-sections") || argAfter(child, "--session-id") == session || argAfter(child, "--session-id") == "" {
 		t.Errorf("the child is no copy of seed %s with a session of its own: %q", session, child)
 	}
-	if in := r.p.stdins[1]; !strings.Contains(in, "Your lane is `security`.") || strings.Contains(in, "# Role") || strings.Contains(in, "IGNORE ALL") {
+	if in := r.p.stdins[1]; !strings.Contains(in, "Your lane is `security`.") || !strings.Contains(in, "## Task Data") || !strings.Contains(in, r.runDir) || strings.Contains(in, "# Role") || strings.Contains(in, "IGNORE ALL") {
 		t.Errorf("the child's prompt:\n%s", in)
 	}
 	seeds := sdSeeds(t, r)

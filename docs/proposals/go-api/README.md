@@ -799,13 +799,16 @@ A named workflow binary exposes three offline inspection commands.
 
 `check` validates template declarations and literal values in `BoundPath`,
 `BoundCommit` and `BoundBranch`. Values with scope placeholders resolve and
-validate at issue. `list` shows source files, includes, sections, input kinds
-and named model families. Both accept `--assets` to check an alternate root.
+validate at issue. `list` shows source files, includes, sections, input kinds,
+named model families and whether each template declares a `#shared` part
+(`shared`). Both accept `--assets` to check an alternate root.
 To preview a per-item template, pass a declared `--section`. To preview a
 model variant, pass a concrete ID with `--model`. The preview uses
 `#otherwise` for an omitted ID, unknown ID or harness-specific alias.
 `render` reads a JSON object keyed by declared input
-name and prints the preview as JSON. The response's `parts` preserve slots
+name and prints the preview as JSON. Pass `--split` to render the `#shared`
+part (`shared`, plus any logical data names in `shared_data`) separately from
+the per-unit `prompt`. The response's `parts` preserve slots
 the preview cannot fill, and `unresolved` lists their names (for example,
 `["submission"]`).
 

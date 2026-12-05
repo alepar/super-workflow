@@ -590,7 +590,7 @@ child none of them serves is started with the brief that tells it to fetch its
 prompt, as `spawn` without `--single-shot` does. Where the
 children's harness can copy a session (Claude) and at least `--fork-min` units
 (default 3, where a seed starts to pay) of one
-hand-out share a part, drive first starts one seed session that is sent the part and then one short
+hand-out share a part, drive first starts one seed session that is sent the part in its opening user turn (rather than `--append-system-prompt-file`, because Claude's `--resume <seed> --fork-session` copies persisted conversation turns rather than per-invocation CLI flags) and then one short
 message more, replying one word to each (a copy reads from cache what the
 second request stored, not the first), then starts each such child as a copy of it: the copies read the
 part from cache whenever they start, so there is no wait. Units are counted

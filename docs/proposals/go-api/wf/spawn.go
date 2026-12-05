@@ -341,11 +341,12 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		// rendered or written is left in the prompt, whose own rendering
 		// reports what is wrong with the template.
 		split := false
+		var sharedData []sharedDataFile
 		if runDir := c.e.opts.RunDir; o.SingleShot && (!o.NoSystemFile || len(o.Seeds) > 0) && runDir != nil && runDir(c.run) != "" && c.splitsPrompt(target) {
 			var err error
-			systemFile, started.Shared, split, err = c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), runDir(c.run), filepath.Join(runDir(c.run), "prompt", "shared"))
+			systemFile, started.Shared, sharedData, split, err = c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), runDir(c.run), filepath.Join(runDir(c.run), "prompt", "shared"))
 			if err != nil {
-				systemFile, started.Shared, split = "", "", false
+				systemFile, started.Shared, sharedData, split = "", "", nil, false
 			}
 			// A seed session that holds the part: the child is started
 			// as a copy of it, and is given the part by neither file
@@ -362,11 +363,11 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				}
 			}
 			if forkOf == "" && o.NoSystemFile {
-				systemFile, started.Shared, split = "", "", false
+				systemFile, started.Shared, sharedData, split = "", "", nil, false
 			}
 		}
 		if o.NoUserTurn && systemFile == "" && forkOf == "" {
-			o.SingleShot, started.Shared = false, ""
+			o.SingleShot, started.Shared, sharedData = false, "", nil
 		}
 		started.SingleShot = o.SingleShot
 		if o.SingleShot {
@@ -391,6 +392,15 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			var err error
 			if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}, split); err != nil {
 				return c.spawnFailed(in, o, started, err)
+			}
+			if block := sharedDataBlock(sharedData); block != "" {
+				if brief != "" && brief[len(brief)-1] != '\n' {
+					brief += "\n\n" + block
+				} else if brief != "" {
+					brief += "\n" + block
+				} else {
+					brief = block
+				}
 			}
 		}
 		if err := os.WriteFile(briefFile, []byte(brief), 0o600); err != nil {

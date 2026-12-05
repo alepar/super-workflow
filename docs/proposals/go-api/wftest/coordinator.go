@@ -185,7 +185,12 @@ func (c *coordinator) wait() bool {
 func (c *coordinator) handOut(stop KillPoint) (rest []wf.Instruction, ok bool) {
 	var ins []wf.Instruction
 	if !c.call("hand out", func() (err error) {
-		ins, err = c.r.e.HandOut(c.r.id, max(c.cap-len(c.held), 0))
+		n := max(c.cap-len(c.held), 0)
+		if c.r.s.headlessHarness != "" {
+			ins, err = c.r.e.(*wf.Engine).HandOutAs(c.r.id, n, wf.Coordinator{Harness: c.r.s.headlessHarness, Session: c.session})
+			return err
+		}
+		ins, err = c.r.e.HandOut(c.r.id, n)
 		return err
 	}) {
 		return nil, false
@@ -219,6 +224,21 @@ func (c *coordinator) handOut(stop KillPoint) (rest []wf.Instruction, ok bool) {
 		if k == 0 && stop == AfterSpawn {
 			c.die()
 			return rest, true
+		}
+		if c.r.s.headlessHarness != "" && u.ins.Spawn != "" && u.ins.Claim != "" {
+			co := wf.Coordinator{Harness: c.r.s.headlessHarness, Session: c.session}
+			if !c.call("spawn "+u.ins.Name, func() error {
+				_, err := c.r.e.(*wf.Engine).SpawnWith(c.r.id, u.ins.Claim, co, nil, wf.SpawnOptions{SingleShot: true})
+				return err
+			}) {
+				return rest, false
+			}
+			u.stage = stageRunning
+			if k == 0 && stop == WhileRunning {
+				c.die()
+				return rest, true
+			}
+			continue
 		}
 		claim := wf.Claim{Harness: "wftest", Session: c.session, Agent: u.agent, Transcript: transcriptOf(u.ins.Name)}
 		if !c.call("started "+u.ins.Name, func() error { return c.r.e.Started(c.r.id, u.ins.Name, claim) }) {

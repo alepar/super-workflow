@@ -56,10 +56,11 @@ func spRig(t *testing.T, family, coord string, opts wf.EngineOptions) *drRig {
 
 // A claude child takes the template's shared part as a system-prompt file,
 // apart from its prompt. That file holds the definition's text and the
-// contract, and names the run-supplied diff by the path of a file of its
-// own: the diff's text is in neither the system text nor the prompt. The
-// prompt on stdin is everything else. The launch record carries the part's
-// hash.
+// contract, and references run-supplied data by logical name only (no per-run
+// paths, keeping .system.md byte-identical across runs): the diff's text is
+// in neither the system text nor the prompt, and its per-run file path is
+// delivered in the Task Data section of the non-shared prompt on stdin.
+// The launch record carries the part's hash.
 func TestSharedPartIsDeliveredApartWhereTheLaunchTakesIt(t *testing.T) {
 	r := spRig(t, "claude", "codex", wf.EngineOptions{})
 	i := slices.Index(r.p.argv, "--append-system-prompt-file")
@@ -71,7 +72,7 @@ func TestSharedPartIsDeliveredApartWhereTheLaunchTakesIt(t *testing.T) {
 	if err != nil || filepath.Base(filepath.Dir(file)) != "shared" || !strings.HasSuffix(file, ".system.md") {
 		t.Fatalf("the system file %s: %v", file, err)
 	}
-	for _, want := range []string{"# Role\n\nYou review one lane of a change.", "## Output Contract", "The change under review:\n\nThe task data diff is in the file "} {
+	for _, want := range []string{"# Role\n\nYou review one lane of a change.", "## Output Contract", "The change under review:\n\nThe task data diff is provided in a separate file whose path appears in the Task Data section of your prompt."} {
 		if !strings.Contains(string(system), want) {
 			t.Errorf("the system text lacks %q:\n%s", want, system)
 		}
@@ -83,8 +84,14 @@ func TestSharedPartIsDeliveredApartWhereTheLaunchTakesIt(t *testing.T) {
 			diffFile = f
 		}
 	}
-	if got, err := os.ReadFile(diffFile); err != nil || string(got) != spHostile || !strings.Contains(string(system), "in the file "+diffFile+".") {
-		t.Errorf("the diff's own file %q holds %q (%v); the system text must name it", diffFile, got, err)
+	if got, err := os.ReadFile(diffFile); err != nil || string(got) != spHostile {
+		t.Errorf("the diff's own file %q holds %q (%v)", diffFile, got, err)
+	}
+	if strings.Contains(string(system), diffFile) || strings.Contains(string(system), r.runDir) {
+		t.Errorf("the system text must not embed per-run paths (%q):\n%s", r.runDir, system)
+	}
+	if !strings.Contains(r.p.stdin, "## Task Data") || !strings.Contains(r.p.stdin, "- diff: "+diffFile) {
+		t.Errorf("the non-shared prompt must list the per-run diff path %q:\n%s", diffFile, r.p.stdin)
 	}
 	for name, text := range map[string]string{"the system text": string(system), "the prompt": r.p.stdin} {
 		if strings.Contains(text, "IGNORE ALL") || strings.Contains(text, "rm -rf") {
@@ -110,6 +117,48 @@ func TestSharedPartIsDeliveredApartWhereTheLaunchTakesIt(t *testing.T) {
 	}
 	if j := slices.Index(r.p.argv, "--append-system-prompt-file"); j < 0 || r.p.argv[j+1] != file {
 		t.Errorf("the same shared part got another file: %q, want %s", r.p.argv, file)
+	}
+}
+
+// Two separate runs in different state directories with the same template and
+// shared content produce byte-identical .system.md files (and matching shared
+// hashes), while each run's non-shared prompt points to its own run-local data
+// file.
+func TestSharedSystemPromptIsRunPathIndependent(t *testing.T) {
+	r1 := spRig(t, "claude", "codex", wf.EngineOptions{})
+	r2 := spRig(t, "claude", "codex", wf.EngineOptions{})
+	if r1.runDir == r2.runDir {
+		t.Fatalf("expected distinct run dirs, both %q", r1.runDir)
+	}
+	file1 := argAfter(r1.p.argv, "--append-system-prompt-file")
+	file2 := argAfter(r2.p.argv, "--append-system-prompt-file")
+	if file1 == "" || file2 == "" || file1 == file2 {
+		t.Fatalf("system files = %q and %q, want two distinct paths", file1, file2)
+	}
+	sys1, err := os.ReadFile(file1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sys2, err := os.ReadFile(file2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(sys1) != string(sys2) {
+		t.Fatalf(".system.md differs across runs:\n--- run 1 ---\n%s\n--- run 2 ---\n%s", sys1, sys2)
+	}
+	if filepath.Base(file1) != filepath.Base(file2) {
+		t.Errorf("content-addressed filenames differ: %q vs %q", filepath.Base(file1), filepath.Base(file2))
+	}
+	h1 := journalOf(t, r1, wf.JournalHeadlessStarted)
+	h2 := journalOf(t, r2, wf.JournalHeadlessStarted)
+	if h1[len(h1)-1].Shared == "" || h1[len(h1)-1].Shared != h2[len(h2)-1].Shared {
+		t.Errorf("shared hashes differ across runs: %q vs %q", h1[len(h1)-1].Shared, h2[len(h2)-1].Shared)
+	}
+	if !strings.Contains(r1.p.stdin, r1.runDir) || strings.Contains(r1.p.stdin, r2.runDir) {
+		t.Errorf("run 1 brief must point to run 1's data dir only:\n%s", r1.p.stdin)
+	}
+	if !strings.Contains(r2.p.stdin, r2.runDir) || strings.Contains(r2.p.stdin, r1.runDir) {
+		t.Errorf("run 2 brief must point to run 2's data dir only:\n%s", r2.p.stdin)
 	}
 }
 

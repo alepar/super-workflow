@@ -186,7 +186,10 @@ func TestClaudeSeedLaunchRefusesEveryToolCall(t *testing.T) {
 	h := harness.HeadlessFor("claude")
 	want := []string{"--allowedTools", "Grep(//wf-seed-none/**)", "Glob(//wf-seed-none/**)"}
 	for _, writable := range []bool{false, true} {
-		argv := h.HeadlessArgv(harness.HeadlessSpawn{Seed: true, Writable: writable, Session: "s", StateDir: "/state", WF: "/bin/wf", Workspace: "/ws"})
+		argv := h.HeadlessArgv(harness.HeadlessSpawn{Seed: true, Writable: writable, Session: "s", StateDir: "/state", WF: "/bin/wf", Workspace: "/ws", SystemFile: "/state/ignored.system.md"})
+		if slices.Contains(argv, "--append-system-prompt-file") {
+			t.Errorf("writable %v: seed launch must not pass --append-system-prompt-file (forked copies inherit user turns, not CLI flags): %q", writable, argv)
+		}
 		mode, settings, input := "", "", ""
 		for i, a := range argv[:len(argv)-1] {
 			switch a {

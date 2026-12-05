@@ -286,6 +286,94 @@ func TestTemplateCLICheckValidatesLiteralTypedBounds(t *testing.T) {
 	}
 }
 
+func TestTemplateCLIListSharedAndRenderSplit(t *testing.T) {
+	root := t.TempDir()
+	templateCLIFile(t, root, "shared.tmpl.md", "{{#shared}}\n# Role\n\nShared instructions.\n\n{{@contract form=types}}\n\nThe diff:\n\n{{diff}}\n{{/shared}}\nInspect lane {{lane}}.\n")
+	templateCLIFile(t, root, "plain.tmpl.md", "Inspect plain lane {{lane}}.\n")
+
+	dShared, _ := simple("with-shared", wf.PromptTemplate("{assets}/shared.tmpl.md",
+		wf.Untrusted("diff", wf.Bound("diff", "raw diff")),
+		wf.Label("lane", wf.Bound("lane", "security"))))
+	dShared.Assets(root)
+	dPlain, _ := simple("without-shared", wf.PromptTemplate("{assets}/plain.tmpl.md",
+		wf.Label("lane", wf.Bound("lane", "security"))))
+	dPlain.Assets(root)
+
+	cfg := wf.MainConfig{Binary: "example", Defs: []wf.Registration{{Def: dShared}, {Def: dPlain}}}
+
+	// prompt list reports shared=true for templates with #shared and false otherwise.
+	out := templateCLI(t, cfg, "list")
+	var listed struct {
+		Templates []struct {
+			State  string `json:"state"`
+			File   string `json:"file"`
+			Shared bool   `json:"shared"`
+		} `json:"templates"`
+	}
+	if err := json.Unmarshal([]byte(out), &listed); err != nil || len(listed.Templates) != 2 {
+		t.Fatalf("list = %s, %v", out, err)
+	}
+	if !listed.Templates[0].Shared || listed.Templates[1].Shared {
+		t.Fatalf("list shared flags = [%v, %v], want [true, false]", listed.Templates[0].Shared, listed.Templates[1].Shared)
+	}
+
+	inputs := templateCLIFile(t, t.TempDir(), "inputs.json", `{"diff":"raw diff","lane":"security"}`)
+
+	// prompt render --split separates #shared from the per-unit prompt.
+	splitOut := templateCLI(t, cfg, "render", "--def", "with-shared", "--state", listed.Templates[0].State, "--inputs", inputs, "--split")
+	var split struct {
+		Shared     *string  `json:"shared"`
+		SharedData []string `json:"shared_data"`
+		Prompt     string   `json:"prompt"`
+		Unresolved []string `json:"unresolved"`
+	}
+	if err := json.Unmarshal([]byte(splitOut), &split); err != nil {
+		t.Fatalf("split render decode: %v\n%s", err, splitOut)
+	}
+	if split.Shared == nil {
+		t.Fatalf("split render omitted shared field: %s", splitOut)
+	}
+	for _, want := range []string{"# Role", "Shared instructions.", "## Output Contract", "The task data diff is provided in a separate file"} {
+		if !strings.Contains(*split.Shared, want) {
+			t.Errorf("shared part lacks %q:\n%s", want, *split.Shared)
+		}
+	}
+	if strings.Contains(*split.Shared, "raw diff") || strings.Contains(*split.Shared, "Inspect lane") {
+		t.Errorf("shared part leaks data or per-unit body:\n%s", *split.Shared)
+	}
+	if !slices.Equal(split.SharedData, []string{"diff"}) {
+		t.Errorf("shared_data = %q, want [diff]", split.SharedData)
+	}
+	if !strings.Contains(split.Prompt, "Inspect lane `security`.") || strings.Contains(split.Prompt, "# Role") || strings.Contains(split.Prompt, "## Output Contract") {
+		t.Errorf("per-unit prompt unexpected:\n%s", split.Prompt)
+	}
+
+	// prompt render --split on a template without #shared returns empty shared and full prompt.
+	plainInputs := templateCLIFile(t, t.TempDir(), "plain-inputs.json", `{"lane":"security"}`)
+	plainSplitOut := templateCLI(t, cfg, "render", "--def", "without-shared", "--state", listed.Templates[1].State, "--inputs", plainInputs, "--split")
+	var plainSplit struct {
+		Shared     *string  `json:"shared"`
+		SharedData []string `json:"shared_data"`
+		Prompt     string   `json:"prompt"`
+	}
+	if err := json.Unmarshal([]byte(plainSplitOut), &plainSplit); err != nil {
+		t.Fatalf("plain split render decode: %v\n%s", err, plainSplitOut)
+	}
+	if plainSplit.Shared == nil || *plainSplit.Shared != "" || len(plainSplit.SharedData) != 0 || !strings.Contains(plainSplit.Prompt, "Inspect plain lane `security`.") {
+		t.Fatalf("plain split render = %+v", plainSplit)
+	}
+
+	// Without --split, the shared field is omitted from JSON output.
+	wholeOut := templateCLI(t, cfg, "render", "--def", "with-shared", "--state", listed.Templates[0].State, "--inputs", inputs)
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(wholeOut), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasShared := raw["shared"]; hasShared {
+		t.Errorf("non-split render should omit shared field: %s", wholeOut)
+	}
+}
+
 func templateCLI(t *testing.T, cfg wf.MainConfig, args ...string) string {
 	t.Helper()
 	code, out, stderr := cliCall(cfg, append([]string{"wf", "prompt"}, args...)...)

@@ -314,6 +314,7 @@ docs/proposals/go-api/wftest/fuzz_properties.go
 docs/proposals/go-api/wftest/fuzz_replay.go
 docs/proposals/go-api/wftest/fuzz_schema.go
 docs/proposals/go-api/wftest/fuzz_step_progress.go
+docs/proposals/go-api/wftest/headless.go
 docs/proposals/go-api/wftest/hostile/hostile.go
 docs/proposals/go-api/wftest/hostile/markdown.go
 docs/proposals/go-api/wftest/paged_fetch.go

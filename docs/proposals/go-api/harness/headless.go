@@ -320,7 +320,13 @@ func (claude) HeadlessArgv(s HeadlessSpawn) []string {
 		// per-machine sections, which a copy could render differently.
 		argv = append(argv, "--exclude-dynamic-system-prompt-sections")
 	}
-	if s.SystemFile != "" {
+	if s.SystemFile != "" && !s.Seed {
+		// Seed sessions never use --append-system-prompt-file: Claude's
+		// --resume <seed> --fork-session copies persisted conversation turns
+		// from the session transcript, not per-invocation CLI flags. The
+		// seed therefore delivers #shared in its opening user turn
+		// (claudeSeedPrompt) so forked copies inherit it without repeating
+		// --append-system-prompt-file.
 		argv = append(argv, "--append-system-prompt-file", s.SystemFile)
 	}
 	mode := "dontAsk"

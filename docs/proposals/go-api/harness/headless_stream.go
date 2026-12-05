@@ -270,6 +270,13 @@ const claudeSeedAgain = "Reply with exactly `READY` once more and nothing else. 
 
 // claudeSeedPrompt is the seed's stdin: its two turns as the user messages
 // of the CLI's stream-json input, one a line.
+//
+// #shared is sent in the first user turn rather than via
+// --append-system-prompt-file because Claude's --resume <seed> --fork-session
+// forks the persisted conversation transcript (user/assistant turns), not
+// per-invocation CLI flags. Placing #shared in the first turn ensures every
+// forked copy inherits it from the session transcript and reads the cached
+// prefix through the replayed first turn without passing a system-prompt file.
 func claudeSeedPrompt(shared string) string {
 	var b strings.Builder
 	for _, text := range []string{shared + claudeSeedClose, claudeSeedAgain} {
