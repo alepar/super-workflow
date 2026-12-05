@@ -518,6 +518,19 @@ func ruleCounterScopeDef(c *lintCtx) []Problem {
 func ruleRouteCandidates(c *lintCtx) []Problem {
 	var out []Problem
 	for _, n := range c.d.nodes {
+		if r := retryOf(n); r != nil && r.hasExhaustedRoute {
+			if r.exhaustedRoute == nil {
+				out = append(out, n.problem(RuleBuild, "exhausted route has nil function"))
+			}
+			if len(r.exhaustedCands) == 0 {
+				out = append(out, n.problem(RuleRouteNoCandidates, "exhausted route declares no candidate edges"))
+			}
+			for _, u := range r.exhaustedCands {
+				if u.e == nil {
+					out = append(out, n.problem(RuleBuild, "exhausted route candidate is a zero Edge"))
+				}
+			}
+		}
 		if n.route != nil && len(n.route.cands) == 0 {
 			out = append(out, n.problem(RuleRouteNoCandidates, "free-form Route declares no candidate edges"))
 		}

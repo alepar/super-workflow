@@ -505,7 +505,21 @@ compute.Retry(wf.Retry(wf.Const(2), compute.To(stopped, "attempts exhausted")).
 Compute has `Retry`, not a direct `OnClass` method. Declare observations with
 `Observes` and return read errors; do not perform external I/O in the callback.
 Definition defaults also apply, so add a local class route only when that state
-needs different handling.
+needs different handling. Use `wf.RetryRoute(max, fn, candidates...)` when the
+exhaustion fallback edge depends on `Ctx` (every edge `fn` may return must be
+listed in `candidates`).
+
+`wf.CommandOutputOf(c, cmd)` reads the latest `RunResult` of a prior `Command`
+state from a route, check, or compute (mirroring `OutputOf` and `ComputedOf`).
+`wf.ExampleChildResult(sub, value)` supplies a `Sub` child result override for
+calibration `CheckOutput` examples (mirroring `ExampleOutputOf` and
+`ExampleComputedOf`). `wf.LastRefusal()` exposes the previous attempt's refusal
+reasons as a prompt input (optional list of untrusted strings in
+`PromptTemplate`; JSON when present in `PromptText`).
+
+Per-role agent capability hints (`wf.Writable()`, `wf.Network()`, `wf.Shell()`,
+`wf.Browser()`) are closed `DispatchOption`s on `Agent.Dispatch(...)`; they
+flow through `Inspect`, `Render`, `Hash`, `Lint`, and `Instruction.Dispatch`.
 
 `wf.HarnessOf(c, state)` reads which harness produced an agent state's
 accepted output, from a route, a check or a compute: the canonical name of
@@ -1162,7 +1176,11 @@ string produces an ordinary string. Replay, successors and snapshot forks preser
 recorded ownership even if declarations change. Old snapshot headers can normalize
 explicitly declared parameters, but other untyped historical paths still refuse
 relocation. Empty supplied path parameters are invalid; ordinary parameters keep
-their existing string semantics.
+their existing string semantics. For an optional path parameter, declare
+`d.Param("spec").OptionalPath(wf.WorkspaceRelative)` (or `wf.RunRelative`):
+absent or empty values stay unset instead of failing path validation, non-empty
+values are validated and normalized like `Path(base)`, and `PromptTemplate`
+binds it as an optional `Path` input.
 
 Use `wf.PathTemplate("{records}/review-{round}.json")` for a composed path in
 command or effect arguments. The string-returning helper fits existing argv

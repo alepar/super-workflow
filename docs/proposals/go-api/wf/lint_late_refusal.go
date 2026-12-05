@@ -103,7 +103,7 @@ func refusalStops(n *node) []string {
 	}
 	if _, compute := n.kind.(*computeKind); compute {
 		if r := retryOf(n); r != nil {
-			uses = append(uses, r.exhausted)
+			uses = append(uses, r.exhaustedUses()...)
 			if r.stalled != nil {
 				uses = append(uses, *r.stalled)
 			}

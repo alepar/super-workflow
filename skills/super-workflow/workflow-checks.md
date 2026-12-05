@@ -186,7 +186,7 @@ before adopting a live journal.
 | Scripted paths and `SpawnGraph` | Drive representative results, adapter faults, and node outcomes (`wftest.SubmitAt`, `wftest.SubmitNode`, `wftest.FailNode`) into the real graph; assert route, terminal, dropped nodes, required evidence, and side effects. |
 | Paged delivery | Give the simulation `wftest.Cap(n)` and `wftest.PagedPrompts()` for the 3 KiB default, or use `wftest.PagedPromptsIn(env)` with a harness's own `harness.PromptEnvelope`. |
 | Headless single-shot | Give the simulation `wftest.Cap(n)` and `wftest.WithHeadless(coordinatorHarness, wftest.NewFakeHeadless())` (or `nil`) to test cross-harness single-shot spawns and inspect `tr.HeadlessLaunches()` without starting external CLIs. Use `wf prompt list` (`shared`) and `wf prompt render --split` to inspect `#shared` vs per-unit prompt splits. |
-| Writable steps | Confirm every state that changes the workspace declares `wf.Writable()` and read-only states omit it. |
+| Capability hints | Confirm every state that changes the workspace declares `wf.Writable()` (read-only states omit it), and declare `wf.Network()`, `wf.Shell()`, or `wf.Browser()` on roles that require them. |
 | Live eval | Verify that a real harness and model produce usable results, recover within bounds, and leave expected receipts; attribute failures to task, workflow, engine, or setup from the journal. |
 
 Use `wftest.Check(factory, cfg)` with a fresh simulator and world per call. Start with

@@ -1017,8 +1017,18 @@ func (v *StateView) retry(n *node, r *retryData) {
 		Recovery:        offersRecovery(n),
 	}
 	v.budgets = append(v.budgets, r.max)
-	v.useAs(r.exhausted, failedUse)
-	v.fallback(r.exhausted.e, "exhausted")
+	if r.hasExhaustedRoute {
+		rv.Exhausted = ""
+		rv.Stalled = ""
+		for _, u := range r.exhaustedCands {
+			rv.ExhaustedCandidates = append(rv.ExhaustedCandidates, useLabel(u))
+			v.useAs(u, failedUse)
+			v.fallback(u.e, "exhausted")
+		}
+	} else {
+		v.useAs(r.exhausted, failedUse)
+		v.fallback(r.exhausted.e, "exhausted")
+	}
 	if r.stalled != nil {
 		rv.Stalled = useLabel(*r.stalled)
 		v.useAs(*r.stalled, failedUse)

@@ -612,9 +612,14 @@ func (c *cycle) settle(seq int64, applied bool, rr *RunResult, evidence string, 
 // plain halt.
 func (c *cycle) notAppliedHalt(in *instance, rd *RefusedData) error {
 	if r := retryOf(in.node()); r != nil {
+		take, err := c.resolveExhausted(in, in.node(), r, ExhaustedBudget)
+		if err != nil {
+			rd.Reasons = append(slices.Clone(rd.Reasons), err.Error())
+			return nil
+		}
 		rd.Halt = false
 		rd.Exhausted = ExhaustedBudget // recorded by noteExhausted
-		return c.routeTo(in, rd, r.exhausted)
+		return c.routeTo(in, rd, take)
 	}
 	return nil
 }

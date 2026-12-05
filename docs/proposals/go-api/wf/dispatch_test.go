@@ -185,3 +185,61 @@ func TestGitAuthorityCarriedOnlyWhenDeclared(t *testing.T) {
 		}
 	}
 }
+
+func TestCapabilityDispatchHintsRoundTrip(t *testing.T) {
+	d1 := dispatchDef(wf.Model("sonnet"), wf.Writable(), wf.Network(), wf.Shell(), wf.Browser())
+	d2 := dispatchDef(wf.Browser(), wf.Shell(), wf.Network(), wf.Writable(), wf.Model("sonnet"))
+	const want = "model=sonnet writable network shell browser"
+	if got := wf.Inspect(d1).States[0].Dispatch; got != want {
+		t.Fatalf("Inspect Dispatch = %q, want %q", got, want)
+	}
+	if !strings.Contains(d1.Render(), "dispatch: "+want+"\n") {
+		t.Fatalf("Render missing dispatch line:\n%s", d1.Render())
+	}
+	if d1.Hash() != d2.Hash() {
+		t.Fatal("capability option order changed hash")
+	}
+	if d1.Hash() == dispatchDef(wf.Model("sonnet")).Hash() {
+		t.Fatal("capability hints did not change hash")
+	}
+	if ps := d1.Lint(); len(ps) != 0 {
+		t.Fatalf("valid capability hints linted: %v", ps)
+	}
+
+	// Repeated capability options trigger RuleDispatchHint.
+	for name, opts := range map[string][]wf.DispatchOption{
+		"repeated network": {wf.Network(), wf.Network()},
+		"repeated shell":   {wf.Shell(), wf.Shell()},
+		"repeated browser": {wf.Browser(), wf.Browser()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			found := false
+			for _, p := range dispatchDef(opts...).Lint() {
+				if p.Rule == wf.RuleDispatchHint {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("%s did not trigger RuleDispatchHint", name)
+			}
+		})
+	}
+
+	// Verify round-trip through Instruction.Dispatch in a live engine run.
+	h := newHarness(t, d1, nil)
+	ins := h.next(h.run(d1, nil))
+	if len(ins) != 1 {
+		t.Fatalf("instructions = %+v", ins)
+	}
+	wantDispatch := wf.DispatchHints{
+		Model:     "sonnet",
+		AgentType: "general-purpose",
+		Writable:  true,
+		Network:   true,
+		Shell:     true,
+		Browser:   true,
+	}
+	if ins[0].Dispatch != wantDispatch {
+		t.Fatalf("Instruction.Dispatch = %+v, want %+v", ins[0].Dispatch, wantDispatch)
+	}
+}

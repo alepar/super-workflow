@@ -194,3 +194,115 @@ func TestPathParamsRelativeStateCandidatesMatchAbsolute(t *testing.T) {
 		}
 	}
 }
+
+type optPathAgent struct{}
+type optPathCmd struct{}
+
+func TestOptionalPathParamNormalizeResolveLintAndTemplate(t *testing.T) {
+	workspace, state := t.TempDir(), t.TempDir()
+	run := filepath.Join(state, "runs/current")
+
+	d := New("opt-paths")
+	spec := d.Param("spec").OptionalPath(WorkspaceRelative)
+	NewTerminal[runPathDone](d, Success)
+
+	// Absent and empty string both normalize cleanly without adding to ParamPaths.
+	for _, params := range []map[string]string{nil, {}, {"spec": ""}} {
+		vals, bases, err := normalizePathParams(d, params, workspace, run, state)
+		if err != nil {
+			t.Fatalf("normalizePathParams(%v): %v", params, err)
+		}
+		if _, ok := bases["spec"]; ok {
+			t.Fatalf("empty/absent optional path param recorded in ParamPaths: %v", bases)
+		}
+		c := &cycle{st: &runState{started: &RunStartedData{Workspace: workspace, Params: vals, ParamPaths: bases}}}
+		if got, err := c.paramValue("spec"); err != nil || got != "" {
+			t.Fatalf("paramValue(%v) = %q, %v; want empty", params, got, err)
+		}
+	}
+
+	// Non-empty valid value normalizes and resolves like Path(WorkspaceRelative).
+	vals, bases, err := normalizePathParams(d, map[string]string{"spec": filepath.Join(workspace, "docs/spec.md")}, workspace, run, state)
+	if err != nil {
+		t.Fatalf("normalizePathParams(valid): %v", err)
+	}
+	if vals["spec"] != "docs/spec.md" || bases["spec"] != WorkspaceRelative {
+		t.Fatalf("got vals=%v bases=%v", vals, bases)
+	}
+	c := &cycle{st: &runState{started: &RunStartedData{Workspace: workspace, Params: vals, ParamPaths: bases}}}
+	if got, err := c.paramValue("spec"); err != nil || got != filepath.Join(workspace, "docs/spec.md") {
+		t.Fatalf("paramValue(valid) = %q, %v", got, err)
+	}
+
+	// Invalid non-empty path is still rejected.
+	if _, _, err := normalizePathParams(d, map[string]string{"spec": "../escape"}, workspace, run, state); err == nil {
+		t.Fatal("accepted invalid optional path param")
+	}
+
+	// Inspect and Hash reflect OptionalPath and differ from required Path.
+	req := New("opt-paths")
+	req.Param("spec").Path(WorkspaceRelative)
+	NewTerminal[runPathDone](req, Success)
+	if d.Hash() == req.Hash() {
+		t.Fatal("OptionalPath and Path produced the same hash")
+	}
+	view := Inspect(d)
+	if !reflect.DeepEqual(view.OptionalParamPaths, []string{"spec"}) {
+		t.Fatalf("OptionalParamPaths = %v, want [spec]", view.OptionalParamPaths)
+	}
+	reqJSON, _ := json.Marshal(Inspect(req))
+	if strings.Contains(string(reqJSON), "OptionalParamPaths") {
+		t.Fatal("required Path gained OptionalParamPaths in Inspect JSON")
+	}
+
+	// Lint catches invalid and conflicting bases; LintExec accepts optional path param.
+	bad := New("bad-opt-path")
+	bad.Param("spec").OptionalPath(PathBase("bogus"))
+	NewTerminal[runPathDone](bad, Success)
+	if len(bad.Lint()) == 0 {
+		t.Fatal("invalid OptionalPath base not linted")
+	}
+	_ = spec
+
+	cmdDef := New("opt-path-exec")
+	cmdDef.Param("spec").OptionalPath(WorkspaceRelative)
+	cmd := NewCommand[optPathCmd](cmdDef, "echo", "{spec}")
+	done := NewTerminal[runPathDone](cmdDef, Success)
+	cmd.Then(cmd.To(done, "ok"))
+	if ps := cmdDef.LintExec(); len(ps) != 0 {
+		t.Fatalf("LintExec rejected optional path param: %v", ps)
+	}
+
+	// PromptTemplate binds OptionalPath as optional Path: absent when "", present when set.
+	assetsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(assetsDir, "opt.tmpl.md"), []byte("{{#if present spec}}Spec: {{spec}}{{else}}No spec{{/if}}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmplDef := New("opt-path-tmpl").Assets(assetsDir)
+	p := tmplDef.Param("spec").OptionalPath(WorkspaceRelative)
+	a := NewAgent[optPathAgent, string](tmplDef)
+	tDone := NewTerminal[runPathDone](tmplDef, Success)
+	tmplDef.OnFailure(Blocked, tDone)
+	a.Spec(PromptTemplate("{assets}/opt.tmpl.md", p), Retry(Const(1), a.To(tDone, "done")))
+	a.Then(a.To(tDone, "ok"))
+	if ps := tmplDef.Lint(); len(ps) != 0 {
+		t.Fatalf("PromptTemplate with OptionalPath linted: %v", ps)
+	}
+	e := NewEngine(MemJournal(), NewAdapters(), EngineOptions{Workspace: workspace, StateRoot: state, RunDir: func(id RunID) string { return filepath.Join(state, "runs", string(id)) }})
+	rEmpty, err := e.Run(tmplDef, map[string]string{"spec": ""}, nil)
+	if err != nil {
+		t.Fatalf("Run empty optional path: %v", err)
+	}
+	insEmpty, err := e.Next(rEmpty, "")
+	if err != nil || len(insEmpty) != 1 || !strings.Contains(insEmpty[0].Prompt, "No spec") {
+		t.Fatalf("empty prompt = %v, %v", insEmpty, err)
+	}
+	rSet, err := e.Run(tmplDef, map[string]string{"spec": "docs/spec.md"}, nil)
+	if err != nil {
+		t.Fatalf("Run set optional path: %v", err)
+	}
+	insSet, err := e.Next(rSet, "")
+	if err != nil || len(insSet) != 1 || !strings.Contains(insSet[0].Prompt, "docs/spec.md") {
+		t.Fatalf("set prompt = %v, %v", insSet, err)
+	}
+}

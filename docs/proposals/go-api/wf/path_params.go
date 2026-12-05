@@ -56,7 +56,7 @@ func pathParamRelative(root, value string) (string, bool) {
 }
 
 func normalizePathParams(def *Def, params map[string]string, workspace, runDir, stateRoot string) (map[string]string, map[string]PathBase, error) {
-	declarations, err := collectPathParamDeclarations(def)
+	declarations, optional, err := collectPathParamDeclarations(def)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -70,7 +70,7 @@ func normalizePathParams(def *Def, params map[string]string, workspace, runDir, 
 	var bases map[string]PathBase
 	for name, declared := range declarations {
 		value, present := params[name]
-		if !present {
+		if !present || (value == "" && optional[name]) {
 			continue
 		}
 		base := declared
@@ -195,8 +195,9 @@ func normalizeSuccessorPathParams(def *Def, params map[string]string, workspace,
 }
 
 // Parameters are run-wide, including declarations on reachable Sub/Map definitions.
-func collectPathParamDeclarations(def *Def) (map[string]PathBase, error) {
+func collectPathParamDeclarations(def *Def) (map[string]PathBase, map[string]bool, error) {
 	declarations := map[string]PathBase{}
+	optional := map[string]bool{}
 	seen := map[*Def]bool{}
 	var visit func(*Def) error
 	visit = func(d *Def) error {
@@ -215,6 +216,9 @@ func collectPathParamDeclarations(def *Def) (map[string]PathBase, error) {
 				return fmt.Errorf("%w: parameter %s has conflicting path bases %q and %q", ErrRejected, name, old, base)
 			}
 			declarations[name] = base
+			if d.optionalPathParams[name] {
+				optional[name] = true
+			}
 		}
 		for _, child := range d.children {
 			if err := visit(child); err != nil {
@@ -224,13 +228,13 @@ func collectPathParamDeclarations(def *Def) (map[string]PathBase, error) {
 		return nil
 	}
 	if err := visit(def); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return declarations, nil
+	return declarations, optional, nil
 }
 
 func rulePathParamDeclarations(c *lintCtx) []Problem {
-	if _, err := collectPathParamDeclarations(c.d); err != nil {
+	if _, _, err := collectPathParamDeclarations(c.d); err != nil {
 		return []Problem{defProblem(c.d, RuleBuild, "%s", err)}
 	}
 	return nil

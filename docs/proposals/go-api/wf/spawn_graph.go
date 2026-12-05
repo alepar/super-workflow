@@ -426,8 +426,8 @@ func (k *spawnGraphKind) triggers(n *node) []trigger {
 		out = append(out, trigger{u: k.byClass[class], what: "class " + class.String(), single: "no", why: "the SpawnGraph's own " + class.String() + " result", failure: true})
 	}
 	if r := k.retry; r != nil {
-		if r.exhausted.e != nil {
-			out = append(out, trigger{u: r.exhausted, what: fmt.Sprintf("retries exhausted (%s)", r.max), single: "no", why: "every retry spent", failure: true})
+		for _, u := range r.exhaustedUses() {
+			out = append(out, trigger{u: u, what: fmt.Sprintf("retries exhausted (%s)", r.max), single: "no", why: "every retry spent", failure: true})
 		}
 		if r.stalled != nil {
 			out = append(out, trigger{u: *r.stalled, what: fmt.Sprintf("no progress after %d", r.noProgress), single: "no", why: "repeated identical failures", failure: true})

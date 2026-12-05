@@ -66,21 +66,22 @@ type DefView struct {
 	def       *Def
 	assetRoot string // resolved declaration root, excluded from definition identity
 
-	Assets     map[string]string `json:",omitempty"`
-	Name       string
-	Version    int
-	States     []StateView // declaration order; States[0] is the start
-	Params     []string
-	ParamPaths map[string]PathBase `json:",omitempty"`
-	RunKey     []string
-	Counters   []string
-	Returns    string `json:",omitempty"` // Def.Returns, when set; omitted so other definitions' hashes do not change
-	Locks      []string
-	Options    []string
-	Exports    []string
-	Enums      map[string][]string
-	Policy     []PolicyView
-	Children   []DefView // Sub/Map children, first-use order, recursively
+	Assets             map[string]string `json:",omitempty"`
+	Name               string
+	Version            int
+	States             []StateView // declaration order; States[0] is the start
+	Params             []string
+	ParamPaths         map[string]PathBase `json:",omitempty"`
+	OptionalParamPaths []string            `json:",omitempty"`
+	RunKey             []string
+	Counters           []string
+	Returns            string `json:",omitempty"` // Def.Returns, when set; omitted so other definitions' hashes do not change
+	Locks              []string
+	Options            []string
+	Exports            []string
+	Enums              map[string][]string
+	Policy             []PolicyView
+	Children           []DefView // Sub/Map children, first-use order, recursively
 }
 
 // StateView is the data-only view of one state.
@@ -172,15 +173,16 @@ type EdgeView struct {
 
 // RetryView is a retry policy.
 type RetryView struct {
-	Max             string
-	MaxConst        int // constant term of Max: its lower bound
-	NoProgressAfter int
-	Exhausted       string
-	Stalled         string
-	ByClass         map[string]string
-	Backoff         map[string][]time.Duration // class name -> retry delays before its edge is taken
-	Fingerprint     string
-	Recovery        bool `json:",omitempty"` // an agent state's exhaustion is offered to the coordinator first (B2)
+	Max                 string
+	MaxConst            int // constant term of Max: its lower bound
+	NoProgressAfter     int
+	Exhausted           string
+	ExhaustedCandidates []string `json:",omitempty"`
+	Stalled             string
+	ByClass             map[string]string
+	Backoff             map[string][]time.Duration // class name -> retry delays before its edge is taken
+	Fingerprint         string
+	Recovery            bool `json:",omitempty"` // an agent state's exhaustion is offered to the coordinator first (B2)
 }
 
 // CasesView is a declared case table.
@@ -203,6 +205,12 @@ func inspectDef(d *Def, prefix, assetRoot string, onPath map[*Def]bool, withAsse
 		for name, base := range d.pathParams {
 			v.ParamPaths[name] = base
 		}
+	}
+	if len(d.optionalPathParams) > 0 {
+		for name := range d.optionalPathParams {
+			v.OptionalParamPaths = append(v.OptionalParamPaths, name)
+		}
+		sort.Strings(v.OptionalParamPaths)
 	}
 	for _, p := range d.params {
 		v.Params = append(v.Params, p.name)

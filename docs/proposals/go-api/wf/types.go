@@ -33,32 +33,33 @@ import (
 // Extend by: adding states through the typed handle constructors; a new
 // nested workflow is a new constructor returning a *Def.
 type Def struct {
-	assets       string
-	work         string // Describe: what the definition's units do, for the bootstrap and briefs
-	name         string
-	version      int
-	nodes        []*node
-	counters     []Counter
-	returns      *Budget // Returns: the bound on automatic returns (default 1)
-	enums        []*enumData
-	locks        []Lock
-	params       []Param
-	pathParams   map[string]PathBase
-	aliases      map[string]string // old param name to the param that replaced it
-	runKey       []Param
-	children     []*Def
-	options      *optionsData
-	policy       AutonomyPolicy
-	artifacts    []*artifactData
-	exports      []*artifactData
-	input        reflect.Type
-	result       reflect.Type
-	migrations   []Migration
-	problems     []Problem
-	defaults     []failureDefault // OnFailure, in declaration order
-	classAliases []failureAlias   // OnFailureAs, in declaration order
-	sealed       bool             // seal ran: defaults are edges of the states
-	sealOnce     sync.Once
+	assets             string
+	work               string // Describe: what the definition's units do, for the bootstrap and briefs
+	name               string
+	version            int
+	nodes              []*node
+	counters           []Counter
+	returns            *Budget // Returns: the bound on automatic returns (default 1)
+	enums              []*enumData
+	locks              []Lock
+	params             []Param
+	pathParams         map[string]PathBase
+	optionalPathParams map[string]bool
+	aliases            map[string]string // old param name to the param that replaced it
+	runKey             []Param
+	children           []*Def
+	options            *optionsData
+	policy             AutonomyPolicy
+	artifacts          []*artifactData
+	exports            []*artifactData
+	input              reflect.Type
+	result             reflect.Type
+	migrations         []Migration
+	problems           []Problem
+	defaults           []failureDefault // OnFailure, in declaration order
+	classAliases       []failureAlias   // OnFailureAs, in declaration order
+	sealed             bool             // seal ran: defaults are edges of the states
+	sealOnce           sync.Once
 
 	contractForm ContractForm
 
@@ -539,6 +540,18 @@ type Param struct {
 // Path declares that this parameter names a filesystem path. Relative values
 // use base; absolute values inside the run or workspace become portable values.
 func (p Param) Path(base PathBase) Param {
+	return p.declarePath(base, false)
+}
+
+// OptionalPath declares that this parameter names an optional filesystem path.
+// When omitted or empty, it is left unset instead of failing path validation;
+// when non-empty, it is validated and normalized like Path(base). In a
+// PromptTemplate it binds as an optional Path input.
+func (p Param) OptionalPath(base PathBase) Param {
+	return p.declarePath(base, true)
+}
+
+func (p Param) declarePath(base PathBase, optional bool) Param {
 	if p.def == nil {
 		return p
 	}
@@ -558,6 +571,12 @@ func (p Param) Path(base PathBase) Param {
 		p.def.pathParams = map[string]PathBase{}
 	}
 	p.def.pathParams[p.name] = base
+	if optional {
+		if p.def.optionalPathParams == nil {
+			p.def.optionalPathParams = map[string]bool{}
+		}
+		p.def.optionalPathParams[p.name] = true
+	}
 	return p
 }
 

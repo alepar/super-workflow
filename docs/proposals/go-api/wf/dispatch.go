@@ -59,6 +59,14 @@ type DispatchHints struct {
 	// as a headless child gets its harness's writable launch
 	// (harness.HeadlessSpawn.Writable) in place of the read-mostly one.
 	Writable bool `json:"writable,omitempty"`
+	// Network says the state's units need network access (for example web
+	// research, remote APIs, or package downloads).
+	Network bool `json:"network,omitempty"`
+	// Shell says the state's units need shell/command execution (for example
+	// running builds, linters, or tests).
+	Shell bool `json:"shell,omitempty"`
+	// Browser says the state's units need interactive browser access.
+	Browser bool `json:"browser,omitempty"`
 }
 
 // String is the canonical form that render and the hash read: fixed field
@@ -86,6 +94,15 @@ func (h DispatchHints) String() string {
 	if h.Writable {
 		parts = append(parts, "writable")
 	}
+	if h.Network {
+		parts = append(parts, "network")
+	}
+	if h.Shell {
+		parts = append(parts, "shell")
+	}
+	if h.Browser {
+		parts = append(parts, "browser")
+	}
 	return strings.Join(parts, " ")
 }
 
@@ -99,6 +116,9 @@ const (
 	dispatchTier
 	dispatchFamily
 	dispatchWritable
+	dispatchNetwork
+	dispatchShell
+	dispatchBrowser
 )
 
 // Tier is an abstract model tier.
@@ -114,7 +134,8 @@ const (
 var dispatchTiers = []Tier{TierLight, TierStandard, TierStrong, TierTop}
 
 // DispatchOption sets one hint on an agent state. It is sealed: build one with
-// Model, Effort, AgentType, ModelTier or StallAfter. See DispatchHints for what the hints own.
+// Model, Effort, AgentType, ModelTier, StallAfter, OnFamily, Writable, Network,
+// Shell or Browser. See DispatchHints for what the hints own.
 type DispatchOption struct {
 	field dispatchField
 	value string
@@ -174,6 +195,18 @@ func OnFamily(f Family) DispatchOption {
 // only under the run's state dir.
 func Writable() DispatchOption { return DispatchOption{field: dispatchWritable} }
 
+// Network declares that the agent state's units need network access (such as
+// web research, remote APIs, or fetching dependencies).
+func Network() DispatchOption { return DispatchOption{field: dispatchNetwork} }
+
+// Shell declares that the agent state's units need shell/command execution
+// (such as running builds, tests, or linters).
+func Shell() DispatchOption { return DispatchOption{field: dispatchShell} }
+
+// Browser declares that the agent state's units need browser automation or
+// web UI inspection.
+func Browser() DispatchOption { return DispatchOption{field: dispatchBrowser} }
+
 // hintsOf folds the options; a repeated option is a lint problem, so which of
 // its values wins does not matter.
 func hintsOf(opts []DispatchOption) DispatchHints {
@@ -194,6 +227,12 @@ func hintsOf(opts []DispatchOption) DispatchHints {
 			h.Family = Family(o.value)
 		case dispatchWritable:
 			h.Writable = true
+		case dispatchNetwork:
+			h.Network = true
+		case dispatchShell:
+			h.Shell = true
+		case dispatchBrowser:
+			h.Browser = true
 		}
 	}
 	return h
@@ -237,7 +276,7 @@ func lintDispatch(n *node, opts []DispatchOption) []Problem {
 			if o.dur <= 0 {
 				out = append(out, n.problem(RuleDispatchHint, "stall-after must be positive"))
 			}
-		case dispatchWritable:
+		case dispatchWritable, dispatchNetwork, dispatchShell, dispatchBrowser:
 		default:
 			out = append(out, n.problem(RuleDispatchHint, "zero DispatchOption"))
 		}

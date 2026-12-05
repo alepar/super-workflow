@@ -794,6 +794,14 @@ func (s scope) inputValues(inputs []Input) ([]promptInput, error) {
 				return nil, err
 			}
 			pi.value, pi.out = value, true
+		case "last-refusal":
+			if why := previousRefusal(s.in); len(why) > 0 {
+				raw, err := json.Marshal(why)
+				if err != nil {
+					return nil, err
+				}
+				pi.value, pi.out = string(raw), true
+			}
 		case "child-input":
 			if len(s.in.Input) == 0 {
 				return nil, fmt.Errorf("%w: the instance has no input", ErrUnresolved)

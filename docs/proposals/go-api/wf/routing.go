@@ -377,6 +377,14 @@ func OutputOf[S, O any](c Ctx, a *Agent[S, O]) O { return read[O](c, "output", a
 // incremented on the edge out of s.
 func ComputedOf[S, O any](c Ctx, s *Compute[S, O]) O { return read[O](c, "computed", s.n) }
 
+// CommandOutputOf reads the latest RunResult of command state cmd in this
+// instance. Like ComputedOf it is not scoped to the current visit or round:
+// a visit that failed before producing a result, or a round that did not
+// visit cmd, leaves the previous value.
+func CommandOutputOf[S any](c Ctx, cmd *Command[S]) RunResult {
+	return read[RunResult](c, "computed", cmd.n)
+}
+
 // InputOf reads the enclosing child definition's typed input (Sub input or Map item).
 func InputOf[I any](c Ctx) I { return read[I](c, "input", nil) }
 
@@ -603,6 +611,18 @@ func (childInput) inputRef() inputDesc { return inputDesc{kind: "child-input", n
 
 // ChildInput refers to the Map item or Sub input of the enclosing child definition.
 func ChildInput() Input { return childInput{} }
+
+type lastRefusalInput struct{}
+
+func (lastRefusalInput) inputRef() inputDesc {
+	return inputDesc{kind: "last-refusal", name: "lastRefusal"}
+}
+
+// LastRefusal refers to the state's previous attempt refusal reasons. In a
+// PromptTemplate it binds as an optional list of untrusted strings (absent on
+// attempt 1 or when no refusal occurred); in PromptText it renders as JSON
+// when present and empty otherwise.
+func LastRefusal() Input { return lastRefusalInput{} }
 
 // Prompt is an agent prompt template plus its typed input-reference list,
 // rendered beside the state.

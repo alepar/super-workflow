@@ -187,8 +187,10 @@ func outputBefore(producer, consumer *node) bool {
 		return u.e != nil && u.e.to != nil && (u.e.to == consumer || reach(u.e.to)[consumer])
 	}
 	if r := retryOf(producer); r != nil {
-		if reachesConsumer(r.exhausted) {
-			return false
+		for _, u := range r.exhaustedUses() {
+			if reachesConsumer(u) {
+				return false
+			}
 		}
 		if r.stalled != nil && reachesConsumer(*r.stalled) {
 			return false

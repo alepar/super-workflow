@@ -308,6 +308,12 @@ these fields.
   state's units change the workspace. The spawn verb reads it for a headless
   child's launch; for a unit you start as your own subagent it is a fact about
   the step, nothing to pass on.
+- `dispatch.network`: agent only, true when the definition declares `wf.Network()`
+  (the state's units need network access).
+- `dispatch.shell`: agent only, true when the definition declares `wf.Shell()`
+  (the state's units need shell/command execution).
+- `dispatch.browser`: agent only, true when the definition declares `wf.Browser()`
+  (the state's units need browser automation or web UI inspection).
 - `spawn`: agent only, with `dispatch.family`: the spawn verb's command line,
   which starts the unit's child as a headless process of that harness. Run it
   as printed in place of your sub-agent tool; it returns at once.

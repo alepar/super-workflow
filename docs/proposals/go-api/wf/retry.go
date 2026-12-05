@@ -56,15 +56,28 @@ func (c OutcomeClass) String() string {
 }
 
 type retryData struct {
-	max         Budget
-	noProgress  int
-	fingerprint string
-	fp          func(Ctx) string
-	exhausted   edgeUse
-	stalled     *edgeUse
-	byClass     map[OutcomeClass]edgeUse
-	backoff     map[OutcomeClass][]time.Duration
-	noRecovery  bool // agent states only: exhaustion takes the edge with no recovery offer
+	max               Budget
+	noProgress        int
+	fingerprint       string
+	fp                func(Ctx) string
+	exhausted         edgeUse
+	exhaustedRoute    func(Ctx) edgeUse
+	exhaustedCands    []edgeUse
+	hasExhaustedRoute bool
+	stalled           *edgeUse
+	byClass           map[OutcomeClass]edgeUse
+	backoff           map[OutcomeClass][]time.Duration
+	noRecovery        bool // agent states only: exhaustion takes the edge with no recovery offer
+}
+
+func (r *retryData) exhaustedUses() []edgeUse {
+	if r.hasExhaustedRoute {
+		return r.exhaustedCands
+	}
+	if r.exhausted.e != nil {
+		return []edgeUse{r.exhausted}
+	}
+	return nil
 }
 
 // RetryPolicy[S] (used by Agent.Spec, Command.Retry and Compute.Retry) bounds attempts of state S and names its fallback edges, all of
@@ -83,6 +96,24 @@ type RetryPolicy[S any] struct{ d *retryData }
 // NoProgressAfter stays unset (0) until the caller sets it.
 func Retry[S any](max Budget, exhausted Edge[S]) RetryPolicy[S] {
 	return RetryPolicy[S]{&retryData{max: max, exhausted: exhausted.use()}}
+}
+
+// RetryRoute sets the attempt budget and a dynamic exhausted edge chosen from
+// candidates when attempts are exhausted. Every edge fn can return must appear
+// in candidates.
+func RetryRoute[S any](max Budget, fn func(c Ctx) Edge[S], candidates ...Edge[S]) RetryPolicy[S] {
+	d := &retryData{
+		max:               max,
+		hasExhaustedRoute: true,
+		exhaustedCands:    make([]edgeUse, len(candidates)),
+	}
+	if fn != nil {
+		d.exhaustedRoute = func(c Ctx) edgeUse { return fn(c).use() }
+	}
+	for i, e := range candidates {
+		d.exhaustedCands[i] = e.use()
+	}
+	return RetryPolicy[S]{d}
 }
 
 // NoProgressAfter stops early when the progress fingerprint is unchanged for n

@@ -227,6 +227,9 @@ func templateSourceField(n *node, d inputDesc) (prompttmpl.Field, error) {
 			}
 		case path:
 			field.Type = &prompttmpl.Type{Kind: prompttmpl.Path}
+			if n.def.optionalPathParams[d.name] {
+				field.Optional = true
+			}
 		default:
 			field.Type = &prompttmpl.Type{Kind: prompttmpl.UntrustedText}
 		}
@@ -260,6 +263,11 @@ func templateSourceField(n *node, d inputDesc) (prompttmpl.Field, error) {
 		return prompttmpl.Field{Type: &prompttmpl.Type{Kind: prompttmpl.UntrustedText}}, nil
 	case "returned":
 		return templateReturnedField(n), nil
+	case "last-refusal":
+		return prompttmpl.Field{
+			Type:     &prompttmpl.Type{Kind: prompttmpl.List, Elem: &prompttmpl.Type{Kind: prompttmpl.UntrustedText}},
+			Optional: true,
+		}, nil
 	case "option-field":
 		option, err := templateOptionField(d)
 		if err != nil {
@@ -480,7 +488,11 @@ func (s scope) templateInput(n *node, name string) (json.RawMessage, bool, error
 func (s scope) templateSourceValue(n *node, d inputDesc) (json.RawMessage, error) {
 	switch d.kind {
 	case "param":
-		if _, ok := s.c.st.started.Params[d.name]; !ok {
+		rawVal, ok := s.c.st.started.Params[d.name]
+		if !ok {
+			return nil, nil
+		}
+		if rawVal == "" && n.def.optionalPathParams[d.name] {
 			return nil, nil
 		}
 		value, err := s.c.paramValue(d.name)
@@ -557,6 +569,12 @@ func (s scope) templateSourceValue(n *node, d inputDesc) (json.RawMessage, error
 			return nil, err
 		}
 		return json.RawMessage(value), nil
+	case "last-refusal":
+		why := previousRefusal(s.in)
+		if len(why) == 0 {
+			return nil, nil
+		}
+		return json.Marshal(why)
 	case "child-input":
 		return s.templateWireDocument(s.in.Input, d)
 	case "option-field":

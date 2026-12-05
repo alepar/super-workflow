@@ -126,6 +126,10 @@ func (o agentOps[S, O]) probe(c *cycle, in *instance, raw json.RawMessage, only 
 					if example.kind == "computed" {
 						actual = k.outT
 					}
+				case *subKind:
+					if example.kind == "child" && k.child != nil {
+						actual = k.child.result
+					}
 				}
 				if actual == nil || actual != example.valueType {
 					return nil, fmt.Errorf("example state %s has incompatible type", example.node.name)
@@ -235,6 +239,12 @@ func ExampleComputedOf[S, O any](state *Compute[S, O], value O) ExampleRead {
 	return exampleResult("computed", state.n, value)
 }
 
+// ExampleChildResult supplies a Sub child result only when the example's check
+// reads that exact state through ChildResult.
+func ExampleChildResult[S, I, R any](state *Sub[S, I, R], value R) ExampleRead {
+	return exampleResult("child", state.n, value)
+}
+
 func exampleResult[O any](kind string, node *node, value O) ExampleRead {
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -247,8 +257,11 @@ func exampleResult[O any](kind string, node *node, value O) ExampleRead {
 func (r ExampleRead) String() string {
 	if r.node != nil {
 		name := "OutputOf"
-		if r.kind == "computed" {
+		switch r.kind {
+		case "computed":
 			name = "ComputedOf"
+		case "child":
+			name = "ChildResult"
 		}
 		return fmt.Sprintf("%s(%s) = %s", name, r.node.name, r.Value)
 	}
@@ -262,7 +275,7 @@ type calibrationCtx struct {
 }
 
 func (c *calibrationCtx) value(key ctxKey) (any, error) {
-	if key.kind == "output" || key.kind == "computed" {
+	if key.kind == "output" || key.kind == "computed" || key.kind == "child" {
 		if value, ok := c.overrides[key]; ok {
 			c.read[key] = true
 			return append(json.RawMessage(nil), value...), nil

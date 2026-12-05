@@ -2747,30 +2747,64 @@ func (c *cycle) decide(in *instance, n *node, class OutcomeClass, reasons []stri
 	}
 	rd.Spent = true
 	fps := append(slices.Clone(in.FPs), fp)
-	var take *edgeUse
-	kind := ExhaustedBudget
+	kind := ""
 	switch {
 	case r.noProgress > 0 && trailingEqual(fps) >= r.noProgress:
-		take, kind = &r.exhausted, ExhaustedStalled
-		if r.stalled != nil {
-			take = r.stalled
-		}
+		kind = ExhaustedStalled
 	case in.Spent+1 >= in.eval(r.max):
-		take = &r.exhausted
+		kind = ExhaustedBudget
 	}
-	if take != nil {
-		return rd, c.exhausted(in, n, &rd, *take, kind)
+	if kind != "" {
+		return rd, c.exhausted(in, n, &rd, r, kind)
 	}
 	return rd, nil
 }
 
+// resolveExhausted picks the fallback edge for an exhaustion of kind at n:
+// the stalled edge when stalled and declared, else the dynamic exhausted route
+// (checked against its declared candidates), else the static exhausted edge.
+func (c *cycle) resolveExhausted(in *instance, n *node, r *retryData, kind string) (edgeUse, error) {
+	if kind == ExhaustedStalled && r.stalled != nil {
+		return *r.stalled, nil
+	}
+	if !r.hasExhaustedRoute {
+		return r.exhausted, nil
+	}
+	if r.exhaustedRoute == nil {
+		return edgeUse{}, fmt.Errorf("exhausted route on %s has nil function", n.name)
+	}
+	ctx, err := c.ctx(in)
+	if err != nil {
+		return edgeUse{}, err
+	}
+	u := r.exhaustedRoute(ctx)
+	if ctx.blocked {
+		return edgeUse{}, ctx.blockedErr()
+	}
+	for _, cand := range r.exhaustedCands {
+		if u.e != nil && cand.e == u.e {
+			if u.e.when != nil && !c.optionsMatch(*u.e.when) {
+				return edgeUse{}, fmt.Errorf("exhausted route returned %s, whose guard %s does not hold", describeUse(u), u.e.when)
+			}
+			return u, nil
+		}
+	}
+	return edgeUse{}, fmt.Errorf("exhausted route returned an edge outside its declared candidates: %s", describeUse(u))
+}
+
 // exhausted decides a spent budget, stall or lost cap at n: the recovery
-// offer to the coordinator when it is due (B2), else the declared edge take.
+// offer to the coordinator when it is due (B2), else the declared edge.
 // The offer is the exhaustion halt with Recovery set; its answers are Retry
 // (restart: one more attempt) and Retry stop (give up: take the edge).
-func (c *cycle) exhausted(in *instance, n *node, rd *RefusedData, take edgeUse, kind string) error {
+func (c *cycle) exhausted(in *instance, n *node, rd *RefusedData, r *retryData, kind string) error {
 	if c.recoveryDue(in, n) {
 		rd.Halt, rd.Exhausted, rd.Recovery = true, kind, true
+		return nil
+	}
+	take, err := c.resolveExhausted(in, n, r, kind)
+	if err != nil {
+		rd.Halt = true
+		rd.Reasons = append(slices.Clone(rd.Reasons), err.Error())
 		return nil
 	}
 	rd.Exhausted = kind // with a Plan: the declared edge, recorded by noteExhausted
@@ -2828,9 +2862,9 @@ func (c *cycle) stopPlan(in *instance) (EdgePlan, error) {
 	if r == nil {
 		return EdgePlan{}, fmt.Errorf("state %s has no retry policy", in.Cur)
 	}
-	u := r.exhausted
-	if in.Exhausted == ExhaustedStalled && r.stalled != nil {
-		u = *r.stalled
+	u, err := c.resolveExhausted(in, in.node(), r, in.Exhausted)
+	if err != nil {
+		return EdgePlan{}, err
 	}
 	return c.planOf(in, u)
 }
@@ -2841,10 +2875,11 @@ func (c *cycle) stopEdge(in *instance) string {
 	if r == nil {
 		return ""
 	}
-	if in.Exhausted == ExhaustedStalled && r.stalled != nil {
-		return r.stalled.e.label
+	u, err := c.resolveExhausted(in, in.node(), r, in.Exhausted)
+	if err != nil || u.e == nil {
+		return ""
 	}
-	return r.exhausted.e.label
+	return u.e.label
 }
 
 // routeTo sets rd's plan to the edge u takes.
@@ -2862,7 +2897,7 @@ func (c *cycle) routeTo(in *instance, rd *RefusedData, u edgeUse) error {
 func (c *cycle) exhaust(in *instance, n *node, reason string) error {
 	rd := RefusedData{Reasons: []string{reason}}
 	if r := retryOf(n); r != nil {
-		if err := c.exhausted(in, n, &rd, r.exhausted, ExhaustedBudget); err != nil {
+		if err := c.exhausted(in, n, &rd, r, ExhaustedBudget); err != nil {
 			return err
 		}
 	} else {

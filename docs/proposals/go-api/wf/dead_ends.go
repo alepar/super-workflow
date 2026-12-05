@@ -331,7 +331,9 @@ func triggersOf(n *node) []trigger {
 		if offersRecovery(n) {
 			why += "; the coordinator is offered a restart first"
 		}
-		add(trigger{u: r.exhausted, what: fmt.Sprintf("attempts exhausted (≤%s)", r.max), single: single, why: why, failure: true})
+		for _, u := range r.exhaustedUses() {
+			add(trigger{u: u, what: fmt.Sprintf("attempts exhausted (≤%s)", r.max), single: single, why: why, failure: true})
+		}
 		if r.stalled != nil {
 			add(trigger{u: *r.stalled, what: fmt.Sprintf("stalled after %d unchanged attempts", r.noProgress), single: "no", why: "repeated attempts", failure: true})
 		}
