@@ -402,18 +402,25 @@ func (k *spawnGraphKind) triggers(n *node) []trigger {
 	}
 	if k.partial != nil && k.join != nil {
 		single, why := "yes", "a node or source failure takes it"
-		if k.join.kind == "all_settled" {
-			single, why = "no", "a source failure or sibling cancel takes it"
-		}
 		templates := k.childDefs()
-		out = append(out, trigger{u: *k.partial, what: "join partial (" + k.join.String() + ")", single: single, why: why,
-			causes: func(w *deadEndWalk, parent DefView) []DeadEnd {
-				var ds []DeadEnd
-				for _, child := range templates {
-					ds = append(ds, w.routesInto(childView(parent, child), func(t *node) bool { return t.kind.(*terminalKind).outcome != Success })...)
-				}
-				return ds
-			}})
+		nodeCauses := func(w *deadEndWalk, parent DefView) []DeadEnd {
+			var ds []DeadEnd
+			for _, child := range templates {
+				ds = append(ds, w.routesInto(childView(parent, child), func(t *node) bool { return t.kind.(*terminalKind).outcome != Success })...)
+			}
+			return ds
+		}
+		var causes func(*deadEndWalk, DefView) []DeadEnd
+		switch {
+		case k.join.kind == "all_settled" && k.sibling == CancelSiblings:
+			single, why = "yes", "a source failure or one node failure (CancelSiblings) takes it"
+			causes = nodeCauses
+		case k.join.kind == "all_settled":
+			single, why = "no", "only a source failure takes it under ContinueSiblings"
+		default:
+			causes = nodeCauses
+		}
+		out = append(out, trigger{u: *k.partial, what: "join partial (" + k.join.String() + ")", single: single, why: why, causes: causes})
 	}
 	for _, class := range sortedClasses(k.byClass) {
 		out = append(out, trigger{u: k.byClass[class], what: "class " + class.String(), single: "no", why: "the SpawnGraph's own " + class.String() + " result", failure: true})

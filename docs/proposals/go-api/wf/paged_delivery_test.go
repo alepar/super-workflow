@@ -716,3 +716,49 @@ func TestPagedDeliveryRegistrationDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestWholeFetchCoverage(t *testing.T) {
+	type wholeWork struct{}
+	d := wf.New("whole-coverage")
+	a := wf.NewAgent[wholeWork, eOut](d).ReadsFetchCoverage()
+	done := wf.NewTerminal[eDone](d, wf.Success)
+	bad := wf.NewTerminal[eBad](d, wf.Stopped)
+	a.Spec(wf.PromptText("Work."), wf.Retry[wholeWork](wf.Const(1), a.To(bad, "exhausted")))
+	okEdge, badEdge := a.To(done, "ok"), a.To(bad, "bad")
+	var routeCov wf.FetchCoverage
+	var routeOK bool
+	a.Route(func(_ eOut, c wf.Ctx) wf.Edge[wholeWork] {
+		routeCov, routeOK = wf.FetchCoverageOf(c, a)
+		if routeOK && routeCov.Prompt.Complete() {
+			return okEdge
+		}
+		return badEdge
+	}, okEdge, badEdge)
+	d.OnFailure(wf.Blocked, bad)
+
+	h := newHarnessOpts(t, d, nil, wf.EngineOptions{})
+	run, ins := handOneUnit(t, h, d)
+	e := h.e.(*wf.Engine)
+	if err := e.Started(run, ins.Name, claim("child")); err != nil {
+		t.Fatal(err)
+	}
+	// Before any fetch, coverage is unknown.
+	if f, ok, err := e.UnitCoverage(run, ins.Name); err != nil || ok {
+		t.Fatalf("before fetch: UnitCoverage = %+v, %v, %v; want unknown", f, ok, err)
+	}
+	// Single-shot whole fetch reports 1 of 1 complete coverage.
+	if _, err := e.PromptFetchWhole(run, ins.Name, "", ha.Caller{}); err != nil {
+		t.Fatal(err)
+	}
+	f, ok, err := e.UnitCoverage(run, ins.Name)
+	if err != nil || !ok || f.Unit != ins.Name || f.Prompt.Pages != 1 || f.Prompt.Fetched != 1 || !f.Prompt.Complete() {
+		t.Fatalf("after PromptFetchWhole: UnitCoverage = %+v, %v, %v; want 1/1 complete", f, ok, err)
+	}
+	if res, err := e.Done(run, ins.Name, wf.Submission{Output: json.RawMessage(`{"V":"ok"}`)}); err != nil || res.Class != wf.Accepted {
+		t.Fatalf("Done = %+v, %v", res, err)
+	}
+	if !routeOK || routeCov.Prompt.Pages != 1 || routeCov.Prompt.Fetched != 1 || !routeCov.Prompt.Complete() {
+		t.Fatalf("FetchCoverageOf in route = %+v, %v; want 1/1 complete", routeCov, routeOK)
+	}
+	statusOf(t, h.status(run), wf.RunEnded, "eDone")
+}

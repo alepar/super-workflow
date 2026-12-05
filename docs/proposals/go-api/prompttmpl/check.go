@@ -358,6 +358,10 @@ func (c *checker) checkPlacement(n node, kind Kind, p placement) {
 		if p.shell {
 			c.issue(InvalidPlacement, n.pos, "a shell fence requires explicit shell words")
 		}
+	case Enum, Commit:
+		if p.shell || !p.fence && !p.allInlineCode && (p.inlineCode || p.unsafeInline) {
+			c.issue(InvalidPlacement, n.pos, "the value cannot be placed in this code context")
+		}
 	default:
 		if p.shell || !p.fence && (p.inlineCode || p.unsafeInline) {
 			c.issue(InvalidPlacement, n.pos, "the value cannot be placed in this code context")

@@ -1,6 +1,7 @@
 package wf_test
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
@@ -272,5 +273,36 @@ func TestLintExecUnboundPlaceholder(t *testing.T) {
 	got = lines(d.LintExec("network"))
 	if len(got) != 1 || !strings.HasPrefix(got[0], unbound("execFileSync")) {
 		t.Fatalf("exec lint with the entry's network param = %q, want only {execFileSync} unbound", got)
+	}
+}
+
+func TestCLILintRunsLintExec(t *testing.T) {
+	d := wf.New("cli-exec-lint")
+	read := shell.Observe(shell.Run("echo", "{unboundParam}").In("{workdir}"))
+	r := wf.NewCompute[xdRead, bool](d, func(c wf.Ctx) (bool, error) { _, err := wf.Observed(c, read); return true, err }).Observes(read)
+	done := wf.NewTerminal[xaDone](d, wf.Success)
+	r.Retry(wf.Retry[xdRead](wf.Const(1), r.To(done, "unavailable")))
+	end := r.To(done, "read")
+	r.Route(func(bool, wf.Ctx) wf.Edge[xdRead] { return end }, end)
+
+	if ps := d.LintServed(); len(ps) != 0 {
+		t.Fatalf("LintServed = %v, want none (exec-only error)", ps)
+	}
+
+	var out, errOut bytes.Buffer
+	code := wf.CLI(wf.MainConfig{Defs: []wf.Registration{{Def: d}}}, []string{"lint", d.Name()}, &out, &errOut)
+	if code != 2 {
+		t.Fatalf("CLI lint exit = %d, want 2; stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(errOut.String(), string(wf.RuleExecUnbound)) {
+		t.Fatalf("CLI lint stderr = %q, want %s", errOut.String(), wf.RuleExecUnbound)
+	}
+
+	// Supplying the param on the Registration satisfies LintExec.
+	out.Reset()
+	errOut.Reset()
+	code = wf.CLI(wf.MainConfig{Defs: []wf.Registration{{Def: d, Params: []wf.ParamSpec{{Name: "unboundParam"}}}}}, []string{"lint", d.Name()}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("CLI lint with registered param exit = %d, want 0; stderr=%q", code, errOut.String())
 	}
 }

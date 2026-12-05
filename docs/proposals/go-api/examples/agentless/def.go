@@ -72,6 +72,7 @@ func repairChild() wf.Child[Suspect, Candidate] {
 // Definition builds the pipeline.
 func Definition() *wf.Def {
 	d := wf.New("agentless")
+	d.Param("candidate")
 	exits := wf.NewEnum(d, "validate-exit", validated, noneGreen)
 
 	localize := wf.NewAgent[Localize, Suspects](d)

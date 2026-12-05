@@ -60,13 +60,16 @@ func FetchCoverageOf[S, O any](c Ctx, a *Agent[S, O]) (FetchCoverage, bool) {
 	return *f, true
 }
 
-// unitCoverage counts what was served of u's feed; nil without one.
+// unitCoverage counts what was served of u's feed, or {1, 1} for a single-shot
+// whole-prompt fetch; nil without either.
 func unitCoverage(u *unit) *FetchCoverage {
-	p := feedOf(u)
-	if p == nil {
-		return nil
+	if p := feedOf(u); p != nil {
+		return &FetchCoverage{Unit: u.Name, Prompt: PageCoverage{Pages: len(p.Pages), Fetched: len(u.Served)}}
 	}
-	return &FetchCoverage{Unit: u.Name, Prompt: PageCoverage{Pages: len(p.Pages), Fetched: len(u.Served)}}
+	if u != nil && u.Whole {
+		return &FetchCoverage{Unit: u.Name, Prompt: PageCoverage{Pages: 1, Fetched: 1}}
+	}
+	return nil
 }
 
 // fetchCoverageValue serves the fetchCoverage read: the accepted attempt's

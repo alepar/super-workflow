@@ -2,6 +2,7 @@ package wf_test
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -263,5 +264,22 @@ func TestAnAdoptionChecksTheAssetsOfAnUnpinnedParent(t *testing.T) {
 	}
 	if got := len(h.records(run)); got != n {
 		t.Fatalf("the refused adoption changed the journal: %d records, was %d", got, n)
+	}
+}
+
+func TestAssetsMismatchErrorNamesBothRoots(t *testing.T) {
+	oldRoot, newRoot := pinRoot(t, "OLD"), pinRoot(t, "NEW")
+	v1 := pinDef(oldRoot)
+	h := newHarnessOpts(t, v1, nil, wf.EngineOptions{RunID: "pin-mismatch", Assets: oldRoot})
+	run := h.run(v1, nil)
+	h.next(run)
+
+	e := wf.NewEngine(h.j, h.reg, wf.EngineOptions{Defs: []*wf.Def{v1}, Assets: newRoot})
+	_, err := e.Next(run, "1")
+	if !errors.Is(err, wf.ErrDefChanged) {
+		t.Fatalf("Next with mismatched --assets = %v, want ErrDefChanged", err)
+	}
+	if !strings.Contains(err.Error(), oldRoot) || !strings.Contains(err.Error(), newRoot) {
+		t.Fatalf("mismatch error %q must name both recorded (%q) and requested (%q) asset roots", err.Error(), oldRoot, newRoot)
 	}
 }

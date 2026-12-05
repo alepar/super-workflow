@@ -210,3 +210,79 @@ func TestDeadEndsCommand(t *testing.T) {
 		}
 	}
 }
+
+type (
+	deGraph struct{}
+	deMap   struct{}
+)
+
+func TestDeadEndsRespectsContinueSiblings(t *testing.T) {
+	child := chChild()
+	buildGraph := func(name string, join wf.JoinPolicy, sibling wf.SiblingPolicy) *wf.Def {
+		d := wf.New(name)
+		g := wf.NewSpawnGraph[deGraph](d, func(wf.Ctx) (wf.GraphSpec, error) { return wf.GraphSpec{}, nil })
+		done := wf.NewTerminal[deDone](d, wf.Success)
+		stop := wf.NewTerminal[deStop](d, wf.Stopped)
+		g.Template("work", child.Def()).
+			Bounds(wf.GraphBounds{MaxNodes: 4, MaxDepth: 2}).
+			OnSiblingFailure(sibling).
+			Join(join, g.To(done, "met"), g.To(stop, "partial"))
+		d.OnFailure(wf.Blocked, stop)
+		return d
+	}
+
+	// SpawnGraph AllSettled + ContinueSiblings: child failures settle into met, not partial.
+	ds, err := buildGraph("sg-continue", wf.AllSettled(), wf.ContinueSiblings).DeadEnds(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part := deFind(t, ds, "sg-continue/deGraph", "join partial (all_settled)")
+	if part.Single != "no" || len(part.Causes) != 0 {
+		t.Errorf("SpawnGraph AllSettled+ContinueSiblings partial = %+v, want Single=no and no child causes", part)
+	}
+
+	// SpawnGraph AllSettled + CancelSiblings: one child failure cancels siblings and takes partial.
+	ds, err = buildGraph("sg-cancel", wf.AllSettled(), wf.CancelSiblings).DeadEnds(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part = deFind(t, ds, "sg-cancel/deGraph", "join partial (all_settled)")
+	if part.Single != "yes" || len(part.Causes) == 0 {
+		t.Errorf("SpawnGraph AllSettled+CancelSiblings partial = %+v, want Single=yes and child causes", part)
+	}
+
+	// SpawnGraph AllOK + ContinueSiblings: one child failure still takes partial.
+	ds, err = buildGraph("sg-allok", wf.AllOK(), wf.ContinueSiblings).DeadEnds(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part = deFind(t, ds, "sg-allok/deGraph", "join partial (all_ok)")
+	if part.Single != "yes" || len(part.Causes) == 0 {
+		t.Errorf("SpawnGraph AllOK+ContinueSiblings partial = %+v, want Single=yes and child causes", part)
+	}
+
+	// Map Quorum + ContinueSiblings vs CancelSiblings.
+	buildMap := func(name string, sibling wf.SiblingPolicy) *wf.Def {
+		d := wf.New(name)
+		m := wf.NewMap[deMap, chItem, string, chRes](d, chItems(1, 2), func(i chItem) string { return string(rune('0' + i.N)) }, chChild())
+		done := wf.NewTerminal[deDone](d, wf.Success)
+		stop := wf.NewTerminal[deStop](d, wf.Stopped)
+		m.Parallel(2).OnSiblingFailure(sibling).Join(wf.Quorum(2), m.To(done, "met"), m.To(stop, "partial"))
+		d.OnFailure(wf.Blocked, stop)
+		return d
+	}
+	ds, err = buildMap("map-continue", wf.ContinueSiblings).DeadEnds(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mp := deFind(t, ds, "map-continue/deMap", "join partial (quorum(2))"); mp.Single != "unknown" {
+		t.Errorf("Map Quorum+ContinueSiblings partial = %+v, want Single=unknown", mp)
+	}
+	ds, err = buildMap("map-cancel", wf.CancelSiblings).DeadEnds(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mp := deFind(t, ds, "map-cancel/deMap", "join partial (quorum(2))"); mp.Single != "yes" {
+		t.Errorf("Map Quorum+CancelSiblings partial = %+v, want Single=yes", mp)
+	}
+}

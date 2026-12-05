@@ -725,6 +725,19 @@ Both resolve scope like `wf.Bound` and require a nonempty value. In prose
 write `{{commit}}` or `{{branch}}` directly, even on a line by itself. The
 renderer chooses code span delimiters that preserve any backticks in the value.
 
+Placement rules by kind:
+
+| Kind | Allowed positions | Rendered form |
+| --- | --- | --- |
+| `UntrustedText`, `{{@json name}}` | Top-level standalone line outside code, headings, lists and quotes | Labeled fenced data block |
+| `Label` (`wf.Label`, `prompt:"label"`) | Ordinary prose or list item (not fences, headings, inline code or links) | Single inline code span |
+| `ShellWord`, `ShellWords` (`wf.ShellBound`, `wf.ShellWords`) | Bare argument position inside a POSIX shell code fence | POSIX-quoted shell words |
+| `AuthorText` | Prose, list, heading or non-shell code fence (not shell fences); top-level standalone line inside `{{#shared}}` | Verbatim Markdown (data block in `#shared`) |
+| `Enum`, `Commit` (`wf.BoundCommit`) | Prose, non-shell code fence, or inline code span (not shell fences or unsafe inline contexts outside inline code) | Inline code span in prose; bare value inside inline code or non-shell fence |
+| `Path`, `Branch`, `ID`, `Flag` | Prose or non-shell code fence (not shell fences, inline code spans or unsafe inline contexts) | Inline code span in prose; bare value in non-shell fence |
+| `Record`, `List`, `JSON` | Not directly interpolatable; select a field (`{{x.f}}`), `#each` or `{{@json x}}` | — |
+| Engine slots (`{{@contract}}`, `{{@submission}}`, `{{@artifacts}}`, `{{@inputs}}`), `{{> include}}`, `{{#shared}}` | Top-level standalone line outside code (`{{@contract}}` is the only slot allowed in `#shared`) | Engine-rendered block |
+
 An include such as `{{> review/common}}` reads `review/common.tmpl.md` under the
 same root. `{{> review/common#scope}}` includes the declared `scope` section.
 The definition hash includes files reached by these includes. Use

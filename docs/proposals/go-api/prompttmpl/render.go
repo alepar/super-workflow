@@ -603,7 +603,7 @@ func (r *renderer) interpolate(ch checkedNode, value any, typ *Type) error {
 		return nil
 	default:
 		text, _ = scalarEnumCase(value)
-		if !place.fence {
+		if !place.fence && !place.inlineCode {
 			text = inlineCode(text)
 		}
 	}

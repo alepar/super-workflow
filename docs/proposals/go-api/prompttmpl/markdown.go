@@ -14,6 +14,7 @@ import (
 // reaches it, while a required placement must hold along every branch.
 type placement struct {
 	fence, shell, heading, inlineCode, standalone bool
+	allInlineCode                                 bool
 	container, lineStart, unsafeInline            bool
 	indentedCode                                  bool
 	literalShellWord                              bool
@@ -229,13 +230,14 @@ func asciiLetter(b byte) bool {
 }
 
 func (s markdownState) placement(n node) placement {
-	p := placement{standalone: true, literalShellWord: true}
+	p := placement{standalone: true, allInlineCode: true, literalShellWord: true}
 	for _, c := range s.cursors() {
 		where := c.placement(n)
 		p.fence = p.fence || where.fence
 		p.shell = p.shell || where.shell
 		p.heading = p.heading || where.heading
 		p.inlineCode = p.inlineCode || where.inlineCode
+		p.allInlineCode = p.allInlineCode && where.inlineCode
 		p.container = p.container || where.container
 		p.unsafeInline = p.unsafeInline || where.unsafeInline
 		p.standalone = p.standalone && where.standalone

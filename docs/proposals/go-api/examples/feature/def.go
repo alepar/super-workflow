@@ -81,7 +81,7 @@ type Summary struct {
 }
 
 type verifiedTree struct {
-	VerifiedHead          string
+	VerifiedHead          string `pattern:"^[0-9a-f]{40}$"`
 	PassedBefore, Repairs int
 }
 type verificationSnapshot struct {

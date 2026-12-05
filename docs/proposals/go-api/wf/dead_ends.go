@@ -402,6 +402,10 @@ func (k *mapKind) triggers(*node) []trigger {
 		switch k.join.kind {
 		case "all_ok", "all_settled":
 			single, why = "yes", "one child not ending in success takes it"
+		case "quorum":
+			if k.sibling == CancelSiblings {
+				single, why = "yes", "one child failing cancels siblings under CancelSiblings"
+			}
 		case "predicate":
 			why = "the join predicate decides"
 		}

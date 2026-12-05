@@ -102,28 +102,55 @@ func Main(defs ...*Def) {
 }
 
 func run(args []string, defs []*Def, stdout, stderr io.Writer) int {
-	defs = append([]*Def{}, defs...)
-	sort.SliceStable(defs, func(i, j int) bool { return defs[i].name < defs[j].name })
+	regs := make([]Registration, len(defs))
+	for i, d := range defs {
+		regs[i] = Registration{Def: d}
+	}
+	return runRegs(args, regs, stdout, stderr)
+}
+
+func regParamNames(r Registration) []string {
+	if len(r.Required) == 0 && len(r.Params) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(r.Required)+len(r.Params))
+	out = append(out, r.Required...)
+	for _, p := range r.Params {
+		if p.Name != "" {
+			out = append(out, p.Name)
+		}
+	}
+	return out
+}
+
+func runRegs(args []string, regs []Registration, stdout, stderr io.Writer) int {
+	regs = append([]Registration{}, regs...)
+	sort.SliceStable(regs, func(i, j int) bool { return regs[i].Def.name < regs[j].Def.name })
 	cmd := "graph"
 	if len(args) > 0 {
 		cmd = args[0]
 	}
 	if len(args) > 1 {
-		var sel []*Def
-		for _, d := range defs {
-			if d.name == args[1] {
-				sel = append(sel, d)
+		var sel []Registration
+		for _, r := range regs {
+			if r.Def.name == args[1] {
+				sel = append(sel, r)
 			}
 		}
 		if len(sel) == 0 {
 			fmt.Fprintf(stderr, "unknown definition %s\n", args[1])
 			return 2
 		}
-		defs = sel
+		regs = sel
 	}
 	bad := false
-	for _, d := range defs {
-		if ps := d.LintServed(); len(ps) > 0 {
+	for _, r := range regs {
+		d := r.Def
+		ps := d.LintServed()
+		if cmd == "lint" {
+			ps = append(ps, d.LintExec(regParamNames(r)...)...)
+		}
+		if len(ps) > 0 {
 			bad = true
 			fmt.Fprintf(stderr, "lint %s: %d problem(s)\n", d.name, len(ps))
 			for _, p := range ps {
@@ -134,7 +161,8 @@ func run(args []string, defs []*Def, stdout, stderr io.Writer) int {
 	if bad {
 		return 2
 	}
-	for i, d := range defs {
+	for i, r := range regs {
+		d := r.Def
 		switch cmd {
 		case "lint":
 			fmt.Fprintf(stdout, "lint %s: ok\n", d.name)

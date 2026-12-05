@@ -29,6 +29,26 @@ simulations. Keep inputs and generated files in their run or workspace paths.
 Prefer `wf.PromptTemplate("{assets}/step.tmpl.md", inputs...)` for non-trivial prompts so
 `wf prompt check` and `wf prompt render` validate placeholders, `wf.BoundPath` /
 `wf.BoundCommit` / `wf.BoundBranch` / `wf.ShellBound`, and contracts offline.
+Template placement rules by kind:
+- `UntrustedText` and `{{@json name}}` must occupy a top-level standalone line outside
+  code, headings, lists and quotes (rendered as a labeled fenced data block).
+- `Label` (`wf.Label`, `prompt:"label"`) belongs in ordinary prose or a list item (not
+  fences, headings, inline code or links); it renders as an inline code span.
+- `ShellWord` and `ShellWords` (`wf.ShellBound`, `wf.ShellWords`) belong only at bare
+  argument positions inside a POSIX shell code fence.
+- `AuthorText` works in prose, headings, lists or non-shell fences (never shell fences);
+  inside `{{#shared}}` it must occupy a top-level standalone line.
+- `Enum` and `Commit` (`wf.BoundCommit`) work in prose, non-shell fences, or inline code
+  spans (such as `` `{{mode}}` `` or `` `git show {{commit}}` ``): the renderer wraps them
+  in backticks in prose and emits them bare inside inline code or non-shell fences.
+- `Path`, `Branch`, `ID` and `Flag` work in prose or non-shell fences, not inside backticks
+  or shell fences — write `{{path}}` bare in prose and let the renderer choose safe
+  code-span delimiters.
+- `Record`, `List` and `JSON` cannot be interpolated directly; select a field, loop with
+  `{{#each}}`, or render with `{{@json name}}`.
+- Engine slots (`{{@contract}}`, `{{@submission}}`, `{{@artifacts}}`, `{{@inputs}}`),
+  includes (`{{> file}}`) and `{{#shared}}` markers must occupy top-level standalone lines
+  outside code.
 A new run prefers a skills tree installed in the workspace over the global default when
 that tree holds every declared asset; pass `--assets` to pick one.
 

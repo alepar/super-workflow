@@ -293,11 +293,7 @@ type Subcommand struct {
 
 // inspect runs an inspection verb over the registered definitions.
 func inspect(c *cli, row Subcommand, args []string) int {
-	defs := make([]*Def, len(c.cfg.Defs))
-	for i, r := range c.cfg.Defs {
-		defs[i] = r.Def
-	}
-	return run(append([]string{row.Name}, args...), defs, c.stdout, c.stderr)
+	return runRegs(append([]string{row.Name}, args...), c.cfg.Defs, c.stdout, c.stderr)
 }
 
 // version prints this binary's build stamp, the one a run it creates records.
