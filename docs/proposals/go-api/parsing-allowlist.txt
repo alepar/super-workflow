@@ -350,7 +350,7 @@ call	wf/main_headless.go	cli.headlessCheck	strings.Cut	1	F7 headless spawn rules
 call	wf/main_headless.go	cli.headlessCheck	strings.Join	1	F7 headless spawn rules
 call	wf/main_headless.go	cli.setupCodexRules	strings.Split	1	F7 headless spawn rules
 call	wf/main_headless.go	cli.setupCodexRules	strings.SplitN	1	F7 headless spawn rules
-call	wf/main_headless.go	defineHeadlessFlags	strings.Cut	2	F7 headless spawn rules
+call	wf/main_headless.go	defineHeadlessFlags	strings.Cut	1	F7 headless spawn rules
 call	wf/main_headless.go	defineHeadlessFlags	strings.Join	2	F7 headless spawn rules
 call	wf/main_manufacture.go	cli.manufacture	strings.HasPrefix	1	dev synthetic-run tool (audit: skimmed)
 call	wf/main_manufacture.go	cli.manufactureStart	strings.Cut	1	dev synthetic-run tool (audit: skimmed)

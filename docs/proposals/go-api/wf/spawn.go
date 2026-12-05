@@ -356,7 +356,11 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			if split && c.forks(target) != nil && !d.Writable && u.firstChild(claim) {
 				want := HeadlessSeedData{Shared: started.Shared, Harness: target, Model: d.Model, Effort: d.Effort, Workspace: c.workspace(), Program: verified, Home: envValue(env, hl.HeadlessHome())}
 				if want.Program == "" {
-					want.Program = executableOn(envValue(env, "PATH"), hl.HeadlessArgv(harness.HeadlessSpawn{})[0])
+					prog := hl.HeadlessArgv(c.headless().applySpawn(target, harness.HeadlessSpawn{}))[0]
+					if b := c.headless().bin(target); b != "" {
+						prog = b
+					}
+					want.Program = executableOn(envValue(env, "PATH"), prog)
 				}
 				if seed, _ := c.st.seedOf(want); seed.OK && slices.Contains(o.Seeds, seed.Session) {
 					systemFile, forkOf, started.Seed = "", seed.Session, seed.Session
@@ -406,7 +410,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if err := os.WriteFile(briefFile, []byte(brief), 0o600); err != nil {
 			return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write the brief: %w", err))
 		}
-		hs := harness.HeadlessSpawn{Model: d.Model, Effort: d.Effort, Session: session, Workspace: c.workspace(), StateDir: c.e.opts.StateRoot, WF: c.e.opts.Binary, Writable: d.Writable, SystemFile: systemFile, ForkOf: forkOf}
+		hs := c.headless().applySpawn(target, harness.HeadlessSpawn{Model: d.Model, Effort: d.Effort, Session: session, Workspace: c.workspace(), StateDir: c.e.opts.StateRoot, WF: c.e.opts.Binary, Writable: d.Writable, SystemFile: systemFile, ForkOf: forkOf})
 		argv, err := headlessArgv(c.headless(), target, hl, hs, c.run, u.Name)
 		if err != nil {
 			return c.spawnFailed(in, o, started, err)
@@ -528,15 +532,23 @@ func subscriptionLaunch(cfg *HeadlessConfig, target string, hl harness.Headless,
 	}
 	proves := harness.HeadlessProfileFor(target).SubscriptionLogin
 	login, _ := hl.HeadlessLogin()
-	launch := hl.HeadlessArgv(harness.HeadlessSpawn{})
-	if proves == nil || len(login) == 0 || len(launch) == 0 || login[0] != launch[0] {
+	defaultLaunch := hl.HeadlessArgv(harness.HeadlessSpawn{})
+	if proves == nil || len(login) == 0 || len(defaultLaunch) == 0 || login[0] != defaultLaunch[0] {
 		return "", fmt.Errorf("%s, and %s's login check does not prove which kind of login its children run on", asked, target)
 	}
-	bin := executableOn(envValue(env, "PATH"), launch[0])
-	if bin == "" {
-		return "", fmt.Errorf("%s, and %s is not on the child's PATH, so its login cannot be checked", asked, launch[0])
+	launch := hl.HeadlessArgv(cfg.applySpawn(target, harness.HeadlessSpawn{}))
+	prog := launch[0]
+	if b := cfg.bin(target); b != "" {
+		prog = b
 	}
-	login[0] = bin
+	bin := executableOn(envValue(env, "PATH"), prog)
+	if bin == "" {
+		if filepath.IsAbs(prog) {
+			return "", fmt.Errorf("%s, and %s is not an executable file, so its login cannot be checked", asked, prog)
+		}
+		return "", fmt.Errorf("%s, and %s is not on the child's PATH, so its login cannot be checked", asked, prog)
+	}
+	login, _ = harness.HeadlessLoginArgv(hl, bin)
 	if out, code := loginCheck(login, env, dir); !proves(out, code) {
 		return "", fmt.Errorf("%s, and %s (run as the child would run it, in %s) does not report a subscription login (exit %d): log in to %s with your subscription, or start a run with --subscription-only=false", asked, bin, dir, code, target)
 	}
@@ -546,9 +558,24 @@ func subscriptionLaunch(cfg *HeadlessConfig, target string, hl harness.Headless,
 // loginCheck runs a login check (a var: a test seam).
 var loginCheck = runCheckIn
 
-// executableOn is the absolute path of the first executable file named
-// name in the directories of the PATH value path; "" when there is none.
+// executableOn is the absolute path of name when name is an absolute path to
+// an executable file, or of the first executable file named name in the
+// absolute directories of the PATH value path when name is a bare name; ""
+// when there is none (including relative paths containing a separator).
 func executableOn(path, name string) string {
+	if name == "" {
+		return ""
+	}
+	if filepath.IsAbs(name) {
+		p := filepath.Clean(name)
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0 {
+			return p
+		}
+		return ""
+	}
+	if filepath.Base(name) != name {
+		return ""
+	}
 	for _, dir := range filepath.SplitList(path) {
 		if !filepath.IsAbs(dir) {
 			continue // a relative entry would resolve against whoever runs it
@@ -596,7 +623,11 @@ func headlessArgv(cfg *HeadlessConfig, target string, hl harness.Headless, s har
 		tmpl = cfg.Cmd[target]
 	}
 	if len(tmpl) == 0 {
-		return hl.HeadlessArgv(s), nil
+		argv := hl.HeadlessArgv(s)
+		if s.Bin != "" && len(argv) > 0 {
+			argv[0] = s.Bin
+		}
+		return argv, nil
 	}
 	var emptyOptional []string
 	for _, kv := range [][2]string{

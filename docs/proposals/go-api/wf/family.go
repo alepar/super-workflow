@@ -30,9 +30,26 @@ type HeadlessConfig struct {
 	// Homes maps a child harness to its login home (its HeadlessHome
 	// variable); unset, the child inherits the coordinator's environment.
 	Homes map[string]string `json:",omitempty"`
+	// Bins maps a child harness to its CLI executable (a bare name on PATH
+	// or an absolute path) in place of the adapter's default, staying on
+	// the built-in launch path (stream reading, seed/fork and subscription
+	// proof remain active).
+	Bins map[string]string `json:",omitempty"`
 	// EnvDrop are more environment names (a trailing * matches a prefix)
 	// scrubbed from every child, for tools the engine does not know by name.
 	EnvDrop []string `json:",omitempty"`
+	// NoMCP disables login-home MCP servers on headless children where the
+	// harness supports it.
+	NoMCP bool `json:",omitempty"`
+	// MCPConfig, when set, is an absolute path to an MCP configuration file
+	// passed to headless children where the harness supports it.
+	MCPConfig string `json:",omitempty"`
+	// ExtraAllowedTools are additional tool permission rules appended to
+	// the built-in launch's allow list where the harness supports it.
+	ExtraAllowedTools []string `json:",omitempty"`
+	// DisallowedTools are tool permission rules explicitly denied on the
+	// built-in launch where the harness supports it.
+	DisallowedTools []string `json:",omitempty"`
 	// Cmd maps a child harness to a JSON-argv launch template that replaces
 	// the adapter's default; placeholders as headlessPlaceholders lists.
 	Cmd map[string][]string `json:",omitempty"`
@@ -110,6 +127,29 @@ func (cfg *HeadlessConfig) customCmd(h string) []string {
 		return nil
 	}
 	return cfg.Cmd[h]
+}
+
+// bin is the run's configured CLI executable for harness h, "" when it uses
+// the adapter's default (cfg may be nil).
+func (cfg *HeadlessConfig) bin(h string) string {
+	if cfg == nil {
+		return ""
+	}
+	return cfg.Bins[h]
+}
+
+// applySpawn fills base with the run's additive launch controls for harness h
+// (binary pin, MCP policy, and extra allowed or disallowed tools).
+func (cfg *HeadlessConfig) applySpawn(h string, base harness.HeadlessSpawn) harness.HeadlessSpawn {
+	if cfg == nil {
+		return base
+	}
+	base.Bin = cfg.Bins[h]
+	base.NoMCP = cfg.NoMCP
+	base.MCPConfig = cfg.MCPConfig
+	base.ExtraAllowedTools = cfg.ExtraAllowedTools
+	base.DisallowedTools = cfg.DisallowedTools
+	return base
 }
 
 // defaultOther is FamilyOther's resolution with no configuration.

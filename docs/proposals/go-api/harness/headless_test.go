@@ -228,3 +228,100 @@ func TestClaudeResolvesAHeadlessChildBySession(t *testing.T) {
 		t.Errorf("an unknown session resolved: %+v", got)
 	}
 }
+
+func TestHeadlessAdditiveLaunchControls(t *testing.T) {
+	t.Run("binary pin in HeadlessArgv and HeadlessLoginArgv", func(t *testing.T) {
+		cl := harness.HeadlessFor("claude")
+		cx := harness.HeadlessFor("codex")
+		if got := cl.HeadlessArgv(harness.HeadlessSpawn{Bin: "/opt/bin/claude", StateDir: "/s"}); got[0] != "/opt/bin/claude" {
+			t.Errorf("claude argv[0] = %q, want /opt/bin/claude", got[0])
+		}
+		if got := cx.HeadlessArgv(harness.HeadlessSpawn{Bin: "/opt/bin/codex", StateDir: "/s"}); got[0] != "/opt/bin/codex" {
+			t.Errorf("codex argv[0] = %q, want /opt/bin/codex", got[0])
+		}
+		login, ok := harness.HeadlessLoginArgv(cl, "/opt/bin/claude")
+		if !slices.Equal(login, []string{"/opt/bin/claude", "auth", "status"}) || !ok([]byte(`{"loggedIn":true}`), 0) {
+			t.Errorf("claude HeadlessLoginArgv = %v", login)
+		}
+		// Original HeadlessLogin slice is unchanged when bin is empty.
+		orig, _ := harness.HeadlessLoginArgv(cl, "")
+		if !slices.Equal(orig, []string{"claude", "auth", "status"}) {
+			t.Errorf("claude default HeadlessLoginArgv = %v", orig)
+		}
+		cxLogin, cxOK := harness.HeadlessLoginArgv(cx, "/opt/bin/codex")
+		if !slices.Equal(cxLogin, []string{"/opt/bin/codex", "login", "status"}) || !cxOK(nil, 0) {
+			t.Errorf("codex HeadlessLoginArgv = %v", cxLogin)
+		}
+	})
+
+	t.Run("MCP policy for claude and codex", func(t *testing.T) {
+		cl := harness.HeadlessFor("claude")
+		cx := harness.HeadlessFor("codex")
+
+		// Claude: NoMCP alone passes --strict-mcp-config.
+		got := cl.HeadlessArgv(harness.HeadlessSpawn{StateDir: "/s", NoMCP: true})
+		if !slices.Contains(got, "--strict-mcp-config") || slices.Contains(got, "--mcp-config") {
+			t.Errorf("claude NoMCP argv = %v", got)
+		}
+		// Claude: MCPConfig alone passes --mcp-config <file>.
+		got = cl.HeadlessArgv(harness.HeadlessSpawn{StateDir: "/s", MCPConfig: "/etc/mcp.json"})
+		if slices.Contains(got, "--strict-mcp-config") || !strings.Contains(strings.Join(got, " "), "--mcp-config /etc/mcp.json") {
+			t.Errorf("claude MCPConfig argv = %v", got)
+		}
+		// Claude: both NoMCP and MCPConfig pass both flags before --permission-mode.
+		got = cl.HeadlessArgv(harness.HeadlessSpawn{StateDir: "/s", NoMCP: true, MCPConfig: "/etc/mcp.json"})
+		joined := strings.Join(got, " ")
+		if !strings.Contains(joined, "--strict-mcp-config --mcp-config /etc/mcp.json --permission-mode") {
+			t.Errorf("claude NoMCP+MCPConfig argv = %s", joined)
+		}
+		// Codex: NoMCP passes -c mcp_servers={}.
+		got = cx.HeadlessArgv(harness.HeadlessSpawn{StateDir: "/s", NoMCP: true, MCPConfig: "/etc/mcp.json"})
+		if !strings.Contains(strings.Join(got, " "), "-c mcp_servers={}") {
+			t.Errorf("codex NoMCP argv = %v", got)
+		}
+	})
+
+	t.Run("additive tool options for claude and seed isolation", func(t *testing.T) {
+		cl := harness.HeadlessFor("claude")
+		s := harness.HeadlessSpawn{
+			Bin:               "/opt/bin/claude",
+			StateDir:          "/s",
+			Workspace:         "/w",
+			WF:                "/bin/wf",
+			NoMCP:             true,
+			MCPConfig:         "/etc/mcp.json",
+			ExtraAllowedTools: []string{"Bash(git *)", "WebSearch"},
+			DisallowedTools:   []string{"WebFetch", "NotebookEdit"},
+		}
+		got := strings.Join(cl.HeadlessArgv(s), " ")
+		for _, want := range []string{
+			"/opt/bin/claude -p",
+			"--strict-mcp-config --mcp-config /etc/mcp.json",
+			"--disallowedTools WebFetch NotebookEdit --permission-mode dontAsk",
+			"Edit(//s/**) Bash(git *) WebSearch",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("claude additive argv lacks %q:\n%s", want, got)
+			}
+		}
+		// Seed launch keeps Bin, MCP policy, and DisallowedTools for cache prefix
+		// parity, but never grants ExtraAllowedTools.
+		seed := s
+		seed.Seed = true
+		gotSeed := strings.Join(cl.HeadlessArgv(seed), " ")
+		for _, want := range []string{
+			"/opt/bin/claude -p",
+			"--strict-mcp-config --mcp-config /etc/mcp.json",
+			"--disallowedTools WebFetch NotebookEdit --settings",
+		} {
+			if !strings.Contains(gotSeed, want) {
+				t.Errorf("claude seed argv lacks %q:\n%s", want, gotSeed)
+			}
+		}
+		for _, forbid := range []string{"Bash(git *)", "WebSearch"} {
+			if strings.Contains(gotSeed, forbid) {
+				t.Errorf("claude seed argv must not include ExtraAllowedTools %q:\n%s", forbid, gotSeed)
+			}
+		}
+	})
+}

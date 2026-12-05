@@ -45,6 +45,9 @@ func headlessChild(c Caller, own string, env Env) (Caller, bool) {
 // HeadlessSpawn is what a headless launch needs beyond the brief, which goes
 // on the child's stdin.
 type HeadlessSpawn struct {
+	// Bin, when set, overrides the CLI executable name (argv[0]) in place
+	// of the adapter's default (a bare name on PATH or an absolute path).
+	Bin       string
 	Model     string
 	Effort    string
 	Session   string // the session id the launch names; "" when the CLI picks its own
@@ -71,6 +74,21 @@ type HeadlessSpawn struct {
 	// and the prompt on stdin as its next turn. Only set for a harness
 	// whose HeadlessProfile.Fork is set.
 	ForkOf string
+	// NoMCP disables login-home MCP servers on the headless child where
+	// the CLI supports it (Claude's --strict-mcp-config, Codex's
+	// -c mcp_servers={}).
+	NoMCP bool
+	// MCPConfig, when set, is an absolute path to an MCP config file
+	// passed to the child CLI where supported (Claude's --mcp-config).
+	// Combined with NoMCP, only the servers in MCPConfig are loaded.
+	MCPConfig string
+	// ExtraAllowedTools are additional tool permission rules appended to
+	// the adapter's default allow list where supported (Claude's
+	// --allowedTools). Ignored on Seed launches.
+	ExtraAllowedTools []string
+	// DisallowedTools are tool permission rules explicitly denied on the
+	// headless child where supported (Claude's --disallowedTools).
+	DisallowedTools []string
 }
 
 // HeadlessFork is how a CLI starts sibling children as copies of one seed
@@ -204,6 +222,19 @@ func HeadlessFor(name string) Headless {
 	return h
 }
 
+// HeadlessLoginArgv is hl.HeadlessLogin() with argv[0] replaced by bin when
+// bin is non-empty, leaving the adapter's default executable otherwise.
+func HeadlessLoginArgv(hl Headless, bin string) ([]string, func([]byte, int) bool) {
+	argv, ok := hl.HeadlessLogin()
+	if bin != "" && len(argv) > 0 {
+		out := make([]string, len(argv))
+		copy(out, argv)
+		out[0] = bin
+		argv = out
+	}
+	return argv, ok
+}
+
 // HeadlessScrub is what the spawn verb removes from the environment it
 // starts a child with: every registered harness's markers (MarkerNames),
 // so no other harness's detection claims the child, and every Headless
@@ -263,7 +294,14 @@ func newUUID() string {
 // second writable root. The rollout id is the child's own thread, which
 // Codex chooses.
 func (codex) HeadlessArgv(s HeadlessSpawn) []string {
-	argv := []string{"codex", "exec", "--skip-git-repo-check", "-s", "workspace-write", "-c", `approval_policy="never"`}
+	bin := s.Bin
+	if bin == "" {
+		bin = "codex"
+	}
+	argv := []string{bin, "exec", "--skip-git-repo-check", "-s", "workspace-write", "-c", `approval_policy="never"`}
+	if s.NoMCP {
+		argv = append(argv, "-c", "mcp_servers={}")
+	}
 	if s.Writable && s.Workspace != "" {
 		argv = append(argv, "-C", s.Workspace, "--add-dir", s.StateDir)
 	} else {
@@ -302,7 +340,11 @@ func (codex) HeadlessLogin() ([]string, func([]byte, int) bool) {
 // works (print mode streams only with --verbose), so the log the spawn
 // verb keeps shows a running child.
 func (claude) HeadlessArgv(s HeadlessSpawn) []string {
-	argv := []string{"claude", "-p"}
+	bin := s.Bin
+	if bin == "" {
+		bin = "claude"
+	}
+	argv := []string{bin, "-p"}
 	if s.Model != "" {
 		argv = append(argv, "--model", s.Model)
 	}
@@ -328,6 +370,16 @@ func (claude) HeadlessArgv(s HeadlessSpawn) []string {
 		// (claudeSeedPrompt) so forked copies inherit it without repeating
 		// --append-system-prompt-file.
 		argv = append(argv, "--append-system-prompt-file", s.SystemFile)
+	}
+	if s.NoMCP {
+		argv = append(argv, "--strict-mcp-config")
+	}
+	if s.MCPConfig != "" {
+		argv = append(argv, "--mcp-config", s.MCPConfig)
+	}
+	if len(s.DisallowedTools) > 0 {
+		argv = append(argv, "--disallowedTools")
+		argv = append(argv, s.DisallowedTools...)
 	}
 	mode := "dontAsk"
 	if s.Writable {
@@ -359,7 +411,8 @@ func (claude) HeadlessArgv(s HeadlessSpawn) []string {
 	// Claude's permission rules read /path as relative to the project and
 	// //path as absolute.
 	abs := "/" + s.StateDir
-	return append(argv, "Read", "Grep", "Glob", "Write("+abs+"/**)", "Edit("+abs+"/**)")
+	argv = append(argv, "Read", "Grep", "Glob", "Write("+abs+"/**)", "Edit("+abs+"/**)")
+	return append(argv, s.ExtraAllowedTools...)
 }
 
 // HeadlessSession: Claude takes a session id of the caller's choosing.

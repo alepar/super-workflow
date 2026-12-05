@@ -168,7 +168,11 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				continue // the unit's own spawn reports the login
 			}
 			if program == "" {
-				program = executableOn(envValue(env, "PATH"), hl.HeadlessArgv(harness.HeadlessSpawn{})[0])
+				prog := hl.HeadlessArgv(c.headless().applySpawn(target, harness.HeadlessSpawn{}))[0]
+				if b := c.headless().bin(target); b != "" {
+					prog = b
+				}
+				program = executableOn(envValue(env, "PATH"), prog)
 			}
 			if program == "" {
 				continue
@@ -198,7 +202,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			if l.data.Session = hl.HeadlessSession(""); l.data.Session == "" {
 				continue // the CLI names its own sessions: there is none to copy by name
 			}
-			argv := hl.HeadlessArgv(harness.HeadlessSpawn{Model: l.data.Model, Effort: l.data.Effort, Session: l.data.Session, Workspace: c.workspace(), StateDir: c.e.opts.StateRoot, WF: c.e.opts.Binary, Seed: true})
+			argv := hl.HeadlessArgv(c.headless().applySpawn(l.data.Harness, harness.HeadlessSpawn{Model: l.data.Model, Effort: l.data.Effort, Session: l.data.Session, Workspace: c.workspace(), StateDir: c.e.opts.StateRoot, WF: c.e.opts.Binary, Seed: true}))
 			argv[0] = l.data.Program
 			base := filepath.Join(runDir(c.run), "prompt", "shared", "seed-"+l.data.Session)
 			l.data.Out, l.data.ErrLog = base+".stdout", base+".stderr"

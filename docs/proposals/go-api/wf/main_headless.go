@@ -22,8 +22,9 @@ import (
 // defineHeadlessFlags are run's flags for its cross-harness children,
 // journaled in run_started as its HeadlessConfig.
 func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
+	cutKV := func(v string) (string, string, bool) { return strings.Cut(v, "=") }
 	fs.Func("family", "coord=harness: the harness FamilyOther means for coordinator harness coord (other=harness: for every coordinator); repeatable", func(v string) error {
-		k, h, ok := strings.Cut(v, "=")
+		k, h, ok := cutKV(v)
 		k, h = normalizeHarness(k), normalizeHarness(h)
 		if !ok || k == "" || h == "" {
 			return fmt.Errorf("want coord=harness, got %q", v)
@@ -38,7 +39,7 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		return nil
 	})
 	fs.Func("family-home", "harness=dir: the login home a child harness runs with (CODEX_HOME, CLAUDE_CONFIG_DIR); unset, it inherits yours; repeatable", func(v string) error {
-		h, dir, ok := strings.Cut(v, "=")
+		h, dir, ok := cutKV(v)
 		h = normalizeHarness(h)
 		if !ok || harness.HeadlessFor(h) == nil || !filepath.IsAbs(dir) {
 			return fmt.Errorf("want harness=absolute-dir for a harness with a headless launch, got %q", v)
@@ -47,6 +48,18 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 			f.headless.Homes = map[string]string{}
 		}
 		f.headless.Homes[h] = dir
+		return nil
+	})
+	fs.Func("family-bin", "harness=path: the CLI executable (bare name on PATH or absolute path) a child harness runs with in place of its default, keeping built-in stream reading, seed/fork and subscription proof; repeatable", func(v string) error {
+		h, bin, ok := cutKV(v)
+		h = normalizeHarness(h)
+		if !ok || harness.HeadlessFor(h) == nil || bin == "" || (!filepath.IsAbs(bin) && filepath.Base(bin) != bin) {
+			return fmt.Errorf("want harness=name-or-absolute-path for a harness with a headless launch, got %q", v)
+		}
+		if f.headless.Bins == nil {
+			f.headless.Bins = map[string]string{}
+		}
+		f.headless.Bins[h] = bin
 		return nil
 	})
 	fs.Func("child-env-drop", "NAME or PREFIX*: an environment variable scrubbed from every headless child, beyond the harnesses' own session identities; repeatable", func(v string) error {
@@ -72,6 +85,28 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		return nil
 	})
 	fs.BoolVar(&f.headless.SubscriptionOnly, "subscription-only", false, "keep headless children on their harness's subscription login: scrub the API-key and provider variables that switch a CLI to metered billing, and refuse every child harness whose own login check does not prove a subscription login (codex, and any --headless-cmd launch, among them)")
+	fs.BoolVar(&f.headless.NoMCP, "headless-no-mcp", false, "disable login-home MCP servers on headless children where the harness supports it")
+	fs.Func("headless-mcp-config", "file: absolute path to an MCP configuration file passed to headless children where the harness supports it", func(v string) error {
+		if !filepath.IsAbs(v) {
+			return fmt.Errorf("want an absolute path, got %q", v)
+		}
+		f.headless.MCPConfig = v
+		return nil
+	})
+	fs.Func("headless-allow-tool", "rule: additional tool permission rule appended to a headless child's built-in allow list; repeatable", func(v string) error {
+		if v == "" {
+			return fmt.Errorf("tool rule must not be empty")
+		}
+		f.headless.ExtraAllowedTools = append(f.headless.ExtraAllowedTools, v)
+		return nil
+	})
+	fs.Func("headless-disallow-tool", "rule: tool permission rule explicitly denied on a headless child's built-in launch; repeatable", func(v string) error {
+		if v == "" {
+			return fmt.Errorf("tool rule must not be empty")
+		}
+		f.headless.DisallowedTools = append(f.headless.DisallowedTools, v)
+		return nil
+	})
 	fs.Func("headless-cmd", "harness=JSON-argv: the launch of that harness's headless children in place of its default; placeholders "+strings.Join(headlessPlaceholders, " "), func(v string) error {
 		h, argv, err := ParseHeadlessCmd(v)
 		if err != nil {
@@ -87,7 +122,9 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 
 // orNil is cfg, or nil when it sets nothing.
 func (cfg HeadlessConfig) orNil() *HeadlessConfig {
-	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 && !cfg.SubscriptionOnly && cfg.All == "" && cfg.HandleEnv == "" {
+	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.Bins) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 &&
+		!cfg.SubscriptionOnly && cfg.All == "" && cfg.HandleEnv == "" &&
+		!cfg.NoMCP && cfg.MCPConfig == "" && len(cfg.ExtraAllowedTools) == 0 && len(cfg.DisallowedTools) == 0 {
 		return nil
 	}
 	return &cfg
@@ -137,14 +174,21 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 		d.Why = "it has no headless launch"
 		return d
 	}
-	argv := hl.HeadlessArgv(harness.HeadlessSpawn{})
+	argv := hl.HeadlessArgv(cfg.applySpawn(child, harness.HeadlessSpawn{}))
+	if b := cfg.bin(child); b != "" && len(argv) > 0 {
+		argv[0] = b
+	}
 	custom := cfg != nil && len(cfg.Cmd[child]) > 0
 	if custom {
 		argv = cfg.Cmd[child]
 	}
 	bin, err := exec.LookPath(argv[0])
 	if err != nil {
-		d.Why, d.Fix = fmt.Sprintf("%s is not on PATH", argv[0]), fmt.Sprintf("install the %s CLI, or pass run --headless-cmd %s=<JSON argv>", child, child)
+		if filepath.IsAbs(argv[0]) {
+			d.Why, d.Fix = fmt.Sprintf("%s is not an executable file", argv[0]), fmt.Sprintf("check the path passed to --family-bin %s=..., or install the %s CLI", child, child)
+		} else {
+			d.Why, d.Fix = fmt.Sprintf("%s is not on PATH", argv[0]), fmt.Sprintf("install the %s CLI, or pass run --family-bin %s=<path>", child, child)
+		}
 		return d
 	}
 	env := childEnv(os.Environ(), cfg, child, hl, newHandle()) // what the child itself gets, a handle like its own included
@@ -169,8 +213,7 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 	if out, code := runCheck([]string{bin, "--version"}, env); code == 0 {
 		d.Version, _, _ = strings.Cut(strings.TrimSpace(string(out)), "\n")
 	}
-	login, ok := hl.HeadlessLogin()
-	login[0] = bin
+	login, ok := harness.HeadlessLoginArgv(hl, bin)
 	ran := strings.Join(login, " ")
 	out, code := runCheck(login, env)
 	if !ok(out, code) {
