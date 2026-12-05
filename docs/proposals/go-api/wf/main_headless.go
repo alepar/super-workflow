@@ -107,6 +107,21 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		f.headless.DisallowedTools = append(f.headless.DisallowedTools, v)
 		return nil
 	})
+	fs.Func("headless-sandbox", "mode: sandbox policy for headless children where the harness supports it (read-only, workspace-write, danger-full-access, inherit)", func(v string) error {
+		sb, err := harness.ParseHeadlessSandbox(v)
+		if err != nil {
+			return err
+		}
+		f.headless.Sandbox = sb
+		return nil
+	})
+	fs.Func("headless-profile", "name: configuration profile passed to headless children where the harness supports it", func(v string) error {
+		if v == "" {
+			return fmt.Errorf("profile name must not be empty")
+		}
+		f.headless.Profile = v
+		return nil
+	})
 	fs.Func("headless-cmd", "harness=JSON-argv: the launch of that harness's headless children in place of its default; placeholders "+strings.Join(headlessPlaceholders, " "), func(v string) error {
 		h, argv, err := ParseHeadlessCmd(v)
 		if err != nil {
@@ -124,7 +139,8 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 func (cfg HeadlessConfig) orNil() *HeadlessConfig {
 	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.Bins) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 &&
 		!cfg.SubscriptionOnly && cfg.All == "" && cfg.HandleEnv == "" &&
-		!cfg.NoMCP && cfg.MCPConfig == "" && len(cfg.ExtraAllowedTools) == 0 && len(cfg.DisallowedTools) == 0 {
+		!cfg.NoMCP && cfg.MCPConfig == "" && len(cfg.ExtraAllowedTools) == 0 && len(cfg.DisallowedTools) == 0 &&
+		cfg.Sandbox == "" && cfg.Profile == "" {
 		return nil
 	}
 	return &cfg

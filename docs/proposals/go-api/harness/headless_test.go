@@ -69,7 +69,7 @@ func TestHeadlessArgvAsksForNativeProtections(t *testing.T) {
 		t.Errorf("writable codex argv\n got %s\nwant %s", got, want)
 	}
 	got = strings.Join(harness.HeadlessFor("claude").HeadlessArgv(w), " ")
-	want = `claude -p --model fable --effort high --session-id u-1 --permission-mode auto --add-dir /s --output-format stream-json --verbose --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**)`
+	want = `claude -p --model fable --effort high --session-id u-1 --permission-mode auto --add-dir /s --output-format stream-json --verbose --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**) Write(//w/**) Edit(//w/**)`
 	if got != want {
 		t.Errorf("writable claude argv\n got %s\nwant %s", got, want)
 	}
@@ -322,6 +322,118 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 			if strings.Contains(gotSeed, forbid) {
 				t.Errorf("claude seed argv must not include ExtraAllowedTools %q:\n%s", forbid, gotSeed)
 			}
+		}
+	})
+
+	t.Run("codex sandbox modes and profile", func(t *testing.T) {
+		cx := harness.HeadlessFor("codex")
+
+		// ParseHeadlessSandbox accepts valid modes and rejects unknown ones.
+		for _, valid := range []harness.HeadlessSandbox{
+			harness.SandboxReadOnly,
+			harness.SandboxWorkspaceWrite,
+			harness.SandboxDangerFullAccess,
+			harness.SandboxInherit,
+		} {
+			got, err := harness.ParseHeadlessSandbox(string(valid))
+			if err != nil || got != valid {
+				t.Errorf("ParseHeadlessSandbox(%q) = (%q, %v), want (%q, nil)", valid, got, err, valid)
+			}
+		}
+		for _, bad := range []string{"", "profile", "full-auto", "none"} {
+			if got, err := harness.ParseHeadlessSandbox(bad); err == nil {
+				t.Errorf("ParseHeadlessSandbox(%q) = %q, want error", bad, got)
+			}
+		}
+
+		cases := []struct {
+			name string
+			in   harness.HeadlessSpawn
+			want string
+		}{
+			{
+				name: "default sandbox",
+				in:   harness.HeadlessSpawn{StateDir: "/s"},
+				want: `codex exec --skip-git-repo-check -s workspace-write -c approval_policy="never" -C /s --json -`,
+			},
+			{
+				name: "read-only sandbox",
+				in:   harness.HeadlessSpawn{StateDir: "/s", Sandbox: harness.SandboxReadOnly},
+				want: `codex exec --skip-git-repo-check -s read-only -c approval_policy="never" -C /s --json -`,
+			},
+			{
+				name: "danger-full-access writable",
+				in:   harness.HeadlessSpawn{StateDir: "/s", Workspace: "/w", Writable: true, Sandbox: harness.SandboxDangerFullAccess},
+				want: `codex exec --skip-git-repo-check -s danger-full-access -c approval_policy="never" -C /w --add-dir /s --json -`,
+			},
+			{
+				name: "inherit omits -s",
+				in:   harness.HeadlessSpawn{StateDir: "/s", Workspace: "/w", Writable: true, Sandbox: harness.SandboxInherit},
+				want: `codex exec --skip-git-repo-check -c approval_policy="never" -C /w --add-dir /s --json -`,
+			},
+			{
+				name: "profile with default sandbox",
+				in:   harness.HeadlessSpawn{StateDir: "/s", Profile: "review"},
+				want: `codex exec --skip-git-repo-check -s workspace-write -p review -c approval_policy="never" -C /s --json -`,
+			},
+			{
+				name: "profile with inherit omits -s",
+				in:   harness.HeadlessSpawn{StateDir: "/s", Workspace: "/w", Writable: true, Sandbox: harness.SandboxInherit, Profile: "full-dev"},
+				want: `codex exec --skip-git-repo-check -p full-dev -c approval_policy="never" -C /w --add-dir /s --json -`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := strings.Join(cx.HeadlessArgv(tc.in), " ")
+				if got != tc.want {
+					t.Errorf("got  %s\nwant %s", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("claude writable workspace allowlist", func(t *testing.T) {
+		cl := harness.HeadlessFor("claude")
+
+		// Writable with workspace appends Write(//<ws>/**) and Edit(//<ws>/**) before ExtraAllowedTools.
+		w := harness.HeadlessSpawn{
+			StateDir:          "/s",
+			Workspace:         "/w",
+			Writable:          true,
+			ExtraAllowedTools: []string{"Bash(git *)"},
+		}
+		gotW := strings.Join(cl.HeadlessArgv(w), " ")
+		wantSub := "Write(//s/**) Edit(//s/**) Write(//w/**) Edit(//w/**) Bash(git *)"
+		if !strings.Contains(gotW, wantSub) {
+			t.Errorf("writable claude argv lacks %q:\n%s", wantSub, gotW)
+		}
+
+		// Non-writable does not allow workspace writes or edits.
+		ro := w
+		ro.Writable = false
+		gotRO := strings.Join(cl.HeadlessArgv(ro), " ")
+		for _, forbid := range []string{"Write(//w/**)", "Edit(//w/**)"} {
+			if strings.Contains(gotRO, forbid) {
+				t.Errorf("non-writable claude argv must not include %q:\n%s", forbid, gotRO)
+			}
+		}
+
+		// Seed launch never allows workspace writes or edits even if Writable is set.
+		seed := w
+		seed.Seed = true
+		gotSeed := strings.Join(cl.HeadlessArgv(seed), " ")
+		for _, forbid := range []string{"Write(//w/**)", "Edit(//w/**)"} {
+			if strings.Contains(gotSeed, forbid) {
+				t.Errorf("seed claude argv must not include %q:\n%s", forbid, gotSeed)
+			}
+		}
+
+		// Writable without workspace does not emit malformed empty-path rules.
+		noWS := w
+		noWS.Workspace = ""
+		gotNoWS := strings.Join(cl.HeadlessArgv(noWS), " ")
+		if strings.Contains(gotNoWS, "Write(//**)") || strings.Contains(gotNoWS, "Edit(//**)") {
+			t.Errorf("writable claude argv with empty workspace emitted malformed rule:\n%s", gotNoWS)
 		}
 	})
 }

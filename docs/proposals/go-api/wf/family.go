@@ -50,6 +50,13 @@ type HeadlessConfig struct {
 	// DisallowedTools are tool permission rules explicitly denied on the
 	// built-in launch where the harness supports it.
 	DisallowedTools []string `json:",omitempty"`
+	// Sandbox overrides the headless child's sandbox policy where the
+	// harness supports it (e.g. read-only, workspace-write,
+	// danger-full-access, inherit).
+	Sandbox harness.HeadlessSandbox `json:",omitempty"`
+	// Profile selects a named CLI configuration profile for headless
+	// children where the harness supports it.
+	Profile string `json:",omitempty"`
 	// Cmd maps a child harness to a JSON-argv launch template that replaces
 	// the adapter's default; placeholders as headlessPlaceholders lists.
 	Cmd map[string][]string `json:",omitempty"`
@@ -84,7 +91,15 @@ type HeadlessConfig struct {
 // what childenv drops for a command), where the handle would not arrive,
 // or PATH or HOME, by which the program and its login are found.
 func (cfg *HeadlessConfig) problem() error {
-	if cfg == nil || cfg.HandleEnv == "" {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.Sandbox != "" {
+		if _, err := harness.ParseHeadlessSandbox(string(cfg.Sandbox)); err != nil {
+			return fmt.Errorf("%w: %v", ErrRejected, err)
+		}
+	}
+	if cfg.HandleEnv == "" {
 		return nil
 	}
 	if !validEnvName(cfg.HandleEnv) {
@@ -149,6 +164,8 @@ func (cfg *HeadlessConfig) applySpawn(h string, base harness.HeadlessSpawn) harn
 	base.MCPConfig = cfg.MCPConfig
 	base.ExtraAllowedTools = cfg.ExtraAllowedTools
 	base.DisallowedTools = cfg.DisallowedTools
+	base.Sandbox = cfg.Sandbox
+	base.Profile = cfg.Profile
 	return base
 }
 

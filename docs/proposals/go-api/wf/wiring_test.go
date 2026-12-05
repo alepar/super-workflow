@@ -397,6 +397,8 @@ var wiProbes = map[string]wiProbe{
 	"run --headless-mcp-config":    {"none", "run family-claude --run-id w1 --headless-mcp-config /etc/mcp.json", "run family-claude --run-id w1"},
 	"run --headless-allow-tool":    {"none", "run family-claude --run-id w1 --headless-allow-tool WebSearch", "run family-claude --run-id w1"},
 	"run --headless-disallow-tool": {"none", "run family-claude --run-id w1 --headless-disallow-tool WebFetch", "run family-claude --run-id w1"},
+	"run --headless-sandbox":       {"none", "run family-codex --run-id w1 --headless-sandbox inherit", "run family-codex --run-id w1"},
+	"run --headless-profile":       {"none", "run family-codex --run-id w1 --headless-profile dev", "run family-codex --run-id w1"},
 	"run --headless-cmd":           {"none", `run family-codex --run-id w1 --headless-cmd codex=["x","{model}"]`, "run family-codex --run-id w1"},
 	"spawn --claim":                {"fresh", "spawn w1 --claim 0123456789abcdef", "spawn w1"},
 	"spawn --single-shot":          {"spawnable", "spawn w1 --claim {claim} --single-shot", "spawn w1 --claim {claim}"},

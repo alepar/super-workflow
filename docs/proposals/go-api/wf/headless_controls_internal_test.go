@@ -262,6 +262,9 @@ func TestHeadlessAdditiveFlagsValidationAndOrNil(t *testing.T) {
 		{"mcp-config relative", []string{"run", "x", "--headless-mcp-config", "mcp.json"}, "headless-mcp-config"},
 		{"allow-tool empty", []string{"run", "x", "--headless-allow-tool", ""}, "headless-allow-tool"},
 		{"disallow-tool empty", []string{"run", "x", "--headless-disallow-tool", ""}, "headless-disallow-tool"},
+		{"sandbox unknown", []string{"run", "x", "--headless-sandbox", "bogus"}, "headless-sandbox"},
+		{"sandbox empty", []string{"run", "x", "--headless-sandbox", ""}, "headless-sandbox"},
+		{"profile empty", []string{"run", "x", "--headless-profile", ""}, "headless-profile"},
 	}
 	for _, tc := range badArgs {
 		t.Run(tc.name, func(t *testing.T) {
@@ -279,6 +282,8 @@ func TestHeadlessAdditiveFlagsValidationAndOrNil(t *testing.T) {
 		{MCPConfig: "/etc/mcp.json"},
 		{ExtraAllowedTools: []string{"WebSearch"}},
 		{DisallowedTools: []string{"WebFetch"}},
+		{Sandbox: harness.SandboxInherit},
+		{Profile: "review"},
 	} {
 		if cfg.orNil() == nil {
 			t.Errorf("%+v.orNil() = nil, want non-nil", cfg)
@@ -286,5 +291,61 @@ func TestHeadlessAdditiveFlagsValidationAndOrNil(t *testing.T) {
 	}
 	if (HeadlessConfig{}).orNil() != nil {
 		t.Errorf("zero HeadlessConfig.orNil() != nil")
+	}
+	if err := (&HeadlessConfig{Sandbox: "invalid"}).problem(); !errors.Is(err, ErrRejected) {
+		t.Errorf("invalid HeadlessConfig.Sandbox problem() = %v, want ErrRejected", err)
+	}
+	if err := (&HeadlessConfig{Sandbox: harness.SandboxInherit}).problem(); err != nil {
+		t.Errorf("valid HeadlessConfig.Sandbox problem() = %v, want nil", err)
+	}
+}
+
+func TestHeadlessCodexSandboxAndProfileFlowToSpawn(t *testing.T) {
+	d := New("codex-sandbox-flow")
+	a := NewAgent[ssAsk, ssAnswer](d)
+	done := NewTerminal[ssDone](d, Success)
+	gaveUp := NewTerminal[ssGaveUp](d, Stopped)
+	d.OnFailure(Blocked, gaveUp)
+	d.OnFailure(Unavailable, gaveUp)
+	a.Spec(PromptText("Edit workspace."), Retry[ssAsk](Const(1), a.To(gaveUp, "gave up")))
+	next := a.To(done, "ok")
+	a.Route(func(ssAnswer, Ctx) Edge[ssAsk] { return next }, next)
+	a.Dispatch(OnFamily(FamilyNamed("codex")), ModelTier(TierStrong), Writable())
+
+	var gotArgv []string
+	proc := &seedOKProcess{onStart: func(argv []string, _ string) { gotArgv = slices.Clone(argv) }}
+	root := t.TempDir()
+	ws := t.TempDir()
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	e := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
+		Defs:            []*Def{d},
+		RunID:           "r1",
+		Workspace:       ws,
+		Clock:           func() time.Time { return now },
+		StateRoot:       root,
+		Harness:         "claude",
+		Headless:        &HeadlessConfig{Sandbox: harness.SandboxInherit, Profile: "full-dev"},
+		HeadlessProcess: proc,
+	}).(*Engine)
+	id, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := Coordinator{Harness: "claude", Session: "s1"}
+	ins, err := e.HandOutAs(id, 1, co)
+	if err != nil || len(ins) != 1 || ins[0].Claim == "" {
+		t.Fatalf("want one offer: %v %+v", err, ins)
+	}
+	if _, err := e.SpawnWith(id, ins[0].Claim, co, []string{"PATH=" + t.TempDir()}, SpawnOptions{}); err != nil {
+		t.Fatalf("SpawnWith failed: %v", err)
+	}
+	joined := strings.Join(gotArgv, " ")
+	if strings.Contains(joined, " -s ") {
+		t.Errorf("codex argv with SandboxInherit must omit -s:\n%s", joined)
+	}
+	for _, want := range []string{"-p full-dev", "-C " + ws + " --add-dir " + root} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("codex argv lacks %q:\n%s", want, joined)
+		}
 	}
 }

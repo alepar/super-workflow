@@ -42,6 +42,35 @@ func headlessChild(c Caller, own string, env Env) (Caller, bool) {
 	return c, true
 }
 
+// HeadlessSandbox selects the sandbox policy a headless CLI runs under where
+// supported (Codex's -s / --sandbox). The zero value uses the adapter's
+// built-in default (workspace-write for Codex).
+type HeadlessSandbox string
+
+const (
+	// SandboxDefault uses the adapter's built-in sandbox default.
+	SandboxDefault HeadlessSandbox = ""
+	// SandboxReadOnly confines the child to read-only access.
+	SandboxReadOnly HeadlessSandbox = "read-only"
+	// SandboxWorkspaceWrite confines writes to the child's workspace roots.
+	SandboxWorkspaceWrite HeadlessSandbox = "workspace-write"
+	// SandboxDangerFullAccess disables sandbox write/network confinement.
+	SandboxDangerFullAccess HeadlessSandbox = "danger-full-access"
+	// SandboxInherit omits the CLI's sandbox flag so the child inherits the
+	// sandbox policy from its login home or named Profile.
+	SandboxInherit HeadlessSandbox = "inherit"
+)
+
+// ParseHeadlessSandbox parses a sandbox mode value.
+func ParseHeadlessSandbox(s string) (HeadlessSandbox, error) {
+	switch HeadlessSandbox(s) {
+	case SandboxReadOnly, SandboxWorkspaceWrite, SandboxDangerFullAccess, SandboxInherit:
+		return HeadlessSandbox(s), nil
+	default:
+		return "", fmt.Errorf("unknown headless sandbox %q (want: read-only, workspace-write, danger-full-access, inherit)", s)
+	}
+}
+
 // HeadlessSpawn is what a headless launch needs beyond the brief, which goes
 // on the child's stdin.
 type HeadlessSpawn struct {
@@ -89,6 +118,13 @@ type HeadlessSpawn struct {
 	// DisallowedTools are tool permission rules explicitly denied on the
 	// headless child where supported (Claude's --disallowedTools).
 	DisallowedTools []string
+	// Sandbox overrides the CLI's sandbox policy where supported (Codex's
+	// -s). SandboxDefault uses the adapter's default; SandboxInherit omits
+	// -s so the child inherits its login home or Profile policy.
+	Sandbox HeadlessSandbox
+	// Profile selects a named CLI configuration profile where supported
+	// (Codex's -p / --profile).
+	Profile string
 }
 
 // HeadlessFork is how a CLI starts sibling children as copies of one seed
@@ -287,18 +323,30 @@ func newUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// codex: `codex exec` in its own workspace-write sandbox rooted at the state
-// dir (the workspace stays readable, not writable), approvals never, so no
-// command can escalate; its commands have no network. A writable child's
-// sandbox is rooted at the workspace instead, with the state dir added as a
-// second writable root. The rollout id is the child's own thread, which
-// Codex chooses.
+// codex: `codex exec` in its own workspace-write sandbox by default (or the
+// configured s.Sandbox; SandboxInherit omits -s so Codex inherits its login
+// home or s.Profile policy), rooted at the state dir (the workspace stays
+// readable, not writable), approvals never, so no command can escalate. A
+// writable child's sandbox is rooted at the workspace instead, with the state
+// dir added as a second writable root. The rollout id is the child's own
+// thread, which Codex chooses.
 func (codex) HeadlessArgv(s HeadlessSpawn) []string {
 	bin := s.Bin
 	if bin == "" {
 		bin = "codex"
 	}
-	argv := []string{bin, "exec", "--skip-git-repo-check", "-s", "workspace-write", "-c", `approval_policy="never"`}
+	argv := []string{bin, "exec", "--skip-git-repo-check"}
+	switch s.Sandbox {
+	case SandboxInherit:
+	case SandboxReadOnly, SandboxWorkspaceWrite, SandboxDangerFullAccess:
+		argv = append(argv, "-s", string(s.Sandbox))
+	default:
+		argv = append(argv, "-s", string(SandboxWorkspaceWrite))
+	}
+	if s.Profile != "" {
+		argv = append(argv, "-p", s.Profile)
+	}
+	argv = append(argv, "-c", `approval_policy="never"`)
 	if s.NoMCP {
 		argv = append(argv, "-c", "mcp_servers={}")
 	}
@@ -333,8 +381,9 @@ func (codex) HeadlessLogin() ([]string, func([]byte, int) bool) {
 // the workflow binary, reads, and writes under the state dir. The user's own
 // settings still apply (their allow rules add to it). The brief goes on
 // stdin: --allowedTools is variadic and would swallow a trailing prompt. A
-// writable child runs in the auto permission mode instead: Claude's own
-// classifier decides each tool call the allow list does not name, still
+// writable child runs in the auto permission mode instead and adds workspace
+// Write/Edit rules to --allowedTools so workspace edits do not stall on
+// permission checks; Claude's own classifier decides other tool calls, still
 // without prompting.
 // Its stdout is the stream of its events, one JSON object a line, as it
 // works (print mode streams only with --verbose), so the log the spawn
@@ -412,6 +461,10 @@ func (claude) HeadlessArgv(s HeadlessSpawn) []string {
 	// //path as absolute.
 	abs := "/" + s.StateDir
 	argv = append(argv, "Read", "Grep", "Glob", "Write("+abs+"/**)", "Edit("+abs+"/**)")
+	if s.Writable && s.Workspace != "" {
+		wsAbs := "/" + s.Workspace
+		argv = append(argv, "Write("+wsAbs+"/**)", "Edit("+wsAbs+"/**)")
+	}
 	return append(argv, s.ExtraAllowedTools...)
 }
 

@@ -503,8 +503,14 @@ func TestHeadlessWritableStateStartsAWritableChild(t *testing.T) {
 			t.Fatalf("the run did not end in success:\n%s", j)
 		}
 		argv, _ := e.fake("claude")
-		if got := strings.Join(argv, " "); !strings.Contains(got, "--permission-mode auto") || strings.Contains(got, "dontAsk") {
+		got := strings.Join(argv, " ")
+		if !strings.Contains(got, "--permission-mode auto") || strings.Contains(got, "dontAsk") {
 			t.Errorf("the claude child is not in the auto permission mode: %s", got)
+		}
+		for _, want := range []string{"Write(/" + e.ws + "/**)", "Edit(/" + e.ws + "/**)"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("the writable claude child's --allowedTools lacks %q: %s", want, got)
+			}
 		}
 	})
 }
