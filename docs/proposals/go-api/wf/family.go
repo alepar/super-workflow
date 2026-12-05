@@ -233,6 +233,30 @@ func childTargets(def *Def, coord string, cfg *HeadlessConfig) map[string][]Tier
 	return out
 }
 
+// coordinatorTiers are the tiers used by def's coordinator-owned agent states
+// (those whose family resolves to the coordinator itself, not to a headless
+// child harness), in dispatchTiers order. Under HeadlessConfig.All there are
+// none.
+func coordinatorTiers(def *Def, coord string, cfg *HeadlessConfig) []Tier {
+	used := map[Tier]bool{}
+	for f, tiers := range familyStates(def) {
+		t, ok := resolveFamily(f, coord, cfg)
+		if !ok || t != "" {
+			continue
+		}
+		for _, tier := range tiers {
+			used[tier] = true
+		}
+	}
+	var out []Tier
+	for _, t := range dispatchTiers {
+		if used[t] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 // qualifiedHarness is the harness a --model-map key is qualified with
 // ("codex.strong" -> codex, "strong"), or "" for an unqualified key. Only a
 // registered harness name qualifies: a model with a dot stays a model.

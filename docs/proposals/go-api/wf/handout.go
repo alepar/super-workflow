@@ -333,8 +333,9 @@ func missingTiers(names []string) []Tier {
 }
 
 func (c *cycle) segmentModelsNote(h string, sm SegmentModels) error {
+	ownTiers := coordinatorTiers(c.st.def, h, c.headless())
 	var missing []string
-	for _, t := range collectTiers(c.st.def) {
+	for _, t := range ownTiers {
 		if _, ok := sm.Models[string(t)]; !ok {
 			missing = append(missing, string(t))
 		}
@@ -344,15 +345,17 @@ func (c *cycle) segmentModelsNote(h string, sm SegmentModels) error {
 	switch {
 	case noModel:
 		if sm.From != ModelsFromStart {
-			dg = unresolvedTiersNote(h, missingTiers(missing), sm.From == ModelsFromMap && len(sm.ModelMap) > 0)
+			dg = unresolvedTiersNote(h, missingTiers(missing), sm.From == ModelsFromMap && len(ownKeys(sm.ModelMap)) > 0)
 		}
 	case sm.From == ModelsFromDefaults:
-		i := len(c.st.segments) - 1
-		dg = &DegradedData{Kind: DegradedTiers,
-			Cause:  fmt.Sprintf("the run moved from %s to %s with no --model-map: the earlier map does not carry over to another harness", c.segmentHarness(i-1), h),
-			Action: fmt.Sprintf("%s defaults apply: %s; stop and resume with --model-map to choose", h, tiersOf(sm.Models))}
-		if len(missing) > 0 {
-			dg.Action += fmt.Sprintf("; no model for tier(s) %s: those children run on the session's model", strings.Join(missing, ", "))
+		if len(ownTiers) > 0 {
+			i := len(c.st.segments) - 1
+			dg = &DegradedData{Kind: DegradedTiers,
+				Cause:  fmt.Sprintf("the run moved from %s to %s with no --model-map: the earlier map does not carry over to another harness", c.segmentHarness(i-1), h),
+				Action: fmt.Sprintf("%s defaults apply: %s; stop and resume with --model-map to choose", h, tiersOf(sm.Models))}
+			if len(missing) > 0 {
+				dg.Action += fmt.Sprintf("; no model for tier(s) %s: those children run on the session's model", strings.Join(missing, ", "))
+			}
 		}
 	case len(missing) > 0 && sm.From != ModelsFromStart:
 		dg = unresolvedTiersNote(h, missingTiers(missing), false)

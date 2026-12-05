@@ -1115,8 +1115,12 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 			workspace = pred.Workspace
 		}
 	}
+	headlessCfg := e.opts.Headless
+	if err := headlessCfg.problem(); err != nil {
+		return "", nil, err
+	}
 	harness := resolveHarness(e.opts.Harness)
-	resolved, unresolved, err := resolveTiers(harness, collectTiers(d), modelMap)
+	resolved, unresolved, err := resolveTiers(harness, coordinatorTiers(d, harness, headlessCfg), modelMap)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1127,10 +1131,6 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		if tm.Effort == "" {
 			efforts[t] = EffortHarnessDefault
 		}
-	}
-	headlessCfg := e.opts.Headless
-	if err := headlessCfg.problem(); err != nil {
-		return "", nil, err
 	}
 	childModels, err := childTables(d, harness, modelMap, headlessCfg)
 	if err != nil {
@@ -1147,7 +1147,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 	// those children on the session's own model, and the run says so.
 	var tiersNote *DegradedData
 	if !(e.recordedReplay && e.replayStarted != nil) {
-		tiersNote = unresolvedTiersNote(harness, unresolved, len(modelMap) > 0)
+		tiersNote = unresolvedTiersNote(harness, unresolved, len(ownKeys(modelMap)) > 0)
 	}
 	runDir := ""
 	if e.opts.RunDir != nil {

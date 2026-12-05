@@ -133,6 +133,42 @@ func TestHeadlessLoginChecks(t *testing.T) {
 	}
 }
 
+func TestClaudeAuthStatusJSONTolerance(t *testing.T) {
+	_, login := harness.HeadlessFor("claude").HeadlessLogin()
+	sub := harness.HeadlessProfileFor("claude").SubscriptionLogin
+	cases := []struct {
+		name      string
+		out       string
+		exit      int
+		wantLogin bool
+		wantSub   bool
+	}{
+		{"clean subscription", `{"loggedIn": true, "authMethod": "claude.ai"}` + "\n", 0, true, true},
+		{"clean api key", `{"loggedIn": true, "authMethod": "api_key"}` + "\n", 0, true, false},
+		{"clean logged out", `{"loggedIn": false, "authMethod": "claude.ai"}` + "\n", 0, false, false},
+		{"leading warnings", "Warning: experimental feature\nNote: {unclosed\n" + `{"loggedIn": true, "authMethod": "claude.ai"}` + "\n", 0, true, true},
+		{"leading warnings api key", "Warning: config\n" + `{"loggedIn": true, "authMethod": "api_key"}` + "\n", 0, true, false},
+		{"leading warnings logged out", "Warning: config\n" + `{"loggedIn": false, "authMethod": "claude.ai"}` + "\n", 0, false, false},
+		{"trailing noise", `{"loggedIn": true, "authMethod": "claude.ai"}` + "\nUpdate available: 2.0\n", 0, true, true},
+		{"leading and trailing noise", "Warning: startup\n" + `{"loggedIn": true, "authMethod": "claude.ai"}` + "\nDone.\n", 0, true, true},
+		{"nonzero exit with valid json", "Warning: x\n" + `{"loggedIn": true, "authMethod": "claude.ai"}` + "\n", 1, false, false},
+		{"empty output", "", 0, false, false},
+		{"plain text", "not json\n", 0, false, false},
+		{"malformed json", "{not json", 0, false, false},
+		{"warning with broken braces", "Warning: {broken}\nStill not json\n", 0, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := login([]byte(tc.out), tc.exit); got != tc.wantLogin {
+				t.Errorf("HeadlessLogin(%q, %d) = %v, want %v", tc.out, tc.exit, got, tc.wantLogin)
+			}
+			if got := sub([]byte(tc.out), tc.exit); got != tc.wantSub {
+				t.Errorf("SubscriptionLogin(%q, %d) = %v, want %v", tc.out, tc.exit, got, tc.wantSub)
+			}
+		})
+	}
+}
+
 // legacyHeadless has the Headless method set as it was before profiles: an
 // adapter a binary registered against it still is a Headless.
 type legacyHeadless struct{ harness.Generic }

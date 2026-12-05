@@ -381,9 +381,34 @@ type claudeAuth struct {
 
 // claudeAuthStatus parses `claude auth status`; ok is a logged-in status.
 func claudeAuthStatus(out []byte, exit int) (claudeAuth, bool) {
+	if exit != 0 {
+		return claudeAuth{}, false
+	}
+	s, ok := parseClaudeAuth(out)
+	return s, ok && s.LoggedIn
+}
+
+// parseClaudeAuth decodes the JSON object from `claude auth status` stdout,
+// tolerating leading warnings or trailing non-JSON noise.
+func parseClaudeAuth(out []byte) (claudeAuth, bool) {
 	var s claudeAuth
-	ok := exit == 0 && json.Unmarshal(bytes.TrimSpace(out), &s) == nil && s.LoggedIn
-	return s, ok
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) == 0 {
+		return s, false
+	}
+	if json.Unmarshal(trimmed, &s) == nil {
+		return s, true
+	}
+	for i := range trimmed {
+		if trimmed[i] != '{' {
+			continue
+		}
+		var cand claudeAuth
+		if json.NewDecoder(bytes.NewReader(trimmed[i:])).Decode(&cand) == nil {
+			return cand, true
+		}
+	}
+	return s, false
 }
 
 func (claude) HeadlessLogin() ([]string, func([]byte, int) bool) {

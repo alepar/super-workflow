@@ -577,7 +577,9 @@ func childEnv(environ []string, cfg *HeadlessConfig, target string, hl harness.H
 
 // headlessArgv is the launch of a child of harness target: the run's
 // configured template for it, its placeholders replaced, else the adapter's
-// default.
+// default. Optional placeholders ({model}, {effort}, {session}, {system}) that
+// expand to empty drop their token (and a preceding standalone flag token, or
+// a combined --flag={placeholder} token).
 func headlessArgv(cfg *HeadlessConfig, target string, hl harness.Headless, s harness.HeadlessSpawn, run RunID, unit string) ([]string, error) {
 	tmpl := []string(nil)
 	if cfg != nil {
@@ -586,13 +588,60 @@ func headlessArgv(cfg *HeadlessConfig, target string, hl harness.Headless, s har
 	if len(tmpl) == 0 {
 		return hl.HeadlessArgv(s), nil
 	}
+	var emptyOptional []string
+	for _, kv := range [][2]string{
+		{"{model}", s.Model},
+		{"{effort}", s.Effort},
+		{"{session}", s.Session},
+		{systemPlaceholder, s.SystemFile},
+	} {
+		if kv[1] == "" {
+			emptyOptional = append(emptyOptional, kv[0])
+		}
+	}
 	r := strings.NewReplacer("{workspace}", s.Workspace, "{state}", s.StateDir, "{run}", string(run), "{unit}", unit,
 		"{model}", s.Model, "{effort}", s.Effort, "{session}", s.Session, "{wf}", s.WF, systemPlaceholder, s.SystemFile)
-	out := make([]string, len(tmpl))
+	out := make([]string, 0, len(tmpl))
+	prevWasFlag := false
 	for i, a := range tmpl {
-		out[i] = r.Replace(a)
+		if i > 0 && len(emptyOptional) > 0 {
+			if slices.Contains(emptyOptional, a) {
+				if prevWasFlag {
+					out = out[:len(out)-1]
+				}
+				prevWasFlag = false
+				continue
+			}
+			if isFlagWithEmptyOptional(a, emptyOptional) {
+				prevWasFlag = false
+				continue
+			}
+		}
+		out = append(out, r.Replace(a))
+		prevWasFlag = i > 0 && isStandaloneFlag(a)
 	}
 	return out, nil
+}
+
+// isStandaloneFlag reports whether tok is a flag token without an inline value
+// (e.g. "-m" or "--model", not "-" or "--model=x").
+func isStandaloneFlag(tok string) bool {
+	return len(tok) > 1 && tok[0] == '-' && !strings.Contains(tok, "=")
+}
+
+// isFlagWithEmptyOptional reports whether tok has the form "--flag={placeholder}"
+// (or "-f={placeholder}") where {placeholder} is one of emptyOptional.
+func isFlagWithEmptyOptional(tok string, emptyOptional []string) bool {
+	if len(tok) < 3 || tok[0] != '-' {
+		return false
+	}
+	for _, ph := range emptyOptional {
+		n := len(ph) + 1 // "=" + ph
+		if len(tok) > n && tok[len(tok)-n] == '=' && tok[len(tok)-len(ph):] == ph {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseHeadlessCmd parses a --headless-cmd value, harness=JSON-argv.
