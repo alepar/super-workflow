@@ -556,9 +556,9 @@ child's CLI to metered billing (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
 `ANTHROPIC_PROFILE`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
 `CODEX_API_KEY`, `OPENAI_API_KEY`) and offers a child only when its harness's
 own login check proves a subscription: a claude child when `claude auth status`
-reports a claude.ai login. It fails closed for the rest: a codex child is
-unavailable under it, because `codex login status` does not say which kind of
-login it found, and so is any harness started with your own `--headless-cmd`.
+reports a claude.ai login, and a codex child when `codex login status` reports
+`Logged in using ChatGPT`. It fails closed for the rest: any harness whose login
+check does not prove the login kind, and any harness started with your own `--headless-cmd`.
 `spawn` proves the login again in the child's own environment and starts the
 very program it checked, so a login that changed since the hand-out is refused
 there, before the unit is claimed. The spawn verb always scrubs every harness's session identity

@@ -95,8 +95,17 @@ func fakeHeadlessMain() int {
 		return 0
 	case "login status":
 		if os.Getenv("WF_TEST_FAKE_LOGIN") == "no" {
+			fmt.Fprintln(os.Stderr, "Not logged in")
 			return 1
 		}
+		line := "Logged in using ChatGPT"
+		if os.Getenv("WF_TEST_FAKE_LOGIN") == "api-key" {
+			line = "Logged in using API key"
+		}
+		if d := os.Getenv("WF_TEST_FAKE_LOGIN_DIR"); d != "" && must2(os.Getwd()) == d && os.Getenv("PWD") == d {
+			line = "Logged in using API key"
+		}
+		fmt.Fprintln(os.Stderr, line)
 		return 0
 	case "auth status":
 		method := "claude.ai"
@@ -589,14 +598,26 @@ func TestHeadlessSubscriptionOnlyFailsClosed(t *testing.T) {
 		e.must("run", "family-claude", "--run-id", "r1", "--workspace", e.ws)
 		e.offer("claude")
 	})
-	t.Run("codex login kind unproven", func(t *testing.T) {
+	t.Run("codex on another login", func(t *testing.T) {
+		t.Setenv("WF_TEST_FAKE_LOGIN", "api-key")
 		j := subscriptionOnlyRefusal(t, "claude", "family-codex")
-		if want := "codex's login check ("; !strings.Contains(j, want) || !strings.Contains(j, "does not say which kind of login it found") {
-			t.Errorf("journal does not say codex's login kind is unproven:\n%s", j)
+		for _, want := range []string{"codex is logged in, but not with a subscription", "with --subscription-only=false"} {
+			if !strings.Contains(j, want) {
+				t.Errorf("journal lacks %q:\n%s", want, j)
+			}
 		}
 		e := newHeadlessE2E(t, "claude")
 		e.must("run", "family-codex", "--run-id", "r1", "--workspace", e.ws)
 		e.offer("codex")
+	})
+	t.Run("codex on ChatGPT subscription passes", func(t *testing.T) {
+		e := newHeadlessE2E(t, "claude")
+		e.must("run", "family-codex", "--run-id", "r1", "--workspace", e.ws, "--subscription-only")
+		claim, _ := e.offer("codex")
+		e.must("spawn", "r1", "--claim", claim)
+		if j := e.waitJournal(`"run_ended"`); !strings.Contains(j, `"Outcome":"success"`) {
+			t.Fatalf("the run did not end in success:\n%s", j)
+		}
 	})
 	t.Run("custom launch", func(t *testing.T) {
 		custom := `claude=["claude","-p"]`

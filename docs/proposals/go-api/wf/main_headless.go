@@ -84,7 +84,7 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		f.headless.All = h
 		return nil
 	})
-	fs.BoolVar(&f.headless.SubscriptionOnly, "subscription-only", false, "keep headless children on their harness's subscription login: scrub the API-key and provider variables that switch a CLI to metered billing, and refuse every child harness whose own login check does not prove a subscription login (codex, and any --headless-cmd launch, among them)")
+	fs.BoolVar(&f.headless.SubscriptionOnly, "subscription-only", false, "keep headless children on their harness's subscription login: scrub the API-key and provider variables that switch a CLI to metered billing, and refuse every child harness whose own login check does not prove a subscription login (any --headless-cmd launch among them)")
 	fs.BoolVar(&f.headless.NoMCP, "headless-no-mcp", false, "disable login-home MCP servers on headless children where the harness supports it")
 	fs.Func("headless-mcp-config", "file: absolute path to an MCP configuration file passed to headless children where the harness supports it", func(v string) error {
 		if !filepath.IsAbs(v) {
@@ -157,6 +157,16 @@ func runCheck(argv, env []string) ([]byte, int) { return runCheckIn(argv, env, "
 // child started there gets (the supervisor's own normalization): what the
 // program answers as that child would run it. "" is the caller's directory.
 func runCheckIn(argv, env []string, dir string) ([]byte, int) {
+	return runCheckWith(argv, env, dir, false)
+}
+
+// runCheckCombinedIn is runCheckIn capturing combined stdout and stderr, for
+// login checks such as `codex login status` that write their status to stderr.
+func runCheckCombinedIn(argv, env []string, dir string) ([]byte, int) {
+	return runCheckWith(argv, env, dir, true)
+}
+
+func runCheckWith(argv, env []string, dir string, combined bool) ([]byte, int) {
 	ctx, cancel := context.WithTimeout(context.Background(), headlessCheckTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
@@ -166,6 +176,9 @@ func runCheckIn(argv, env []string, dir string) ([]byte, int) {
 	}
 	var out bytes.Buffer
 	cmd.Stdout = &out
+	if combined {
+		cmd.Stderr = &out
+	}
 	err := cmd.Run()
 	var ee *exec.ExitError
 	switch {
@@ -231,7 +244,7 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 	}
 	login, ok := harness.HeadlessLoginArgv(hl, bin)
 	ran := strings.Join(login, " ")
-	out, code := runCheck(login, env)
+	out, code := runCheckCombinedIn(login, env, "")
 	if !ok(out, code) {
 		d.Why, d.Fix = fmt.Sprintf("%s is not logged in (%s exited %d)", child, ran, code), fmt.Sprintf("log in to %s yourself (its own login command), or pass run --family-home %s=<its login home>", child, child)
 		return d

@@ -227,3 +227,62 @@ func TestCommandDirectoryCheckUsesRuntimeFilesystem(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigWrapTransformsCommand(t *testing.T) {
+	ws := t.TempDir()
+	sub := filepath.Join(ws, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var gotDir string
+	var gotArgv []string
+	rt := shell.Runtime(shell.Config{
+		Wrap: func(argv []string, dir string) []string {
+			gotArgv = append([]string(nil), argv...)
+			gotDir = dir
+			// Wrap using env to inject a marker variable before running the command.
+			return append([]string{"env", "WF_WRAPPED=1"}, argv...)
+		},
+	})
+	res := run(t, rt, ws, shell.Run("sh", "-c", "printf '%s' \"$WF_WRAPPED\"").In("sub"))
+	if res.Exit != 0 || res.Stdout != "1" {
+		t.Fatalf("wrapped result = %+v, want exit 0 stdout \"1\"", res)
+	}
+	if gotDir != sub {
+		t.Errorf("Wrap dir = %q, want %q", gotDir, sub)
+	}
+	if !reflect.DeepEqual(gotArgv, []string{"sh", "-c", "printf '%s' \"$WF_WRAPPED\""}) {
+		t.Errorf("Wrap argv = %v", gotArgv)
+	}
+
+	// Default behavior without Wrap does not set WF_WRAPPED.
+	plain := run(t, shell.Runtime(shell.Config{}), ws, shell.Run("sh", "-c", "printf '%s' \"$WF_WRAPPED\"").In("sub"))
+	if plain.Exit != 0 || plain.Stdout != "" {
+		t.Fatalf("unwrapped result = %+v, want exit 0 empty stdout", plain)
+	}
+
+	// Returning an empty argv from Wrap rejects the command cleanly.
+	emptyRT := shell.Runtime(shell.Config{
+		Wrap: func([]string, string) []string { return nil },
+	})
+	if _, err := emptyRT.Read(ws, shell.Observe(shell.Run("true")).Desc()); err == nil || !strings.Contains(err.Error(), "wrapper returned empty argv") {
+		t.Fatalf("empty Wrap err = %v, want wrapper returned empty argv", err)
+	}
+}
+
+func TestDetachedRunnerWithWrapRejectsEmptyArgv(t *testing.T) {
+	dir := t.TempDir()
+	r := shell.DetachedRunnerWith("/bin/true", shell.Config{
+		Wrap: func([]string, string) []string { return nil },
+	})
+	_, err := r.Start(wf.DetachedRequest{
+		Argv:       []string{"true"},
+		Dir:        dir,
+		ResultPath: filepath.Join(dir, "r.json"),
+		ProcPath:   filepath.Join(dir, "r.proc"),
+		LogPath:    filepath.Join(dir, "r.log"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "wrapper returned empty argv") {
+		t.Fatalf("DetachedRunnerWith empty Wrap err = %v, want wrapper returned empty argv", err)
+	}
+}

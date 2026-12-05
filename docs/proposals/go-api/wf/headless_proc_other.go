@@ -15,5 +15,8 @@ func procStart(int) uint64 { return 0 }
 // procLive reports whether pid runs; a reused pid cannot be told here.
 func procLive(pid int, _ uint64) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }
 
+// sandboxedOS is not probed on this OS.
+func sandboxedOS() string { return "" }
+
 // listGroupOS observes nothing here: a group that exists cannot be listed.
 func listGroupOS(int) (members, ok bool) { return false, false }

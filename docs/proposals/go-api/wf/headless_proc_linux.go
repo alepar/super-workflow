@@ -4,6 +4,7 @@ package wf
 
 import (
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -51,6 +52,19 @@ func procLive(pid int, start uint64) bool {
 		}
 	}
 	return start == 0 || procStart(pid) == start
+}
+
+// sandboxedOS reports the per-command sandbox this process runs inside by
+// checking pid 1's comm name against PerCommandSandboxInit.
+func sandboxedOS() string {
+	pid1, err := os.ReadFile("/proc/1/comm")
+	if err != nil {
+		return ""
+	}
+	if name := strings.TrimSpace(string(pid1)); slices.Contains(PerCommandSandboxInit, name) {
+		return name
+	}
+	return ""
 }
 
 // listGroupOS reports, from /proc, whether a process other than its leader

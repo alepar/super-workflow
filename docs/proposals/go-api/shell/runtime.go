@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +23,12 @@ import (
 type Config struct {
 	// Timeout bounds one command; 10 minutes when zero.
 	Timeout time.Duration
+	// Wrap, when set, transforms a command's argv before execution (for
+	// example, prepending a confinement wrapper such as bwrap, sandbox-exec,
+	// or toolbox run). It receives a copy of the command's argv and its
+	// resolved working directory, and returns the argv to execute. Returning
+	// an empty slice rejects the command.
+	Wrap func(argv []string, dir string) []string
 }
 
 // Runtime returns the runtime serving shell.run for both Read and Apply. The
@@ -31,10 +38,13 @@ func Runtime(c Config) wf.AdapterRuntime {
 	if c.Timeout <= 0 {
 		c.Timeout = 10 * time.Minute
 	}
-	return runtime{timeout: c.Timeout}
+	return runtime{timeout: c.Timeout, wrap: c.Wrap}
 }
 
-type runtime struct{ timeout time.Duration }
+type runtime struct {
+	timeout time.Duration
+	wrap    func(argv []string, dir string) []string
+}
 
 func (runtime) Ops() []string { return []string{"shell.run"} }
 
@@ -93,16 +103,23 @@ func (r runtime) run(workspace string, args map[string]any) (json.RawMessage, er
 	if len(a.Argv) == 0 {
 		return nil, errors.New("shell.run: empty argv")
 	}
-	if !strings.Contains(a.Argv[0], "/") {
-		if err := wf.RequireCLI(a.Argv[0]); err != nil {
-			return nil, err
-		}
-	}
 	dir := workspace
 	if a.Dir != "" && a.Dir != "." {
 		dir = a.Dir
 		if !filepath.IsAbs(dir) {
 			dir = filepath.Join(workspace, dir)
+		}
+	}
+	argv := a.Argv
+	if r.wrap != nil {
+		argv = r.wrap(slices.Clone(argv), dir)
+		if len(argv) == 0 {
+			return nil, errors.New("shell.run: wrapper returned empty argv")
+		}
+	}
+	if !strings.Contains(argv[0], "/") {
+		if err := wf.RequireCLI(argv[0]); err != nil {
+			return nil, err
 		}
 	}
 
@@ -116,7 +133,7 @@ func (r runtime) run(workspace string, args map[string]any) (json.RawMessage, er
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, a.Argv[0], a.Argv[1:]...)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	cmd.Env = childenv.For(childenv.Command, os.Environ())
 	cmd.SysProcAttr = procAttr()

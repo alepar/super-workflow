@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"encoding/json"
@@ -164,8 +165,8 @@ type Headless interface {
 	// (CODEX_HOME, CLAUDE_CONFIG_DIR).
 	HeadlessHome() string
 	// HeadlessLogin is the CLI's public login check: the argv to run and
-	// whether its output and exit status say logged in.
-	HeadlessLogin() (argv []string, ok func(stdout []byte, exit int) bool)
+	// whether its combined output and exit status say logged in.
+	HeadlessLogin() (argv []string, ok func(out []byte, exit int) bool)
 }
 
 // HeadlessProfile is what a headless harness adds to its Headless launch,
@@ -178,11 +179,11 @@ type HeadlessProfile struct {
 	// instead of the user's subscription login. A subscription-only run
 	// scrubs them from every child.
 	Billing []string
-	// SubscriptionLogin says whether the output and exit status of the
-	// HeadlessLogin command prove a subscription login. nil: the CLI's
+	// SubscriptionLogin says whether the combined output and exit status of
+	// the HeadlessLogin command prove a subscription login. nil: the CLI's
 	// public login check does not say which kind of login it found, and a
 	// subscription-only run refuses the harness.
-	SubscriptionLogin func(stdout []byte, exit int) bool
+	SubscriptionLogin func(out []byte, exit int) bool
 	// Read reads the stdout stream HeadlessArgv's launch writes, at path
 	// stdout: how the child's turn ended and where it stopped. nil reads
 	// nothing.
@@ -208,9 +209,14 @@ var headlessProfiles = map[string]HeadlessProfile{
 		SystemFile: true,
 		Fork:       &HeadlessFork{SeedPrompt: claudeSeedPrompt, SeedOK: claudeSeedOK},
 	},
-	// codex: `codex login status` says which kind of login it found only
-	// in a line written for people, so no SubscriptionLogin.
-	"codex": {Billing: []string{"CODEX_API_KEY", "OPENAI_API_KEY"}, Read: codexHeadlessRead},
+	// codex: adapter-scoped exception (G9) — `codex login status` has no --json
+	// flag and writes its status line to stderr, so codexSubscriptionLogin
+	// checks for the exact ChatGPT subscription status line.
+	"codex": {
+		Billing:           []string{"CODEX_API_KEY", "OPENAI_API_KEY"},
+		SubscriptionLogin: codexSubscriptionLogin,
+		Read:              codexHeadlessRead,
+	},
 }
 
 // RegisterHeadlessProfile sets the profile of the registered Headless
@@ -371,6 +377,26 @@ func (codex) HeadlessIdentity() []string {
 }
 
 func (codex) HeadlessHome() string { return "CODEX_HOME" }
+
+// codexSubscription is the exact status line `codex login status` writes for a
+// ChatGPT subscription login.
+var codexSubscription = []byte("Logged in using ChatGPT")
+
+// codexSubscriptionLogin reports whether `codex login status` exited 0 and
+// emitted the exact ChatGPT subscription status line (rejecting API-key logins
+// and unknown output while tolerating leading/trailing CLI warnings).
+func codexSubscriptionLogin(out []byte, exit int) bool {
+	if exit != 0 {
+		return false
+	}
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	for sc.Scan() {
+		if bytes.Equal(bytes.TrimSpace(sc.Bytes()), codexSubscription) {
+			return true
+		}
+	}
+	return false
+}
 
 func (codex) HeadlessLogin() ([]string, func([]byte, int) bool) {
 	return []string{"codex", "login", "status"}, func(_ []byte, exit int) bool { return exit == 0 }

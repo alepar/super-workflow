@@ -395,9 +395,18 @@ func writeJSON(path string, v any) error {
 // own PID namespace, so a runner dies when the coordinator session ends; Start
 // notes this in the launch's log when it detects it, and the engine's re-run of
 // a dead launch one mode down is the recovery.
-func DetachedRunner(bin string) wf.EffectRunner { return detached{bin: bin} }
+func DetachedRunner(bin string) wf.EffectRunner { return DetachedRunnerWith(bin, Config{}) }
 
-type detached struct{ bin string }
+// DetachedRunnerWith is DetachedRunner configured with c (e.g. Config.Wrap to
+// run each detached command inside a confinement wrapper).
+func DetachedRunnerWith(bin string, c Config) wf.EffectRunner {
+	return detached{bin: bin, wrap: c.Wrap}
+}
+
+type detached struct {
+	bin  string
+	wrap func(argv []string, dir string) []string
+}
 
 // DetachMode is this host's detach mode, probed once per process.
 // WF_DETACH_MODE (systemd, process or none) states the mode instead, for a
@@ -551,9 +560,16 @@ func (d detached) Start(r wf.DetachedRequest) (wf.DetachedProcess, error) {
 	if st, err := os.ReadFile("/proc/self/status"); err == nil && nestedPidNS(st) {
 		fmt.Fprintln(log, "note: running in a nested PID namespace (a sandbox such as Codex workspace-write); the runner dies with it and is re-launched")
 	}
+	argv := r.Argv
+	if d.wrap != nil {
+		argv = d.wrap(slices.Clone(argv), r.Dir)
+		if len(argv) == 0 {
+			return wf.DetachedProcess{}, errors.New("detached start: wrapper returned empty argv")
+		}
+	}
 	args := []string{DetachedVerb, "--result", r.ResultPath, "--proc", r.ProcPath, "--dir", r.Dir,
 		"--heartbeat", heartbeatEvery.String()}
-	args = append(append(args, "--"), r.Argv...)
+	args = append(append(args, "--"), argv...)
 	mode := r.Mode
 	if mode == "" {
 		mode = d.DetachMode().Mode

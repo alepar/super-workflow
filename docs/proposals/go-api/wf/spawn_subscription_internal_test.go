@@ -81,6 +81,17 @@ func TestSubscriptionOnlySpawnProvesTheLoginItStarts(t *testing.T) {
 	})
 }
 
+// unprovenHeadless is a Headless adapter with no registered SubscriptionLogin.
+type unprovenHeadless struct{}
+
+func (unprovenHeadless) HeadlessArgv(harness.HeadlessSpawn) []string { return []string{"unproven"} }
+func (unprovenHeadless) HeadlessSession(string) string               { return "" }
+func (unprovenHeadless) HeadlessIdentity() []string                  { return nil }
+func (unprovenHeadless) HeadlessHome() string                        { return "UNPROVEN_HOME" }
+func (unprovenHeadless) HeadlessLogin() ([]string, func([]byte, int) bool) {
+	return []string{"unproven", "login"}, func([]byte, int) bool { return true }
+}
+
 // A harness whose login check proves no login kind is refused; a run that
 // did not ask is not checked at all.
 func TestSubscriptionLaunchRefusesAnUnprovenHarness(t *testing.T) {
@@ -90,13 +101,42 @@ func TestSubscriptionLaunchRefusesAnUnprovenHarness(t *testing.T) {
 		return nil, 0
 	}
 	t.Cleanup(func() { loginCheck = check })
-	codex := harness.HeadlessFor("codex")
-	if _, err := subscriptionLaunch(&HeadlessConfig{SubscriptionOnly: true}, "codex", codex, []string{"PATH=/usr/bin"}, "/w"); err == nil || !strings.Contains(err.Error(), "does not prove which kind of login") {
-		t.Errorf("codex under subscription-only: %v", err)
+	if _, err := subscriptionLaunch(&HeadlessConfig{SubscriptionOnly: true}, "unproven", unprovenHeadless{}, []string{"PATH=/usr/bin"}, "/w"); err == nil || !strings.Contains(err.Error(), "does not prove which kind of login") {
+		t.Errorf("unproven harness under subscription-only: %v", err)
 	}
+	codex := harness.HeadlessFor("codex")
 	for _, cfg := range []*HeadlessConfig{nil, {}, {Cmd: map[string][]string{"codex": {"x"}}}} {
 		if bin, err := subscriptionLaunch(cfg, "codex", codex, nil, "/w"); bin != "" || err != nil {
 			t.Errorf("a run that did not ask was checked: %q %v", bin, err)
 		}
+	}
+}
+
+func TestSubscriptionLaunchCodex(t *testing.T) {
+	bin := t.TempDir()
+	codexBin := filepath.Join(bin, "codex")
+	if err := os.WriteFile(codexBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codex := harness.HeadlessFor("codex")
+	orig := loginCheck
+	t.Cleanup(func() { loginCheck = orig })
+
+	loginCheck = func(argv, _ []string, _ string) ([]byte, int) {
+		if !slices.Equal(argv, []string{codexBin, "login", "status"}) {
+			t.Errorf("login argv = %v", argv)
+		}
+		return []byte("WARNING: path aliases\nLogged in using ChatGPT\n"), 0
+	}
+	got, err := subscriptionLaunch(&HeadlessConfig{SubscriptionOnly: true}, "codex", codex, []string{"PATH=" + bin}, "/w")
+	if err != nil || got != codexBin {
+		t.Fatalf("ChatGPT login: got (%q, %v), want (%q, nil)", got, err, codexBin)
+	}
+
+	loginCheck = func(_, _ []string, _ string) ([]byte, int) {
+		return []byte("Logged in using API key\n"), 0
+	}
+	if _, err := subscriptionLaunch(&HeadlessConfig{SubscriptionOnly: true}, "codex", codex, []string{"PATH=" + bin}, "/w"); err == nil || !strings.Contains(err.Error(), "does not report a subscription login") {
+		t.Fatalf("API key login: err = %v, want subscription refusal", err)
 	}
 }

@@ -26,9 +26,12 @@ type PreflightCheck struct {
 // same resolved harness and --model-map values it passes to EngineOptions when
 // it creates the run, so a check sees exactly what the run will journal.
 type PreflightContext struct {
-	Workspace string            // absolute
-	Harness   string            // resolved harness
-	ModelMap  map[string]string // the run's --model-map
+	Workspace string // absolute
+	// WorkspaceImplicit is true when the caller omitted --workspace and
+	// Workspace was defaulted from the current working directory.
+	WorkspaceImplicit bool
+	Harness           string            // resolved harness
+	ModelMap          map[string]string // the run's --model-map
 	// Params are the run params resolved before preflight: those given with
 	// --param and those derived (e.g. base), as the run will journal them.
 	// Checks must not modify it.

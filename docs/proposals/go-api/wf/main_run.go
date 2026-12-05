@@ -2351,13 +2351,17 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		}
 		params[k] = v
 	}
+	implicitWorkspace := f.workspace == ""
 	workspace := f.workspace
-	if workspace == "" {
+	if implicitWorkspace {
 		workspace = "."
 	}
 	workspace, err := realPath(workspace)
 	if err != nil {
 		return c.failf(exitInfra, "run: %v", err)
+	}
+	if implicitWorkspace {
+		fmt.Fprintf(c.stderr, "note: --workspace omitted; using current directory %s\n", workspace)
 	}
 	// --continue binds the call to an ended run's chain (the resume command
 	// status prints names it): its recorded asset selection is resolved
@@ -2599,7 +2603,7 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		if runHarness == "" {
 			runHarness = envHarness(c.env)
 		}
-		if code := runPreflight(reg, PreflightContext{Workspace: workspace, Harness: runHarness, ModelMap: modelMap, Params: maps.Clone(params)}, c.stderr); code != exitOK {
+		if code := runPreflight(reg, PreflightContext{Workspace: workspace, WorkspaceImplicit: implicitWorkspace, Harness: runHarness, ModelMap: modelMap, Params: maps.Clone(params)}, c.stderr); code != exitOK {
 			return code
 		}
 	}

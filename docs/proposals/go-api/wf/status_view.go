@@ -95,6 +95,9 @@ func RenderStatus(rs RunStatus) string {
 		}
 	}
 	b.WriteString(harnessLine(rs) + "\n")
+	if rs.Workspace != "" {
+		fmt.Fprintf(&b, "workspace: %s\n", rs.Workspace)
+	}
 	b.WriteString(buildLine(rs))
 	if line := modelsLine(rs.Models, segmentHarnessOf(rs)); line != "" {
 		b.WriteString(line + "\n")

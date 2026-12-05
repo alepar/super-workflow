@@ -121,12 +121,18 @@ func TestHeadlessLoginChecks(t *testing.T) {
 	if strings.Join(argv, " ") != "codex login status" || !ok(nil, 0) || ok(nil, 1) {
 		t.Errorf("codex login check %v", argv)
 	}
-	// Codex's login check proves no login kind; neither does a harness
-	// with no profile. A subscription-only run refuses both.
-	for _, h := range []string{"codex", "pi", "no-such-harness"} {
+	// Harnesses with no SubscriptionLogin profile fail closed under --subscription-only.
+	for _, h := range []string{"pi", "no-such-harness"} {
 		if harness.HeadlessProfileFor(h).SubscriptionLogin != nil {
 			t.Errorf("%s claims to prove a subscription login", h)
 		}
+	}
+	codexSub := harness.HeadlessProfileFor("codex").SubscriptionLogin
+	if codexSub == nil {
+		t.Fatal("codex has no SubscriptionLogin")
+	}
+	if !codexSub([]byte("Logged in using ChatGPT\n"), 0) || codexSub([]byte("Logged in using API key\n"), 0) || codexSub([]byte("Logged in using ChatGPT\n"), 1) {
+		t.Error("the subscription-only codex check wants a zero-exit ChatGPT login")
 	}
 	if got := harness.HeadlessProfileFor("no-such-harness").ReadStream("/nonexistent"); got != (harness.HeadlessReading{}) {
 		t.Errorf("a harness with no profile reads %+v", got)
@@ -156,6 +162,40 @@ func TestClaudeAuthStatusJSONTolerance(t *testing.T) {
 		{"plain text", "not json\n", 0, false, false},
 		{"malformed json", "{not json", 0, false, false},
 		{"warning with broken braces", "Warning: {broken}\nStill not json\n", 0, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := login([]byte(tc.out), tc.exit); got != tc.wantLogin {
+				t.Errorf("HeadlessLogin(%q, %d) = %v, want %v", tc.out, tc.exit, got, tc.wantLogin)
+			}
+			if got := sub([]byte(tc.out), tc.exit); got != tc.wantSub {
+				t.Errorf("SubscriptionLogin(%q, %d) = %v, want %v", tc.out, tc.exit, got, tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestCodexSubscriptionLogin(t *testing.T) {
+	_, login := harness.HeadlessFor("codex").HeadlessLogin()
+	sub := harness.HeadlessProfileFor("codex").SubscriptionLogin
+	cases := []struct {
+		name      string
+		out       string
+		exit      int
+		wantLogin bool
+		wantSub   bool
+	}{
+		{"clean chatgpt", "Logged in using ChatGPT\n", 0, true, true},
+		{"clean chatgpt crlf", "Logged in using ChatGPT\r\n", 0, true, true},
+		{"leading warning", "WARNING: proceeding, even though we could not create PATH aliases\nLogged in using ChatGPT\n", 0, true, true},
+		{"leading and trailing noise", "WARNING: startup\n  Logged in using ChatGPT  \nDone.\n", 0, true, true},
+		{"api key", "Logged in using API key\n", 0, true, false},
+		{"api key with suffix", "Logged in using an API key - sk-proj-xxx\n", 0, true, false},
+		{"extra text on status line", "Logged in using ChatGPT (override)\n", 0, true, false},
+		{"empty output", "", 0, true, false},
+		{"unknown text", "Logged in\n", 0, true, false},
+		{"nonzero exit with chatgpt line", "Logged in using ChatGPT\n", 1, false, false},
+		{"not logged in", "Not logged in\n", 1, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

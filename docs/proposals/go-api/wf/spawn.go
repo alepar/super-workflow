@@ -173,14 +173,7 @@ func killGroup(pid int, start uint64) error {
 const killGrace = 3 * time.Second
 
 func (osProcess) Sandboxed() string {
-	pid1, err := os.ReadFile("/proc/1/comm")
-	if err != nil {
-		return ""
-	}
-	if name := strings.TrimSpace(string(pid1)); slices.Contains(PerCommandSandboxInit, name) {
-		return name
-	}
-	return ""
+	return sandboxedOS()
 }
 
 // headlessProcess is the engine's HeadlessProcess: the option's, else the
@@ -556,7 +549,7 @@ func subscriptionLaunch(cfg *HeadlessConfig, target string, hl harness.Headless,
 }
 
 // loginCheck runs a login check (a var: a test seam).
-var loginCheck = runCheckIn
+var loginCheck = runCheckCombinedIn
 
 // executableOn is the absolute path of name when name is an absolute path to
 // an executable file, or of the first executable file named name in the
