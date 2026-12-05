@@ -90,7 +90,7 @@ func (e *Engine) preFoldSQLite(s stateStore, run RunID) *prefolded {
 		if err := st.apply(r); err != nil {
 			return nil
 		}
-		ids, all := dirtyInstancesForRecord(r)
+		ids, all := dirtyInstancesForRecord(st, r)
 		if all {
 			allDirty = true
 		} else {

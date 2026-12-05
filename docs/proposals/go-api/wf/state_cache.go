@@ -110,6 +110,7 @@ type cachedInstance struct {
 	BreakpointArrival int64
 	Gen               int
 	UnitApprovalHold  int64
+	NilChildren       []string `json:",omitempty"`
 }
 
 func encodeRunMeta(st *runState) ([]byte, error) {
@@ -280,6 +281,12 @@ func encodeInstance(in *instance) ([]byte, error) {
 	if in.Unit != nil && in.Unit.Held != nil {
 		approvalHold = in.Unit.Held.approvalHold
 	}
+	var nilChildren []string
+	for k, v := range in.Children {
+		if v == nil {
+			nilChildren = append(nilChildren, k)
+		}
+	}
 	return json.Marshal(cachedInstance{
 		Inst:              *in,
 		IssuedSegment:     in.issuedSegment,
@@ -288,6 +295,7 @@ func encodeInstance(in *instance) ([]byte, error) {
 		BreakpointArrival: in.breakpointArrival,
 		Gen:               in.gen,
 		UnitApprovalHold:  approvalHold,
+		NilChildren:       nilChildren,
 	})
 }
 
@@ -331,6 +339,9 @@ func decodeInstance(raw []byte) (*instance, error) {
 	if in.Children == nil {
 		in.Children = map[string]json.RawMessage{}
 	}
+	for _, k := range ci.NilChildren {
+		in.Children[k] = nil
+	}
 	if in.Answers == nil {
 		in.Answers = map[string]string{}
 	}
@@ -365,7 +376,7 @@ func linkInstanceDefs(st *runState) error {
 // dirtyInstancesForRecord returns which instance IDs r may mutate in
 // runState.apply, or all=true for run-wide records that can touch multiple
 // instances (migrations, rewinds, resumes, budget stops).
-func dirtyInstancesForRecord(r JournalRecord) (ids []string, all bool) {
+func dirtyInstancesForRecord(st *runState, r JournalRecord) (ids []string, all bool) {
 	switch r.Kind {
 	case JournalRunStarted, JournalMigrated, JournalRewound, JournalResumed, JournalBudgetStopped:
 		return nil, true
@@ -379,6 +390,19 @@ func dirtyInstancesForRecord(r JournalRecord) (ids []string, all bool) {
 		var d ChildSettledData
 		if json.Unmarshal(r.Data, &d) == nil && d.ID != "" {
 			return []string{r.Instance, d.ID}, false
+		}
+		return nil, true
+	case JournalHeadlessStarted, JournalAttemptStarted, JournalPromptFetched,
+		JournalHeartbeat, JournalAttemptLost, JournalWithdrawn,
+		JournalLateVote, JournalMetadataAttached:
+		if r.Instance != "" {
+			return []string{r.Instance}, false
+		}
+		var named struct{ Name string }
+		if st != nil && json.Unmarshal(r.Data, &named) == nil && named.Name != "" {
+			if ref, ok := st.names[named.Name]; ok {
+				return []string{ref.Instance}, false
+			}
 		}
 		return nil, true
 	default:

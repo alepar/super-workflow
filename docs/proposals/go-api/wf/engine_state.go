@@ -679,6 +679,9 @@ func (st *runState) apply(r JournalRecord) error {
 	case *AutoAnsweredData:
 		in.Answers[r.State] = d.Answer
 		delete(in.AnswerInts, r.State)
+		if len(in.AnswerInts) == 0 {
+			in.AnswerInts = nil
+		}
 		if d.Plan != nil {
 			in.chose(*d.Plan)
 		}
@@ -690,6 +693,8 @@ func (st *runState) apply(r JournalRecord) error {
 				in.AnswerInts = map[string]int{}
 			}
 			in.AnswerInts[r.State] = *d.IntValue
+		} else if len(in.AnswerInts) == 0 {
+			in.AnswerInts = nil
 		}
 		if d.Plan != nil {
 			in.chose(*d.Plan)
@@ -746,6 +751,9 @@ func (st *runState) apply(r JournalRecord) error {
 			// An unavailable edge effect (B1): the retry re-applies it and the
 			// effects after it.
 			p.Results = p.Results[:len(p.Results)-1]
+			if len(p.Results) == 0 {
+				p.Results = nil
+			}
 			p.Done, p.Skip = len(p.Results), false
 		}
 		// Each schedule shows its own failure: one that recorded none (a

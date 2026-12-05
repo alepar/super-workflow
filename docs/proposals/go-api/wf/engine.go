@@ -484,7 +484,7 @@ func (c *cycle) markDirtyFor(r JournalRecord) {
 	if c.allDirty {
 		return
 	}
-	ids, all := dirtyInstancesForRecord(r)
+	ids, all := dirtyInstancesForRecord(c.st, r)
 	if all {
 		c.allDirty = true
 		c.dirtyInsts = nil
@@ -618,7 +618,7 @@ func (e *Engine) loadLockedFromCache(s stateStore, run RunID, dry bool, storeChe
 			if err := st.apply(r); err != nil {
 				return nil, nil, false, err
 			}
-			ids, all := dirtyInstancesForRecord(r)
+			ids, all := dirtyInstancesForRecord(st, r)
 			if all {
 				allDirty = true
 				dirtyIDs = nil
@@ -652,9 +652,24 @@ func (e *Engine) loadLockedFromCache(s stateStore, run RunID, dry bool, storeChe
 	return c, def, true, nil
 }
 
+// hasCommittedReader reports whether the underlying journal supports lock-free
+// committed reads (unwrapping rootedJournal, which implements committedReader
+// only to forward to its backing journal).
+func (e *Engine) hasCommittedReader() bool {
+	j := e.j
+	if rj, ok := j.(*rootedJournal); ok {
+		j = rj.Journal
+	}
+	_, ok := j.(committedReader)
+	return ok
+}
+
 // loadReadOnlyCycle builds a lock-free read-only cycle, using the SQLite
 // materialized state cache when available.
 func (e *Engine) loadReadOnlyCycle(run RunID) (*cycle, *Def, error) {
+	if !e.hasCommittedReader() {
+		return nil, nil, errNoLockFreeRead
+	}
 	if s, ok := e.j.(stateStore); ok && s.isSQLiteRun(run) {
 		first, err := s.firstEvent(run, false)
 		if err != nil {
@@ -3008,11 +3023,11 @@ func (k *agentKind) submit(c *cycle, in *instance, n *node, s Submission) (Submi
 }
 
 // renderPrompt lets the typed ops of an agent render the prompt at fetch time.
-func (k *agentKind) renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target) (string, map[string]string, error) {
+func (k *agentKind) renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, omitShared bool) (string, string, map[string]string, error) {
 	if p, ok := k.ops.(prompter); ok {
-		return p.renderPrompt(c, in, n, submit, target)
+		return p.renderPrompt(c, in, n, submit, target, omitShared)
 	}
-	return "", nil, fmt.Errorf("state %s has no prompt", n.name)
+	return "", "", nil, fmt.Errorf("state %s has no prompt", n.name)
 }
 
 // decide lets the typed ops of an agent decide a journaled submission.

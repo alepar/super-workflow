@@ -135,6 +135,9 @@ func captureTemplate(n *node, assets assetFS) (*checkedTemplate, *prompttmpl.Set
 	}
 	t.entry = entries[0].File
 	t.sections = slices.Clone(p.templateSections())
+	if h := onTemplateParseHook; h != nil {
+		h(t.entry)
+	}
 	set, selectors, diagnostics := prompttmpl.ParseReachable(entries, func(file string) (string, error) {
 		data, err := assets.ReadFile(file)
 		if err != nil {
@@ -209,7 +212,14 @@ func openTemplateAssets(root string) (assetFS, func()) {
 func loadTemplateAt(n *node, root string) (*checkedTemplate, error) {
 	assets, closeRoot := openTemplateAssets(root)
 	defer closeRoot()
-	return loadTemplate(n, assets)
+	if t, ok := lookupCheckedTemplateCache(n, root, assets); ok {
+		return t, nil
+	}
+	t, err := loadTemplate(n, assets)
+	if err == nil {
+		storeCheckedTemplateCache(n, root, assets, t)
+	}
+	return t, err
 }
 
 // templateAssetView provides the captured bytes to the hash for the source
@@ -238,8 +248,26 @@ func (f *forkTemplateAssets) ReadFile(name string) ([]byte, error) {
 
 func (c *cycle) checkedTemplate(in *instance, n *node) (*checkedTemplate, error) {
 	root, _ := c.scope(in).lookup("assets")
-	assets, closeRoot := templateAssetFiles(root, hostAssets(root))
+	confined, closeRoot := openTemplateAssets(root)
 	defer closeRoot()
+	if t, ok := lookupCheckedTemplateCache(n, root, confined); ok {
+		if root != "" && len(c.forkSources()) != 0 {
+			for _, name := range slices.Sorted(maps.Keys(t.sources)) {
+				if err := c.checkForkFile(filepath.Join(root, name), "prompt template source"); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if c.st.hash != "" {
+			roots := c.selectedAssetRoots(c.st.def)
+			sum := definitionHashAssets(c.st.def, roots)
+			if sum != c.st.hash {
+				return nil, fmt.Errorf("%w: run %s pinned other template bytes (or another definition)", ErrDefChanged, c.run)
+			}
+		}
+		return t, nil
+	}
+	assets := &cachedTemplateAssets{assetFS: confined, reads: map[string]templateAssetRead{}}
 	var source assetFS = assets
 	var fork *forkTemplateAssets
 	if root != "" && len(c.forkSources()) != 0 {
@@ -249,6 +277,9 @@ func (c *cycle) checkedTemplate(in *instance, n *node) (*checkedTemplate, error)
 	t, err := loadTemplate(n, source)
 	if fork != nil && fork.err != nil {
 		return nil, fork.err
+	}
+	if err == nil {
+		storeCheckedTemplateCache(n, root, confined, t)
 	}
 	if c.st.hash != "" {
 		roots := c.selectedAssetRoots(c.st.def)

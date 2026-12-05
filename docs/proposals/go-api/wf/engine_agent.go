@@ -276,20 +276,30 @@ func (c *cycle) fetched(name string) bool {
 // prompter is implemented by the ops of a kind that renders a prompt at fetch
 // time (wf prompt).
 type prompter interface {
-	renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target) (string, map[string]string, error)
+	renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, omitShared bool) (full, delivered string, inputs map[string]string, err error)
 }
 
 // renderPrompt renders the state's prompt for a subagent that fetches it. A failed
 // render is journaled by render; the caller sees ErrRejected.
-func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target) (string, map[string]string, error) {
+func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, omitShared bool) (string, string, map[string]string, error) {
+	if o.a.k.prompt.template != nil {
+		full, delivered, inputs, _, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, omitShared)
+		if err != nil {
+			return "", "", nil, err
+		}
+		if !ok {
+			return "", "", nil, errPromptNotRendered
+		}
+		return full, delivered, inputs, nil
+	}
 	text, inputs, _, ok, err := o.render(c, in, n, submit, target)
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 	if !ok {
-		return "", nil, errPromptNotRendered
+		return "", "", nil, errPromptNotRendered
 	}
-	return text, inputs, nil
+	return text, text, inputs, nil
 }
 
 // promptText resolves the prompt template text: inline text, a file, or the

@@ -442,24 +442,23 @@ func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, omitS
 		}
 		target := fetchTemplateTarget(in, u, claim)
 		submit := c.verbLine("done", args...)
-		if text, f.Inputs, err = p.renderPrompt(c, in, n, submit, target); err != nil {
+		var fullText, deliveredText string
+		if fullText, deliveredText, f.Inputs, err = p.renderPrompt(c, in, n, submit, target, omitShared); err != nil {
 			return refuse(err)
 		}
 		tail := "\n\n" + c.childRules(name, output, claim) + "\n\n" + c.finishLine(name, output, claim) + "\n"
-		text += tail
+		fullText += tail
 		// The hashes are of the unit's whole prompt, the shared part in
 		// place, however it is delivered: a replay, and any other fetch,
 		// renders that same text.
-		f.PromptHash = "sha256:" + hashBytes([]byte(text))
-		f.PromptShapeHash = c.promptShapeHash(in, text)
+		f.PromptHash = "sha256:" + hashBytes([]byte(fullText))
+		f.PromptShapeHash = c.promptShapeHash(in, fullText)
 		if omitShared {
 			// The caller delivers the template's #shared part itself: this
 			// child's prompt is the rest.
-			target.OmitShared = true
-			if text, _, err = p.renderPrompt(c, in, n, submit, target); err != nil {
-				return refuse(err)
-			}
-			text += tail
+			text = deliveredText + tail
+		} else {
+			text = fullText
 		}
 		f.Prompt = text
 		runDir := ""

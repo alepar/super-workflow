@@ -183,21 +183,26 @@ func templateArtifactBlock(artifacts []templateArtifact) string {
 }
 
 func (c *cycle) renderTypedTemplate(in *instance, n *node, submit string, target prompttmpl.Target) (string, map[string]string, []ObservedData, bool, error) {
+	full, _, originals, reads, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, false)
+	return full, originals, reads, ok, err
+}
+
+func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit string, target prompttmpl.Target, omitShared bool) (string, string, map[string]string, []ObservedData, bool, error) {
 	k := n.kind.(*agentKind)
 	t, err := c.checkedTemplate(in, n)
 	if errors.Is(err, ErrDefChanged) {
-		return "", nil, nil, false, err
+		return "", "", nil, nil, false, err
 	}
 	if err != nil {
-		return "", nil, nil, false, c.failErr(in, n, err)
+		return "", "", nil, nil, false, c.failErr(in, n, err)
 	}
 	section, err := c.templateSection(in, k.prompt)
 	if err != nil {
-		return "", nil, nil, false, c.failErr(in, n, err)
+		return "", "", nil, nil, false, c.failErr(in, n, err)
 	}
 	artifacts, err := c.artifactsBlock(in, n)
 	if err != nil {
-		return "", nil, nil, false, c.failErr(in, n, err)
+		return "", "", nil, nil, false, c.failErr(in, n, err)
 	}
 	workspace := c.workdir(in)
 	if workspace == "" {
@@ -209,22 +214,39 @@ func (c *cycle) renderTypedTemplate(in *instance, n *node, submit string, target
 	if in.Unit != nil && (in.Unit.State == UnitHanded || in.Unit.State.claimed()) {
 		ctx.output, err = c.outputPath(in.Unit.Name)
 		if err != nil {
-			return "", nil, nil, false, err
+			return "", "", nil, nil, false, err
 		}
 	}
 	sc := c.scope(in)
 	if in.ReturnedTo[n.name] != nil && !bindsReturned(k) {
 		document, err := sc.returnedDocument(n)
 		if err != nil {
-			return "", nil, nil, false, c.failErr(in, n, err)
+			return "", "", nil, nil, false, c.failErr(in, n, err)
 		}
 		ctx.returned = json.RawMessage(document)
 	}
+	type cachedInput struct {
+		value   json.RawMessage
+		present bool
+	}
 	var originals map[string]string
+	var resolved map[string]cachedInput
 	source := func(name string) (json.RawMessage, bool, error) {
+		if resolved != nil {
+			if hit, ok := resolved[name]; ok {
+				return hit.value, hit.present, nil
+			}
+		}
 		value, present, err := sc.templateInput(n, name)
-		if err != nil || !present {
+		if err != nil {
 			return value, present, err
+		}
+		if resolved == nil {
+			resolved = map[string]cachedInput{}
+		}
+		resolved[name] = cachedInput{value: value, present: present}
+		if !present {
+			return value, false, nil
 		}
 		if originals == nil {
 			originals = map[string]string{}
@@ -239,34 +261,55 @@ func (c *cycle) renderTypedTemplate(in *instance, n *node, submit string, target
 	}
 	rendered, err := assembleTemplate(n, t, section, source, ctx)
 	if errors.Is(err, ErrUnavailable) {
-		return "", nil, nil, false, c.fail(in, n, Unavailable, []string{err.Error()}, "")
+		return "", "", nil, nil, false, c.fail(in, n, Unavailable, []string{err.Error()}, "")
 	}
 	if err != nil {
-		return "", nil, nil, false, c.failErr(in, n, err)
+		return "", "", nil, nil, false, c.failErr(in, n, err)
 	}
 	if len(rendered.Unresolved) != 0 {
 		err := fmt.Errorf("live template is missing context for slots %v", rendered.Unresolved)
-		return "", nil, nil, false, c.failErr(in, n, err)
+		return "", "", nil, nil, false, c.failErr(in, n, err)
 	}
 	if err := c.adoptBaseline(in, n, k); err != nil {
-		return "", nil, nil, false, err
+		return "", "", nil, nil, false, err
 	}
 	descs, err := c.bindDescs(in, k.observes)
 	if err != nil {
-		return "", nil, nil, false, c.failErr(in, n, err)
+		return "", "", nil, nil, false, c.failErr(in, n, err)
 	}
 	reads := make([]ObservedData, 0, len(descs))
 	for _, d := range descs {
 		od, err := c.readObs(in, d, "issue", false)
 		if err != nil {
-			return "", nil, nil, false, err
+			return "", "", nil, nil, false, err
 		}
 		reads = append(reads, od)
 	}
 	if err := c.copyReturnedArtifacts(in, n); err != nil {
-		return "", nil, nil, false, c.failErr(in, n, err)
+		return "", "", nil, nil, false, c.failErr(in, n, err)
 	}
-	return c.promptPreamble(in, n) + rendered.Prompt, originals, reads, true, nil
+	preamble := c.promptPreamble(in, n)
+	fullText := preamble + rendered.Prompt
+	deliveredText := fullText
+	if omitShared {
+		if program := t.programs[section]; program != nil && program.HasShared() {
+			omitCtx := ctx
+			omitCtx.target.OmitShared = true
+			omitted, err := assembleTemplate(n, t, section, source, omitCtx)
+			if errors.Is(err, ErrUnavailable) {
+				return "", "", nil, nil, false, c.fail(in, n, Unavailable, []string{err.Error()}, "")
+			}
+			if err != nil {
+				return "", "", nil, nil, false, c.failErr(in, n, err)
+			}
+			if len(omitted.Unresolved) != 0 {
+				err := fmt.Errorf("live template is missing context for slots %v", omitted.Unresolved)
+				return "", "", nil, nil, false, c.failErr(in, n, err)
+			}
+			deliveredText = preamble + omitted.Prompt
+		}
+	}
+	return fullText, deliveredText, originals, reads, true, nil
 }
 
 func (c *cycle) templateSection(in *instance, p Prompt) (string, error) {

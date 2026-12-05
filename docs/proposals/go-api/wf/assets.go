@@ -175,18 +175,56 @@ type assetReads struct {
 func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS, check bool) assetReads {
 	var reads assetReads
 	var templates assetFS
+	var rawTemplates assetFS
+	diskBacked := isDiskBackedAssetFS(fsys)
 	for _, sr := range refs {
 		reads.problems = append(reads.problems, sr.problems...)
 		if sr.template {
 			if templates == nil {
-				var closeRoot func()
-				templates, closeRoot = templateAssetFiles(root, fsys)
-				defer closeRoot()
+				if diskBacked {
+					if _, isConfined := fsys.(confinedAssets); isConfined {
+						rawTemplates = fsys
+					} else {
+						var closeRoot func()
+						rawTemplates, closeRoot = openTemplateAssets(root)
+						defer closeRoot()
+					}
+					templates = &cachedTemplateAssets{assetFS: rawTemplates, reads: map[string]templateAssetRead{}}
+				} else {
+					var closeRoot func()
+					templates, closeRoot = templateAssetFiles(root, fsys)
+					defer closeRoot()
+				}
+			}
+			if diskBacked && !check {
+				if files, digests, ok := lookupCaptureTemplateCache(sr.node, root, rawTemplates); ok {
+					if reads.contents == nil {
+						reads.contents = map[string]string{}
+					}
+					if reads.templateFiles == nil {
+						reads.templateFiles = map[*node][]string{}
+					}
+					reads.templateFiles[sr.node] = slices.Clone(files)
+					for _, file := range files {
+						reads.contents[file] = digests[file]
+					}
+					goto readRels
+				}
 			}
 			var t *checkedTemplate
 			var err error
 			if check {
-				t, err = loadTemplate(sr.node, templates)
+				if diskBacked {
+					if cached, ok := lookupCheckedTemplateCache(sr.node, root, rawTemplates); ok {
+						t = cached
+					}
+				}
+				if t == nil {
+					t, err = loadTemplate(sr.node, templates)
+					if err == nil && diskBacked {
+						storeCheckedTemplateCache(sr.node, root, rawTemplates, t)
+					}
+				}
 			} else {
 				t, _, _, err = captureTemplate(sr.node, templates)
 			}
@@ -199,10 +237,17 @@ func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS, check bool)
 				reads.templateFiles = map[*node][]string{}
 			}
 			reads.templateFiles[sr.node] = files
+			stateDigests := make(map[string]string, len(files))
 			for _, file := range files {
-				reads.contents[file] = "sha256:" + hashBytes([]byte(t.sources[file]))
+				digest := "sha256:" + hashBytes([]byte(t.sources[file]))
+				reads.contents[file] = digest
+				stateDigests[file] = digest
+			}
+			if !check && err == nil && diskBacked {
+				storeCaptureTemplateCache(sr.node, root, rawTemplates, t, stateDigests)
 			}
 		}
+	readRels:
 		for _, rel := range sr.rels {
 			if _, seen := reads.contents[rel]; seen {
 				continue // a typed template's bytes were already read through confinement
@@ -223,6 +268,22 @@ func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS, check bool)
 				if err == nil {
 					if info.IsDir() {
 						reads.contents[rel] = "directory"
+					} else if diskBacked {
+						sk := statKeyOf(info)
+						if digest, ok := lookupAssetDigestCache(root, rel, sk); ok {
+							reads.contents[rel] = digest
+						} else {
+							if h := onAssetReadHook; h != nil {
+								h(root, rel)
+							}
+							var data []byte
+							data, err = fsys.ReadFile(rel)
+							if err == nil {
+								digest = "sha256:" + hashBytes(data)
+								reads.contents[rel] = digest
+								storeAssetDigestCache(root, rel, sk, digest)
+							}
+						}
 					} else {
 						var data []byte
 						data, err = fsys.ReadFile(rel)
