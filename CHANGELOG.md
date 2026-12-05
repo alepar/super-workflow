@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.7.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.7.0`. GitHub installs use `plugin-v0.7.0`.
+
+### What changed
+
+- Headless status preserves settled child stream and process details, reports usage, and makes pauses and recovery offers available as typed data. Transient aborts have a distinct `Aborted` class, and provider limits are classified separately.
+- `--halt-before-launch` lets a run pause before agent launch. Breakpoint paths distinguish reused child definitions. Headless dispatch supports additional tool, MCP, and named sandbox or profile controls where the harness supports them.
+- The built-in Codex adapter can check subscription login and accepts sandbox and profile configuration. Shell commands can use a caller-supplied wrapper, and the sandbox probe covers macOS.
+- Shared prompt cacheability is independent of the run. `wf prompt render --split` exposes shared and run-specific parts, and `wftest` can simulate headless children.
+- Template loads and definition digests are cached, and the in-memory journal folds new events incrementally. Authoring adds optional path parameters and capability dispatch hints. Lint and graph reachability checks cover executable commands, assets, fetch coverage, and `ContinueSiblings` paths.
+
+### Upgrading
+
+- Use v0.7.0 or later for runs using the new launch options. Update consumers that switch on failure classes or read headless status before adopting the new output.
+- Keep existing replay pins for comparisons. The workspace snapshotter still requires captured links to resolve inside the captured workspace. An escaping link can make a capture unavailable.
+
 ## v0.6.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
