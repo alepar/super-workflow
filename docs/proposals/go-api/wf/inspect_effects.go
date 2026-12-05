@@ -118,6 +118,10 @@ func (s StateView) DefaultEdgeInapplicable(index int) string {
 		if k, ok := s.node.kind.(*gateKind); ok && k.reservation == Reserved && !hasEdges && s.totalStaticGateAnswers(k) {
 			return "reserved gate has total static unguarded answers and no external effects"
 		}
+	case Aborted:
+		if _, ok := s.node.kind.(*agentKind); !ok {
+			return "only agent states can be transiently aborted"
+		}
 	}
 	return ""
 }

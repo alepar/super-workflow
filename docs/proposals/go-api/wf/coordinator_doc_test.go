@@ -273,7 +273,7 @@ func TestDocsCoverEveryInstructionKind(t *testing.T) {
 				t.Errorf("%s never names the instruction kind `%s`", path, k)
 			}
 		}
-		for _, class := range []wf.OutcomeClass{wf.Rejected, wf.Refused, wf.Blocked, wf.Unavailable, wf.Stale, wf.Uncertain} {
+		for _, class := range []wf.OutcomeClass{wf.Rejected, wf.Refused, wf.Blocked, wf.Unavailable, wf.Stale, wf.Uncertain, wf.Aborted} {
 			if !strings.Contains(text, class.String()) {
 				t.Errorf("%s never names the outcome class %s", path, class)
 			}

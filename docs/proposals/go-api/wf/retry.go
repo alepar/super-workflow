@@ -15,14 +15,21 @@ type OutcomeClass int
 const (
 	Accepted OutcomeClass = iota + 1
 	Rejected
-	// Refused: a guard or precondition refused the step. It never stands for the
-	// executor's run budget; a Map child stopped on the budget is reported by
-	// Instance.BudgetStopped.
+	// Refused: a check, guard or precondition refused the submission or step.
+	// It never stands for a transient abort (Aborted) or the executor's run
+	// budget (a Map child stopped on the budget is reported by
+	// Instance.BudgetStopped).
 	Refused
 	Unavailable
 	Uncertain
 	Stale
 	Blocked
+	// Aborted: an agent attempt was transiently aborted via Fail / Failed /
+	// FailedAs(..., FailTransient) without a submitted output (process, network,
+	// transport or limit interruption). Distinct from Refused so check-refusal
+	// routes (OnClass(Refused, ...)) and transient-abort routes or backoff
+	// (OnClass(Aborted, ...), OnClassBackoff(Aborted, ...)) do not conflate.
+	Aborted
 )
 
 // String returns the lower-case class name.
@@ -42,6 +49,8 @@ func (c OutcomeClass) String() string {
 		return "stale"
 	case Blocked:
 		return "blocked"
+	case Aborted:
+		return "aborted"
 	}
 	return "unknown"
 }

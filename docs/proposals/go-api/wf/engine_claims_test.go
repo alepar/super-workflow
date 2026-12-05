@@ -315,8 +315,8 @@ func TestFailedReissues(t *testing.T) {
 			t.Fatal(err)
 		}
 		res, err := h.e.Failed(run, unit.Name, "could not finish")
-		if err != nil || res.Class != wf.Refused || !strings.Contains(strings.Join(res.Refusal, " "), "could not finish") {
-			t.Fatalf("attempt %d Failed = %+v, %v, want Refused naming the reason", attempt, res, err)
+		if err != nil || res.Class != wf.Aborted || !strings.Contains(strings.Join(res.Refusal, " "), "could not finish") {
+			t.Fatalf("attempt %d Failed = %+v, %v, want Aborted naming the reason", attempt, res, err)
 		}
 		if attempt == 1 {
 			ins := h.handOut(run, 1)

@@ -312,8 +312,10 @@ func parseRecoveryOutcomeClass(s string) (OutcomeClass, error) {
 		return Uncertain, nil
 	case Stale.String():
 		return Stale, nil
+	case Aborted.String():
+		return Aborted, nil
 	}
-	return 0, fmt.Errorf("%w: unknown recovery failure class %q (want blocked, unavailable, rejected, refused, uncertain or stale)", ErrRejected, s)
+	return 0, fmt.Errorf("%w: unknown recovery failure class %q (want blocked, unavailable, rejected, refused, uncertain, stale or aborted)", ErrRejected, s)
 }
 
 // recoverExhausted answers an exhaustion offer: it journals the choice

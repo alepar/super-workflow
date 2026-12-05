@@ -6,6 +6,24 @@ import (
 	"strings"
 )
 
+// childNameCounts counts how many states in def can spawn a child definition
+// with each Def.name. When a child definition name is spawned from more than
+// one state in def, breakpoint paths include the spawning state name so each
+// spawn site stays distinct and addressable.
+func childNameCounts(def *Def) map[string]int {
+	counts := map[string]int{}
+	for _, n := range def.nodes {
+		seen := map[string]bool{}
+		for _, ch := range n.kind.childDefs() {
+			if !seen[ch.name] {
+				seen[ch.name] = true
+				counts[ch.name]++
+			}
+		}
+	}
+	return counts
+}
+
 // breakpointPaths indexes each declaration under its full definition path.
 // A nil node marks a path shared by distinct declarations.
 func breakpointPaths(d *Def) map[string]*node {
@@ -26,8 +44,15 @@ func breakpointPaths(d *Def) map[string]*node {
 				states[key] = n
 			}
 		}
-		for _, child := range def.children {
-			walk(child, path+"/"+child.name)
+		counts := childNameCounts(def)
+		for _, n := range def.nodes {
+			for _, child := range n.kind.childDefs() {
+				childPath := path + "/" + child.name
+				if counts[child.name] > 1 {
+					childPath = path + "/" + n.name + "/" + child.name
+				}
+				walk(child, childPath)
+			}
 		}
 	}
 	walk(d, d.name)
@@ -77,15 +102,20 @@ func resolveBreakpoints(d *Def, names []string) ([]string, error) {
 }
 
 func (e *Engine) matchRunBreakpoints(d *Def, started *RunStartedData, run RunID) error {
-	if len(e.opts.HaltBefore) == 0 {
+	if len(e.opts.HaltBefore) == 0 && !e.opts.HaltBeforeLaunch {
 		return nil
 	}
-	targets, err := resolveBreakpoints(d, e.opts.HaltBefore)
-	if err != nil {
-		return err
+	if len(e.opts.HaltBefore) > 0 {
+		targets, err := resolveBreakpoints(d, e.opts.HaltBefore)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(targets, started.HaltBefore) {
+			return fmt.Errorf("%w: --halt-before is set at creation and differs from run %s's recorded setting", ErrRejected, run)
+		}
 	}
-	if !slices.Equal(targets, started.HaltBefore) {
-		return fmt.Errorf("%w: --halt-before is set at creation and differs from run %s's recorded setting", ErrRejected, run)
+	if e.opts.HaltBeforeLaunch && !started.HaltBeforeLaunch {
+		return fmt.Errorf("%w: --halt-before-launch is set at creation and differs from run %s's recorded setting", ErrRejected, run)
 	}
 	return nil
 }
@@ -94,29 +124,74 @@ func (e *Engine) matchRunBreakpoints(d *Def, started *RunStartedData, run RunID)
 // state runs. The halt doubles as the record that this arrival has been
 // checked, so a resume or retry can proceed and a later visit can halt.
 func (c *cycle) haltAtBreakpoint(ids ...string) error {
-	targets := c.st.started.HaltBefore
-	if len(targets) == 0 || c.st.paused || c.st.ended {
+	if c.st.started == nil || (len(c.st.started.HaltBefore) == 0 && !c.st.started.HaltBeforeLaunch) || c.st.paused || c.st.ended {
 		return nil
 	}
 	for _, id := range ids {
 		in := c.st.insts[id]
-		if !c.untilUnitAllows(in) || !c.st.breakpointArmed(in) {
+		if !c.untilUnitAllows(in) {
+			continue
+		}
+		reason := c.st.breakpointReason(in)
+		if reason == "" {
 			continue
 		}
 		return c.emit(in, JournalBreakpointHalted, 0, BreakpointHaltedData{
-			State: c.st.qualified(in), ArrivalSeq: in.arrivalSeq, Visit: in.Visits[in.Cur],
-			Reason: "matched the run's --halt-before setting",
+			State: c.st.breakpointState(in), ArrivalSeq: in.arrivalSeq, Visit: in.Visits[in.Cur],
+			Reason: reason,
 		})
 	}
 	return nil
 }
 
+// breakpointState is in's state path for breakpoint matching and reporting:
+// like st.qualified(in), except each child whose Def.name is spawned from more
+// than one state in its parent is prefixed with its spawning state name.
+func (st *runState) breakpointState(in *instance) string {
+	var parts []string
+	for i := in; i != nil && i.ID != ""; i = st.insts[i.Parent] {
+		seg := i.DefName
+		if p := st.insts[i.Parent]; p != nil && i.Spawner != "" && childNameCounts(p.def)[i.DefName] > 1 {
+			seg = i.Spawner + "/" + i.DefName
+		}
+		parts = append(parts, seg)
+	}
+	var b strings.Builder
+	for i := len(parts) - 1; i >= 0; i-- {
+		b.WriteString(parts[i])
+		b.WriteByte('/')
+	}
+	b.WriteString(in.Cur)
+	return b.String()
+}
+
+// breakpointPath is in's canonical path in RunStartedData.HaltBefore.
+func (st *runState) breakpointPath(in *instance) string {
+	return st.started.Def + "/" + st.breakpointState(in)
+}
+
+// breakpointReason returns why in's current arrival matches a configured
+// breakpoint, or "" when no breakpoint applies.
+func (st *runState) breakpointReason(in *instance) string {
+	if st.started == nil || in.Settled || in.Phase != phaseReady || in.Attempt != 1 || in.breakpointArrival == in.arrivalSeq {
+		return ""
+	}
+	if len(st.started.HaltBefore) > 0 && slices.Contains(st.started.HaltBefore, st.breakpointPath(in)) {
+		return "matched the run's --halt-before setting"
+	}
+	if st.started.HaltBeforeLaunch {
+		if n := in.node(); n != nil {
+			if _, agent := n.kind.(*agentKind); agent {
+				return "matched the run's --halt-before-launch setting"
+			}
+		}
+	}
+	return ""
+}
+
 // breakpointArmed holds before a matching arrival is journaled as halted.
 func (st *runState) breakpointArmed(in *instance) bool {
-	return st.started != nil && len(st.started.HaltBefore) > 0 &&
-		!in.Settled && in.Phase == phaseReady && in.Attempt == 1 &&
-		in.breakpointArrival != in.arrivalSeq &&
-		slices.Contains(st.started.HaltBefore, st.started.Def+"/"+st.qualified(in))
+	return st.breakpointReason(in) != ""
 }
 
 // breakpointBlocks protects paths that can act on a ready state outside drive.

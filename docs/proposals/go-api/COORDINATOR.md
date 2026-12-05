@@ -340,8 +340,9 @@ these fields.
   acknowledgement command. If delivery is lost, the current coordinator's next
   returns the same receipt while those handoffs are current.
 - `breakpoint`: present when the run stopped on arrival at a state selected by
-  `--halt-before`. Report the state, journal sequence and reason, then end the
-  coordinator session. An operator can continue the run with `wf resume`.
+  `--halt-before` or before launching an agent child under `--halt-before-launch`.
+  Report the state, journal sequence and reason, then end the coordinator session.
+  An operator can continue the run with `wf resume`.
 - `counts`: `stopped` and `ended` only (a reserved question's too, though the text
   output prints the question alone): the run's subagent totals exactly as `workflow
   status` prints them. Your report quotes it.
@@ -1725,7 +1726,8 @@ receive this silent denial under smart approvals.
 
 A subagent that dies is answered with `heartbeat ... died` when its stall is
 reported; one that gives up runs `workflow failed <run> <name> --reason <r>`
-itself. The engine hands the unit out again while retry remains, and its retry
+itself (classified as `aborted`, distinct from a check `refused` outcome).
+The engine hands the unit out again while retry remains, and its retry
 budget is the bound.
 
 One child's failure belongs to that child: never hold or pause sibling

@@ -535,12 +535,12 @@ func TestUndecodableSubmissionRefused(t *testing.T) {
 	statusOf(t, h.status(run), wf.RunEnded, "eBad")
 }
 
-func TestFailSpendsBudgetAsRefused(t *testing.T) {
+func TestFailSpendsBudgetAsAborted(t *testing.T) {
 	d, _ := simple("fail", wf.PromptText("p"))
 	h := newHarness(t, d, nil)
 	run := h.run(d, nil)
 	res, err := h.e.Fail(run, h.next(run)[0].Token, "cannot do it")
-	if err != nil || res.Class != wf.Refused {
+	if err != nil || res.Class != wf.Aborted {
 		t.Fatalf("Fail = %+v, %v", res, err)
 	}
 	if h.status(run).Phase != wf.RunRunning {

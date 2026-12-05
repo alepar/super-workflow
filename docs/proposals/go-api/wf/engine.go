@@ -43,6 +43,8 @@ type EngineOptions struct {
 	PagedPrompts bool
 	// HaltBefore selects the named states that will pause a newly created run on arrival.
 	HaltBefore []string
+	// HaltBeforeLaunch pauses a newly created run before launching any agent child/unit.
+	HaltBeforeLaunch bool
 	// Snapshots records adapter-owned world checkpoints before transitions and offers.
 	Snapshots bool
 	// StateRoot enables relocatable workspace/state-relative journal payloads.
@@ -1106,8 +1108,10 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 	snapshots := e.opts.Snapshots
 	pagedPrompts := e.opts.PagedPrompts
 	var haltBefore []string
+	haltBeforeLaunch := e.opts.HaltBeforeLaunch
 	if e.recordedReplay && e.replayStarted != nil {
 		haltBefore = e.replayStarted.HaltBefore
+		haltBeforeLaunch = e.replayStarted.HaltBeforeLaunch
 	} else {
 		haltBefore, err = resolveBreakpoints(d, e.opts.HaltBefore)
 		if err != nil {
@@ -1221,7 +1225,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 	}
 	build := currentBuild()
 	err = c.emitAs("", "", 0, JournalRunStarted, 0, RunStartedData{
-		PagedPrompts: pagedPrompts, HaltBefore: haltBefore, Snapshots: snapshots, Def: d.name, Version: d.version, Params: nilIfEmpty(normalizedParams), ParamPaths: paramPaths, Options: opts,
+		PagedPrompts: pagedPrompts, HaltBefore: haltBefore, HaltBeforeLaunch: haltBeforeLaunch, Snapshots: snapshots, Def: d.name, Version: d.version, Params: nilIfEmpty(normalizedParams), ParamPaths: paramPaths, Options: opts,
 		Assets: assets, AssetRoots: roots, Worktrees: successorWorktrees(pred),
 		Harness: harness, HarnessFromEnv: e.opts.HarnessFromEnv && harness == e.opts.Harness,
 		Workspace: workspace, ModelMap: modelMap, Models: nilIfEmpty(models), Efforts: nilIfEmpty(efforts), ChildModels: childModels, Headless: headlessCfg, Budget: e.opts.RunBudget,
@@ -2114,7 +2118,7 @@ func failedOutcome(reason string, class FailureClass) (OutcomeClass, string) {
 	if class == FailBlocked {
 		return Blocked, reason
 	}
-	return Refused, "abandoned: " + reason
+	return Aborted, "abandoned: " + reason
 }
 
 // byToken returns the instance that ever issued token, else def.

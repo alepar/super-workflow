@@ -3,10 +3,12 @@ package wf_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
@@ -337,4 +339,174 @@ func TestBlockedRouteIgnoresRetryBudget(t *testing.T) {
 	if n := len(h.kind(run, wf.JournalAttemptStarted)); n != 1 {
 		t.Fatalf("%d attempts started, want only the first", n)
 	}
+}
+
+type (
+	e2Work         struct{}
+	e2Done         struct{}
+	e2CheckRefused struct{}
+	e2Aborted      struct{}
+	e2Exhausted    struct{}
+	e2Output       struct{ OK bool }
+)
+
+func TestTransientAbortDistinctFromCheckRefusal(t *testing.T) {
+	t.Run("transient abort does not take OnClass(Refused) route", func(t *testing.T) {
+		d := wf.New("e2-abort-vs-refused")
+		work := wf.NewAgent[e2Work, e2Output](d)
+		done := wf.NewTerminal[e2Done](d, wf.Success)
+		refusedTerm := wf.NewTerminal[e2CheckRefused](d, wf.Stopped)
+		exhausted := wf.NewTerminal[e2Exhausted](d, wf.Stopped)
+		work.Spec(wf.PromptText("Work."),
+			wf.Retry[e2Work](wf.Const(3), work.To(exhausted, "exhausted")).
+				OnClass(wf.Refused, work.To(refusedTerm, "check refused")),
+			wf.Checkf("must be ok", func(o e2Output, _ wf.Ctx) error {
+				if !o.OK {
+					return errors.New("not ok")
+				}
+				return nil
+			}))
+		toDone := work.To(done, "ok")
+		work.Route(func(e2Output, wf.Ctx) wf.Edge[e2Work] { return toDone }, toDone)
+
+		h := newHarness(t, d, nil)
+		run, unit := startAgent(t, h, d, nil)
+
+		// Transient abort must be classed Aborted and queue attempt 2, NOT take OnClass(Refused).
+		res, err := h.e.FailedAs(run, unit.Name, "transport reset", wf.FailTransient)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Class != wf.Aborted {
+			t.Fatalf("FailedAs(FailTransient) class = %s, want %s", res.Class, wf.Aborted)
+		}
+		if res.Failure == nil || res.Failure.Disposition != wf.DispositionQueued {
+			t.Fatalf("FailedAs(FailTransient) failure = %+v, want queued", res.Failure)
+		}
+		if st := h.status(run); st.Phase != wf.RunRunning {
+			t.Fatalf("status after transient abort = %+v, want running (not routed to Refused)", st)
+		}
+		refusedRecs := h.kind(run, wf.JournalRefused)
+		if len(refusedRecs) != 1 || refusedRecs[0].Class != wf.Aborted {
+			t.Fatalf("journal refused records = %+v, want one record with class Aborted", refusedRecs)
+		}
+
+		// Check refusal on attempt 2 must be classed Refused and take OnClass(Refused).
+		ins := h.handOut(run, 1)
+		if len(ins) != 1 || ins[0].Attempt != 2 {
+			t.Fatalf("handOut = %+v, want attempt 2", ins)
+		}
+		if err := h.e.Started(run, ins[0].Name, claim("b")); err != nil {
+			t.Fatal(err)
+		}
+		subRes, err := h.e.Done(run, ins[0].Name, wf.Submission{Output: json.RawMessage(`{"OK":false}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if subRes.Class != wf.Refused {
+			t.Fatalf("check refusal class = %s, want %s", subRes.Class, wf.Refused)
+		}
+		statusOf(t, h.status(run), wf.RunEnded, "e2CheckRefused")
+	})
+
+	t.Run("separate OnClass routes for Aborted and Refused", func(t *testing.T) {
+		build := func(name string) *wf.Def {
+			d := wf.New(name)
+			work := wf.NewAgent[e2Work, e2Output](d)
+			done := wf.NewTerminal[e2Done](d, wf.Success)
+			refusedTerm := wf.NewTerminal[e2CheckRefused](d, wf.Stopped)
+			abortedTerm := wf.NewTerminal[e2Aborted](d, wf.Stopped)
+			exhausted := wf.NewTerminal[e2Exhausted](d, wf.Stopped)
+			work.Spec(wf.PromptText("Work."),
+				wf.Retry[e2Work](wf.Const(3), work.To(exhausted, "exhausted")).
+					OnClass(wf.Refused, work.To(refusedTerm, "check refused")).
+					OnClass(wf.Aborted, work.To(abortedTerm, "transient abort")),
+				wf.Checkf("must be ok", func(o e2Output, _ wf.Ctx) error {
+					if !o.OK {
+						return errors.New("not ok")
+					}
+					return nil
+				}))
+			toDone := work.To(done, "ok")
+			work.Route(func(e2Output, wf.Ctx) wf.Edge[e2Work] { return toDone }, toDone)
+			return d
+		}
+
+		// Transient abort routes to e2Aborted.
+		d1 := build("e2-route-aborted")
+		h1 := newHarness(t, d1, nil)
+		run1, unit1 := startAgent(t, h1, d1, nil)
+		res1, err := h1.e.FailedAs(run1, unit1.Name, "process killed", wf.FailTransient)
+		if err != nil || res1.Class != wf.Aborted {
+			t.Fatalf("FailedAs = %+v, %v, want Aborted", res1, err)
+		}
+		statusOf(t, h1.status(run1), wf.RunEnded, "e2Aborted")
+
+		// Check refusal routes to e2CheckRefused.
+		d2 := build("e2-route-refused")
+		h2 := newHarness(t, d2, nil)
+		run2, unit2 := startAgent(t, h2, d2, nil)
+		res2, err := h2.e.Done(run2, unit2.Name, wf.Submission{Output: json.RawMessage(`{"OK":false}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res2.Class != wf.Refused {
+			t.Fatalf("submit = %+v, want Refused", res2)
+		}
+		statusOf(t, h2.status(run2), wf.RunEnded, "e2CheckRefused")
+	})
+
+	t.Run("OnClassBackoff(Aborted) backs off transient aborts without affecting check refusals", func(t *testing.T) {
+		d := wf.New("e2-backoff-aborted")
+		work := wf.NewAgent[e2Work, e2Output](d)
+		done := wf.NewTerminal[e2Done](d, wf.Success)
+		abortedTerm := wf.NewTerminal[e2Aborted](d, wf.Stopped)
+		exhausted := wf.NewTerminal[e2Exhausted](d, wf.Stopped)
+		work.Spec(wf.PromptText("Work."),
+			wf.Retry[e2Work](wf.Const(2), work.To(exhausted, "exhausted")).
+				OnClassBackoff(wf.Aborted, work.To(abortedTerm, "aborted after backoff"), 10*time.Second).
+				NoRecovery(),
+			wf.Checkf("must be ok", func(o e2Output, _ wf.Ctx) error {
+				if !o.OK {
+					return errors.New("not ok")
+				}
+				return nil
+			}))
+		toDone := work.To(done, "ok")
+		work.Route(func(e2Output, wf.Ctx) wf.Edge[e2Work] { return toDone }, toDone)
+
+		h := newHarness(t, d, nil)
+		run, unit := startAgent(t, h, d, nil)
+
+		// Transient abort schedules Aborted backoff and spends no retry budget.
+		res, err := h.e.FailedAs(run, unit.Name, "network blip", wf.FailTransient)
+		if err != nil || res.Class != wf.Aborted {
+			t.Fatalf("FailedAs = %+v, %v, want Aborted", res, err)
+		}
+		ins := h.next(run)
+		if len(ins) != 1 || ins[0].Kind != wf.InstructionWait {
+			t.Fatalf("next during backoff = %+v, want wait instruction", ins)
+		}
+		h.now = h.now.Add(15 * time.Second)
+		again := h.handOut(run, 1)
+		if len(again) != 1 || again[0].Attempt != 1 {
+			t.Fatalf("handOut after backoff = %+v, want attempt 1 (no retry spent)", again)
+		}
+
+		// Check refusal does NOT trigger Aborted backoff; it spends a retry and queues attempt 2.
+		if err := h.e.Started(run, again[0].Name, claim("b")); err != nil {
+			t.Fatal(err)
+		}
+		subRes, err := h.e.Done(run, again[0].Name, wf.Submission{Output: json.RawMessage(`{"OK":false}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if subRes.Class != wf.Refused {
+			t.Fatalf("check refusal class = %s, want Refused", subRes.Class)
+		}
+		nextUnit := h.handOut(run, 1)
+		if len(nextUnit) != 1 || nextUnit[0].Kind != wf.InstructionAgent || nextUnit[0].Attempt != 2 {
+			t.Fatalf("handOut after check refusal = %+v, want attempt 2 immediately (no Aborted backoff)", nextUnit)
+		}
+	})
 }

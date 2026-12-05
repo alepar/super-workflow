@@ -90,7 +90,7 @@ type Executor interface {
 	// Submit hands back the result of an instruction and returns how it was
 	// classified and where the run goes next.
 	Submit(run RunID, s Submission) (SubmitResult, error)
-	// Fail abandons an attempt; it spends the retry budget as Refused.
+	// Fail abandons an attempt; it spends the retry budget as Aborted.
 	Fail(run RunID, token, reason string) (SubmitResult, error)
 	// Started claims a handed unit or attaches compatible ownership metadata
 	// (journals attempt_started). Conflicting metadata is ErrRejected;
@@ -811,10 +811,11 @@ type RunStartedData struct {
 	// Manufactured marks a run built by wf dev manufacture (MANUFACTURE.md):
 	// its world was scripted, never a model's. A fork keeps run_started, so
 	// every fork of it carries the mark too.
-	Manufactured *ManufacturedData `json:",omitempty"`
-	PagedPrompts bool              `json:",omitempty"`
-	HaltBefore   []string          `json:",omitempty"` // canonical state paths selected at run creation
-	Snapshots    bool              `json:",omitempty"`
+	Manufactured     *ManufacturedData `json:",omitempty"`
+	PagedPrompts     bool              `json:",omitempty"`
+	HaltBefore       []string          `json:",omitempty"` // canonical state paths selected at run creation
+	HaltBeforeLaunch bool              `json:",omitempty"` // pause before launching any agent child/unit
+	Snapshots        bool              `json:",omitempty"`
 	// Assets and AssetRoots pin the run's selected filesystem roots.
 	Assets     string            `json:",omitempty"`
 	AssetRoots map[string]string `json:",omitempty"`

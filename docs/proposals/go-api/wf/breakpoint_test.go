@@ -407,3 +407,195 @@ func TestRunBreakpointMapStatusDoesNotProjectItems(t *testing.T) {
 		t.Errorf("status called the halted Map's key function %d times", calls)
 	}
 }
+
+type (
+	bpReusePhaseA struct{}
+	bpReusePhaseB struct{}
+	bpReuseDone   struct{}
+	bpWorkerStep  struct{}
+	bpWorkerDone  struct{}
+)
+
+func TestRunBreakpointDisambiguatesReusedChildDef(t *testing.T) {
+	// One shared child *Def reused across two spawn states in the parent.
+	var workerRuns int
+	workerDef := wf.New("worker")
+	step := wf.NewCompute[bpWorkerStep, int](workerDef, func(wf.Ctx) (int, error) {
+		workerRuns++
+		return workerRuns, nil
+	})
+	wDone := wf.NewTerminal[bpWorkerDone](workerDef, wf.Success)
+	wf.Yield(wDone, func(wf.Ctx) struct{} { return struct{}{} })
+	toWDone := step.To(wDone, "done")
+	step.Route(func(int, wf.Ctx) wf.Edge[bpWorkerStep] { return toWDone }, toWDone)
+	workerChild := wf.Typed[struct{}, struct{}](workerDef)
+
+	d := wf.New("reuse-parent")
+	phaseA := wf.NewSub[bpReusePhaseA](d, workerChild, func(wf.Ctx) struct{} { return struct{}{} })
+	phaseB := wf.NewSub[bpReusePhaseB](d, workerChild, func(wf.Ctx) struct{} { return struct{}{} })
+	end := wf.NewTerminal[bpReuseDone](d, wf.Success)
+	phaseA.Exits(wf.OnExit[bpWorkerDone](phaseA.To(phaseB, "a done")))
+	phaseB.Exits(wf.OnExit[bpWorkerDone](phaseB.To(end, "b done")))
+
+	// Bare state name is ambiguous and must list both disambiguated spawn-site paths.
+	state := t.TempDir()
+	args := []string{"run", "--workspace", t.TempDir(), "--state-dir", state, "--run-id", "reuse-ambig", "--halt-before"}
+	code, _, stderr := singleCLI(d, slices.Concat(args, []string{"bpWorkerStep"})...)
+	if code == 0 || !strings.Contains(stderr, "ambiguous") ||
+		!strings.Contains(stderr, "/reuse-parent/bpReusePhaseA/worker/bpWorkerStep") ||
+		!strings.Contains(stderr, "/reuse-parent/bpReusePhaseB/worker/bpWorkerStep") {
+		t.Fatalf("ambiguous reused child run exited %d: %s", code, stderr)
+	}
+
+	// Targeting phaseB's spawn site must let phaseA finish and halt only at phaseB's child.
+	workerRuns = 0
+	h := newHarnessOpts(t, d, nil, wf.EngineOptions{HaltBefore: []string{"bpReusePhaseB/worker/bpWorkerStep"}})
+	run := h.run(d, nil)
+	h.next(run)
+	if workerRuns != 1 {
+		t.Fatalf("workerRuns = %d, want 1 (phaseA finished, phaseB halted before bpWorkerStep)", workerRuns)
+	}
+	bpt := h.status(run).Breakpoint
+	if bpt == nil || bpt.State != "bpReusePhaseB/worker/bpWorkerStep" {
+		t.Fatalf("breakpoint = %+v, want bpReusePhaseB/worker/bpWorkerStep", bpt)
+	}
+	if err := h.e.(*wf.Engine).Resume(run); err != nil {
+		t.Fatal(err)
+	}
+	if workerRuns != 2 {
+		t.Fatalf("workerRuns after resume = %d, want 2", workerRuns)
+	}
+	statusOf(t, h.status(run), wf.RunEnded, "bpReuseDone")
+
+	// Targeting phaseA's spawn site must halt at phaseA and let phaseB run without halting.
+	workerRuns = 0
+	hA := newHarnessOpts(t, d, nil, wf.EngineOptions{HaltBefore: []string{"bpReusePhaseA/worker/bpWorkerStep"}})
+	runA := hA.run(d, nil)
+	hA.next(runA)
+	if workerRuns != 0 {
+		t.Fatalf("workerRuns = %d, want 0 (halted before phaseA's bpWorkerStep)", workerRuns)
+	}
+	if bptA := hA.status(runA).Breakpoint; bptA == nil || bptA.State != "bpReusePhaseA/worker/bpWorkerStep" {
+		t.Fatalf("breakpoint = %+v, want bpReusePhaseA/worker/bpWorkerStep", bptA)
+	}
+	if err := hA.e.(*wf.Engine).Resume(runA); err != nil {
+		t.Fatal(err)
+	}
+	if workerRuns != 2 {
+		t.Fatalf("workerRuns after resume = %d, want 2 (phaseB did not halt)", workerRuns)
+	}
+	statusOf(t, hA.status(runA), wf.RunEnded, "bpReuseDone")
+}
+
+type (
+	bpLaunchComp1  struct{}
+	bpLaunchAgent1 struct{}
+	bpLaunchComp2  struct{}
+	bpLaunchAgent2 struct{}
+	bpLaunchEnd    struct{}
+	bpLaunchStop   struct{}
+	bpLaunchOut    struct{ OK bool }
+)
+
+func TestRunBreakpointHaltBeforeLaunch(t *testing.T) {
+	var comp1Ran, comp2Ran int
+	d := wf.New("launch-bp")
+	c1 := wf.NewCompute[bpLaunchComp1, int](d, func(wf.Ctx) (int, error) { comp1Ran++; return 1, nil })
+	a1 := wf.NewAgent[bpLaunchAgent1, bpLaunchOut](d)
+	c2 := wf.NewCompute[bpLaunchComp2, int](d, func(wf.Ctx) (int, error) { comp2Ran++; return 2, nil })
+	a2 := wf.NewAgent[bpLaunchAgent2, bpLaunchOut](d)
+	end := wf.NewTerminal[bpLaunchEnd](d, wf.Success)
+	stop := wf.NewTerminal[bpLaunchStop](d, wf.Stopped)
+	d.OnFailure(wf.Blocked, stop)
+
+	toA1 := c1.To(a1, "to a1")
+	c1.Route(func(int, wf.Ctx) wf.Edge[bpLaunchComp1] { return toA1 }, toA1)
+	a1.Spec(wf.PromptText("Agent 1."), wf.Retry[bpLaunchAgent1](wf.Const(2), a1.To(stop, "gave up")))
+	toC2 := a1.To(c2, "to c2")
+	a1.Route(func(bpLaunchOut, wf.Ctx) wf.Edge[bpLaunchAgent1] { return toC2 }, toC2)
+	toA2 := c2.To(a2, "to a2")
+	c2.Route(func(int, wf.Ctx) wf.Edge[bpLaunchComp2] { return toA2 }, toA2)
+	a2.Spec(wf.PromptText("Agent 2."), wf.Retry[bpLaunchAgent2](wf.Const(2), a2.To(stop, "gave up")))
+	toEnd := a2.To(end, "done")
+	a2.Route(func(bpLaunchOut, wf.Ctx) wf.Edge[bpLaunchAgent2] { return toEnd }, toEnd)
+
+	h := newHarnessOpts(t, d, nil, wf.EngineOptions{HaltBeforeLaunch: true})
+	e := h.e.(*wf.Engine)
+	run := h.run(d, nil)
+	h.next(run)
+
+	// Deterministic compute ran, but the run halted before launching bpLaunchAgent1.
+	if comp1Ran != 1 || comp2Ran != 0 {
+		t.Fatalf("comp1Ran=%d comp2Ran=%d, want 1, 0", comp1Ran, comp2Ran)
+	}
+	if bpt := h.status(run).Breakpoint; bpt == nil || bpt.State != "bpLaunchAgent1" || !strings.Contains(bpt.Reason, "--halt-before-launch") {
+		t.Fatalf("breakpoint = %+v, want launch breakpoint at bpLaunchAgent1", bpt)
+	}
+	if issued := h.kind(run, wf.JournalInstructionIssued); len(issued) != 0 {
+		t.Fatalf("issued = %d before resume, want 0", len(issued))
+	}
+
+	// RunDriver pauses at the launch breakpoint without spawning any child.
+	var drvOut bytes.Buffer
+	drv := &wf.RunDriver{Run: run, Coordinator: wf.Coordinator{Session: "drv", Harness: "claude"}, Out: &drvOut, JSON: true}
+	ds, err := drv.Step(e)
+	if err != nil || ds != wf.DrivePaused || len(drv.Paused) != 1 || !strings.Contains(drv.Paused[0].Reason, "bpLaunchAgent1") {
+		t.Fatalf("RunDriver.Step = %v, %v, paused=%+v, want DrivePaused at bpLaunchAgent1", ds, err, drv.Paused)
+	}
+
+	// Resume releases bpLaunchAgent1; submit completes it, comp2 runs, and the run halts again before bpLaunchAgent2.
+	if err := e.Resume(run); err != nil {
+		t.Fatal(err)
+	}
+	ins1 := h.handOut(run, 1)
+	if len(ins1) != 1 || ins1[0].Kind != wf.InstructionAgent || ins1[0].State != "bpLaunchAgent1" {
+		t.Fatalf("handOut after first resume = %+v, want bpLaunchAgent1", ins1)
+	}
+	if err := e.Started(run, ins1[0].Name, claim("a1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Done(run, ins1[0].Name, wf.Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	if comp2Ran != 1 {
+		t.Fatalf("comp2Ran = %d, want 1", comp2Ran)
+	}
+	if bpt := h.status(run).Breakpoint; bpt == nil || bpt.State != "bpLaunchAgent2" || !strings.Contains(bpt.Reason, "--halt-before-launch") {
+		t.Fatalf("second breakpoint = %+v, want launch breakpoint at bpLaunchAgent2", bpt)
+	}
+
+	// Resume releases bpLaunchAgent2; submit finishes the run.
+	if err := e.Resume(run); err != nil {
+		t.Fatal(err)
+	}
+	ins2 := h.handOut(run, 1)
+	if len(ins2) != 1 || ins2[0].Kind != wf.InstructionAgent || ins2[0].State != "bpLaunchAgent2" {
+		t.Fatalf("handOut after second resume = %+v, want bpLaunchAgent2", ins2)
+	}
+	if err := e.Started(run, ins2[0].Name, claim("a2")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Done(run, ins2[0].Name, wf.Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+		t.Fatal(err)
+	}
+	statusOf(t, h.status(run), wf.RunEnded, "bpLaunchEnd")
+
+	// Replay honors the recorded HaltBeforeLaunch breakpoints and resumes.
+	rep, err := wf.Replay(h.records(run), d, "")
+	if err != nil || rep.Stop.Kind != "ended" || !strings.Contains(rep.Stop.Now, "bpLaunchEnd") {
+		t.Fatalf("replay = %+v, %v, want ended at bpLaunchEnd", rep.Stop, err)
+	}
+
+	// CLI flag --halt-before-launch also works end-to-end.
+	state := filepath.Join(t.TempDir(), "state")
+	mustSingle(t, d, "run", "--run-id", "cli-launch", "--halt-before-launch", "--state-dir", state, "--workspace", t.TempDir())
+	code, _, stderr := singleCLI(d, "wf", "next", "1", "--state-dir", state, "--json")
+	if code != 7 {
+		t.Fatalf("cli next exited %d, want 7: %s", code, stderr)
+	}
+	statusText := mustSingle(t, d, "wf", "status", "--state-dir", state)
+	if !strings.Contains(statusText, "breakpoint") || !strings.Contains(statusText, "bpLaunchAgent1") {
+		t.Fatalf("cli status = %s, want breakpoint at bpLaunchAgent1", statusText)
+	}
+}

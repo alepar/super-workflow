@@ -301,7 +301,11 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 			return DriveEnded, nil
 		default:
 			// Stopped, waiting on a hold, a manual verification: a person's.
-			pause(in, "it needs a person")
+			if in.Breakpoint != nil {
+				pause(in, in.Breakpoint.summary())
+			} else {
+				pause(in, "it needs a person")
+			}
 		}
 	}
 	if !d.JSON {

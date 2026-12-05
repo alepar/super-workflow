@@ -325,7 +325,7 @@ var Subcommands = []Subcommand{
 	{Name: "version", Flags: []string{"--json"}, Summary: "print this binary's build stamp: engine and workflow source, Go toolchain, journal format (--json: the BuildStamp)", handle: version},
 	{
 		Name:    "run",
-		Flags:   []string{"--param k=v", "--options file", "--workspace dir", "--state-dir dir", "--assets dir", "--run-id id", "--snapshots", "--paged-prompts", "--halt-before STATE[,STATE]", "--model-map key=model[,key=model]", "--budget turns=N,tokens=N,wall=D", "--delegate gate=value", "--harness h", "--continue run", "--family coord=harness", "--family-home harness=dir", "--family-bin harness=path", "--child-env-drop NAME[*]", "--child-handle-env NAME", "--headless harness", "--subscription-only", "--headless-no-mcp", "--headless-mcp-config file", "--headless-allow-tool rule", "--headless-disallow-tool rule", "--headless-sandbox mode", "--headless-profile name", "--headless-cmd harness=JSON-argv"},
+		Flags:   []string{"--param k=v", "--options file", "--workspace dir", "--state-dir dir", "--assets dir", "--run-id id", "--snapshots", "--paged-prompts", "--halt-before STATE[,STATE]", "--halt-before-launch", "--model-map key=model[,key=model]", "--budget turns=N,tokens=N,wall=D", "--delegate gate=value", "--harness h", "--continue run", "--family coord=harness", "--family-home harness=dir", "--family-bin harness=path", "--child-env-drop NAME[*]", "--child-handle-env NAME", "--headless harness", "--subscription-only", "--headless-no-mcp", "--headless-mcp-config file", "--headless-allow-tool rule", "--headless-disallow-tool rule", "--headless-sandbox mode", "--headless-profile name", "--headless-cmd harness=JSON-argv"},
 		Summary: "start or resume a run of <def>; prints the RunID on stdout and the coordinator bootstrap on stderr",
 		handle:  (*cli).drive,
 		subject: "definition name",
@@ -341,6 +341,7 @@ var Subcommands = []Subcommand{
 				f.haltBefore = append(f.haltBefore, strings.Split(v, ",")...)
 				return nil
 			})
+			fs.BoolVar(&f.haltBeforeLaunch, "halt-before-launch", false, "pause the run before launching any agent child or unit")
 			fs.BoolVar(&f.pagedPrompts, "paged-prompts", false, "deliver each prompt as pages the child gets by repeating its prompt command")
 			fs.BoolVar(&f.snapshots, "snapshots", false, "record portable world checkpoints for rewind and fanout")
 			fs.Var(&f.params, "param", "run parameter k=v (repeatable)")
@@ -1470,6 +1471,7 @@ type flags struct {
 	singleShot                                                        bool // spawn --single-shot
 	pagedPromptsSet                                                   bool // --paged-prompts was given, true or false
 	haltBefore                                                        []string
+	haltBeforeLaunch                                                  bool
 	page                                                              int
 	number                                                            *int
 	fanoutStates, coordinatorCmd, untilUnit                           string
@@ -2627,7 +2629,7 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 	if !f.pagedPromptsSet {
 		paged = reg.PagedPrompts
 	}
-	x, err := c.engine(stateDir, EngineOptions{PagedPrompts: paged, HaltBefore: f.haltBefore, Snapshots: f.snapshots, Workspace: workspace, ModelMap: modelMap, RunID: f.runID, RunBudget: budget, Delegations: delegations, Harness: runHarness, HarnessFromEnv: fromEnv, GivenParams: givenNames, HarnessHints: hints,
+	x, err := c.engine(stateDir, EngineOptions{PagedPrompts: paged, HaltBefore: f.haltBefore, HaltBeforeLaunch: f.haltBeforeLaunch, Snapshots: f.snapshots, Workspace: workspace, ModelMap: modelMap, RunID: f.runID, RunBudget: budget, Delegations: delegations, Harness: runHarness, HarnessFromEnv: fromEnv, GivenParams: givenNames, HarnessHints: hints,
 		Headless: f.headless.orNil()})
 	if err != nil {
 		return c.failf(exitInfra, "run: %v", err)
