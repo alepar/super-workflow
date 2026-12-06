@@ -624,6 +624,18 @@ func (lastRefusalInput) inputRef() inputDesc {
 // when present and empty otherwise.
 func LastRefusal() Input { return lastRefusalInput{} }
 
+type modelClassInput struct{}
+
+func (modelClassInput) inputRef() inputDesc {
+	return inputDesc{kind: "model-class", name: "MODEL_CLASS"}
+}
+
+// ModelClass refers to the unit's resolved model class ("compact", "standard",
+// "frontier", or "unknown"), classified at prompt render time through the
+// harness adapter. In a PromptTemplate it binds as an Enum so templates can
+// branch with {{#if MODEL_CLASS is compact}} or {{#match MODEL_CLASS}}.
+func ModelClass() Input { return modelClassInput{} }
+
 // Prompt is an agent prompt template plus its typed input-reference list,
 // rendered beside the state.
 type Prompt struct {

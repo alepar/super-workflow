@@ -40,11 +40,23 @@ var (
 // against once a state has bound it: agents, commands and workdir-relative
 // reads use it, and unbound it is the workspace root.
 type scope struct {
-	c  *cycle
-	in *instance
+	c          *cycle
+	in         *instance
+	modelClass string
 }
 
 func (c *cycle) scope(in *instance) scope { return scope{c: c, in: in} }
+
+func (c *cycle) scopeWithModelClass(in *instance, modelClass string) scope {
+	return scope{c: c, in: in, modelClass: modelClass}
+}
+
+func (s scope) resolvedModelClass() string {
+	if s.modelClass != "" {
+		return s.modelClass
+	}
+	return s.c.instanceModelClass(s.in)
+}
 
 // workdirName is the reserved placeholder that names the directory the run's
 // steps resolve against after a state binds it.
@@ -802,6 +814,8 @@ func (s scope) inputValues(inputs []Input) ([]promptInput, error) {
 				}
 				pi.value, pi.out = string(raw), true
 			}
+		case "model-class":
+			pi.value = s.resolvedModelClass()
 		case "child-input":
 			if len(s.in.Input) == 0 {
 				return nil, fmt.Errorf("%w: the instance has no input", ErrUnresolved)

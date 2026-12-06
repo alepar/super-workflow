@@ -441,9 +441,10 @@ func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, omitS
 			args = append([]string{"--claim", claim}, args[1:]...)
 		}
 		target := fetchTemplateTarget(in, u, claim)
+		modelClass := c.fetchModelClass(in, u, claim)
 		submit := c.verbLine("done", args...)
 		var fullText, deliveredText string
-		if fullText, deliveredText, f.Inputs, err = p.renderPrompt(c, in, n, submit, target, omitShared); err != nil {
+		if fullText, deliveredText, f.Inputs, err = p.renderPrompt(c, in, n, submit, target, modelClass, omitShared); err != nil {
 			return refuse(err)
 		}
 		tail := "\n\n" + c.childRules(name, output, claim) + "\n\n" + c.finishLine(name, output, claim) + "\n"
@@ -814,8 +815,8 @@ func (c *cycle) fetchable(name, claim string, who harness.Caller) (*instance, *u
 		// token). An earlier segment's offer expired at the boundary.
 		return nil, nil, "", fmt.Errorf("%w: prompt: unit %s: this offer expired when the run was stopped and resumed; exit without working", ErrRejected, name)
 	}
-	if k, ok := in.node().kind.(*agentKind); claim == "" && ok && k.prompt.template != nil {
-		if c.offerFromEarlierSegment(u) {
+	if k, ok := in.node().kind.(*agentKind); claim == "" && ok && (k.prompt.template != nil || bindsModelClass(k)) {
+		if k.prompt.template != nil && c.offerFromEarlierSegment(u) {
 			return nil, nil, "", fmt.Errorf("%w: prompt: unit %s: this offer expired when the run was stopped and resumed; use next to obtain a new claim", ErrRejected, name)
 		}
 		if c.ambiguousTemplateOffer(in, u) {

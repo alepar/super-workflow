@@ -213,7 +213,7 @@ func (u *unit) offer(claim, session string, call, segment int64, spawn *HandOutS
 		origin := offerOrigin{Session: session, Call: call, Segment: segment}
 		if spawn != nil {
 			origin.ErrLog = spawn.ErrLog
-			if spawn.TemplateTarget != nil {
+			if spawn.TemplateTarget != nil || spawn.ModelClass != "" {
 				origin.Spawn = spawn
 			}
 		}

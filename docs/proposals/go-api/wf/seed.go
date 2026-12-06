@@ -150,7 +150,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				continue
 			}
 			sharedDir := filepath.Join(runDir(c.run), "prompt", "shared")
-			file, hash, _, ok, err := c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), runDir(c.run), sharedDir)
+			file, hash, _, ok, err := c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim), runDir(c.run), sharedDir)
 			if err != nil || !ok {
 				continue // the unit's own spawn reports a prompt that does not render
 			}

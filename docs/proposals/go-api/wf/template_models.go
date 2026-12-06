@@ -1,6 +1,26 @@
 package wf
 
-import "github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
+import (
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
+)
+
+var modelClassValues = []string{
+	harness.ModelClassCompact,
+	harness.ModelClassStandard,
+	harness.ModelClassFrontier,
+	harness.ModelClassUnknown,
+}
+
+// resolveModelClass classifies model using harness h's optional ModelClassifier
+// capability. Inherited-model harnesses and unrecognized models resolve to
+// "unknown".
+func resolveModelClass(model, h string) string {
+	if _, inherited := noModelHarness(h); inherited {
+		return harness.ModelClassUnknown
+	}
+	return harness.ClassifyModel(harness.For(normalizeHarness(h)), model)
+}
 
 var templateModelFamilies = []string{"claude", "gpt", "gemini", "open"}
 var templateModelClasses = []string{"light", "standard", "strong", "top"}

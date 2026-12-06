@@ -185,8 +185,9 @@ type recordedModels struct {
 }
 
 type recordedIssue struct {
-	segment int
-	target  *prompttmpl.Target
+	segment    int
+	target     *prompttmpl.Target
+	modelClass string
 }
 
 // pendingRecordedIssue tracks offers for an instance's latest issue until a
@@ -239,8 +240,8 @@ func recordedEventModels(recs []JournalRecord) *recordedModels {
 			k := replayKey(r.Instance, r.State)
 			var d InstructionIssuedData
 			_ = json.Unmarshal(r.Data, &d)
-			latest[r.Instance] = &pendingRecordedIssue{key: issueKey(r.Instance, r.State, len(rm.issues[k])), segment: cur, hasTargetFacts: d.TemplateTarget != nil}
-			rm.issues[k] = append(rm.issues[k], recordedIssue{segment: cur, target: d.TemplateTarget})
+			latest[r.Instance] = &pendingRecordedIssue{key: issueKey(r.Instance, r.State, len(rm.issues[k])), segment: cur, hasTargetFacts: d.TemplateTarget != nil || d.ModelClass != ""}
+			rm.issues[k] = append(rm.issues[k], recordedIssue{segment: cur, target: d.TemplateTarget, modelClass: d.ModelClass})
 		case JournalHandedOut:
 			issue := latest[r.Instance]
 			if issue == nil {
@@ -255,7 +256,7 @@ func recordedEventModels(recs []JournalRecord) *recordedModels {
 				continue
 			}
 			rm.hands[issue.key] = d.Spawn
-			issue.hasTargetFacts = issue.hasTargetFacts || d.Spawn != nil && d.Spawn.TemplateTarget != nil
+			issue.hasTargetFacts = issue.hasTargetFacts || d.Spawn != nil && (d.Spawn.TemplateTarget != nil || d.Spawn.ModelClass != "")
 			if d.Claim != "" {
 				if issue.offers == nil {
 					issue.offers = map[string]*HandOutSpawn{}
@@ -325,6 +326,15 @@ func (rm *recordedModels) issueTemplateTarget(instance, state string, n int) (*p
 		return l[n].target, true
 	}
 	return nil, false
+}
+
+// issueModelClass returns the frozen model class for a source issue.
+// A legacy or non-consuming issue exists but records an empty class.
+func (rm *recordedModels) issueModelClass(instance, state string, n int) (string, bool) {
+	if l := rm.issues[replayKey(instance, state)]; n >= 0 && n < len(l) {
+		return l[n].modelClass, true
+	}
+	return "", false
 }
 
 // templateOffer returns the source hand-out selected for simulation. A

@@ -515,7 +515,11 @@ state from a route, check, or compute (mirroring `OutputOf` and `ComputedOf`).
 calibration `CheckOutput` examples (mirroring `ExampleOutputOf` and
 `ExampleComputedOf`). `wf.LastRefusal()` exposes the previous attempt's refusal
 reasons as a prompt input (optional list of untrusted strings in
-`PromptTemplate`; JSON when present in `PromptText`).
+`PromptTemplate`; JSON when present in `PromptText`). `wf.ModelClass()`
+binds `MODEL_CLASS` as an `Enum` (`compact`, `standard`, `frontier`, or
+`unknown`) resolved via `harness.ClassifyModel` (`harness.ModelClassifier`)
+so `PromptTemplate`s can branch with `{{#if MODEL_CLASS is compact}}` or
+`{{#match MODEL_CLASS}}`.
 
 Per-role agent capability hints (`wf.Writable()`, `wf.Network()`, `wf.Shell()`,
 `wf.Browser()`) are closed `DispatchOption`s on `Agent.Dispatch(...)`; they

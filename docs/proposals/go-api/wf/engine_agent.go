@@ -68,19 +68,27 @@ func (o agentOps[S, O]) execute(c *cycle, in *instance, n *node) error {
 	defer func() { c.issuing, c.issueReads, c.issueToken = nil, nil, "" }()
 	var dispatch DispatchHints
 	var pin *prompttmpl.Target
+	var modelClass string
 	typed := k.prompt.template != nil
-	if typed {
+	usesModelClass := bindsModelClass(k)
+	needsDispatchEarly := typed || usesModelClass
+	if needsDispatchEarly {
 		dispatch, ok, err = c.agentDispatch(in, n, c.st.nodeDispatchHints(in, hintsOf(k.dispatch)))
 		if err != nil || !ok {
 			return err
 		}
-		pin = c.issueTemplateTarget(in, dispatch)
+		if typed {
+			pin = c.issueTemplateTarget(in, dispatch)
+		}
+		if usesModelClass {
+			modelClass = c.issueModelClass(in, dispatch)
+		}
 	}
-	text, inputs, reads, ok, err := o.render(c, in, n, submit, templateTargetValue(pin))
+	text, inputs, reads, ok, err := o.render(c, in, n, submit, templateTargetValue(pin), modelClass)
 	if err != nil || !ok {
 		return err
 	}
-	if !typed {
+	if !needsDispatchEarly {
 		dispatch, ok, err = c.agentDispatch(in, n, c.st.nodeDispatchHints(in, hintsOf(k.dispatch)))
 		if err != nil || !ok {
 			return err
@@ -99,20 +107,29 @@ func (o agentOps[S, O]) execute(c *cycle, in *instance, n *node) error {
 	}
 	return c.emit(in, JournalInstructionIssued, 0, InstructionIssuedData{
 		Token: token, Prompt: text, Inputs: inputs, Submit: submit, GitAuthority: k.gitAuth,
-		Dispatch: dispatch, Digest: obsDigest(reads), InputDigest: inputDigest, Workspace: c.workdir(in), TemplateTarget: pin,
+		Dispatch: dispatch, Digest: obsDigest(reads), InputDigest: inputDigest, Workspace: c.workdir(in), TemplateTarget: pin, ModelClass: modelClass,
 	})
+}
+
+func bindsModelClass(k *agentKind) bool {
+	for _, in := range k.prompt.inputs {
+		if in != nil && in.inputRef().kind == "model-class" {
+			return true
+		}
+	}
+	return false
 }
 
 // render builds the full prompt text of the state for in: the resolved and
 // bound prompt, the Inputs block and the Submission block ending in submit. It
 // also returns the input values and the declared observations it read. ok is
 // false when a failure was journaled instead.
-func (o agentOps[S, O]) render(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target) (text string, inputs map[string]string, reads []ObservedData, ok bool, err error) {
+func (o agentOps[S, O]) render(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string) (text string, inputs map[string]string, reads []ObservedData, ok bool, err error) {
 	k := o.a.k
 	if k.prompt.template != nil {
-		return c.renderTypedTemplate(in, n, submit, target)
+		return c.renderTypedTemplate(in, n, submit, target, modelClass)
 	}
-	sc := c.scope(in)
+	sc := c.scopeWithModelClass(in, modelClass)
 	text, ok, err = o.promptText(c, in, n)
 	if err != nil || !ok {
 		return "", nil, nil, false, err
@@ -282,14 +299,14 @@ func (c *cycle) fetched(name string) bool {
 // prompter is implemented by the ops of a kind that renders a prompt at fetch
 // time (wf prompt).
 type prompter interface {
-	renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, omitShared bool) (full, delivered string, inputs map[string]string, err error)
+	renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, omitShared bool) (full, delivered string, inputs map[string]string, err error)
 }
 
 // renderPrompt renders the state's prompt for a subagent that fetches it. A failed
 // render is journaled by render; the caller sees ErrRejected.
-func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, omitShared bool) (string, string, map[string]string, error) {
+func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, omitShared bool) (string, string, map[string]string, error) {
 	if o.a.k.prompt.template != nil {
-		full, delivered, inputs, _, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, omitShared)
+		full, delivered, inputs, _, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, modelClass, omitShared)
 		if err != nil {
 			return "", "", nil, err
 		}
@@ -298,7 +315,7 @@ func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit str
 		}
 		return full, delivered, inputs, nil
 	}
-	text, inputs, _, ok, err := o.render(c, in, n, submit, target)
+	text, inputs, _, ok, err := o.render(c, in, n, submit, target, modelClass)
 	if err != nil {
 		return "", "", nil, err
 	}

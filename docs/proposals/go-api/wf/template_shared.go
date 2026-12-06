@@ -34,7 +34,7 @@ type sharedDataFile struct {
 // prompt body supplies the per-run path. Every file is named by its
 // content, so siblings rendering the same part get the same bytes, and
 // none is rewritten while a child reads it.
-func (c *cycle) sharedPrompt(in *instance, n *node, target prompttmpl.Target, root, dir string) (file, hash string, data []sharedDataFile, ok bool, err error) {
+func (c *cycle) sharedPrompt(in *instance, n *node, target prompttmpl.Target, modelClass, root, dir string) (file, hash string, data []sharedDataFile, ok bool, err error) {
 	k, isAgent := n.kind.(*agentKind)
 	if !isAgent || k.prompt.template == nil {
 		return "", "", nil, false, nil
@@ -51,7 +51,7 @@ func (c *cycle) sharedPrompt(in *instance, n *node, target prompttmpl.Target, ro
 	if program == nil || !program.HasShared() {
 		return "", "", nil, false, nil
 	}
-	sc := c.scope(in)
+	sc := c.scopeWithModelClass(in, modelClass)
 	parts, err := program.RenderShared(func(name string) (json.RawMessage, bool, error) { return sc.templateInput(n, name) }, target)
 	if err != nil {
 		return "", "", nil, false, err

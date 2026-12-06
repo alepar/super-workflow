@@ -68,8 +68,8 @@ func promptUsesRunArguments(cfg MainConfig, args []string) bool {
 }
 
 type promptTemplateFlags struct {
-	def, assets, state, section, inputs, context, model string
-	split                                               bool
+	def, assets, state, section, inputs, context, model, harness string
+	split                                                        bool
 }
 
 func (c *cli) promptTemplateCommand(verb string, args []string) int {
@@ -86,6 +86,7 @@ func (c *cli) promptTemplateCommand(verb string, args []string) int {
 		fs.StringVar(&f.inputs, "inputs", "", "path to the JSON object of input values")
 		fs.StringVar(&f.context, "context", "", "path to the JSON object of trusted submission and artifact context")
 		fs.StringVar(&f.model, "model", "", "concrete model ID for template variants")
+		fs.StringVar(&f.harness, "harness", "", "harness name for model classification and template variants")
 		fs.BoolVar(&f.split, "split", false, "render the #shared part separately from the per-unit prompt")
 	}
 	if err := fs.Parse(args); err != nil {
@@ -283,10 +284,24 @@ func (c *cli) previewPromptTemplate(name string, states []previewTemplateState, 
 	if err != nil {
 		return c.failf(exitUsage, "%s: --context: %v", name, err)
 	}
-	ctx.target = templateTarget(f.model, "")
+	ctx.target = templateTarget(f.model, f.harness)
+	modelClassInputs := map[string]bool{}
+	for _, in := range state.node.kind.(*agentKind).prompt.inputs {
+		if in != nil {
+			if d := in.inputRef(); d.kind == "model-class" {
+				modelClassInputs[templateInputName(d)] = true
+			}
+		}
+	}
 	lookup := func(name string) (json.RawMessage, bool, error) {
-		value, ok := values[name]
-		return value, ok, nil
+		if value, ok := values[name]; ok {
+			return value, true, nil
+		}
+		if modelClassInputs[name] {
+			raw, _ := json.Marshal(resolveModelClass(f.model, f.harness))
+			return raw, true, nil
+		}
+		return nil, false, nil
 	}
 	if f.split {
 		program := t.programs[section]

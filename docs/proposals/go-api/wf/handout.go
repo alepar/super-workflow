@@ -653,9 +653,10 @@ func (c *cycle) handOut(in *instance, inline bool) (Instruction, bool, error) {
 	brief := c.brief(claim)
 	dispatch := c.callerDispatch(in)
 	target := c.offerTemplateTarget(in, dispatch)
-	if k, ok := in.node().kind.(*agentKind); inline && ok && k.prompt.template != nil {
+	modelClass := c.offerModelClass(in, dispatch)
+	if k, ok := in.node().kind.(*agentKind); inline && ok && (k.prompt.template != nil || bindsModelClass(k)) {
 		// Wave delivers the issued prompt and dispatch together.
-		dispatch, target = in.Issued.Dispatch, in.Issued.TemplateTarget
+		dispatch, target, modelClass = in.Issued.Dispatch, in.Issued.TemplateTarget, in.Issued.ModelClass
 	}
 	if dispatch.Family != "" {
 		// A unit of another harness never falls back to the coordinator's:
@@ -693,7 +694,7 @@ func (c *cycle) handOut(in *instance, inline bool) (Instruction, bool, error) {
 		Name: name, Token: in.Token, Session: c.caller.Session, Harness: c.caller.Harness, Root: c.caller.Root, Expires: c.now().Add(c.e.opts.HandOutWindow), Claim: claim, Output: rel, Segment: c.st.segment().Start,
 		Call: c.handCall, Spawn: &HandOutSpawn{
 			Model: dispatch.Model, Effort: dispatch.Effort, ErrLog: errLog, Harness: string(dispatch.Family),
-			TemplateTarget: target,
+			TemplateTarget: target, ModelClass: modelClass,
 		},
 	}); err != nil {
 		return Instruction{}, false, err
@@ -825,7 +826,7 @@ func (c *cycle) callerDispatch(in *instance) DispatchHints {
 		// child claimed did; the issued record keeps the issue's dispatch.
 		d := in.Issued.Dispatch
 		n := c.st.issuedAt[replayKey(in.ID, in.Cur)] - 1
-		if spawn, ok := rm.templateOffer(in.ID, in.Cur, n); ok && spawn != nil && spawn.TemplateTarget != nil {
+		if spawn, ok := rm.templateOffer(in.ID, in.Cur, n); ok && spawn != nil && (spawn.TemplateTarget != nil || spawn.ModelClass != "") {
 			return spawn.applyDispatch(d)
 		}
 		if m, e, ok := rm.handOut(in.ID, in.Cur, n); ok {

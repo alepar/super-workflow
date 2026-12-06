@@ -268,6 +268,10 @@ func templateSourceField(n *node, d inputDesc) (prompttmpl.Field, error) {
 			Type:     &prompttmpl.Type{Kind: prompttmpl.List, Elem: &prompttmpl.Type{Kind: prompttmpl.UntrustedText}},
 			Optional: true,
 		}, nil
+	case "model-class":
+		return prompttmpl.Field{
+			Type: &prompttmpl.Type{Kind: prompttmpl.Enum, Values: slices.Clone(modelClassValues)},
+		}, nil
 	case "option-field":
 		option, err := templateOptionField(d)
 		if err != nil {
@@ -575,6 +579,8 @@ func (s scope) templateSourceValue(n *node, d inputDesc) (json.RawMessage, error
 			return nil, nil
 		}
 		return json.Marshal(why)
+	case "model-class":
+		return json.Marshal(s.resolvedModelClass())
 	case "child-input":
 		return s.templateWireDocument(s.in.Input, d)
 	case "option-field":

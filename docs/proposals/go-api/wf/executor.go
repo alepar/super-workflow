@@ -904,7 +904,10 @@ type InstructionIssuedData struct {
 	InputDigest string `json:",omitempty"`
 	// TemplateTarget pins the issued variant. Nil means a legacy record.
 	TemplateTarget *prompttmpl.Target `json:",omitempty"`
-	Workspace      string             `json:",omitempty"`
+	// ModelClass pins the resolved model class when the state binds
+	// wf.ModelClass(). Empty for non-consuming states and legacy records.
+	ModelClass string `json:",omitempty"`
+	Workspace  string `json:",omitempty"`
 	// GitAuthority is the state's declared git authority, nil when it declares none.
 	GitAuthority *GitAuthority `json:",omitempty"`
 	// ArtifactHashes is no longer written or read: an allocated artifact that
@@ -1735,6 +1738,9 @@ type HandOutSpawn struct {
 	Harness string `json:",omitempty"`
 	// TemplateTarget is present on a template offer, including an unknown target.
 	TemplateTarget *prompttmpl.Target `json:",omitempty"`
+	// ModelClass pins the resolved model class on an offer when the state binds
+	// wf.ModelClass(). Empty for non-consuming states and legacy records.
+	ModelClass string `json:",omitempty"`
 }
 
 // AttemptStartedData is the payload of attempt_started: the claim of a handed

@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 )
 
@@ -182,12 +183,12 @@ func templateArtifactBlock(artifacts []templateArtifact) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func (c *cycle) renderTypedTemplate(in *instance, n *node, submit string, target prompttmpl.Target) (string, map[string]string, []ObservedData, bool, error) {
-	full, _, originals, reads, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, false)
+func (c *cycle) renderTypedTemplate(in *instance, n *node, submit string, target prompttmpl.Target, modelClass string) (string, map[string]string, []ObservedData, bool, error) {
+	full, _, originals, reads, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, modelClass, false)
 	return full, originals, reads, ok, err
 }
 
-func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit string, target prompttmpl.Target, omitShared bool) (string, string, map[string]string, []ObservedData, bool, error) {
+func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, omitShared bool) (string, string, map[string]string, []ObservedData, bool, error) {
 	k := n.kind.(*agentKind)
 	t, err := c.checkedTemplate(in, n)
 	if errors.Is(err, ErrDefChanged) {
@@ -217,7 +218,7 @@ func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit string, ta
 			return "", "", nil, nil, false, err
 		}
 	}
-	sc := c.scope(in)
+	sc := c.scopeWithModelClass(in, modelClass)
 	if in.ReturnedTo[n.name] != nil && !bindsReturned(k) {
 		document, err := sc.returnedDocument(n)
 		if err != nil {
@@ -404,11 +405,126 @@ func (c *cycle) ambiguousTemplateOffer(in *instance, u *unit) bool {
 	if u.Bound != "" || len(u.Offered) < 2 {
 		return false
 	}
-	target := fetchTemplateTarget(in, u, "")
+	k, ok := in.node().kind.(*agentKind)
+	if !ok {
+		return false
+	}
+	checkTarget := k.prompt.template != nil
+	checkClass := bindsModelClass(k)
+	if !checkTarget && !checkClass {
+		return false
+	}
+	var target prompttmpl.Target
+	if checkTarget {
+		target = fetchTemplateTarget(in, u, "")
+	}
+	var class string
+	if checkClass {
+		class = c.fetchModelClass(in, u, "")
+	}
 	for _, claim := range u.Offered {
-		if !c.expiredOffer(u, claim) && fetchTemplateTarget(in, u, claim) != target {
+		if c.expiredOffer(u, claim) {
+			continue
+		}
+		if checkTarget && fetchTemplateTarget(in, u, claim) != target {
+			return true
+		}
+		if checkClass && c.fetchModelClass(in, u, claim) != class {
 			return true
 		}
 	}
 	return false
+}
+
+// issueModelClass freezes the resolved model class before the issue prompt is
+// rendered, for states that bind wf.ModelClass(). Replay keeps the recorded
+// class so adapter table changes do not alter historical prompts.
+func (c *cycle) issueModelClass(in *instance, dispatch DispatchHints) string {
+	if rm := c.e.replayModels; rm != nil {
+		n := c.st.issuedAt[replayKey(in.ID, in.Cur)]
+		if cls, ok := rm.issueModelClass(in.ID, in.Cur, n); ok && cls != "" {
+			return cls
+		}
+	}
+	return c.dispatchModelClass(dispatch, c.segmentHarness(len(c.st.segments)-1))
+}
+
+// offerModelClass freezes the resolved model class of a new offer for states
+// that bind wf.ModelClass(). Non-consuming states return "".
+func (c *cycle) offerModelClass(in *instance, dispatch DispatchHints) string {
+	k, ok := in.node().kind.(*agentKind)
+	if !ok || !bindsModelClass(k) {
+		return ""
+	}
+	if rm := c.e.replayModels; rm != nil {
+		n := c.st.issuedAt[replayKey(in.ID, in.Cur)] - 1
+		if spawn, ok := rm.templateOffer(in.ID, in.Cur, n); ok {
+			if spawn != nil && spawn.ModelClass != "" {
+				return spawn.ModelClass
+			}
+		}
+		if cls, ok := rm.issueModelClass(in.ID, in.Cur, n); ok && cls != "" {
+			return cls
+		}
+	}
+	return c.dispatchModelClass(dispatch, c.coordinatorDispatchHarness())
+}
+
+func (c *cycle) dispatchModelClass(dispatch DispatchHints, fallbackHarness string) string {
+	h := string(dispatch.Family)
+	if h == "" {
+		h = fallbackHarness
+	}
+	return resolveModelClass(dispatch.Model, h)
+}
+
+func (c *cycle) fetchModelClass(in *instance, u *unit, claim string) string {
+	if in == nil || in.node() == nil {
+		return ""
+	}
+	if k, ok := in.node().kind.(*agentKind); !ok || !bindsModelClass(k) {
+		return ""
+	}
+	if u != nil && u.Claim != nil && u.Claim.Harness == waveSession {
+		return c.instanceModelClass(in)
+	}
+	if u != nil {
+		if claim == "" {
+			claim = u.Bound
+			if claim == "" && len(u.Offered) != 0 {
+				claim = u.Offered[len(u.Offered)-1]
+			}
+		}
+		if spawn := u.Origins[claim].Spawn; spawn != nil {
+			if spawn.ModelClass != "" {
+				return spawn.ModelClass
+			}
+			h := spawn.Harness
+			if h == "" {
+				h = c.st.unitHarness(u)
+			}
+			if h == "" {
+				h = c.coordinatorDispatchHarness()
+			}
+			return resolveModelClass(spawn.Model, h)
+		}
+	}
+	return c.instanceModelClass(in)
+}
+
+func (c *cycle) instanceModelClass(in *instance) string {
+	if in == nil || in.Issued == nil {
+		return harness.ModelClassUnknown
+	}
+	if in.Issued.ModelClass != "" {
+		return in.Issued.ModelClass
+	}
+	h := string(in.Issued.Dispatch.Family)
+	if h == "" && in.Unit != nil {
+		h = c.st.unitHarness(in.Unit)
+	}
+	if h == "" {
+		h = c.segmentHarness(len(c.st.segments) - 1)
+	}
+	return resolveModelClass(in.Issued.Dispatch.Model, h)
 }

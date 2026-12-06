@@ -337,7 +337,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		var sharedData []sharedDataFile
 		if runDir := c.e.opts.RunDir; o.SingleShot && (!o.NoSystemFile || len(o.Seeds) > 0) && runDir != nil && runDir(c.run) != "" && c.splitsPrompt(target) {
 			var err error
-			systemFile, started.Shared, sharedData, split, err = c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), runDir(c.run), filepath.Join(runDir(c.run), "prompt", "shared"))
+			systemFile, started.Shared, sharedData, split, err = c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim), runDir(c.run), filepath.Join(runDir(c.run), "prompt", "shared"))
 			if err != nil {
 				systemFile, started.Shared, sharedData, split = "", "", nil, false
 			}
