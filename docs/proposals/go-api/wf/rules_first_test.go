@@ -69,7 +69,7 @@ func TestAPagedPromptStartsWithTheRules(t *testing.T) {
 // the engine's own child dispatch, and the hard rules that remain are stated.
 func TestTheRulesGuideAndDoNotPolice(t *testing.T) {
 	all := wf.RulesForThisRun + "\n" + wf.RulesForSpawnBrief
-	for _, gone := range []string{"counts as", "workaround", "work around", "engine's source", "copy run state", "scripts that drive", "use only the commands it prints", "complete result"} {
+	for _, gone := range []string{"counts as", "workaround", "work around", "engine's source", "copy run state", "scripts that drive", "use only the commands it prints", "complete result", "via --escalated"} {
 		if strings.Contains(all, gone) {
 			t.Errorf("the rules still hold %q:\n%s", gone, all)
 		}
@@ -78,14 +78,14 @@ func TestTheRulesGuideAndDoNotPolice(t *testing.T) {
 		"Move this run only with the workflow engine's verbs", "ordinary shell work (mkdir, reading files) is your own",
 		"Never edit or delete lock, journal or state files", "flags that bypass a sandbox or approvals",
 		"reach a refused permission or approval another way", "address another run's state",
-		"GitAuthority", "read-only .git", "--escalated",
+		"GitAuthority", "read-only .git", "using sandbox escalation",
 		"except through the engine's child dispatch",
 	} {
 		if !strings.Contains(wf.RulesForThisRun, want) {
 			t.Errorf("the coordinator's rules lack %q:\n%s", want, wf.RulesForThisRun)
 		}
 	}
-	for _, want := range []string{"start another agent CLI except through the child dispatch of the engine", "GitAuthority git add/commit/rebase on read-only .git, via --escalated", "run your failed command with --reason saying what blocked you and what you need"} {
+	for _, want := range []string{"start another agent CLI except through the child dispatch of the engine", "GitAuthority git add/commit/rebase using sandbox escalation on read-only .git", "run your failed command with --reason saying what blocked you and what you need"} {
 		if !strings.Contains(wf.RulesForSpawnBrief, want) {
 			t.Errorf("the spawn brief's rules lack %q:\n%s", want, wf.RulesForSpawnBrief)
 		}
