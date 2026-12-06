@@ -1,0 +1,452 @@
+package wf
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+)
+
+// HeadlessConfig is a run's configuration of its cross-harness children
+// (units whose state hints a Family): journaled at the run's start, so a
+// resume spawns them the same way. Every field is the user's: a definition
+// names only a family, never an argv, a home or an environment.
+//
+// Owns: how a family resolves to a harness (Other), which login a child
+// harness uses (Homes), what is scrubbed from a child's environment beyond
+// the harnesses' own identities (EnvDrop), and a launch that replaces an
+// adapter's default argv (Cmd).
+// Does not: decide which units run where (the definition's OnFamily does) or
+// confine a child (its own CLI's native protections do).
+type HeadlessConfig struct {
+	// Other maps a coordinator harness, or "other" for every coordinator, to
+	// the harness FamilyOther means for it. The defaults are
+	// claude -> codex and codex -> claude; a coordinator with neither has
+	// no other family.
+	Other map[string]string `json:",omitempty"`
+	// Homes maps a child harness to its login home (its HeadlessHome
+	// variable); unset, the child inherits the coordinator's environment.
+	Homes map[string]string `json:",omitempty"`
+	// Bins maps a child harness to its CLI executable (a bare name on PATH
+	// or an absolute path) in place of the adapter's default, staying on
+	// the built-in launch path (stream reading, seed/fork and subscription
+	// proof remain active).
+	Bins map[string]string `json:",omitempty"`
+	// EnvDrop are more environment names (a trailing * matches a prefix)
+	// scrubbed from every child, for tools the engine does not know by name.
+	EnvDrop []string `json:",omitempty"`
+	// NoMCP disables login-home MCP servers on headless children where the
+	// harness supports it.
+	NoMCP bool `json:",omitempty"`
+	// MCPConfig, when set, is an absolute path to an MCP configuration file
+	// passed to headless children where the harness supports it.
+	MCPConfig string `json:",omitempty"`
+	// ExtraAllowedTools are additional tool permission rules appended to
+	// the built-in launch's allow list where the harness supports it.
+	ExtraAllowedTools []string `json:",omitempty"`
+	// DisallowedTools are tool permission rules explicitly denied on the
+	// built-in launch where the harness supports it.
+	DisallowedTools []string `json:",omitempty"`
+	// Sandbox overrides the headless child's sandbox policy where the
+	// harness supports it (e.g. read-only, workspace-write,
+	// danger-full-access, inherit).
+	Sandbox harness.HeadlessSandbox `json:",omitempty"`
+	// Profile selects a named CLI configuration profile for headless
+	// children where the harness supports it.
+	Profile string `json:",omitempty"`
+	// Cmd maps a child harness to a JSON-argv launch template that replaces
+	// the adapter's default; placeholders as headlessPlaceholders lists.
+	Cmd map[string][]string `json:",omitempty"`
+	// SubscriptionOnly keeps every child on its harness's subscription
+	// login: the names that switch a CLI to a metered API account or
+	// another provider (harness.HeadlessBilling) are scrubbed from its
+	// environment, and the preflight offers a harness only when its login
+	// check proves a subscription (HeadlessProfile.SubscriptionLogin); a
+	// harness that cannot prove one, or a launch of the user's own (Cmd),
+	// is unavailable.
+	SubscriptionOnly bool `json:",omitempty"`
+	// All, when set, makes every agent unit of the run a headless child,
+	// for a coordinator with no subagents of its own (a driver program):
+	// a state that names no family runs on harness All, a named family
+	// runs headless even when it is the coordinator's own harness, and
+	// FamilyOther is All's other family, not the coordinator's.
+	All string `json:",omitempty"`
+	// HandleEnv, when set, is an environment variable every headless child
+	// is started with, holding a name the engine mints for that child
+	// (HeadlessStartedData.Handle): an identity of its own for a tool
+	// that seats or addresses processes by a name in their environment.
+	// The engine gives the name no meaning.
+	HandleEnv string `json:",omitempty"`
+}
+
+// problem is what makes cfg unusable, nil when nothing does. A nil cfg has
+// none. The handle variable must be a variable name that the launch does
+// not own (harness.HeadlessReserved): under one of those the handle would
+// replace the child's binding to its unit, its harness identity or login
+// home, or put back a billing variable a subscription-only run removed.
+// Nor may it be one the child's supervisor sets or drops at launch (PWD,
+// what childenv drops for a command), where the handle would not arrive,
+// or PATH or HOME, by which the program and its login are found.
+func (cfg *HeadlessConfig) problem() error {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.Sandbox != "" {
+		if _, err := harness.ParseHeadlessSandbox(string(cfg.Sandbox)); err != nil {
+			return fmt.Errorf("%w: %v", ErrRejected, err)
+		}
+	}
+	if cfg.HandleEnv == "" {
+		return nil
+	}
+	if !validEnvName(cfg.HandleEnv) {
+		return fmt.Errorf("%w: the child handle variable %q is not an environment variable name", ErrRejected, cfg.HandleEnv)
+	}
+	if slices.Contains(handleEnvLaunchNames, cfg.HandleEnv) || childenv.Drops(childenv.Command, cfg.HandleEnv) {
+		return fmt.Errorf("%w: the child handle variable %s is one the start of a child sets, drops or resolves the program by: name another", ErrRejected, cfg.HandleEnv)
+	}
+	if len(harness.ScrubbedEnv([]string{cfg.HandleEnv + "=x"}, harness.HeadlessReserved())) == 0 {
+		return fmt.Errorf("%w: the child handle variable %s is one the launch of a headless child owns (its unit binding, harness identity, login home or billing): name another", ErrRejected, cfg.HandleEnv)
+	}
+	return nil
+}
+
+// handleEnvLaunchNames are the names the start of a child sets (PWD, by
+// childenv.InDir) or finds the program and its login home by.
+var handleEnvLaunchNames = []string{"PWD", "PATH", "HOME"}
+
+// validEnvName reports whether s can name an environment variable: ASCII
+// letters, digits and underscores, not starting with a digit.
+func validEnvName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		switch {
+		case r == '_', r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z':
+		case r >= '0' && r <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// customCmd is the run's own launch of harness h's children, nil when it
+// has none (cfg may be nil).
+func (cfg *HeadlessConfig) customCmd(h string) []string {
+	if cfg == nil {
+		return nil
+	}
+	return cfg.Cmd[h]
+}
+
+// bin is the run's configured CLI executable for harness h, "" when it uses
+// the adapter's default (cfg may be nil).
+func (cfg *HeadlessConfig) bin(h string) string {
+	if cfg == nil {
+		return ""
+	}
+	return cfg.Bins[h]
+}
+
+// applySpawn fills base with the run's additive launch controls for harness h
+// (binary pin, MCP policy, and extra allowed or disallowed tools).
+func (cfg *HeadlessConfig) applySpawn(h string, base harness.HeadlessSpawn) harness.HeadlessSpawn {
+	if cfg == nil {
+		return base
+	}
+	base.Bin = cfg.Bins[h]
+	base.NoMCP = cfg.NoMCP
+	base.MCPConfig = cfg.MCPConfig
+	base.ExtraAllowedTools = cfg.ExtraAllowedTools
+	base.DisallowedTools = cfg.DisallowedTools
+	base.Sandbox = cfg.Sandbox
+	base.Profile = cfg.Profile
+	return base
+}
+
+// defaultOther is FamilyOther's resolution with no configuration.
+var defaultOther = map[string]string{"claude": "codex", "codex": "claude"}
+
+// headlessPlaceholders are the words a Cmd template may hold; spawn
+// replaces each with its value for the unit.
+var headlessPlaceholders = []string{"{workspace}", "{state}", "{run}", "{unit}", "{model}", "{effort}", "{session}", "{wf}", systemPlaceholder}
+
+// systemPlaceholder is the Cmd word replaced with the file of a prompt's
+// #shared part. A template that names it takes that part apart from the
+// prompt; one that does not gets the whole prompt on stdin.
+const systemPlaceholder = "{system}"
+
+// resolveFamily is the harness f names for a coordinator of harness coord:
+// "" for the coordinator's own (no hint, or a named harness equal to it),
+// the named harness, or FamilyOther's mapping. Under HeadlessConfig.All it
+// is never "": see there. ok is false when f is
+// FamilyOther and coord has no other family.
+func resolveFamily(f Family, coord string, cfg *HeadlessConfig) (target string, ok bool) {
+	coord = normalizeHarness(coord)
+	all := ""
+	if cfg != nil {
+		all = normalizeHarness(cfg.All)
+	}
+	if all != "" {
+		// Every unit is a headless child (HeadlessConfig.All): the
+		// harness "own" and "other" are relative to is All, and no
+		// resolution is the coordinator's own subagent.
+		coord = all
+	}
+	switch f {
+	case "":
+		return all, true
+	case FamilyOther:
+		other := defaultOther[coord]
+		if cfg != nil {
+			if o, set := cfg.Other["other"]; set {
+				other = o
+			}
+			if o, set := cfg.Other[coord]; set {
+				other = o
+			}
+		}
+		other = normalizeHarness(other)
+		if other == "" || other == coord {
+			return "", false
+		}
+		return other, true
+	}
+	if t := normalizeHarness(string(f)); t != coord || all != "" {
+		return t, true
+	}
+	return "", true
+}
+
+// familyStates are the families hinted by def's agent states and the
+// states of its children, each with the tiers its states use; "" is the
+// states that hint none.
+func familyStates(def *Def) map[Family][]Tier {
+	out := map[Family]map[Tier]bool{}
+	seen := map[*Def]bool{}
+	var walk func(d *Def)
+	walk = func(d *Def) {
+		if d == nil || seen[d] {
+			return
+		}
+		seen[d] = true
+		for _, n := range d.nodes {
+			k, ok := n.kind.(*agentKind)
+			if !ok {
+				continue
+			}
+			h := hintsOf(k.dispatch)
+			if out[h.Family] == nil {
+				out[h.Family] = map[Tier]bool{}
+			}
+			if h.Tier != "" {
+				out[h.Family][h.Tier] = true
+			}
+		}
+		for _, ch := range d.children {
+			walk(ch)
+		}
+	}
+	walk(def)
+	res := map[Family][]Tier{}
+	for f, ts := range out {
+		res[f] = []Tier{}
+		for _, t := range dispatchTiers {
+			if ts[t] {
+				res[f] = append(res[f], t)
+			}
+		}
+	}
+	return res
+}
+
+// childTargets are the harnesses def's family hints resolve to for a
+// coordinator of harness coord, each with the tiers its states use, the
+// coordinator's own harness left out.
+func childTargets(def *Def, coord string, cfg *HeadlessConfig) map[string][]Tier {
+	out := map[string][]Tier{}
+	for f, tiers := range familyStates(def) {
+		t, ok := resolveFamily(f, coord, cfg)
+		if !ok || t == "" {
+			continue
+		}
+		for _, tier := range tiers {
+			if !slices.Contains(out[t], tier) {
+				out[t] = append(out[t], tier)
+			}
+		}
+		if out[t] == nil {
+			out[t] = []Tier{}
+		}
+	}
+	for t := range out {
+		slices.SortFunc(out[t], func(a, b Tier) int { return slices.Index(dispatchTiers, a) - slices.Index(dispatchTiers, b) })
+	}
+	return out
+}
+
+// coordinatorTiers are the tiers used by def's coordinator-owned agent states
+// (those whose family resolves to the coordinator itself, not to a headless
+// child harness), in dispatchTiers order. Under HeadlessConfig.All there are
+// none.
+func coordinatorTiers(def *Def, coord string, cfg *HeadlessConfig) []Tier {
+	used := map[Tier]bool{}
+	for f, tiers := range familyStates(def) {
+		t, ok := resolveFamily(f, coord, cfg)
+		if !ok || t != "" {
+			continue
+		}
+		for _, tier := range tiers {
+			used[tier] = true
+		}
+	}
+	var out []Tier
+	for _, t := range dispatchTiers {
+		if used[t] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// qualifiedHarness is the harness a --model-map key is qualified with
+// ("codex.strong" -> codex, "strong"), or "" for an unqualified key. Only a
+// registered harness name qualifies: a model with a dot stays a model.
+func qualifiedHarness(key string) (h, rest string) {
+	pre, rest, ok := strings.Cut(key, ".")
+	if !ok || !harness.Known(pre) || harness.Canonical(pre) != pre {
+		return "", key
+	}
+	return pre, rest
+}
+
+// ownKeys is modelMap without its harness-qualified keys: the map the
+// coordinator's own harness resolves with.
+func ownKeys(modelMap map[string]string) map[string]string {
+	if modelMap == nil {
+		return nil
+	}
+	out := map[string]string{}
+	for k, v := range modelMap {
+		if h, _ := qualifiedHarness(k); h == "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// keysFor is modelMap's keys qualified with harness h, unqualified: the map
+// a child harness resolves with ("codex.strong=x" is "strong=x" for codex).
+func keysFor(modelMap map[string]string, h string) map[string]string {
+	out := map[string]string{}
+	for k, v := range modelMap {
+		if q, rest := qualifiedHarness(k); q == h {
+			out[rest] = v
+		}
+	}
+	return out
+}
+
+// childTables resolves, for a coordinator of harness coord, every child
+// harness def's family hints reach: its tier table under the map's keys
+// qualified with it. A value the child harness refuses is errBadModelMap.
+func childTables(def *Def, coord string, modelMap map[string]string, cfg *HeadlessConfig) (map[string]SegmentModels, error) {
+	targets := childTargets(def, coord, cfg)
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	out := map[string]SegmentModels{}
+	for t, tiers := range targets {
+		own := keysFor(modelMap, t)
+		resolved, _, err := resolveTiers(t, tiers, own)
+		if err != nil {
+			return nil, fmt.Errorf("%s children: %w", t, err)
+		}
+		sm := SegmentModels{Harness: t, From: ModelsFromDefaults}
+		if len(own) > 0 {
+			sm.ModelMap, sm.From = maps.Clone(own), ModelsFromMap
+		}
+		for tier, tm := range resolved {
+			if sm.Models == nil {
+				sm.Models, sm.Efforts = map[string]string{}, map[string]string{}
+			}
+			sm.Models[tier], sm.Efforts[tier] = tm.Model, tm.Effort
+			if tm.Effort == "" {
+				sm.Efforts[tier] = EffortHarnessDefault
+			}
+		}
+		out[t] = sm
+	}
+	return out, nil
+}
+
+// childModels is the table a unit for child harness target spawns with in
+// a segment whose models are sm: the journaled one, else (a segment bound
+// before the run had child tables) a fresh resolution under sm's map.
+func (c *cycle) childModels(sm SegmentModels, coord, target string) SegmentModels {
+	if cm, ok := sm.Children[target]; ok {
+		return cm
+	}
+	tables, err := childTables(c.st.def, coord, sm.ModelMap, c.headless())
+	if err == nil {
+		if cm, ok := tables[target]; ok {
+			return cm
+		}
+	}
+	return SegmentModels{Harness: target}
+}
+
+// headless is the run's journaled HeadlessConfig; nil when it set none.
+func (c *cycle) headless() *HeadlessConfig {
+	if c.st.started == nil {
+		return nil
+	}
+	return c.st.started.Headless
+}
+
+// errNoFamily is a FamilyOther unit whose coordinator has no other family.
+func errNoFamily(coord string) error {
+	return fmt.Errorf("%w: this state runs on the other family, and coordinator harness %s has none (set one with run --family %s=<harness>)", ErrUnavailable, coord, coord)
+}
+
+// familyUnavailable is why child harness target cannot run units now, from
+// the current segment's preflight (harness_checked); "" when it passed or
+// was not checked (a library engine without EngineOptions.HeadlessCheck).
+func (c *cycle) familyUnavailable(target string) string {
+	chk, ok := c.st.harnessChecks[target]
+	if !ok || chk.Available {
+		return ""
+	}
+	why := fmt.Sprintf("harness %s is unavailable for %s children: %s", target, chk.Coordinator, chk.Why)
+	if chk.Fix != "" {
+		why += "; fix: " + chk.Fix
+	}
+	return why
+}
+
+// checkChildHarnesses journals the preflight of every child harness def's
+// family hints reach from coordinator harness coord: once per segment, at
+// its binding. Without EngineOptions.HeadlessCheck nothing is checked.
+func (c *cycle) checkChildHarnesses(coord string) error {
+	check := c.e.opts.HeadlessCheck
+	if check == nil {
+		return nil
+	}
+	targets := childTargets(c.st.def, coord, c.headless())
+	names := slices.Sorted(maps.Keys(targets))
+	for _, t := range names {
+		// A literal stand-in claim, as the hand-out sizes its offers: the
+		// check reads the line's words, and a Codex rule matches its prefix.
+		d := check(t, coord, c.headless(), c.spawnLine(strings.Repeat("0", 16)))
+		d.Harness, d.Coordinator = t, coord
+		if err := c.emitAs("", "", 0, JournalHarnessChecked, 0, d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
