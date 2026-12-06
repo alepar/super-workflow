@@ -313,6 +313,18 @@ func (c *coordinator) play() {
 			}
 		}
 	}
+	// The script is spent: the coordinator still answers what is offered.
+	for !r.stop && !r.dead && !c.down {
+		var st wf.RunStatus
+		var err error
+		if r.guard(func() { st, err = r.e.Status(r.id) }) || err != nil || len(st.Recoveries) == 0 {
+			break
+		}
+		rest, ok := c.tick()
+		if !ok || !r.policyRecover(nil, rest) {
+			break
+		}
+	}
 }
 
 // live fails the script step i unless the coordinator is up.
@@ -416,6 +428,11 @@ func (c *coordinator) act(i int, st Step) {
 		rest, ok := c.tick()
 		if !ok {
 			return
+		}
+		for c.r.policyRecover(&st, rest) && !c.r.dead {
+			if rest, ok = c.tick(); !ok {
+				return
+			}
 		}
 		found := false
 		if st.kind == stepSubmit || st.kind == stepFail {

@@ -155,6 +155,9 @@ func TestRewindRefusesLegacyBdAdapterSnapshot(t *testing.T) {
 	if _, err := legacyEngine.FailedAs(run, ins[0].Name, "stop for rewind", wf.FailBlocked); err != nil {
 		t.Fatal(err)
 	}
+	if err := legacyEngine.Recover(run, ins[0].Name, wf.RecoveryGiveUp); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := legacyEngine.Next(run, ""); err != nil {
 		t.Fatal(err)
 	}

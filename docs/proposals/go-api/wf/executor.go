@@ -1890,10 +1890,12 @@ type EffectStartedData struct {
 // which takes Plan, the fallback edge computed from the halt's Exhausted when
 // it was answered; Plan is set for stop only).
 type RetriedData struct {
-	Child  string
-	Reason string
-	Answer string    `json:",omitempty"`
-	Plan   *EdgePlan `json:",omitempty"`
+	Child        string
+	Reason       string
+	Answer       string    `json:",omitempty"`
+	Plan         *EdgePlan `json:",omitempty"`
+	BlockedCause string    `json:",omitempty"`
+	ClassRoute   bool      `json:",omitempty"`
 }
 
 // RetryStop is the stop answer of an exhaustion halt (RetriedData.Answer).

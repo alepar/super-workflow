@@ -92,7 +92,7 @@ func blockedRouteDef(name string) *wf.Def {
 	blk := wf.NewCompute[fbBlocker, fbCause](d, func(c wf.Ctx) (fbCause, error) { return fbCause{Cause: wf.BlockedCause(c)}, nil })
 	done := wf.NewTerminal[fbDone](d, wf.Success)
 	held := wf.NewTerminal[fbHeld](d, wf.Stopped)
-	a.Spec(wf.PromptText("Go."), wf.Retry[fbAsk](wf.Const(2), a.To(held, "gave up")).OnClass(wf.Blocked, a.To(blk, "blocked")))
+	a.Spec(wf.PromptText("Go."), wf.Retry[fbAsk](wf.Const(2), a.To(held, "gave up")).OnClass(wf.Blocked, a.To(blk, "blocked")).NoRecovery())
 	next := a.To(done, "ok")
 	a.Route(func(clAnswer, wf.Ctx) wf.Edge[fbAsk] { return next }, next)
 	filed := blk.To(held, "filed").With(wf.ExternalEffect{Adapter: "bd", Op: "create", Args: map[string]any{"description": "cause: {blockedCause}"}, Key: wf.KeyOf("blocker")})
@@ -206,8 +206,8 @@ func TestFailedCLIRendersJournaledOutcome(t *testing.T) {
 		t.Fatalf("failed --class fatal = %d %q, want 2", code, er)
 	}
 
-	// Blocked: the definition's Blocked route (OnFailure) is taken and the
-	// line names where the run went; nothing is held, in either run mode.
+	// Blocked: offers coordinator recovery by default; give-up takes the
+	// definition's Blocked route (OnFailure), in either run mode.
 	for _, id := range []string{"b1", "i1"} {
 		args := []string{}
 		if id == "b1" {
@@ -216,8 +216,14 @@ func TestFailedCLIRendersJournaledOutcome(t *testing.T) {
 		run = start(id, args...)
 		name = claimUnit(run)
 		code, _, er = call("failed", run, name, "--class", "blocked", "--reason", "BLOCKED_AUTH")
-		if code != 0 || er != "failed: attempt 1 blocked: BLOCKED_AUTH; next: clGaveUp\n" {
-			t.Fatalf("%s blocked failed = %d %q, want 0 and the routed line", id, code, er)
+		if code != 0 || !strings.Contains(er, "offered for recovery: blocked: BLOCKED_AUTH") {
+			t.Fatalf("%s blocked failed = %d %q, want 0 and recovery offer", id, code, er)
+		}
+		if st := status(run); st.Phase != wf.RunRunning || len(st.Recoveries) != 1 || len(st.Held) != 0 {
+			t.Fatalf("%s status = %s recoveries %+v held %+v, want running with one recovery offer", id, st.Phase, st.Recoveries, st.Held)
+		}
+		if code, _, er = call("recover", run, name, "give-up"); code != 0 {
+			t.Fatalf("%s recover give-up = %d %q", id, code, er)
 		}
 		if st := status(run); st.Phase != wf.RunEnded || len(st.Held) != 0 {
 			t.Fatalf("%s status = %s held %+v, want ended on the Blocked route", id, st.Phase, st.Held)
@@ -309,6 +315,9 @@ func TestBlockedCauseOnlyOnBlockedEntry(t *testing.T) {
 		if _, err := h.e.FailedAs(run, unit.Name, "BLOCKED_X: no network", wf.FailBlocked); err != nil {
 			t.Fatal(err)
 		}
+		if err := h.e.Recover(run, unit.Name, wf.RecoveryGiveUp); err != nil {
+			t.Fatal(err)
+		}
 		got := causes(h, run)
 		if len(got) != 2 || got[0] != "BLOCKED_X: no network" || got[1] != "" {
 			t.Fatalf("causes = %q, want the cause on the entered state and cleared after the next transition", got)
@@ -322,7 +331,7 @@ func TestBlockedRouteIgnoresRetryBudget(t *testing.T) {
 	a := wf.NewAgent[fbAsk, clAnswer](d)
 	held := wf.NewTerminal[fbHeld](d, wf.Stopped)
 	gaveUp := wf.NewTerminal[fcEnd](d, wf.Stopped)
-	a.Spec(wf.PromptText("Go."), wf.Retry[fbAsk](wf.Const(5), a.To(gaveUp, "gave up")).OnClass(wf.Blocked, a.To(held, "blocked")))
+	a.Spec(wf.PromptText("Go."), wf.Retry[fbAsk](wf.Const(5), a.To(gaveUp, "gave up")).OnClass(wf.Blocked, a.To(held, "blocked")).NoRecovery())
 	next := a.To(held, "ok")
 	a.Route(func(clAnswer, wf.Ctx) wf.Edge[fbAsk] { return next }, next)
 	h := newHarness(t, d, newWorld())

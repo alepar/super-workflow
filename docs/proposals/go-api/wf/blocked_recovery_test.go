@@ -2,6 +2,7 @@ package wf_test
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -311,4 +312,412 @@ func TestBlockedCauseCannotAddPromptSections(t *testing.T) {
 	if strings.Contains(strings.Replace(prompt, want, "", 1), "## Artifacts") {
 		t.Fatalf("the cause adds an Artifacts section:\n%s", prompt)
 	}
+}
+
+// TestClassRoutedBlockedFaultOffersRecoveryByDefault verifies that an agent
+// state with OnClass(Blocked) offers coordinator recovery by default:
+// restart --note puts the note in the preamble and lets the unit succeed,
+// while give-up takes the Blocked route and preserves {blockedCause}.
+func TestClassRoutedBlockedFaultOffersRecoveryByDefault(t *testing.T) {
+	buildDef := func(name string) *wf.Def {
+		d := wf.New(name)
+		a := wf.NewAgent[fbAsk, clAnswer](d)
+		blk := wf.NewCompute[fbBlocker, fbCause](d, func(c wf.Ctx) (fbCause, error) { return fbCause{Cause: wf.BlockedCause(c)}, nil })
+		done := wf.NewTerminal[fbDone](d, wf.Success)
+		held := wf.NewTerminal[fbHeld](d, wf.Stopped)
+		a.Spec(wf.PromptText("Go."), wf.Retry[fbAsk](wf.Const(2), a.To(held, "gave up")).OnClass(wf.Blocked, a.To(blk, "blocked route")))
+		next := a.To(done, "ok")
+		a.Route(func(clAnswer, wf.Ctx) wf.Edge[fbAsk] { return next }, next)
+		filed := blk.To(held, "filed").With(wf.ExternalEffect{Adapter: "bd", Op: "create", Args: map[string]any{"description": "cause: {blockedCause}"}, Key: wf.KeyOf("blocker")})
+		blk.Route(func(fbCause, wf.Ctx) wf.Edge[fbBlocker] { return filed }, filed)
+		return d
+	}
+
+	t.Run("restart with note succeeds", func(t *testing.T) {
+		d := buildDef("fc-class-recovery-restart")
+		h := newHarness(t, d, newWorld())
+		h.manualRecovery = true
+		run := h.run(d, nil)
+		unit, _, res := failBlocked(t, h, run)
+		if f := res.Failure; f == nil || f.Disposition != wf.DispositionRecovery {
+			t.Fatalf("Failure = %+v, want DispositionRecovery", f)
+		}
+		offer := recoveryOf(t, h, run)
+		if offer.Recovery.GiveUp != "takes the state's blocked route (blocked route)" {
+			t.Fatalf("GiveUp = %q, want class route description", offer.Recovery.GiveUp)
+		}
+		if strings.Contains(offer.Prompt, "the state has no route for it") {
+			t.Fatalf("offer prompt falsely claims no route:\n%s", offer.Prompt)
+		}
+		const note = "use the cached registry mirror"
+		if err := h.e.(*wf.Engine).RecoverWith(run, unit.Name, wf.RecoveryRestart, wf.RecoverOptions{PromptNote: note}); err != nil {
+			t.Fatalf("restart --note: %v", err)
+		}
+		second, prompt := startedUnit(t, h, run, "b")
+		if second.Attempt != 2 || !strings.Contains(prompt, note) || !strings.Contains(prompt, "The attempt before yours ended blocked: "+blockedCause) {
+			t.Fatalf("restarted prompt missing note or blocked cause:\n%s", prompt)
+		}
+		done(t, h, run, second.Name, `{"OK":true}`)
+		statusOf(t, h.status(run), wf.RunEnded, "fbDone")
+	})
+
+	t.Run("give-up takes blocked route preserving blockedCause", func(t *testing.T) {
+		d := buildDef("fc-class-recovery-giveup")
+		w := newWorld()
+		h := newHarness(t, d, w)
+		h.manualRecovery = true
+		run := h.run(d, nil)
+		unit, _, res := failBlocked(t, h, run)
+		if f := res.Failure; f == nil || f.Disposition != wf.DispositionRecovery {
+			t.Fatalf("Failure = %+v, want DispositionRecovery", f)
+		}
+		if err := h.e.Recover(run, unit.Name, wf.RecoveryGiveUp); err != nil {
+			t.Fatalf("give-up: %v", err)
+		}
+		statusOf(t, h.status(run), wf.RunEnded, "fbHeld")
+		computed := h.kind(run, wf.JournalAccepted)
+		if len(computed) != 1 || !strings.Contains(string(computed[0].Data), `"Cause":"`+blockedCause+`"`) {
+			t.Fatalf("accepted = %+v, want compute to read {blockedCause}", computed)
+		}
+		if len(w.applied) != 1 || w.applied[0].Args["description"] != "cause: "+blockedCause {
+			t.Fatalf("applied = %+v, want {blockedCause} bound in edge effect", w.applied)
+		}
+	})
+}
+
+// TestSpawnGraphChildBlockedRecovery verifies that a SpawnGraph child hitting
+// failed --class blocked offers recovery without dropping downstream nodes:
+// restart --note rescues the node and unblocks downstream, while give-up
+// settles the node as failed and drops downstream nodes.
+func TestSpawnGraphChildBlockedRecovery(t *testing.T) {
+	type sgTaskIn struct{ Name string }
+	type sgTaskOut struct{ OK bool }
+	type sgGraph struct{}
+	type sgStep struct{}
+	type sgOK struct{}
+	type sgFail struct{}
+	type sgDone struct{}
+	type sgPartial struct{}
+
+	buildDef := func(name string) *wf.Def {
+		child := wf.New("sg-child")
+		step := wf.NewAgent[sgStep, sgTaskOut](child)
+		okTerm := wf.NewTerminal[sgOK](child, wf.Success)
+		failTerm := wf.NewTerminal[sgFail](child, wf.Stopped)
+		child.OnFailure(wf.Blocked, failTerm)
+		step.Spec(wf.PromptText("run {{in}}", wf.As("in", wf.ChildInput())), wf.Retry[sgStep](wf.Const(1), step.To(failTerm, "fail")))
+		step.Then(step.To(okTerm, "ok"))
+		wf.Yield(okTerm, func(c wf.Ctx) sgTaskOut { return wf.OutputOf(c, step) })
+		wf.Yield(failTerm, func(wf.Ctx) sgTaskOut { return sgTaskOut{} })
+		tmpl := wf.Typed[sgTaskIn, sgTaskOut](child).Def()
+
+		d := wf.New(name)
+		g := wf.NewSpawnGraph[sgGraph](d, func(wf.Ctx) (wf.GraphSpec, error) {
+			return wf.GraphSpec{
+				Nodes: []wf.NodeSpec{
+					{ID: "a", Template: "task", Input: sgTaskIn{Name: "a"}},
+					{ID: "b", Template: "task", Input: sgTaskIn{Name: "b"}},
+				},
+				Edges: []wf.EdgeSpec{{After: "a", Node: "b"}},
+			}, nil
+		})
+		g.Template("task", tmpl).Bounds(wf.GraphBounds{MaxNodes: 4, MaxDepth: 2})
+		doneTerm := wf.NewTerminal[sgDone](d, wf.Success)
+		partialTerm := wf.NewTerminal[sgPartial](d, wf.Partial)
+		g.Join(wf.AllSettled(), g.To(doneTerm, "met"), g.To(partialTerm, "partial"))
+		return d
+	}
+
+	t.Run("restart with note rescues node and unblocks downstream", func(t *testing.T) {
+		d := buildDef("sg-blocked-restart")
+		h := newHarness(t, d, nil)
+		h.manualRecovery = true
+		run := h.run(d, nil)
+		unitA, _, res := failBlocked(t, h, run)
+		if f := res.Failure; f == nil || f.Disposition != wf.DispositionRecovery {
+			t.Fatalf("Failure = %+v, want DispositionRecovery", f)
+		}
+		if dropped := h.kind(run, wf.JournalGraphNodeDropped); len(dropped) != 0 {
+			t.Fatalf("downstream dropped while recovery offer open: %+v", dropped)
+		}
+		if settled := h.kind(run, wf.JournalChildSettled); len(settled) != 0 {
+			t.Fatalf("child settled while recovery offer open: %+v", settled)
+		}
+		const note = "retry with offline fixtures"
+		if err := h.e.(*wf.Engine).RecoverWith(run, unitA.Name, wf.RecoveryRestart, wf.RecoverOptions{PromptNote: note}); err != nil {
+			t.Fatalf("restart --note: %v", err)
+		}
+		unitA2, promptA2 := startedUnit(t, h, run, "a2")
+		if !strings.Contains(promptA2, note) {
+			t.Fatalf("restarted child prompt missing note:\n%s", promptA2)
+		}
+		done(t, h, run, unitA2.Name, `{"OK":true}`)
+		unitB, _ := startedUnit(t, h, run, "b1")
+		done(t, h, run, unitB.Name, `{"OK":true}`)
+		statusOf(t, h.status(run), wf.RunEnded, "sgDone")
+		if dropped := h.kind(run, wf.JournalGraphNodeDropped); len(dropped) != 0 {
+			t.Fatalf("unexpected dropped nodes after rescue: %+v", dropped)
+		}
+	})
+
+	t.Run("give-up settles failed node and drops downstream", func(t *testing.T) {
+		d := buildDef("sg-blocked-giveup")
+		h := newHarness(t, d, nil)
+		h.manualRecovery = true
+		run := h.run(d, nil)
+		unitA, _, res := failBlocked(t, h, run)
+		if f := res.Failure; f == nil || f.Disposition != wf.DispositionRecovery {
+			t.Fatalf("Failure = %+v, want DispositionRecovery", f)
+		}
+		if dropped := h.kind(run, wf.JournalGraphNodeDropped); len(dropped) != 0 {
+			t.Fatalf("downstream dropped while recovery offer open: %+v", dropped)
+		}
+		if err := h.e.Recover(run, unitA.Name, wf.RecoveryGiveUp); err != nil {
+			t.Fatalf("give-up: %v", err)
+		}
+		statusOf(t, h.status(run), wf.RunEnded, "sgDone")
+		dropped := h.kind(run, wf.JournalGraphNodeDropped)
+		if len(dropped) != 1 {
+			t.Fatalf("dropped = %d records, want 1", len(dropped))
+		}
+		var gd wf.GraphNodeDroppedData
+		if err := json.Unmarshal(dropped[0].Data, &gd); err != nil || gd.NodeID != "b" || gd.BlockedBy != "a" {
+			t.Fatalf("dropped record = %+v (%v), want node b blocked by a", gd, err)
+		}
+	})
+}
+
+// TestNoRecoveryOptsOutOfClassRouteRecovery verifies that RetryPolicy.NoRecovery()
+// routes class faults immediately without offering coordinator recovery.
+func TestNoRecoveryOptsOutOfClassRouteRecovery(t *testing.T) {
+	d := wf.New("fc-norecovery-class")
+	a := wf.NewAgent[fbAsk, clAnswer](d)
+	doneTerm := wf.NewTerminal[fbDone](d, wf.Success)
+	held := wf.NewTerminal[fbHeld](d, wf.Stopped)
+	a.Spec(wf.PromptText("Go."), wf.Retry[fbAsk](wf.Const(2), a.To(held, "gave up")).OnClass(wf.Blocked, a.To(held, "blocked")).NoRecovery())
+	next := a.To(doneTerm, "ok")
+	a.Route(func(clAnswer, wf.Ctx) wf.Edge[fbAsk] { return next }, next)
+
+	h := newHarness(t, d, nil)
+	h.manualRecovery = true
+	run := h.run(d, nil)
+	_, _, res := failBlocked(t, h, run)
+	if f := res.Failure; f == nil || f.Disposition != wf.DispositionRouted {
+		t.Fatalf("Failure = %+v, want immediate DispositionRouted with NoRecovery()", f)
+	}
+	st := h.status(run)
+	if st.Phase != wf.RunEnded || st.Terminal != "fbHeld" || len(st.Recoveries) != 0 {
+		t.Fatalf("status = %s terminal %s recoveries %+v, want ended immediately at fbHeld", st.Phase, st.Terminal, st.Recoveries)
+	}
+}
+
+// TestClassRouteRecoveryGiveUpClassOverride verifies that --class on give-up
+// routes to the overridden class edge instead of the original failure class edge.
+func TestClassRouteRecoveryGiveUpClassOverride(t *testing.T) {
+	type ovAsk struct{}
+	type ovDone struct{}
+	type ovBlocked struct{}
+	type ovUnavailable struct{}
+	type ovExhausted struct{}
+
+	d := wf.New("fc-giveup-class-override")
+	a := wf.NewAgent[ovAsk, clAnswer](d)
+	doneTerm := wf.NewTerminal[ovDone](d, wf.Success)
+	blkTerm := wf.NewTerminal[ovBlocked](d, wf.Stopped)
+	unavailTerm := wf.NewTerminal[ovUnavailable](d, wf.Stopped)
+	exhTerm := wf.NewTerminal[ovExhausted](d, wf.Stopped)
+	a.Spec(
+		wf.PromptText("Go."),
+		wf.Retry[ovAsk](wf.Const(2), a.To(exhTerm, "exhausted")).
+			OnClass(wf.Blocked, a.To(blkTerm, "blocked route")).
+			OnClass(wf.Unavailable, a.To(unavailTerm, "unavailable route")),
+	)
+	next := a.To(doneTerm, "ok")
+	a.Route(func(clAnswer, wf.Ctx) wf.Edge[ovAsk] { return next }, next)
+
+	h := newHarness(t, d, nil)
+	h.manualRecovery = true
+	run := h.run(d, nil)
+	unit, _, res := failBlocked(t, h, run)
+	if f := res.Failure; f == nil || f.Disposition != wf.DispositionRecovery {
+		t.Fatalf("Failure = %+v, want DispositionRecovery", f)
+	}
+	if err := h.e.(*wf.Engine).RecoverWith(run, unit.Name, wf.RecoveryGiveUp, wf.RecoverOptions{Class: "unavailable"}); err != nil {
+		t.Fatalf("give-up --class unavailable: %v", err)
+	}
+	statusOf(t, h.status(run), wf.RunEnded, "ovUnavailable")
+}
+
+// TestRetryStopFoldPreservesLegacyAndHaltsClassRouteEffectFailure verifies that:
+//   - legacy / exhaustion RetryStop records (ClassRoute: false) preserve the
+//     non-failure fold (Pending.Failure stays false, so edgeFailed routes rather
+//     than halting), and
+//   - class-route RetryStop records (ClassRoute: true) set Pending.Failure so a
+//     failing effect on the chosen class edge halts the instance cleanly.
+func TestRetryStopFoldPreservesLegacyAndHaltsClassRouteEffectFailure(t *testing.T) {
+	type rsAsk struct{}
+	type rsDone struct{}
+	type rsBlocked struct{}
+	type rsExhausted struct{}
+
+	t.Run("exhaustion RetryStop preserves legacy non-failure fold", func(t *testing.T) {
+		d := wf.New("rs-legacy-exhausted")
+		a := wf.NewAgent[rsAsk, clAnswer](d)
+		doneTerm := wf.NewTerminal[rsDone](d, wf.Success)
+		blkTerm := wf.NewTerminal[rsBlocked](d, wf.Stopped)
+		exhTerm := wf.NewTerminal[rsExhausted](d, wf.Stopped)
+		exhEdge := a.To(exhTerm, "exhausted").With(wf.ExternalEffect{Adapter: "bd", Op: "create", Key: wf.KeyOf("exh")})
+		a.Spec(
+			wf.PromptText("Go."),
+			wf.Retry[rsAsk](wf.Const(1), exhEdge).OnClass(wf.Blocked, a.To(blkTerm, "blocked")),
+		)
+		next := a.To(doneTerm, "ok")
+		a.Route(func(clAnswer, wf.Ctx) wf.Edge[rsAsk] { return next }, next)
+
+		w := newWorld()
+		h := newHarness(t, d, w)
+		h.manualRecovery = true
+		run := h.run(d, nil)
+		unit, _ := startedUnit(t, h, run, "a")
+		if _, err := h.e.Failed(run, unit.Name, "transient"); err != nil {
+			t.Fatal(err)
+		}
+		w.applyErr = errors.New("bd down")
+		if err := h.e.Recover(run, unit.Name, wf.RecoveryGiveUp); err != nil {
+			t.Fatalf("give-up: %v", err)
+		}
+		retried := h.kind(run, wf.JournalRetried)
+		var rd wf.RetriedData
+		if len(retried) != 1 || json.Unmarshal(retried[0].Data, &rd) != nil || rd.Answer != wf.RetryStop || rd.ClassRoute {
+			t.Fatalf("retried = %+v, want RetryStop with ClassRoute=false", rd)
+		}
+		// Pending.Failure stayed false, so edgeFailed routed via OnClass(Blocked)
+		// instead of halting.
+		statusOf(t, h.status(run), wf.RunEnded, "rsBlocked")
+	})
+
+	t.Run("class-route RetryStop sets Pending.Failure and halts on effect failure", func(t *testing.T) {
+		d := wf.New("rs-class-edge-fail")
+		a := wf.NewAgent[rsAsk, clAnswer](d)
+		doneTerm := wf.NewTerminal[rsDone](d, wf.Success)
+		blkTerm := wf.NewTerminal[rsBlocked](d, wf.Stopped)
+		exhTerm := wf.NewTerminal[rsExhausted](d, wf.Stopped)
+		blkEdge := a.To(blkTerm, "blocked").With(wf.ExternalEffect{Adapter: "bd", Op: "create", Key: wf.KeyOf("blk")})
+		a.Spec(
+			wf.PromptText("Go."),
+			wf.Retry[rsAsk](wf.Const(2), a.To(exhTerm, "exhausted")).OnClass(wf.Blocked, blkEdge),
+		)
+		next := a.To(doneTerm, "ok")
+		a.Route(func(clAnswer, wf.Ctx) wf.Edge[rsAsk] { return next }, next)
+
+		w := newWorld()
+		h := newHarness(t, d, w)
+		h.manualRecovery = true
+		run := h.run(d, nil)
+		unit, _, res := failBlocked(t, h, run)
+		if f := res.Failure; f == nil || f.Disposition != wf.DispositionRecovery {
+			t.Fatalf("Failure = %+v, want DispositionRecovery", f)
+		}
+		w.applyErr = errors.New("bd down")
+		if err := h.e.Recover(run, unit.Name, wf.RecoveryGiveUp); err != nil {
+			t.Fatalf("give-up: %v", err)
+		}
+		retried := h.kind(run, wf.JournalRetried)
+		var rd wf.RetriedData
+		if len(retried) != 1 || json.Unmarshal(retried[0].Data, &rd) != nil || rd.Answer != wf.RetryStop || !rd.ClassRoute {
+			t.Fatalf("retried = %+v, want RetryStop with ClassRoute=true", rd)
+		}
+		st := h.status(run)
+		if st.Phase != wf.RunBlocked || len(st.Instances) == 0 || !strings.Contains(st.Instances[0].Reason, "the failure route's edge effect") {
+			t.Fatalf("status = %s insts %+v, want halted on failure route edge effect", st.Phase, st.Instances)
+		}
+	})
+}
+
+// TestUnplannableClassRouteOffersRecoveryAndRejectsGiveUpCleanly verifies that:
+//   - failAs detects an eligible class route before calling planOf, so a class
+//     edge whose effect args fail to plan still journals the fault and offers
+//     coordinator recovery;
+//   - give-up validates the resolved target (including --class overrides) before
+//     journaling RecoveryAnswered/Retried, rejecting unplannable or invalid
+//     targets without mutating the journal;
+//   - valid --class overrides and restart both succeed cleanly.
+func TestUnplannableClassRouteOffersRecoveryAndRejectsGiveUpCleanly(t *testing.T) {
+	type upAsk struct{}
+	type upDone struct{}
+	type upBlocked struct{}
+	type upUnavailable struct{}
+	type upExhausted struct{}
+
+	buildDef := func(name string) *wf.Def {
+		d := wf.New(name)
+		a := wf.NewAgent[upAsk, clAnswer](d)
+		doneTerm := wf.NewTerminal[upDone](d, wf.Success)
+		blkTerm := wf.NewTerminal[upBlocked](d, wf.Stopped)
+		unavailTerm := wf.NewTerminal[upUnavailable](d, wf.Stopped)
+		exhTerm := wf.NewTerminal[upExhausted](d, wf.Stopped)
+		badBlocked := a.To(blkTerm, "bad blocked").With(wf.ExternalEffect{
+			Adapter: "bd", Op: "create", Args: map[string]any{"bad": func() {}},
+		})
+		a.Spec(
+			wf.PromptText("Go."),
+			wf.Retry[upAsk](wf.Const(2), a.To(exhTerm, "exhausted")).
+				OnClass(wf.Blocked, badBlocked).
+				OnClass(wf.Unavailable, a.To(unavailTerm, "good unavailable")),
+		)
+		next := a.To(doneTerm, "ok")
+		a.Route(func(clAnswer, wf.Ctx) wf.Edge[upAsk] { return next }, next)
+		return d
+	}
+
+	t.Run("fault offers recovery before planning and rejects unplannable give-up without mutating journal", func(t *testing.T) {
+		d := buildDef("up-class-reject")
+		h := newHarness(t, d, nil)
+		h.manualRecovery = true
+		run := h.run(d, nil)
+		unit, _, res := failBlocked(t, h, run)
+		if f := res.Failure; f == nil || f.Disposition != wf.DispositionRecovery {
+			t.Fatalf("Failure = %+v, want DispositionRecovery even when class edge cannot plan", f)
+		}
+		before := len(h.records(run))
+
+		// Default give-up targets the unplannable Blocked edge: must reject with no journal mutation.
+		if err := h.e.Recover(run, unit.Name, wf.RecoveryGiveUp); !errors.Is(err, wf.ErrRejected) {
+			t.Fatalf("give-up on unplannable target = %v, want ErrRejected", err)
+		}
+		if got := len(h.records(run)); got != before {
+			t.Fatalf("journal grew from %d to %d records on rejected give-up", before, got)
+		}
+
+		// Invalid --class override: must reject with no journal mutation.
+		if err := h.e.(*wf.Engine).RecoverWith(run, unit.Name, wf.RecoveryGiveUp, wf.RecoverOptions{Class: "bogus"}); !errors.Is(err, wf.ErrRejected) {
+			t.Fatalf("give-up --class bogus = %v, want ErrRejected", err)
+		}
+		if got := len(h.records(run)); got != before {
+			t.Fatalf("journal grew from %d to %d records on invalid --class", before, got)
+		}
+
+		// Valid --class override to a plannable class route succeeds.
+		if err := h.e.(*wf.Engine).RecoverWith(run, unit.Name, wf.RecoveryGiveUp, wf.RecoverOptions{Class: "unavailable"}); err != nil {
+			t.Fatalf("give-up --class unavailable: %v", err)
+		}
+		statusOf(t, h.status(run), wf.RunEnded, "upUnavailable")
+	})
+
+	t.Run("restart rescues unit without planning broken class edge", func(t *testing.T) {
+		d := buildDef("up-class-restart")
+		h := newHarness(t, d, nil)
+		h.manualRecovery = true
+		run := h.run(d, nil)
+		unit, _, res := failBlocked(t, h, run)
+		if f := res.Failure; f == nil || f.Disposition != wf.DispositionRecovery {
+			t.Fatalf("Failure = %+v, want DispositionRecovery", f)
+		}
+		if err := h.e.Recover(run, unit.Name, wf.RecoveryRestart); err != nil {
+			t.Fatalf("restart: %v", err)
+		}
+		second, _ := startedUnit(t, h, run, "b")
+		done(t, h, run, second.Name, `{"OK":true}`)
+		statusOf(t, h.status(run), wf.RunEnded, "upDone")
+	})
 }

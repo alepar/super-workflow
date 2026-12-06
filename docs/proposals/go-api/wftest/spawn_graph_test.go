@@ -72,7 +72,7 @@ func jpSeatChild() *wf.Def {
 	ok := wf.NewTerminal[jpSeatOK](d, wf.Success)
 	fail := wf.NewTerminal[jpSeatFail](d, wf.Stopped)
 	d.OnFailure(wf.Blocked, fail)
-	s.Spec(wf.PromptText("seat {{in}}", wf.As("in", wf.ChildInput())), wf.Retry[jpSeatStep](wf.Const(1), s.To(fail, "fail")))
+	s.Spec(wf.PromptText("seat {{in}}", wf.As("in", wf.ChildInput())), wf.Retry[jpSeatStep](wf.Const(1), s.To(fail, "fail")).NoRecovery())
 	s.Then(s.To(ok, "ok"))
 	wf.Yield(ok, func(c wf.Ctx) jpSeatOut { return wf.OutputOf(c, s) })
 	wf.Yield(fail, func(c wf.Ctx) jpSeatOut { return jpSeatOut{} })

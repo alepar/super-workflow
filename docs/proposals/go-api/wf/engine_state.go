@@ -987,6 +987,10 @@ func (st *runState) apply(r JournalRecord) error {
 				return corrupt(r, "retried stop for %q carries no plan", r.Instance)
 			}
 			in.chose(*d.Plan)
+			if d.ClassRoute {
+				in.Pending.Failure = true
+			}
+			in.Pending.BlockedCause = d.BlockedCause
 			break
 		}
 		in.reissue()

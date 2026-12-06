@@ -152,6 +152,7 @@ func TestManufacturePredecessorRunsToEnd(t *testing.T) {
 func TestManufactureFailOutcome(t *testing.T) {
 	s := script(t, `{"until":"ended","registration":"fan","hash":"x","steps":[
 		{"state":"fan/c-item/chWork","instance":"chFan[1]","edge":null,"step":{"op":"fail","class":"blocked","times":1}},
+		{"state":"fan/c-item/chWork","instance":"chFan[1]","edge":null,"step":{"op":"recover","value":"give-up"}},
 		`+workOK+`]}`)
 	e, run, state := remark(t, s)
 	rep := manufacture(t, e, run, s, false)

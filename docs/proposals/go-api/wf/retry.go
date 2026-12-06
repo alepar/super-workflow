@@ -165,14 +165,14 @@ func (r RetryPolicy[S]) OnClassBackoff(c OutcomeClass, then Edge[S], delays ...t
 }
 
 // NoRecovery opts an agent state out of the recovery offer (loud-failures
-// B2): by default, when an agent state's budget, stall or lost cap is spent,
-// the coordinator is offered the unit once per state visit (restart for one
-// more attempt, or give up and take the exhausted or stalled edge), at most
-// RecoveryRestarts restarts per unit in a run. With NoRecovery the edge is
-// taken at once. It also opts the state out of the offer of a failure that
-// has no route (a Blocked failure with no Blocked route): that failure then
-// halts the instance for a person. It shows in the state view, so it is part
-// of the hash.
+// B2): by default, when an agent state hits a class-routed fault (such as
+// Blocked or Unavailable), spends its budget, stalls, hits the lost cap, or
+// fails with no route, the coordinator is offered the unit (restart for a
+// fresh attempt, or give up to take the class route, fallback edge, or halt),
+// up to RecoveryRestarts restarts per unit in a run. With NoRecovery, class
+// routes and exhausted/stalled edges are taken immediately without offering
+// coordinator recovery, and a failure with no route halts the instance for a
+// person. It shows in the state view, so it is part of the hash.
 func (r RetryPolicy[S]) NoRecovery() RetryPolicy[S] {
 	d := *r.d
 	d.noRecovery = true

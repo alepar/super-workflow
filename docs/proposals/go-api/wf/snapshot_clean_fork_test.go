@@ -43,6 +43,9 @@ func TestSnapshotRewindOfATrackedTrackerIsClean(t *testing.T) {
 	if _, err := f.engine.FailedAs(f.id, offered[0].Name, "rewind fixture", wf.FailBlocked); err != nil {
 		t.Fatal(err)
 	}
+	if err := f.engine.Recover(f.id, offered[0].Name, wf.RecoveryGiveUp); err != nil {
+		t.Fatal(err)
+	}
 	if offered, err = f.engine.Next(f.id, ""); err != nil || len(offered) != 1 || offered[0].State != "Recovery" {
 		t.Fatalf("recovery offer: %+v %v", offered, err)
 	}

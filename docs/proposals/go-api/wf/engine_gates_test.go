@@ -247,6 +247,9 @@ func TestStaleOnEngine(t *testing.T) {
 		if res.Class != wf.Stale {
 			t.Fatalf("result = %+v, want stale", res)
 		}
+		if err := h.e.Recover(run, "Review", wf.RecoveryGiveUp); err != nil {
+			t.Fatalf("recover give-up: %v", err)
+		}
 		// The stale edge led back to AwaitHead, which saw the new head at once.
 		var back bool
 		for _, r := range h.kind(run, wf.JournalTransition) {

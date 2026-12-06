@@ -1827,11 +1827,11 @@ func (e *Engine) retry(run RunID, child string, stop bool, approvalHold int64) e
 			if c.stopEdge(in) == "" {
 				return fmt.Errorf("%w: state %s has no fallback edge: --stop does not apply", ErrRejected, in.Cur)
 			}
-			p, err := c.stopPlan(in)
+			p, cause, isClassRoute, err := c.stopPlan(in)
 			if err != nil {
 				return err
 			}
-			rd.Answer, rd.Plan = RetryStop, &p
+			rd.Answer, rd.Plan, rd.BlockedCause, rd.ClassRoute = RetryStop, &p, cause, isClassRoute
 		}
 		if err := c.emit(in, JournalRetried, 0, rd); err != nil {
 			return err
@@ -2854,28 +2854,76 @@ func (c *cycle) recoveryDue(in *instance, n *node) bool {
 	return offersRecovery(n) && !in.RecoveryUsed && in.Restarts[n.name] < RecoveryRestarts
 }
 
-// stopPlan is the fallback plan the stop answer of in's exhaustion halt takes,
-// computed from the halt's kind when it is answered: the stalled edge if the
-// policy declares one and the halt was a stall, else the exhausted edge.
-func (c *cycle) stopPlan(in *instance) (EdgePlan, error) {
-	r := retryOf(in.node())
+// stopTarget resolves the fallback edge and optional {blockedCause} for a
+// give-up / --stop answer on in using in.RecoveryClass.
+func (c *cycle) stopTarget(in *instance) (u edgeUse, blockedCause string, isClassRoute bool, err error) {
+	return c.stopTargetWith(in, in.RecoveryClass)
+}
+
+// stopTargetWith resolves the fallback edge and optional {blockedCause} for a
+// give-up / --stop answer on in with an explicit classOverride (empty uses
+// in.LastFail):
+//   - Effective class is in.LastFail, overridden by classOverride when set.
+//   - For a fault offer (in.Exhausted == "") or an explicit --class override
+//     (classOverride != ""), classRoute(n, class) is checked first; when
+//     class is Blocked or aliased as Blocked, blockedCause carries in.LastBlocked.
+//   - Otherwise falls back to resolveExhausted(in, n, r, in.Exhausted).
+func (c *cycle) stopTargetWith(in *instance, classOverride string) (u edgeUse, blockedCause string, isClassRoute bool, err error) {
+	n := in.node()
+	class := in.LastFail
+	if classOverride != "" {
+		if parsed, parseErr := parseRecoveryOutcomeClass(classOverride); parseErr == nil {
+			class = parsed
+		}
+	}
+	if in.Exhausted == "" || classOverride != "" {
+		if cu, ok := classRoute(n, class); ok {
+			cause := ""
+			if class == Blocked || (n.aliasAs[class] == Blocked && cu.e == n.defaults[class].e) {
+				cause = joinBlockedCause(in.LastBlocked)
+			}
+			return cu, cause, true, nil
+		}
+	}
+	r := retryOf(n)
 	if r == nil {
-		return EdgePlan{}, fmt.Errorf("state %s has no retry policy", in.Cur)
+		return edgeUse{}, "", false, fmt.Errorf("state %s has no retry policy", in.Cur)
 	}
-	u, err := c.resolveExhausted(in, in.node(), r, in.Exhausted)
+	eu, err := c.resolveExhausted(in, n, r, in.Exhausted)
 	if err != nil {
-		return EdgePlan{}, err
+		return edgeUse{}, "", false, err
 	}
-	return c.planOf(in, u)
+	return eu, "", false, nil
+}
+
+// joinBlockedCause formats failure reasons as the prose string bound to
+// {blockedCause}.
+func joinBlockedCause(reasons []string) string {
+	var b strings.Builder
+	for i, r := range reasons {
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(r)
+	}
+	return b.String()
+}
+
+// stopPlan is the fallback plan (with optional blockedCause and whether it
+// came from a classRoute) the stop or give-up answer of in's
+// recovery/exhaustion halt takes.
+func (c *cycle) stopPlan(in *instance) (EdgePlan, string, bool, error) {
+	u, blockedCause, isClassRoute, err := c.stopTarget(in)
+	if err != nil {
+		return EdgePlan{}, "", false, err
+	}
+	p, err := c.planOf(in, u)
+	return p, blockedCause, isClassRoute, err
 }
 
 // stopEdge is the label of the edge stopPlan takes.
 func (c *cycle) stopEdge(in *instance) string {
-	r := retryOf(in.node())
-	if r == nil {
-		return ""
-	}
-	u, err := c.resolveExhausted(in, in.node(), r, in.Exhausted)
+	u, _, _, err := c.stopTarget(in)
 	if err != nil || u.e == nil {
 		return ""
 	}
@@ -2954,9 +3002,17 @@ func (c *cycle) failAs(in *instance, n *node, class OutcomeClass, reasons []stri
 			return err
 		}
 	}
-	rd, err := c.decide(in, n, class, reasons, fp)
-	if err != nil {
-		return err
+	var rd RefusedData
+	if _, ok := classRoute(n, class); ok && origin != failGaveUp && c.haltOffered(in, n) {
+		// An agent state hit a classRoute: offer coordinator recovery before
+		// planning or taking the failure edge.
+		rd = RefusedData{Reasons: reasons, Fingerprint: fp, Halt: true, Recovery: true}
+	} else {
+		var err error
+		rd, err = c.decide(in, n, class, reasons, fp)
+		if err != nil {
+			return err
+		}
 	}
 	rd.Submitted, rd.ChildFailed = origin == failSubmitted, origin == failChild
 	if rd.Halt && !rd.Recovery && origin != failGaveUp && c.haltOffered(in, n) {

@@ -64,10 +64,15 @@ func (c *cycle) recoveryInstruction(in *instance) (Instruction, bool) {
 			RecoveryGiveUp:  l("recover", name, RecoveryGiveUp),
 		}}
 		if in.Exhausted == "" {
-			// A failure with no route: what give-up does depends on the state.
+			// A failure offered for recovery before routing or halting: what
+			// give-up does depends on the state's class route and fallback edge.
 			v.GiveUp = "halts the unit with this cause for a person to decide"
-			if edge := c.stopEdge(in); edge != "" {
-				v.GiveUp = "takes the state's fallback edge (" + edge + ")"
+			if u, _, isClassRoute, err := c.stopTarget(in); err == nil && u.e != nil {
+				if isClassRoute {
+					v.GiveUp = "takes the state's " + in.LastFail.String() + " route (" + u.e.label + ")"
+				} else {
+					v.GiveUp = "takes the state's fallback edge (" + u.e.label + ")"
+				}
 			}
 		}
 	default:
@@ -127,7 +132,7 @@ func recoveryText(v RecoveryView, resumeNote string) string {
 			s += "\nDecide on this evidence (read the end of that file if you need more): restart when another attempt can succeed, give up when the unit cannot."
 		}
 	} else if v.GiveUp != "" {
-		s += fmt.Sprintf("\nThat is what stopped the unit and what it said it needs; the state has no route for it, so it is yours to decide. Restart starts a fresh attempt that is shown this cause (%d left for this unit in the run); give up %s.", v.Restarts, v.GiveUp)
+		s += fmt.Sprintf("\nThat is what stopped the unit and what it said it needs. Restart starts a fresh attempt that is shown this cause (%d left for this unit in the run); give up %s.", v.Restarts, v.GiveUp)
 	} else {
 		s += fmt.Sprintf("\nRestart grants one more attempt (%d left for this unit in the run); give up takes the state's failure edge.", v.Restarts)
 	}
@@ -326,8 +331,20 @@ func (c *cycle) recoverExhausted(in *instance, choice string, opts RecoverOption
 	if choice != RecoveryRestart && choice != RecoveryGiveUp {
 		return fmt.Errorf("%w: an exhaustion offer is answered restart or give-up, not %q", ErrRejected, choice)
 	}
-	if choice == RecoveryGiveUp && c.stopEdge(in) == "" && in.Exhausted != "" {
-		return fmt.Errorf("%w: state %s has no fallback edge to give up to", ErrRejected, in.Cur)
+	if choice == RecoveryGiveUp {
+		u, _, _, err := c.stopTargetWith(in, opts.Class)
+		if err != nil {
+			if in.Exhausted != "" {
+				return fmt.Errorf("%w: state %s has no fallback edge to give up to", ErrRejected, in.Cur)
+			}
+			if retryOf(in.node()) != nil {
+				return fmt.Errorf("%w: cannot resolve give-up edge for state %s: %v", ErrRejected, in.Cur, err)
+			}
+		} else if u.e != nil {
+			if _, planErr := c.planOf(in, u); planErr != nil {
+				return fmt.Errorf("%w: give-up target %s cannot be planned: %v", ErrRejected, u.e.label, planErr)
+			}
+		}
 	}
 	name := c.st.qualified(in)
 	if in.Unit != nil && in.Unit.Name != "" {
@@ -367,11 +384,11 @@ func (c *cycle) applyExhaustedAnswer(in *instance) error {
 		return c.emit(in, JournalRefused, class, RefusedData{Reasons: append(slices.Clone(in.LastBlocked), gaveUpReason), Halt: true})
 	}
 	if in.RecoveryAnswer == RecoveryGiveUp {
-		p, err := c.stopPlan(in)
+		p, cause, isClassRoute, err := c.stopPlan(in)
 		if err != nil {
 			return err
 		}
-		rd.Answer, rd.Plan = RetryStop, &p
+		rd.Answer, rd.Plan, rd.BlockedCause, rd.ClassRoute = RetryStop, &p, cause, isClassRoute
 		action = "give up: " + c.stopEdge(in)
 	}
 	if !in.RecoveryRecorded {
