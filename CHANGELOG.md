@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.8.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.8.0`. GitHub installs use `plugin-v0.8.0`.
+
+### What changed
+
+- Agent failures with a declared class route can now offer bounded coordinator recovery before taking that route. The coordinator can restart the unit or give up and take the failure route. In a SpawnGraph, dependent units wait while recovery is open.
+- Give-up can select a different class with `--class`. The engine checks that it can plan the selected route before recording the answer. Blocked routes retain the cause for `{blockedCause}`.
+- Agent rules describe sandbox escalation for GitAuthority operations on a read-only `.git` directory without suggesting a Git command-line flag.
+
+### Upgrading
+
+- Use `RetryPolicy.NoRecovery()` on an agent state whose class route must run immediately. Coordinators driving the new default need to answer recovery offers.
+- Use v0.8.0 or later to resume runs that use the new class-route recovery behavior. Their `retried` records can include `ClassRoute` and `BlockedCause`. Existing exhaustion-stop records retain their previous interpretation.
+
 ## v0.7.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
