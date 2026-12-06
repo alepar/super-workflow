@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.9.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.9.0`. GitHub installs use `plugin-v0.9.0`.
+
+### What changed
+
+- `wf.ModelClass()` binds `MODEL_CLASS` to `compact`, `standard`, `frontier`, or `unknown`. Typed prompts can branch with `{{#if MODEL_CLASS is compact}}` or `{{#match MODEL_CLASS}}`.
+- The engine records the class for opted-in prompts at issue and handout, so re-fetching and replay use the original classification. Harness adapters can provide the optional `harness.ModelClassifier` capability.
+- `wf prompt render --harness <name> --model <id>` previews a class-dependent prompt using the same harness classification as the live renderer. An unresolved class takes the `unknown` case.
+
+### Upgrading
+
+- Use v0.9.0 or later to resume or replay workflows that bind `wf.ModelClass()`. Their instruction and handout records can include `ModelClass`.
+
 ## v0.8.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
