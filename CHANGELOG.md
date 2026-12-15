@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.10.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.10.0`. GitHub installs use `plugin-v0.10.0`.
+
+### What changed
+
+- Workflows can attach usage labels to definitions, agents, sub-workflows, maps, and spawn graphs. Agents inherit enclosing labels, and totals count each attempt once even when it has several labels.
+- `wf usage --run-id <id>` reports tokens and provider-reported USD costs by label. Add `--json` for per-attempt records. Terminal `next` and `drive` show the summary when usage is available.
+- Coordinator accounting subtracts the session baseline. When the baseline is unavailable, the report marks the result partial and excludes the unattributable history. The engine uses provider-reported prices and identifies usage with missing cost data.
+- SQLite runs materialize usage in `usage_units` and `usage_by_label`. The engine can rebuild those tables from the run journal.
+
+### Upgrading
+
+- Use v0.10.0 or later to drive and replay runs that record usage snapshots. New usage columns and tables are added to older SQLite runs when needed.
+- Adding labels changes the workflow definition hash. Check adoption before changing the definition of a held run.
+
 ## v0.9.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
