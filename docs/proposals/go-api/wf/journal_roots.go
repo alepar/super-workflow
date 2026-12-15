@@ -47,7 +47,11 @@ type rootedEntry struct {
 }
 
 func (j *rootedJournal) Lock(run RunID) (func(), error) {
-	unlock, err := j.Journal.Lock(run)
+	return j.lockBy(run, time.Time{})
+}
+
+func (j *rootedJournal) lockBy(run RunID, by time.Time) (func(), error) {
+	unlock, err := lockUntil(j.Journal, run, by)
 	if err != nil {
 		return nil, err
 	}
@@ -565,7 +569,7 @@ func (j *rootedJournal) loadCachedState(run RunID, def *Def, defHash string, fir
 	return st, cachedFirst, cachedSeq, tail, true, nil
 }
 
-func (j *rootedJournal) saveCachedState(run RunID, st *runState, first JournalRecord, lastSeq int64, defHash string, _ PathRoots, dirtyIDs map[string]bool, allDirty bool) error {
+func (j *rootedJournal) saveCachedState(run RunID, st *runState, first JournalRecord, lastSeq int64, defHash string, _ PathRoots, dirtyIDs map[string]bool, allDirty bool, usage usageCacheDelta) error {
 	s := j.store()
 	if s == nil {
 		return nil
@@ -580,7 +584,7 @@ func (j *rootedJournal) saveCachedState(run RunID, st *runState, first JournalRe
 		r := roots
 		first.Roots = &r
 	}
-	return s.saveCachedState(run, st, first, lastSeq, defHash, roots, dirtyIDs, allDirty)
+	return s.saveCachedState(run, st, first, lastSeq, defHash, roots, dirtyIDs, allDirty, usage)
 }
 
 func (j *rootedJournal) lastKeyedEffectOutcome(run RunID, adapter, op string, keys []string, locked bool) (string, error) {
@@ -677,4 +681,28 @@ func (j *rootedJournal) artifactEvents(run RunID, first JournalRecord, locked bo
 	}
 	origin, roots := j.rootsFromFirst(first)
 	return j.rootRecords(origin, roots, recs)
+}
+
+func (j *rootedJournal) usageMaterializedState(run RunID, locked bool) (int64, bool, bool, error) {
+	s := j.store()
+	if s == nil {
+		return 0, false, false, errNoLockFreeRead
+	}
+	return s.usageMaterializedState(run, locked)
+}
+
+func (j *rootedJournal) usageUnitsMatch(run RunID, units []UnitUsageRow, locked bool) (bool, error) {
+	s := j.store()
+	if s == nil {
+		return false, errNoLockFreeRead
+	}
+	return s.usageUnitsMatch(run, units, locked)
+}
+
+func (j *rootedJournal) saveUsageTables(run RunID, rep UsageReport, lastSeq int64, complete bool) error {
+	s := j.store()
+	if s == nil {
+		return nil
+	}
+	return s.saveUsageTables(run, rep, lastSeq, complete)
 }

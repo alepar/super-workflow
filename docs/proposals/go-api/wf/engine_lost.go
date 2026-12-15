@@ -16,6 +16,21 @@ import (
 // and expireTimers call it; nothing else journals attempt_lost.
 func (c *cycle) lose(in *instance, cause string) error { return c.loseUnit(in, cause, false) }
 
+// resolveForLoss resolves pending native child transcripts unthrottled when a
+// claimed unit lacking its agent or transcript is about to be lost outside an
+// already-unthrottled cycle.
+func (c *cycle) resolveForLoss(in *instance) error {
+	if c.searchNow || in == nil {
+		return nil
+	}
+	u := in.Unit
+	if u == nil || !u.State.claimed() || u.Claim == nil || u.waveClaim() || u.Claim.Root == "" || (u.Claim.Agent != "" && u.Claim.Transcript != "") {
+		return nil
+	}
+	c.searchNow = true
+	return c.resolveChildren()
+}
+
 // loseUnit is lose; noted is true when the caller journaled the degraded
 // record already (loseNoted, a recovery's restart), else lose journals one of
 // kind lost (B4) naming what follows.
@@ -24,6 +39,10 @@ func (c *cycle) loseUnit(in *instance, cause string, noted bool) error {
 	if u == nil || !u.State.live() {
 		return nil
 	}
+	if err := c.resolveForLoss(in); err != nil {
+		return err
+	}
+	u = in.Unit
 	c.killHeadless(u) // a lost attempt's headless child must not work on
 	if !noted {
 		if err := c.emit(in, JournalDegraded, 0, DegradedData{Unit: u.Name, Kind: DegradedLost, Cause: cause, Action: c.lostAction(in, cause)}); err != nil {
@@ -40,10 +59,19 @@ func (c *cycle) loseUnit(in *instance, cause string, noted bool) error {
 	// An orphan was lost to its coordinator, not by its own fault: it never
 	// reaches the cap.
 	if count < c.e.opts.LostCap || cause == LostCauseOrphan {
-		return c.emit(in, JournalAttemptLost, 0, AttemptLostData{Name: name, Cause: cause})
+		return c.emit(in, JournalAttemptLost, 0, AttemptLostData{
+			Name:      name,
+			Cause:     cause,
+			UnitUsage: c.captureUnitUsage(in, u, 0, false),
+		})
 	}
 	reason := fmt.Sprintf("lost cap: %s lost %d times while %s (last: %s)", name, count, state, cause)
-	if err := c.emit(in, JournalAttemptLost, 0, AttemptLostData{Name: name, Cause: LostCauseCap, Reason: reason}); err != nil {
+	if err := c.emit(in, JournalAttemptLost, 0, AttemptLostData{
+		Name:      name,
+		Cause:     LostCauseCap,
+		Reason:    reason,
+		UnitUsage: c.captureUnitUsage(in, u, 0, false),
+	}); err != nil {
 		return err
 	}
 	return c.exhaust(in, in.node(), reason)
@@ -82,6 +110,9 @@ func (c *cycle) loseExpired(in *instance, d deadline, cause string) error {
 // saying why and what follows: offered again; failed as its open refusal (an
 // attempt left refused, see lose); or, at the lost cap, failed.
 func (c *cycle) loseNoted(in *instance, kind DegradedKind, cause, lostCause string) error {
+	if err := c.resolveForLoss(in); err != nil {
+		return err
+	}
 	if err := c.emit(in, JournalDegraded, 0, DegradedData{Unit: in.Unit.Name, Kind: kind, Cause: cause, Action: c.lostAction(in, lostCause)}); err != nil {
 		return err
 	}

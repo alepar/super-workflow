@@ -159,6 +159,8 @@ CREATE TABLE IF NOT EXISTS store_meta (
 	roots_workspace TEXT NOT NULL DEFAULT '',
 	roots_state TEXT NOT NULL DEFAULT '',
 	cached_seq INTEGER NOT NULL DEFAULT 0,
+	usage_seq INTEGER NOT NULL DEFAULT 0,
+	usage_complete INTEGER NOT NULL DEFAULT 0,
 	first_rec BLOB,
 	run_meta BLOB
 );
@@ -191,13 +193,93 @@ CREATE TABLE IF NOT EXISTS instances (
 	phase TEXT NOT NULL,
 	blob BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS usage_units (
+	run_id TEXT NOT NULL,
+	unit_name TEXT NOT NULL,
+	ord INTEGER NOT NULL,
+	instance_id TEXT NOT NULL,
+	state TEXT NOT NULL,
+	harness TEXT NOT NULL,
+	model TEXT NOT NULL,
+	labels_json TEXT NOT NULL,
+	input_tokens INTEGER NOT NULL,
+	output_tokens INTEGER NOT NULL,
+	cache_read_tokens INTEGER NOT NULL,
+	cache_write_tokens INTEGER NOT NULL,
+	reasoning_tokens INTEGER NOT NULL,
+	total_tokens INTEGER NOT NULL,
+	cost_usd REAL NOT NULL,
+	cost_reported INTEGER NOT NULL,
+	partial INTEGER NOT NULL DEFAULT 0,
+	ended_at TEXT NOT NULL,
+	PRIMARY KEY (run_id, unit_name)
+);
+CREATE TABLE IF NOT EXISTS usage_by_label (
+	run_id TEXT NOT NULL,
+	label TEXT NOT NULL,
+	is_total INTEGER NOT NULL DEFAULT 0,
+	ord INTEGER NOT NULL,
+	unit_count INTEGER NOT NULL,
+	unreported_cost_units INTEGER NOT NULL,
+	input_tokens INTEGER NOT NULL,
+	output_tokens INTEGER NOT NULL,
+	cache_read_tokens INTEGER NOT NULL,
+	cache_write_tokens INTEGER NOT NULL,
+	reasoning_tokens INTEGER NOT NULL,
+	total_tokens INTEGER NOT NULL,
+	cost_usd REAL NOT NULL,
+	cost_reported INTEGER NOT NULL,
+	PRIMARY KEY (run_id, label)
+);
 `
+
+func sqliteStoreMetaUsageCols(q sqlQuerier) (hasSeq, hasComplete bool, err error) {
+	rows, err := q.Query(`PRAGMA table_info(store_meta)`)
+	if err != nil {
+		return false, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			ctype   string
+			notnull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return false, false, err
+		}
+		switch name {
+		case "usage_seq":
+			hasSeq = true
+		case "usage_complete":
+			hasComplete = true
+		}
+	}
+	return hasSeq, hasComplete, rows.Err()
+}
 
 func sqliteInitSchema(db *sql.DB) error {
 	if _, err := db.Exec(sqliteSchemaDDL); err != nil {
 		return err
 	}
-	_, err := db.Exec(`INSERT OR IGNORE INTO store_meta (id, format_version) VALUES (1, ?)`, sqliteFormatVersion)
+	hasSeq, hasComplete, err := sqliteStoreMetaUsageCols(db)
+	if err != nil {
+		return err
+	}
+	if !hasSeq {
+		if _, err := db.Exec(`ALTER TABLE store_meta ADD COLUMN usage_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if !hasComplete {
+		if _, err := db.Exec(`ALTER TABLE store_meta ADD COLUMN usage_complete INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	_, err = db.Exec(`INSERT OR IGNORE INTO store_meta (id, format_version) VALUES (1, ?)`, sqliteFormatVersion)
 	return err
 }
 
@@ -449,8 +531,32 @@ func sqliteLoadCache(q sqlQuerier, def *Def, defHash string, wantRoots PathRoots
 }
 
 // sqliteSaveCache persists run_meta and either all instances (allDirty) or
-// only the dirty instances in dirtyIDs inside tx.
-func sqliteSaveCache(tx *sql.Tx, st *runState, first JournalRecord, lastSeq int64, defHash string, roots PathRoots, dirtyIDs map[string]bool, allDirty bool) error {
+// only the dirty instances in dirtyIDs inside tx, recomputing and writing
+// materialized usage tables only when usage state was dirtied or out of sync.
+func sqliteSaveCache(tx *sql.Tx, st *runState, first JournalRecord, lastSeq int64, defHash string, roots PathRoots, dirtyIDs map[string]bool, allDirty bool, usage usageCacheDelta) error {
+	var (
+		prevCacheVer                              int
+		prevDefHash, prevRW, prevRS               string
+		prevCachedSeq, prevUsageSeq, prevComplete int64
+	)
+	if !allDirty {
+		_ = tx.QueryRow(`SELECT
+			cache_schema_version, def_hash, roots_workspace, roots_state, cached_seq,
+			CASE WHEN typeof(usage_seq) = 'integer' THEN usage_seq ELSE 0 END,
+			CASE WHEN typeof(usage_complete) = 'integer' THEN usage_complete ELSE 0 END
+			FROM store_meta WHERE id = 1`).
+			Scan(&prevCacheVer, &prevDefHash, &prevRW, &prevRS, &prevCachedSeq, &prevUsageSeq, &prevComplete)
+	}
+	prevUsageSynchronized := !allDirty &&
+		prevCacheVer == sqliteCacheVersion &&
+		prevDefHash == defHash &&
+		prevRW == roots.Workspace &&
+		prevRS == roots.State &&
+		usage.cleanFrom > 0 &&
+		prevCachedSeq == usage.cleanFrom &&
+		prevUsageSeq == prevCachedSeq &&
+		prevComplete != 0
+
 	metaRaw, err := encodeRunMeta(st)
 	if err != nil {
 		return err
@@ -459,13 +565,24 @@ func sqliteSaveCache(tx *sql.Tx, st *runState, first JournalRecord, lastSeq int6
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE store_meta SET
-		cache_schema_version = ?, def_hash = ?, roots_workspace = ?, roots_state = ?,
-		cached_seq = ?, first_rec = ?, run_meta = ?
-		WHERE id = 1`,
-		sqliteCacheVersion, defHash, roots.Workspace, roots.State, lastSeq, firstRaw, metaRaw,
-	); err != nil {
-		return err
+	if prevUsageSynchronized && !usage.dirty {
+		if _, err := tx.Exec(`UPDATE store_meta SET
+			cache_schema_version = ?, def_hash = ?, roots_workspace = ?, roots_state = ?,
+			cached_seq = ?, usage_seq = ?, usage_complete = 1, first_rec = ?, run_meta = ?
+			WHERE id = 1`,
+			sqliteCacheVersion, defHash, roots.Workspace, roots.State, lastSeq, lastSeq, firstRaw, metaRaw,
+		); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.Exec(`UPDATE store_meta SET
+			cache_schema_version = ?, def_hash = ?, roots_workspace = ?, roots_state = ?,
+			cached_seq = ?, first_rec = ?, run_meta = ?
+			WHERE id = 1`,
+			sqliteCacheVersion, defHash, roots.Workspace, roots.State, lastSeq, firstRaw, metaRaw,
+		); err != nil {
+			return err
+		}
 	}
 	if allDirty {
 		if _, err := tx.Exec(`DELETE FROM instances`); err != nil {
@@ -503,7 +620,135 @@ func sqliteSaveCache(tx *sql.Tx, st *runState, first JournalRecord, lastSeq int6
 			return err
 		}
 	}
-	return nil
+	if prevUsageSynchronized && !usage.dirty {
+		return nil
+	}
+	phase := RunRunning
+	if st.ended {
+		phase = RunEnded
+	}
+	rep := st.usageReport(first.Run, phase, nil, nil)
+	full := !prevUsageSynchronized || usage.full || st.ended
+	return sqliteWriteUsageTables(tx, first.Run, rep, lastSeq, st.endedUsageComplete(nil, nil), full, usage.units)
+}
+
+func sqliteBoolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// sqliteWriteUsageTables materializes usage_units and usage_by_label and
+// updates store_meta.usage_seq and store_meta.usage_complete inside tx without
+// touching events. When full is false, only rows in dirtyUnits (plus any
+// coordinator row) are upserted into usage_units, and any stale coordinator row
+// absent from rep.Units is deleted.
+func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int64, complete, full bool, dirtyUnits map[string]bool) error {
+	if full {
+		if _, err := tx.Exec(`DELETE FROM usage_units`); err != nil {
+			return err
+		}
+	}
+	var unitStmt *sql.Stmt
+	defer func() {
+		if unitStmt != nil {
+			_ = unitStmt.Close()
+		}
+	}()
+	hasCoord := false
+	for ord, row := range rep.Units {
+		if row.UnitName == "coordinator" {
+			hasCoord = true
+		}
+		if !full && !dirtyUnits[row.UnitName] && row.UnitName != "coordinator" {
+			continue
+		}
+		if unitStmt == nil {
+			var err error
+			unitStmt, err = tx.Prepare(`INSERT INTO usage_units (
+				run_id, unit_name, ord, instance_id, state, harness, model, labels_json,
+				input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+				reasoning_tokens, total_tokens, cost_usd, cost_reported, partial, ended_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(run_id, unit_name) DO UPDATE SET
+				ord = excluded.ord,
+				instance_id = excluded.instance_id,
+				state = excluded.state,
+				harness = excluded.harness,
+				model = excluded.model,
+				labels_json = excluded.labels_json,
+				input_tokens = excluded.input_tokens,
+				output_tokens = excluded.output_tokens,
+				cache_read_tokens = excluded.cache_read_tokens,
+				cache_write_tokens = excluded.cache_write_tokens,
+				reasoning_tokens = excluded.reasoning_tokens,
+				total_tokens = excluded.total_tokens,
+				cost_usd = excluded.cost_usd,
+				cost_reported = excluded.cost_reported,
+				partial = excluded.partial,
+				ended_at = excluded.ended_at`)
+			if err != nil {
+				return err
+			}
+		}
+		labels := row.Labels
+		if labels == nil {
+			labels = []string{}
+		}
+		labelsRaw, err := json.Marshal(labels)
+		if err != nil {
+			return err
+		}
+		if _, err := unitStmt.Exec(
+			string(run), row.UnitName, ord, row.InstanceID, row.State, row.Harness, row.Model, string(labelsRaw),
+			row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens,
+			row.ReasoningTokens, row.TotalTokens, row.CostUSD,
+			sqliteBoolInt(row.CostReported), sqliteBoolInt(row.Partial), row.EndedAt,
+		); err != nil {
+			return err
+		}
+	}
+	if !full && !hasCoord {
+		if _, err := tx.Exec(`DELETE FROM usage_units WHERE run_id = ? AND unit_name = 'coordinator'`, string(run)); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.Exec(`DELETE FROM usage_by_label`); err != nil {
+		return err
+	}
+	labelStmt, err := tx.Prepare(`INSERT INTO usage_by_label (
+		run_id, label, is_total, ord, unit_count, unreported_cost_units,
+		input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+		reasoning_tokens, total_tokens, cost_usd, cost_reported
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer labelStmt.Close()
+	for ord, lu := range rep.ByLabel {
+		if _, err := labelStmt.Exec(
+			string(run), lu.Label, 0, ord, lu.UnitCount, lu.UnreportedCostUnits,
+			lu.InputTokens, lu.OutputTokens, lu.CacheReadTokens, lu.CacheWriteTokens,
+			lu.ReasoningTokens, lu.TotalTokens, lu.CostUSD, sqliteBoolInt(lu.CostReported),
+		); err != nil {
+			return err
+		}
+	}
+	if len(rep.Units) > 0 || rep.Phase == RunEnded {
+		tot := rep.Total
+		if _, err := labelStmt.Exec(
+			string(run), "TOTAL", 1, len(rep.ByLabel), tot.UnitCount, tot.UnreportedCostUnits,
+			tot.InputTokens, tot.OutputTokens, tot.CacheReadTokens, tot.CacheWriteTokens,
+			tot.ReasoningTokens, tot.TotalTokens, tot.CostUSD, sqliteBoolInt(tot.CostReported),
+		); err != nil {
+			return err
+		}
+	}
+
+	_, err = tx.Exec(`UPDATE store_meta SET usage_seq = ?, usage_complete = ? WHERE id = 1`, lastSeq, sqliteBoolInt(complete))
+	return err
 }
 
 // sqliteQueryKinds reads all events whose kind is in kinds, in seq order,
@@ -714,22 +959,22 @@ func sqliteInstanceLastAt(q sqlQuerier, maxSeq int64) (map[string]time.Time, err
 }
 
 // sqliteQueryUnitHistoryEvents reads only the records statusUnits's retired-unit
-// history walk inspects, skipping data for large Accepted/Refused/ChildSettled
-// payloads (it reads only their kind/instance/at).
+// history walk inspects, skipping data for large Accepted/Refused payloads
+// (it reads only their kind/instance/at).
 func sqliteQueryUnitHistoryEvents(q sqlQuerier) ([]JournalRecord, error) {
 	rows, err := q.Query(`SELECT seq, kind, instance_id, state, attempt, at,
-		CASE WHEN kind IN (?, ?, ?, ?, ?, ?, ?) THEN data ELSE X'' END
+		CASE WHEN kind IN (?, ?, ?, ?, ?, ?, ?, ?) THEN data ELSE X'' END
 		FROM events
 		WHERE kind IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ORDER BY seq ASC`,
 		int(JournalHandedOut), int(JournalAttemptStarted), int(JournalMetadataAttached),
 		int(JournalAttemptLost), int(JournalWithdrawn), int(JournalLateVote),
-		int(JournalHeadlessStarted),
+		int(JournalHeadlessStarted), int(JournalChildSettled),
 		int(JournalHandedOut), int(JournalAttemptStarted), int(JournalMetadataAttached),
 		int(JournalAttemptLost), int(JournalWithdrawn), int(JournalLateVote),
-		int(JournalHeadlessStarted),
+		int(JournalHeadlessStarted), int(JournalChildSettled),
 		int(JournalAccepted), int(JournalRefused), int(JournalRouteOffCandidates),
-		int(JournalPromptOffCandidates), int(JournalBackoffScheduled), int(JournalChildSettled),
+		int(JournalPromptOffCandidates), int(JournalBackoffScheduled),
 	)
 	if err != nil {
 		return nil, err
@@ -877,7 +1122,7 @@ type stateStore interface {
 	eventBySeq(run RunID, seq int64, first JournalRecord, locked bool) (JournalRecord, bool, error)
 	readEventsAfter(run RunID, afterSeq int64, first JournalRecord, locked bool) ([]JournalRecord, error)
 	loadCachedState(run RunID, def *Def, defHash string, first JournalRecord, wantRoots PathRoots, locked bool) (st *runState, cachedFirst JournalRecord, cachedSeq int64, tail []JournalRecord, ok bool, err error)
-	saveCachedState(run RunID, st *runState, first JournalRecord, lastSeq int64, defHash string, roots PathRoots, dirtyIDs map[string]bool, allDirty bool) error
+	saveCachedState(run RunID, st *runState, first JournalRecord, lastSeq int64, defHash string, roots PathRoots, dirtyIDs map[string]bool, allDirty bool, usage usageCacheDelta) error
 	lastKeyedEffectOutcome(run RunID, adapter, op string, keys []string, locked bool) (string, error)
 	statsEvents(run RunID, locked bool) ([]JournalRecord, error)
 	instanceLastAt(run RunID, maxSeq int64, locked bool) (map[string]time.Time, error)
@@ -887,6 +1132,9 @@ type stateStore interface {
 	eventsByKinds(run RunID, first JournalRecord, locked bool, kinds ...JournalKind) ([]JournalRecord, error)
 	instanceKindEvents(run RunID, inst string, first JournalRecord, locked bool, kinds ...JournalKind) ([]JournalRecord, error)
 	artifactEvents(run RunID, first JournalRecord, locked bool) ([]JournalRecord, error)
+	usageMaterializedState(run RunID, locked bool) (seq int64, complete, hasTables bool, err error)
+	usageUnitsMatch(run RunID, units []UnitUsageRow, locked bool) (bool, error)
+	saveUsageTables(run RunID, rep UsageReport, lastSeq int64, complete bool) error
 }
 
 func (j *fileJournal) isSQLiteRun(run RunID) bool {
@@ -999,13 +1247,13 @@ func (j *fileJournal) loadCachedState(run RunID, def *Def, defHash string, _ Jou
 	return st, cachedFirst, cachedSeq, tail, ok, err
 }
 
-func (j *fileJournal) saveCachedState(run RunID, st *runState, first JournalRecord, lastSeq int64, defHash string, roots PathRoots, dirtyIDs map[string]bool, allDirty bool) error {
+func (j *fileJournal) saveCachedState(run RunID, st *runState, first JournalRecord, lastSeq int64, defHash string, roots PathRoots, dirtyIDs map[string]bool, allDirty bool, usage usageCacheDelta) error {
 	return j.withSQLiteWriteDB(run, func(db *sql.DB) error {
 		tx, err := db.Begin()
 		if err != nil {
 			return err
 		}
-		if err := sqliteSaveCache(tx, st, first, lastSeq, defHash, roots, dirtyIDs, allDirty); err != nil {
+		if err := sqliteSaveCache(tx, st, first, lastSeq, defHash, roots, dirtyIDs, allDirty, usage); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
@@ -1108,6 +1356,178 @@ func (j *fileJournal) artifactEvents(run RunID, _ JournalRecord, locked bool) ([
 		return err
 	})
 	return out, err
+}
+
+func sqliteUsageMaterializedState(q sqlQuerier) (seq int64, complete, hasTables bool, err error) {
+	var tableCount int
+	if err := q.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('usage_units', 'usage_by_label')`).Scan(&tableCount); err != nil {
+		return 0, false, false, err
+	}
+	if tableCount < 2 {
+		return 0, false, false, nil
+	}
+	hasSeq, hasComplete, err := sqliteStoreMetaUsageCols(q)
+	if err != nil || !hasSeq || !hasComplete {
+		return 0, false, false, err
+	}
+	var compInt int64
+	err = q.QueryRow(`SELECT
+		CASE WHEN typeof(usage_seq) = 'integer' THEN usage_seq ELSE 0 END,
+		CASE WHEN typeof(usage_complete) = 'integer' THEN usage_complete ELSE 0 END
+		FROM store_meta WHERE id = 1`).Scan(&seq, &compInt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, false, nil
+	}
+	if err != nil {
+		return 0, false, false, err
+	}
+	return seq, compInt != 0, true, nil
+}
+
+func sqliteUsageUnitsMatch(q sqlQuerier, run RunID, want []UnitUsageRow) (bool, error) {
+	rows, err := q.Query(`SELECT
+		unit_name, instance_id, state, harness, model, labels_json,
+		input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+		reasoning_tokens, total_tokens, cost_usd, cost_reported, partial, ended_at
+		FROM usage_units WHERE run_id = ? ORDER BY ord ASC`, string(run))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	i := 0
+	for rows.Next() {
+		if i >= len(want) {
+			return false, nil
+		}
+		w := want[i]
+		var (
+			unitName, instID, state, h, model, labelsJSON, endedAt string
+			inTok, outTok, crTok, cwTok, rTok, totTok              int64
+			costUSD                                                float64
+			costRep, partial                                       int
+		)
+		if err := rows.Scan(
+			&unitName, &instID, &state, &h, &model, &labelsJSON,
+			&inTok, &outTok, &crTok, &cwTok,
+			&rTok, &totTok, &costUSD, &costRep, &partial, &endedAt,
+		); err != nil {
+			return false, err
+		}
+		wantLabels := w.Labels
+		if wantLabels == nil {
+			wantLabels = []string{}
+		}
+		wantLabelsRaw, err := json.Marshal(wantLabels)
+		if err != nil {
+			return false, err
+		}
+		if unitName != w.UnitName || instID != w.InstanceID || state != w.State ||
+			h != w.Harness || model != w.Model || labelsJSON != string(wantLabelsRaw) ||
+			inTok != w.InputTokens || outTok != w.OutputTokens ||
+			crTok != w.CacheReadTokens || cwTok != w.CacheWriteTokens ||
+			rTok != w.ReasoningTokens || totTok != w.TotalTokens ||
+			costUSD != w.CostUSD || costRep != sqliteBoolInt(w.CostReported) ||
+			partial != sqliteBoolInt(w.Partial) || endedAt != w.EndedAt {
+			return false, nil
+		}
+		i++
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return i == len(want), nil
+}
+
+func (j *fileJournal) usageMaterializedState(run RunID, locked bool) (int64, bool, bool, error) {
+	var (
+		seq       int64
+		complete  bool
+		hasTables bool
+	)
+	err := j.withSQLiteDB(run, locked, func(db *sql.DB) error {
+		var err error
+		seq, complete, hasTables, err = sqliteUsageMaterializedState(db)
+		return err
+	})
+	return seq, complete, hasTables, err
+}
+
+func (j *fileJournal) usageUnitsMatch(run RunID, units []UnitUsageRow, locked bool) (bool, error) {
+	var match bool
+	err := j.withSQLiteDB(run, locked, func(db *sql.DB) error {
+		var err error
+		match, err = sqliteUsageUnitsMatch(db, run, units)
+		return err
+	})
+	return match, err
+}
+
+func (j *fileJournal) saveUsageTables(run RunID, rep UsageReport, lastSeq int64, complete bool) error {
+	return j.withSQLiteWriteDB(run, func(db *sql.DB) error {
+		if err := sqliteInitSchema(db); err != nil {
+			return err
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		if err := sqliteWriteUsageTables(tx, run, rep, lastSeq, complete, true, nil); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+// ensureSQLiteUsageMaterialized checks read-only whether a SQLite-backed run's
+// materialized usage tables already match lastSeq (fast path: zero locks, zero
+// writes, immutable=1 preserved), and otherwise best-effort acquires a
+// per-call bounded run lock via lockUntil to materialize usage_units and
+// usage_by_label without modifying events or mutating fileJournal.until.
+func (e *Engine) ensureSQLiteUsageMaterialized(run RunID, rep UsageReport, lastSeq int64, ended, complete, resolvedAnyLive bool) {
+	if e == nil || e.recordedReplay || lastSeq <= 0 {
+		return
+	}
+	s, ok := e.j.(stateStore)
+	if !ok || !s.isSQLiteRun(run) {
+		return
+	}
+	gotSeq, gotComplete, hasTables, err := s.usageMaterializedState(run, false)
+	if err == nil && hasTables && gotSeq == lastSeq {
+		if gotComplete || !resolvedAnyLive {
+			return
+		}
+		if !complete {
+			if match, merr := s.usageUnitsMatch(run, rep.Units, false); merr == nil && match {
+				return
+			}
+		}
+	}
+	by := time.Now()
+	if ended {
+		by = by.Add(200 * time.Millisecond)
+	}
+	unlock, err := lockUntil(e.j, run, by)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	curMax, err := s.maxEventSeq(run, true)
+	if err != nil || curMax != lastSeq {
+		return
+	}
+	curSeq, curComplete, curHasTables, err := s.usageMaterializedState(run, true)
+	if err == nil && curHasTables && curSeq == lastSeq {
+		if curComplete || !resolvedAnyLive {
+			return
+		}
+		if !complete {
+			if match, merr := s.usageUnitsMatch(run, rep.Units, true); merr == nil && match {
+				return
+			}
+		}
+	}
+	_ = s.saveUsageTables(run, rep, lastSeq, complete)
 }
 
 // sqliteStamp returns a change stamp over run.db and its WAL file for Watch.

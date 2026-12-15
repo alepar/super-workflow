@@ -1101,6 +1101,18 @@ var Subcommands = []Subcommand{
 			})
 		},
 	},
+	{
+		Name:    "usage",
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--run-id id", "--json"},
+		Summary: "print token and reported cost usage grouped by label (--json: the UsageReport as JSON)",
+		handle:  (*cli).driveUsage,
+		subject: "run id",
+		define: func(fs *flag.FlagSet, f *flags) {
+			fs.Func("run-id", "run id to inspect", runIDFlag(&f.runID))
+			fs.BoolVar(&f.json, "json", false, "print the UsageReport as JSON")
+		},
+		act: (*cli).usageRun,
+	},
 }
 
 const defaultStateDir = ".workflow"
@@ -1645,6 +1657,83 @@ func (c *cli) drive(row Subcommand, args []string) int {
 		c.disposition.held = c.claimHeld(stateDir, run, f.claim)
 	}
 	return code
+}
+
+// driveUsage dispatches `workflow usage <run> [--json]`, `workflow usage
+// --run-id <id> [--json]`, and named-binary `./super wf usage [--run-id <id>]
+// [--json]` (where wfVerb resolves the run and prepends it as args[0]).
+func (c *cli) driveUsage(row Subcommand, args []string) int {
+	if len(args) == 0 || len(args[0]) == 0 || args[0][0] != '-' {
+		return c.drive(row, args)
+	}
+	if wantsHelp(args) {
+		return c.verbHelp(row, row.Name+" <"+row.subject+">")
+	}
+	var f flags
+	fs := c.flagSet(row, &f)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		return exitUsage
+	}
+	if fs.NArg() > 0 {
+		return c.failf(exitUsage, "%s: unexpected argument %q", row.Name, fs.Arg(0))
+	}
+	if f.runID == "" {
+		return c.failf(exitUsage, "%s: missing %s", row.Name, row.subject)
+	}
+	if !childUnitVerbs[row.Name] && !childReadVerbs[row.Name] && childCaller(c.env) {
+		return c.failf(exitRejected, "%s: %s", row.Name, childRefusal())
+	}
+	c.owner = lockOwner{Verb: row.Name}
+	if c.env != nil {
+		c.owner.Session = harness.For(envHarness(c.env)).Caller(c.env).Session
+	}
+	stateDir, err := filepath.Abs(f.stateDir)
+	if err != nil {
+		return c.failf(exitInfra, "%s: %v", row.Name, err)
+	}
+	if err := applyStateEnv(stateDir); err != nil {
+		return c.failf(exitInfra, "%s: %v", row.Name, err)
+	}
+	c.assets = f.assets
+	c.workspace = f.workspace
+	if f.workspace != "" {
+		if info, err := os.Stat(f.workspace); err != nil || !info.IsDir() {
+			return c.failf(exitUsage, "%s: --workspace %s: no such directory", row.Name, f.workspace)
+		}
+	}
+	c.run = f.runID
+	if !journalExists(stateDir, f.runID) {
+		return c.failf(exitUnknown, "%s: unknown run %q in %s", row.Name, f.runID, stateDir)
+	}
+	c.budget(0)
+	if h := afterPreflight; h != nil {
+		h(row.Name)
+	}
+	return c.usageRun(row, stateDir, f.runID, &f)
+}
+
+func (c *cli) usageRun(row Subcommand, stateDir string, run RunID, f *flags) int {
+	if f.runID != "" && f.runID != run {
+		return c.failf(exitUsage, "%s: positional run id %s conflicts with --run-id %s", row.Name, run, f.runID)
+	}
+	return c.withEngine(row, stateDir, func(x Executor) int {
+		e, ok := x.(*Engine)
+		if !ok {
+			return c.failf(exitUsage, "%s: this executor does not report usage", row.Name)
+		}
+		rep, err := e.Usage(run)
+		if err != nil {
+			return c.fromError(row.Name, err)
+		}
+		if f.json {
+			return c.printJSON(rep)
+		}
+		fmt.Fprint(c.stdout, RenderUsage(rep))
+		return exitOK
+	})
 }
 
 // claimHeld reports whether claim is bound to a unit of run that is still

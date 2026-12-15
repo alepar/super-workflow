@@ -19,7 +19,11 @@ func renderView(v DefView) string {
 	if len(v.States) > 0 {
 		start = v.States[0].Name
 	}
-	fmt.Fprintf(&b, "%s v%d — %d states, start: %s\n", v.Name, v.Version, len(v.States), start)
+	defLabels := ""
+	if len(v.Labels) > 0 {
+		defLabels = " labels=[" + escapeControl(joinComma(v.Labels)) + "]"
+	}
+	fmt.Fprintf(&b, "%s v%d — %d states, start: %s%s\n", v.Name, v.Version, len(v.States), start, defLabels)
 	if v.Returns != "" {
 		fmt.Fprintf(&b, "returns: ≤%s per rejecting state and producer (wf.Reject)\n", v.Returns)
 	}
@@ -121,11 +125,12 @@ func renderView(v DefView) string {
 }
 
 func kindLine(s StateView) string {
+	l := s.Kind
 	switch s.Kind {
 	case "agent":
-		return "agent → " + s.Output
+		l = "agent → " + s.Output
 	case "command":
-		l := "command " + strings.Join(s.Argv, " ")
+		l = "command " + strings.Join(s.Argv, " ")
 		if s.Dir != "" {
 			l += " (in " + s.Dir + ")"
 		}
@@ -141,42 +146,42 @@ func kindLine(s StateView) string {
 		if s.Stdin != "" {
 			l += " stdin=" + s.Stdin
 		}
-		return l
 	case "compute":
-		return "compute → " + s.Output
+		l = "compute → " + s.Output
 	case "gate":
-		return fmt.Sprintf("gate %q [%s]", s.Question, s.Reservation)
+		l = fmt.Sprintf("gate %q [%s]", s.Question, s.Reservation)
 	case "wait":
-		l := "wait " + s.Cond
+		l = "wait " + s.Cond
 		if s.Poll > 0 {
 			l += fmt.Sprintf(" (poll %s)", s.Poll)
 		}
-		return l
 	case "map":
 		par := ""
 		if s.Parallel > 0 {
 			par = fmt.Sprintf(" ×%d", s.Parallel)
 		}
-		return fmt.Sprintf("map over %s by %s%s join %s", s.Source, s.Key, par, s.Join)
+		l = fmt.Sprintf("map over %s by %s%s join %s", s.Source, s.Key, par, s.Join)
 	case "spawn_graph":
 		par := ""
 		if s.Parallel > 0 {
 			par = fmt.Sprintf(" ×%d", s.Parallel)
 		}
-		return fmt.Sprintf("spawn_graph%s join %s", par, s.Join)
+		l = fmt.Sprintf("spawn_graph%s join %s", par, s.Join)
 	case "sub":
-		return "sub " + s.Child
+		l = "sub " + s.Child
 	case "terminal":
-		l := "terminal ■ " + s.Outcome
+		l = "terminal ■ " + s.Outcome
 		if s.PartialWhen {
 			l += " (" + string(Partial) + " when not ready)"
 		}
 		if s.Result != "" {
 			l += " → " + s.Result
 		}
-		return l
 	}
-	return s.Kind
+	if len(s.Labels) > 0 {
+		l += " labels=[" + escapeControl(joinComma(s.Labels)) + "]"
+	}
+	return l
 }
 
 // edgeText is "<label>[ [annotation]][ when <pred>][ after <timeout>][ {effects}]".

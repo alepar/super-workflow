@@ -326,11 +326,27 @@ func (e *Engine) HeartbeatAs(run RunID, t HeartbeatTarget, alive bool, co Coordi
 			}
 			return c.drive()
 		}
+		if c.st.ended {
+			return nil
+		}
+		if u := in.Unit; u != nil && u.Claim != nil && (u.Claim.Agent == "" || u.Claim.Transcript == "") {
+			c.searchNow = true
+			if err := c.resolveChildren(); err != nil {
+				return err
+			}
+		}
 		if in.Settled {
 			// A late voter: its child already settled for an early join. Nothing
-			// reissues it (deadline.go), so a died report changes nothing, as in
-			// loseSession.
-			return nil
+			// reissues it (deadline.go); withdraw its dead claim so its usage
+			// and any headless stream are harvested.
+			reason := "reported died"
+			if c.e.opts.operatorChild {
+				reason = "an operator reported its child gone"
+			}
+			if err := c.withdrawSettledUnit(in, reason); err != nil {
+				return err
+			}
+			return c.drive()
 		}
 		if err := c.emit(in, JournalHeartbeat, 0, HeartbeatData{Name: t.Name, Status: "died", By: "coordinator"}); err != nil {
 			return err
@@ -363,13 +379,35 @@ func (e *Engine) HeartbeatAs(run RunID, t HeartbeatTarget, alive bool, co Coordi
 // of a coordinator that is gone. No such unit journals nothing. An operator's
 // report (wf dev heartbeat) says so in each unit's degraded record.
 func (c *cycle) loseSession(session string, operator bool) error {
+	resolved := false
 	for _, id := range append([]string(nil), c.st.order...) {
 		if c.st.ended {
 			return nil
 		}
 		in := c.st.insts[id]
 		u := in.Unit
-		if !c.untilUnitAllows(in) || u == nil || in.Settled || !u.State.claimed() || u.Claim == nil || u.Claim.Session != session {
+		if !c.untilUnitAllows(in) || u == nil || !u.State.claimed() || u.Claim == nil || u.Claim.Session != session {
+			continue
+		}
+		if !resolved && (u.Claim.Agent == "" || u.Claim.Transcript == "") {
+			resolved = true
+			c.searchNow = true
+			if err := c.resolveChildren(); err != nil {
+				return err
+			}
+			u = in.Unit
+			if u == nil || !u.State.claimed() || u.Claim == nil {
+				continue
+			}
+		}
+		if in.Settled {
+			reason := fmt.Sprintf("coordinator session %s gone", session)
+			if operator {
+				reason = fmt.Sprintf("an operator reported the children of coordinator session %s gone", session)
+			}
+			if err := c.withdrawSettledUnit(in, reason); err != nil {
+				return err
+			}
 			continue
 		}
 		var err error

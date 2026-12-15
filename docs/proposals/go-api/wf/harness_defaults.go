@@ -109,7 +109,7 @@ func collectTiers(def *Def) []Tier {
 				}
 			}
 		}
-		for _, ch := range d.children {
+		for _, ch := range d.childDefs() {
 			walk(ch)
 		}
 	}
@@ -303,7 +303,7 @@ func knownModels(def *Def) []string {
 				}
 			}
 		}
-		for _, ch := range d.children {
+		for _, ch := range d.childDefs() {
 			walk(ch)
 		}
 	}

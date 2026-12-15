@@ -190,7 +190,13 @@ func (c *cycle) backoff(in *instance, n *node, class OutcomeClass, reasons []str
 		return false, nil
 	}
 	return true, c.emit(in, JournalBackoffScheduled, class, BackoffScheduledData{
-		Class: class, Index: i, Delay: delays[i], Due: c.now().Add(delays[i]), Reasons: reasons, ChildFailed: child,
+		Class:       class,
+		Index:       i,
+		Delay:       delays[i],
+		Due:         c.now().Add(delays[i]),
+		Reasons:     reasons,
+		ChildFailed: child,
+		UnitUsage:   c.captureUnitUsage(in, in.Unit, 0, true),
 	})
 }
 

@@ -25,7 +25,7 @@ const (
 
 	// sqliteCacheVersion versions the JSON layout of run_meta and instances
 	// rows. A mismatch is never an error: the cache is rebuilt from events.
-	sqliteCacheVersion = 1
+	sqliteCacheVersion = 2
 )
 
 type cachedSegment struct {
@@ -90,6 +90,7 @@ type cachedRunMeta struct {
 	Coordinators         map[string]string
 	CoordOrder           map[string]int
 	LastCoordinator      string
+	LastCoordProgram     bool
 	ChildSessions        map[string]bool
 	RefusedChildSessions map[string]bool
 	ForkOrphans          map[string]bool
@@ -100,6 +101,12 @@ type cachedRunMeta struct {
 	PausedAt             time.Time
 	FetchedCall          map[string]int64
 	Detach               string
+	UsageUnits           map[string]foldedUnitUsage
+	UsageOrder           []string
+	RetiredHeadless      map[string]HeadlessStartedData
+	CoordSpans           []coordUsageSpan
+	ActiveCoordSpan      int
+	EndedAt              time.Time
 }
 
 type cachedInstance struct {
@@ -145,6 +152,7 @@ func encodeRunMeta(st *runState) ([]byte, error) {
 		Coordinators:         st.coordinators,
 		CoordOrder:           st.coordOrder,
 		LastCoordinator:      st.lastCoordinator,
+		LastCoordProgram:     st.lastCoordProgram,
 		ChildSessions:        st.childSessions,
 		RefusedChildSessions: st.refusedChildSessions,
 		ForkOrphans:          st.forkOrphans,
@@ -154,6 +162,12 @@ func encodeRunMeta(st *runState) ([]byte, error) {
 		PausedAt:             st.pausedAt,
 		FetchedCall:          st.fetchedCall,
 		Detach:               st.detach,
+		UsageUnits:           st.usageUnits,
+		UsageOrder:           st.usageOrder,
+		RetiredHeadless:      st.retiredHeadless,
+		CoordSpans:           st.coordSpans,
+		ActiveCoordSpan:      st.activeCoordSpan,
+		EndedAt:              st.endedAt,
 	}
 	if st.turn != nil {
 		m.Turn = &cachedTurnState{
@@ -229,6 +243,7 @@ func decodeRunMeta(raw []byte, def *Def) (*runState, error) {
 		coordinators:         m.Coordinators,
 		coordOrder:           m.CoordOrder,
 		lastCoordinator:      m.LastCoordinator,
+		lastCoordProgram:     m.LastCoordProgram,
 		childSessions:        m.ChildSessions,
 		refusedChildSessions: m.RefusedChildSessions,
 		forkOrphans:          m.ForkOrphans,
@@ -238,6 +253,12 @@ func decodeRunMeta(raw []byte, def *Def) (*runState, error) {
 		pausedAt:             m.PausedAt,
 		fetchedCall:          m.FetchedCall,
 		detach:               m.Detach,
+		usageUnits:           m.UsageUnits,
+		usageOrder:           m.UsageOrder,
+		retiredHeadless:      m.RetiredHeadless,
+		coordSpans:           m.CoordSpans,
+		activeCoordSpan:      m.ActiveCoordSpan,
+		endedAt:              m.EndedAt,
 	}
 	st.initIndex()
 	if m.Turn != nil {

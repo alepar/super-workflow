@@ -230,7 +230,7 @@ func TestLateAttachRenewsFetchedLease(t *testing.T) {
 	h.now = late.Add(opts.FetchedLease)
 	h.handOut(run, 0)
 	lost := askedThenDied(t, h, run, ins.Name) // the renewed lease ran out: asked
-	if len(lost) != 1 || lost[0] != (wf.AttemptLostData{Name: ins.Name, Cause: wf.LostCauseDied}) {
+	if len(lost) != 1 || lost[0].Name != ins.Name || lost[0].Cause != wf.LostCauseDied || lost[0].Reason != "" {
 		t.Fatalf("losses = %+v, want %s lost on the died answer", lost, ins.Name)
 	}
 }

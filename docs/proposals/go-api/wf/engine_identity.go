@@ -31,7 +31,7 @@ func (c *cycle) resolveChildren() error {
 	for _, id := range c.st.order {
 		in := c.st.insts[id]
 		u := in.Unit
-		if !c.untilUnitAllows(in) || u == nil || in.Settled || !u.State.claimed() || u.Claim == nil || u.waveClaim() || u.Claim.Root == "" {
+		if !c.untilUnitAllows(in) || u == nil || (in.Settled && c.st.ended && !c.searchNow) || !u.State.claimed() || u.Claim == nil || u.waveClaim() || u.Claim.Root == "" {
 			continue
 		}
 		if u.Claim.Agent != "" && u.Claim.Transcript != "" {
@@ -108,6 +108,15 @@ func (c *cycle) endWatched(in *instance) bool {
 	return c.untilUnitAllows(in) && u != nil && !in.Settled && u.State.claimed() && u.Claim != nil && !u.waveClaim() && u.Claim.Transcript != "" && u.Recovery == nil
 }
 
+// settledEndWatched reports whether in is an early-settled child whose
+// still-claimed unit has a transcript loseEndedChildren can check for turn
+// completion. Unlike endWatched, it lists no deadlineEndSettle wakeup for an
+// already-settled child.
+func (c *cycle) settledEndWatched(in *instance) bool {
+	u := in.Unit
+	return c.untilUnitAllows(in) && u != nil && in.Settled && u.State.claimed() && u.Claim != nil && !u.waveClaim() && u.Claim.Transcript != "" && u.Recovery == nil
+}
+
 // loseEndedChildren raises the recovery offer (F1) of each claimed unit
 // whose child's transcript ended on its harness's end marker with no done or
 // failed (E2): at once, not at the stall threshold, and not as a blind
@@ -122,7 +131,7 @@ func (c *cycle) endWatched(in *instance) bool {
 func (c *cycle) loseEndedChildren() error {
 	for _, id := range slices.Clone(c.st.order) {
 		in := c.st.insts[id]
-		if in == nil || c.st.ended || !c.endWatched(in) {
+		if in == nil || c.st.ended || (!c.endWatched(in) && !c.settledEndWatched(in)) {
 			continue
 		}
 		u := in.Unit
@@ -163,7 +172,11 @@ func (c *cycle) loseEndedChildren() error {
 		}
 		c.dropEndPending(path)
 		if ended {
-			if err := c.offerEnded(in, cause); err != nil {
+			if in.Settled {
+				if err := c.withdrawSettledUnit(in, cause); err != nil {
+					return err
+				}
+			} else if err := c.offerEnded(in, cause); err != nil {
 				return err
 			}
 		}

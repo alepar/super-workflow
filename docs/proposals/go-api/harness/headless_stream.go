@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -47,103 +48,320 @@ type HeadlessReading struct {
 	// Tokens is the non-cached token usage reported by the CLI's public stdout
 	// event stream (0 when the stream reports none).
 	Tokens int
+	// Usage is the structured token and reported cost reading extracted from
+	// the CLI's stdout event stream (zero when the stream reports none).
+	Usage Usage
 }
 
-// claude: `claude -p --output-format stream-json --verbose`. An assistant
-// event carries a message's content; a rate_limit_event carries the
-// account's limit status; the result event ends the turn with its subtype,
-// is_error, usage and, for a failed API call, the HTTP status.
-func claudeHeadlessRead(stdout string) HeadlessReading {
+func decodeClaudeSinceLastCost(raw json.RawMessage) (present bool, usd float64, ok bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return false, 0, false
+	}
+	var byModel map[string]struct {
+		CostUSD *float64 `json:"costUSD"`
+	}
+	if json.Unmarshal(trimmed, &byModel) != nil {
+		return true, 0, false
+	}
+	ok = true
+	for _, entry := range byModel {
+		c := entry.CostUSD
+		if c == nil || math.IsNaN(*c) || math.IsInf(*c, 0) || *c < 0 {
+			ok = false
+			continue
+		}
+		usd += *c
+	}
+	return true, usd, ok
+}
+
+type claudeHeadlessContent struct {
+	Type  string          `json:"type"`
+	Text  string          `json:"text"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input"`
+}
+
+type claudeHeadlessTailFields struct {
+	Type      string `json:"type"`
+	RateLimit struct {
+		Status   string `json:"status"`
+		ResetsAt int64  `json:"resetsAt"`
+	} `json:"rate_limit_info"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+	Subtype        string   `json:"subtype"`
+	IsError        bool     `json:"is_error"`
+	TerminalReason string   `json:"terminal_reason"`
+	APIErrorStatus int      `json:"api_error_status"`
+	Result         string   `json:"result"`
+	Errors         []string `json:"errors"`
+	LastToolName   string   `json:"last_tool_name"`
+	Description    string   `json:"description"`
+}
+
+func applyClaudeHeadlessContent(r *HeadlessReading, content []claudeHeadlessContent) {
+	for _, c := range content {
+		switch c.Type {
+		case "tool_use", "server_tool_use":
+			r.LastTool = oneLineCut(c.Name + " " + string(c.Input))
+		case "text":
+			if strings.TrimSpace(c.Text) != "" {
+				r.LastMessage = oneLineCut(c.Text)
+			}
+		}
+	}
+}
+
+func applyClaudeHeadlessTail(r *HeadlessReading, limited *bool, resets *time.Time, e *claudeHeadlessTailFields) {
+	switch e.Type {
+	case "system":
+		if e.Subtype == "task_progress" && strings.TrimSpace(e.LastToolName) != "" {
+			r.LastTool = oneLineCut(strings.TrimSpace(e.LastToolName + " " + e.Description))
+		}
+	case "rate_limit_event":
+		*limited, *resets = e.RateLimit.Status == claudeLimitRejected, time.Time{}
+		if *limited && e.RateLimit.ResetsAt > 0 {
+			*resets = time.Unix(e.RateLimit.ResetsAt, 0).UTC()
+		}
+	case "error":
+		r.End = HeadlessEndError
+		if e.Error != nil && strings.TrimSpace(e.Error.Message) != "" {
+			r.Detail = oneLineCut(e.Error.Message)
+		}
+	case "result":
+		r.Detail = oneLineCut(strings.TrimSpace(e.Subtype + " " + e.TerminalReason))
+		if r.Detail == "" && len(e.Errors) > 0 {
+			r.Detail = oneLineCut(e.Errors[0])
+		}
+		if r.LastMessage == "" && strings.TrimSpace(e.Result) != "" {
+			r.LastMessage = oneLineCut(e.Result)
+		}
+		switch {
+		case !e.IsError && e.Subtype == claudeResultSuccess:
+			r.End = HeadlessEndTurn
+		case *limited || e.APIErrorStatus == httpTooManyRequests:
+			r.End, r.ResetsAt = HeadlessEndLimit, *resets
+		default:
+			r.End = HeadlessEndError
+		}
+	}
+}
+
+// claudeHeadlessReadTail reads the last tailWindow bytes of Claude's
+// stream-json stdout for status and tail views (End, Detail, ResetsAt,
+// LastTool, LastMessage), falling back to a full tail-only scan when a
+// truncated window leaves LastTool empty (for example after a >256 KiB
+// tool_result or result line), and leaving Tokens and Usage zero.
+func claudeHeadlessReadTail(stdout string) HeadlessReading {
 	var r HeadlessReading
 	var limited bool
 	var resets time.Time
 	parse := func(line []byte) {
 		var e struct {
-			Type    string `json:"type"`
-			Message struct {
-				Content []struct {
-					Type  string          `json:"type"`
-					Text  string          `json:"text"`
-					Name  string          `json:"name"`
-					Input json.RawMessage `json:"input"`
-				} `json:"content"`
-			} `json:"message"`
-			RateLimit struct {
-				Status   string `json:"status"`
-				ResetsAt int64  `json:"resetsAt"`
-			} `json:"rate_limit_info"`
-			Error *struct {
-				Message string `json:"message"`
-			} `json:"error"`
-			Usage *struct {
-				Input      int `json:"input_tokens"`
-				CacheWrite int `json:"cache_creation_input_tokens"`
-				Output     int `json:"output_tokens"`
-			} `json:"usage"`
-			Subtype        string   `json:"subtype"`
-			IsError        bool     `json:"is_error"`
-			TerminalReason string   `json:"terminal_reason"`
-			APIErrorStatus int      `json:"api_error_status"`
-			Result         string   `json:"result"`
-			Errors         []string `json:"errors"`
-			LastToolName   string   `json:"last_tool_name"`
-			Description    string   `json:"description"`
+			claudeHeadlessTailFields
+			Message json.RawMessage `json:"message"`
+		}
+		if json.Unmarshal(line, &e) != nil {
+			return
+		}
+		if e.Type == "assistant" {
+			var msg struct {
+				Content []claudeHeadlessContent `json:"content"`
+			}
+			if len(e.Message) > 0 && json.Unmarshal(e.Message, &msg) == nil {
+				applyClaudeHeadlessContent(&r, msg.Content)
+			}
+			return
+		}
+		applyClaudeHeadlessTail(&r, &limited, &resets, &e.claudeHeadlessTailFields)
+	}
+	ok, truncated := tailLinesWindow(stdout, parse)
+	if !ok {
+		return HeadlessReading{}
+	}
+	if truncated && r.LastTool == "" {
+		r, limited, resets = HeadlessReading{}, false, time.Time{}
+		if !eachLine(stdout, parse) {
+			return HeadlessReading{}
+		}
+	}
+	return r
+}
+
+// claude: `claude -p --output-format stream-json --verbose`. An assistant
+// event carries a message's content; a rate_limit_event carries the
+// account's limit status; the result event ends the turn with its subtype,
+// is_error, usage, reported cost, and, for a failed API call, the HTTP status.
+func claudeHeadlessRead(stdout string) HeadlessReading {
+	type assistantEntry struct {
+		usage   claudeAssistantUsage
+		costUSD *float64
+	}
+	type resultEntry struct {
+		usage        claudeAssistantUsage
+		totalCostUSD *float64
+		hasSinceLast bool
+		sinceLastUSD float64
+		sinceLastOK  bool
+	}
+
+	var r HeadlessReading
+	var limited bool
+	var resets time.Time
+	var streamModel string
+	assistantByID := map[string]assistantEntry{}
+	var assistantOrder []string
+	var assistantAnon []assistantEntry
+	var results []resultEntry
+
+	parse := func(line []byte) {
+		var e struct {
+			claudeHeadlessTailFields
+			RawModel     json.RawMessage       `json:"model"`
+			CostUSD      *float64              `json:"costUSD"`
+			Message      json.RawMessage       `json:"message"`
+			Usage        *claudeAssistantUsage `json:"usage"`
+			TotalCostUSD *float64              `json:"total_cost_usd"`
+			SinceLastRaw json.RawMessage       `json:"model_usage_since_last_result"`
 		}
 		if json.Unmarshal(line, &e) != nil {
 			return
 		}
 		switch e.Type {
 		case "assistant":
-			for _, c := range e.Message.Content {
-				switch c.Type {
-				case "tool_use", "server_tool_use":
-					r.LastTool = oneLineCut(c.Name + " " + string(c.Input))
-				case "text":
-					if strings.TrimSpace(c.Text) != "" {
-						r.LastMessage = oneLineCut(c.Text)
+			var msg struct {
+				ID       string                  `json:"id"`
+				RawModel json.RawMessage         `json:"model"`
+				Usage    *claudeAssistantUsage   `json:"usage"`
+				Content  []claudeHeadlessContent `json:"content"`
+			}
+			if len(e.Message) == 0 || json.Unmarshal(e.Message, &msg) != nil {
+				return
+			}
+			if m := decodeModelName(msg.RawModel); isRealClaudeModel(m) {
+				streamModel = m
+			}
+			if msg.Usage != nil {
+				entry := assistantEntry{usage: *msg.Usage, costUSD: e.CostUSD}
+				if msg.ID != "" {
+					if _, seen := assistantByID[msg.ID]; !seen {
+						assistantOrder = append(assistantOrder, msg.ID)
 					}
+					assistantByID[msg.ID] = entry
+				} else {
+					assistantAnon = append(assistantAnon, entry)
 				}
 			}
+			applyClaudeHeadlessContent(&r, msg.Content)
 		case "system":
-			if e.Subtype == "task_progress" && strings.TrimSpace(e.LastToolName) != "" {
-				r.LastTool = oneLineCut(strings.TrimSpace(e.LastToolName + " " + e.Description))
-			}
-		case "rate_limit_event":
-			limited, resets = e.RateLimit.Status == claudeLimitRejected, time.Time{}
-			if limited && e.RateLimit.ResetsAt > 0 {
-				resets = time.Unix(e.RateLimit.ResetsAt, 0).UTC()
-			}
-		case "error":
-			r.End = HeadlessEndError
-			if e.Error != nil && strings.TrimSpace(e.Error.Message) != "" {
-				r.Detail = oneLineCut(e.Error.Message)
-			}
-		case "result":
-			r.Detail = oneLineCut(strings.TrimSpace(e.Subtype + " " + e.TerminalReason))
-			if r.Detail == "" && len(e.Errors) > 0 {
-				r.Detail = oneLineCut(e.Errors[0])
-			}
-			if r.LastMessage == "" && strings.TrimSpace(e.Result) != "" {
-				r.LastMessage = oneLineCut(e.Result)
-			}
-			if e.Usage != nil {
-				if n := e.Usage.Input + e.Usage.CacheWrite + e.Usage.Output; n > 0 {
-					r.Tokens += n
+			if e.Subtype == "init" {
+				if m := decodeModelName(e.RawModel); isRealClaudeModel(m) {
+					streamModel = m
 				}
 			}
-			switch {
-			case !e.IsError && e.Subtype == claudeResultSuccess:
-				r.End = HeadlessEndTurn
-			case limited || e.APIErrorStatus == httpTooManyRequests:
-				r.End, r.ResetsAt = HeadlessEndLimit, resets
-			default:
-				r.End = HeadlessEndError
+			applyClaudeHeadlessTail(&r, &limited, &resets, &e.claudeHeadlessTailFields)
+		case "result":
+			applyClaudeHeadlessTail(&r, &limited, &resets, &e.claudeHeadlessTailFields)
+			if e.Usage != nil {
+				hasSL, slUSD, slOK := decodeClaudeSinceLastCost(e.SinceLastRaw)
+				results = append(results, resultEntry{
+					usage:        *e.Usage,
+					totalCostUSD: e.TotalCostUSD,
+					hasSinceLast: hasSL,
+					sinceLastUSD: slUSD,
+					sinceLastOK:  slOK,
+				})
 			}
+		default:
+			applyClaudeHeadlessTail(&r, &limited, &resets, &e.claudeHeadlessTailFields)
 		}
 	}
-	if ok, truncated := tailLinesWindow(stdout, parse); ok && truncated && (r.LastTool == "" || r.LastMessage == "" || (r.End != HeadlessEndNone && r.Tokens == 0)) {
-		r, limited, resets = HeadlessReading{}, false, time.Time{}
-		eachLine(stdout, parse)
+	if !eachLine(stdout, parse) {
+		return HeadlessReading{}
+	}
+
+	switch {
+	case len(results) > 0:
+		var u Usage
+		anySinceLast := false
+		for _, res := range results {
+			u.InputTokens += res.usage.Input
+			u.CacheWriteTokens += res.usage.CacheWrite
+			u.CacheReadTokens += res.usage.CacheRead
+			u.OutputTokens += res.usage.Output
+			if res.hasSinceLast {
+				anySinceLast = true
+			}
+		}
+		u.TotalTokens = u.InputTokens + u.CacheWriteTokens + u.OutputTokens
+		if anySinceLast {
+			for _, res := range results {
+				hasTokens := res.usage.Input != 0 || res.usage.CacheWrite != 0 || res.usage.CacheRead != 0 || res.usage.Output != 0
+				if !res.hasSinceLast {
+					u.UnpricedTurns++
+					continue
+				}
+				u.CostUSD += res.sinceLastUSD
+				if !res.sinceLastOK {
+					u.UnpricedTurns++
+					continue
+				}
+				if _, ok := entryCost(&res.sinceLastUSD, hasTokens); !ok {
+					u.UnpricedTurns++
+				}
+			}
+		} else {
+			for _, res := range results {
+				hasTokens := res.usage.Input != 0 || res.usage.CacheWrite != 0 || res.usage.CacheRead != 0 || res.usage.Output != 0
+				if _, ok := entryCost(res.totalCostUSD, hasTokens); !ok {
+					u.UnpricedTurns++
+				}
+			}
+			last := results[len(results)-1]
+			if usd, ok := entryCost(last.totalCostUSD, u.HasTokens()); ok {
+				u.CostUSD = usd
+			} else if u.UnpricedTurns == 0 {
+				u.UnpricedTurns = 1
+			}
+		}
+		u.CostReported = u.UnpricedTurns == 0
+		u.Model = streamModel
+		u.Harness = "claude"
+		r.Usage = u
+		if u.TotalTokens > 0 {
+			r.Tokens = int(u.TotalTokens)
+		}
+	case len(assistantOrder) > 0 || len(assistantAnon) > 0:
+		var u Usage
+		foldAssistant := func(m assistantEntry) {
+			u.InputTokens += m.usage.Input
+			u.CacheWriteTokens += m.usage.CacheWrite
+			u.CacheReadTokens += m.usage.CacheRead
+			u.OutputTokens += m.usage.Output
+			hasTokens := m.usage.Input != 0 || m.usage.CacheWrite != 0 || m.usage.CacheRead != 0 || m.usage.Output != 0
+			if usd, ok := entryCost(m.costUSD, hasTokens); ok {
+				u.CostUSD += usd
+			} else {
+				u.UnpricedTurns++
+			}
+		}
+		for _, id := range assistantOrder {
+			foldAssistant(assistantByID[id])
+		}
+		for _, m := range assistantAnon {
+			foldAssistant(m)
+		}
+		u.TotalTokens = u.InputTokens + u.CacheWriteTokens + u.OutputTokens
+		u.CostReported = u.UnpricedTurns == 0
+		u.Model = streamModel
+		u.Harness = "claude"
+		r.Usage = u
+		if u.TotalTokens > 0 {
+			r.Tokens = int(u.TotalTokens)
+		}
 	}
 	return r
 }
@@ -155,6 +373,106 @@ const (
 	httpTooManyRequests = 429
 )
 
+type codexHeadlessTailEvent struct {
+	Type string `json:"type"`
+	Item struct {
+		Type    string `json:"type"`
+		Text    string `json:"text"`
+		Command string `json:"command"`
+		Server  string `json:"server"`
+		Tool    string `json:"tool"`
+		Query   string `json:"query"`
+		Message string `json:"message"`
+		Changes []struct {
+			Path string `json:"path"`
+			Kind string `json:"kind"`
+		} `json:"changes"`
+	} `json:"item"`
+	Error struct {
+		Message string `json:"message"`
+	} `json:"error"`
+	Message string `json:"message"`
+}
+
+func applyCodexHeadlessTail(r *HeadlessReading, e *codexHeadlessTailEvent) {
+	switch e.Type {
+	case "item.started", "item.updated", "item.completed":
+		switch e.Item.Type {
+		case "agent_message", "reasoning":
+			if strings.TrimSpace(e.Item.Text) != "" {
+				r.LastMessage = oneLineCut(e.Item.Text)
+			}
+		case "command_execution":
+			if strings.TrimSpace(e.Item.Command) != "" {
+				r.LastTool = oneLineCut(e.Item.Command)
+			}
+		case "mcp_tool_call":
+			if s := strings.TrimSpace(e.Item.Server + " " + e.Item.Tool); s != "" {
+				r.LastTool = oneLineCut(s)
+			}
+		case "file_change":
+			if len(e.Item.Changes) > 0 {
+				var b strings.Builder
+				b.WriteString("file_change")
+				for _, ch := range e.Item.Changes {
+					if ch.Kind != "" {
+						b.WriteByte(' ')
+						b.WriteString(ch.Kind)
+					}
+					if ch.Path != "" {
+						b.WriteByte(' ')
+						b.WriteString(ch.Path)
+					}
+				}
+				r.LastTool = oneLineCut(b.String())
+			}
+		case "web_search":
+			if strings.TrimSpace(e.Item.Query) != "" {
+				r.LastTool = oneLineCut("web_search " + e.Item.Query)
+			}
+		case "error":
+			if strings.TrimSpace(e.Item.Message) != "" {
+				r.LastMessage = oneLineCut(e.Item.Message)
+			}
+		}
+	case "turn.started":
+		r.End, r.Detail = HeadlessEndNone, ""
+	case "turn.completed":
+		r.End, r.Detail = HeadlessEndTurn, ""
+	case "turn.failed":
+		r.End, r.Detail = HeadlessEndError, oneLineCut(e.Error.Message)
+	case "error":
+		r.End, r.Detail = HeadlessEndError, oneLineCut(e.Message)
+	}
+}
+
+// codexHeadlessReadTail reads the last tailWindow bytes of Codex's
+// ThreadEvent stdout for status and tail views (End, Detail, LastTool,
+// LastMessage), falling back to a full tail-only scan when a truncated
+// window leaves LastTool empty (for example after a >256 KiB
+// command_execution line), and leaving Tokens and Usage zero.
+func codexHeadlessReadTail(stdout string) HeadlessReading {
+	var r HeadlessReading
+	parse := func(line []byte) {
+		var e codexHeadlessTailEvent
+		if json.Unmarshal(line, &e) != nil {
+			return
+		}
+		applyCodexHeadlessTail(&r, &e)
+	}
+	ok, truncated := tailLinesWindow(stdout, parse)
+	if !ok {
+		return HeadlessReading{}
+	}
+	if truncated && r.LastTool == "" {
+		r = HeadlessReading{}
+		if !eachLine(stdout, parse) {
+			return HeadlessReading{}
+		}
+	}
+	return r
+}
+
 // codex: `codex exec --json`, the ThreadEvent stream. turn.completed ends a
 // turn normally and reports its token usage; turn.failed and error carry a
 // message for people, so a usage limit is not told apart from any other
@@ -162,97 +480,48 @@ const (
 // mcp_tool_call, file_change, web_search, error, or another kind.
 func codexHeadlessRead(stdout string) HeadlessReading {
 	var r HeadlessReading
+	var u Usage
+	hasUsage := false
 	parse := func(line []byte) {
 		var e struct {
-			Type string `json:"type"`
-			Item struct {
-				Type    string `json:"type"`
-				Text    string `json:"text"`
-				Command string `json:"command"`
-				Server  string `json:"server"`
-				Tool    string `json:"tool"`
-				Query   string `json:"query"`
-				Message string `json:"message"`
-				Changes []struct {
-					Path string `json:"path"`
-					Kind string `json:"kind"`
-				} `json:"changes"`
-			} `json:"item"`
+			codexHeadlessTailEvent
 			Usage *struct {
-				Input  int `json:"input_tokens"`
-				Cached int `json:"cached_input_tokens"`
-				Output int `json:"output_tokens"`
+				Input      int64 `json:"input_tokens"`
+				Cached     int64 `json:"cached_input_tokens"`
+				CacheWrite int64 `json:"cache_write_input_tokens"`
+				Output     int64 `json:"output_tokens"`
+				Reasoning  int64 `json:"reasoning_output_tokens"`
 			} `json:"usage"`
-			Error struct {
-				Message string `json:"message"`
-			} `json:"error"`
-			Message string `json:"message"`
 		}
 		if json.Unmarshal(line, &e) != nil {
 			return
 		}
-		switch e.Type {
-		case "item.started", "item.updated", "item.completed":
-			switch e.Item.Type {
-			case "agent_message", "reasoning":
-				if strings.TrimSpace(e.Item.Text) != "" {
-					r.LastMessage = oneLineCut(e.Item.Text)
-				}
-			case "command_execution":
-				if strings.TrimSpace(e.Item.Command) != "" {
-					r.LastTool = oneLineCut(e.Item.Command)
-				}
-			case "mcp_tool_call":
-				if s := strings.TrimSpace(e.Item.Server + " " + e.Item.Tool); s != "" {
-					r.LastTool = oneLineCut(s)
-				}
-			case "file_change":
-				if len(e.Item.Changes) > 0 {
-					var b strings.Builder
-					b.WriteString("file_change")
-					for _, ch := range e.Item.Changes {
-						if ch.Kind != "" {
-							b.WriteByte(' ')
-							b.WriteString(ch.Kind)
-						}
-						if ch.Path != "" {
-							b.WriteByte(' ')
-							b.WriteString(ch.Path)
-						}
-					}
-					r.LastTool = oneLineCut(b.String())
-				}
-			case "web_search":
-				if strings.TrimSpace(e.Item.Query) != "" {
-					r.LastTool = oneLineCut("web_search " + e.Item.Query)
-				}
-			case "error":
-				if strings.TrimSpace(e.Item.Message) != "" {
-					r.LastMessage = oneLineCut(e.Item.Message)
-				}
+		applyCodexHeadlessTail(&r, &e.codexHeadlessTailEvent)
+		if e.Type == "turn.completed" && e.Usage != nil {
+			hasUsage = true
+			in := max(int64(0), e.Usage.Input-e.Usage.Cached)
+			u.InputTokens += in
+			u.CacheReadTokens += e.Usage.Cached
+			u.CacheWriteTokens += e.Usage.CacheWrite
+			u.OutputTokens += e.Usage.Output
+			u.ReasoningTokens += e.Usage.Reasoning
+			if in != 0 || e.Usage.Cached != 0 || e.Usage.CacheWrite != 0 || e.Usage.Output != 0 || e.Usage.Reasoning != 0 {
+				u.UnpricedTurns++
 			}
-		case "turn.started":
-			r.End, r.Detail = HeadlessEndNone, ""
-		case "turn.completed":
-			r.End, r.Detail = HeadlessEndTurn, ""
-			if e.Usage != nil {
-				in := e.Usage.Input - e.Usage.Cached
-				if in < 0 {
-					in = 0
-				}
-				if n := in + e.Usage.Output; n > 0 {
-					r.Tokens += n
-				}
-			}
-		case "turn.failed":
-			r.End, r.Detail = HeadlessEndError, oneLineCut(e.Error.Message)
-		case "error":
-			r.End, r.Detail = HeadlessEndError, oneLineCut(e.Message)
 		}
 	}
-	if ok, truncated := tailLinesWindow(stdout, parse); ok && truncated && (r.LastTool == "" || r.LastMessage == "" || r.End != HeadlessEndNone || r.Tokens > 0) {
-		r = HeadlessReading{}
-		eachLine(stdout, parse)
+	if !eachLine(stdout, parse) {
+		return HeadlessReading{}
+	}
+	if hasUsage {
+		u.TotalTokens = u.InputTokens + u.OutputTokens
+		u.CostReported = false
+		u.CostUSD = 0
+		u.Harness = "codex"
+		r.Usage = u
+		if u.TotalTokens > 0 {
+			r.Tokens = int(u.TotalTokens)
+		}
 	}
 	return r
 }

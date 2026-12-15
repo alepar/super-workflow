@@ -3,6 +3,8 @@ package wf_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -510,4 +512,376 @@ func TestASharedPartThatCannotBeWrittenStaysInThePrompt(t *testing.T) {
 			t.Errorf("%s: the shared part was written to %s", name, dir)
 		}
 	}
+}
+
+type sdMultiDrainProc struct {
+	mu                            sync.Mutex
+	wg                            sync.WaitGroup
+	starts                        int
+	sessions                      []string
+	outs                          map[int]string
+	states                        map[int]wf.HeadlessState
+	stopsByPid                    map[int]int
+	drainingPollsBeforeAllStopped int
+	timedOutStops                 int
+	stopClosed                    bool
+	allStopped                    chan struct{}
+	drainPolls2                   int
+	postDrainOnce                 sync.Once
+	postDrainHook                 func()
+	readyStream                   string
+	partialStream                 string
+}
+
+func (p *sdMultiDrainProc) Start(argv, _ []string, _, _, stdout, _, _ string) (int, uint64, error) {
+	p.mu.Lock()
+	p.starts++
+	pid := 5000 + p.starts
+	session := argAfter(argv, "--session-id")
+	p.sessions = append(p.sessions, session)
+	p.outs[pid] = stdout
+	first := p.starts == 1
+	if first {
+		p.states[pid] = wf.HeadlessExited
+	} else {
+		p.states[pid] = wf.HeadlessRunning
+	}
+	readyStream := p.readyStream
+	p.mu.Unlock()
+
+	if err := os.MkdirAll(filepath.Dir(stdout), 0o755); err != nil {
+		return 0, 0, err
+	}
+	if first {
+		if err := os.WriteFile(stdout, []byte(readyStream), 0o600); err != nil {
+			return 0, 0, err
+		}
+	}
+	return pid, uint64(pid), nil
+}
+
+func (p *sdMultiDrainProc) State(h wf.HeadlessStartedData) wf.HeadlessState {
+	p.mu.Lock()
+	st := p.states[h.Pid]
+	stopClosed := p.stopClosed
+	if st == wf.HeadlessDraining && !stopClosed {
+		p.drainingPollsBeforeAllStopped++
+	}
+	var writeExit2 bool
+	var out2, partial string
+	if h.Pid == 5002 && stopClosed && st == wf.HeadlessDraining {
+		p.drainPolls2++
+		if p.drainPolls2 >= 2 {
+			writeExit2 = true
+			out2 = p.outs[h.Pid]
+			partial = p.partialStream
+			p.states[5002] = wf.HeadlessExited
+			st = wf.HeadlessExited
+		}
+	}
+	hook := p.postDrainHook
+	runPostDrain := h.Pid == 5004 && stopClosed
+	p.mu.Unlock()
+
+	if writeExit2 {
+		_ = os.WriteFile(out2, []byte(partial), 0o600)
+	}
+	if runPostDrain && hook != nil {
+		p.postDrainOnce.Do(hook)
+	}
+	return st
+}
+
+func (p *sdMultiDrainProc) Stop(h wf.HeadlessStartedData) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopsByPid[h.Pid]++
+	if p.states[h.Pid] != wf.HeadlessExited {
+		p.states[h.Pid] = wf.HeadlessDraining
+	}
+	if h.Pid >= 5002 && p.stopsByPid[h.Pid] == 1 {
+		p.timedOutStops++
+		if p.timedOutStops == 3 && !p.stopClosed {
+			p.stopClosed = true
+			close(p.allStopped)
+		}
+	}
+	return nil
+}
+
+func (p *sdMultiDrainProc) Sandboxed() string { return "" }
+
+func TestSeedSharedStopsAndDrainsTimedOutSiblingsInParallelWithinDeadline(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+
+	t.Run("parallel_stop_clamped_drain_and_commit_lock_budget", func(t *testing.T) {
+		type (
+			sgNodeIn struct {
+				Lane string
+			}
+			sgNodeOut struct {
+				OK bool
+			}
+			childStep   struct{}
+			childOK     struct{}
+			childStop   struct{}
+			graphStep   struct{}
+			rootDone    struct{}
+			rootPartial struct{}
+		)
+
+		assets := t.TempDir()
+		mkChild := func(idx int) *wf.Def {
+			tmplName := fmt.Sprintf("group-%d.tmpl.md", idx)
+			tmplBody := fmt.Sprintf("{{#shared}}\n# Group %d Role\n\nShared instructions for group %d.\n\n{{@contract form=types}}\n{{/shared}}\nYour lane is {{lane}}.\n", idx, idx)
+			if err := os.WriteFile(filepath.Join(assets, tmplName), []byte(tmplBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cd := wf.New(fmt.Sprintf("seed-grp-%d", idx)).Labels(fmt.Sprintf("grp-%d", idx))
+			a := wf.NewAgent[childStep, sgNodeOut](cd)
+			okT := wf.NewTerminal[childOK](cd, wf.Success)
+			stopT := wf.NewTerminal[childStop](cd, wf.Stopped)
+			cd.OnFailure(wf.Blocked, stopT)
+			cd.OnFailure(wf.Unavailable, stopT)
+			a.Spec(
+				wf.PromptTemplate("{assets}/"+tmplName, wf.Label("lane", wf.Bound("lane", "sec"))),
+				wf.Retry[childStep](wf.Const(1), a.To(stopT, "exhausted")),
+			)
+			toOK := a.To(okT, "ok")
+			a.Route(func(sgNodeOut, wf.Ctx) wf.Edge[childStep] { return toOK }, toOK)
+			a.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("claude")))
+			wf.Yield(okT, func(wf.Ctx) sgNodeOut { return sgNodeOut{OK: true} })
+			wf.Yield(stopT, func(wf.Ctx) sgNodeOut { return sgNodeOut{} })
+			cd.Assets(assets)
+			return wf.Typed[sgNodeIn, sgNodeOut](cd).Def()
+		}
+
+		def := wf.New("seed-parallel-drain").Labels("batch")
+		g := wf.NewSpawnGraph[graphStep](def, func(wf.Ctx) (wf.GraphSpec, error) {
+			var nodes []wf.NodeSpec
+			for grp := range 4 {
+				tName := fmt.Sprintf("g%d", grp)
+				for copyIdx := range 2 {
+					nodes = append(nodes, wf.NodeSpec{
+						ID:       fmt.Sprintf("n-%d-%d", grp, copyIdx),
+						Template: tName,
+						Input:    sgNodeIn{Lane: fmt.Sprintf("g%d-%d", grp, copyIdx)},
+					})
+				}
+			}
+			return wf.GraphSpec{Nodes: nodes}, nil
+		})
+		for grp := range 4 {
+			g.Template(fmt.Sprintf("g%d", grp), mkChild(grp))
+		}
+		g.Bounds(wf.GraphBounds{MaxNodes: 10, MaxDepth: 2, MaxExpandRounds: 1})
+		done := wf.NewTerminal[rootDone](def, wf.Success)
+		partial := wf.NewTerminal[rootPartial](def, wf.Partial)
+		def.OnFailure(wf.Blocked, partial)
+		def.OnFailure(wf.Unavailable, partial)
+		g.Join(wf.AllSettled(), g.To(done, "done"), g.To(partial, "partial"))
+		def.Assets(assets)
+
+		state, bin, ws := t.TempDir(), t.TempDir(), t.TempDir()
+		if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		readyStream := sdSeedGuard +
+			sdSeedInit +
+			`{"type":"assistant","message":{"content":[{"type":"text","text":"READY"}]}}` + "\n" +
+			`{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1,"usage":{"input_tokens":50,"cache_creation_input_tokens":500,"output_tokens":10},"model_usage_since_last_result":{"claude-opus-4-6":{"costUSD":0.10}}}` + "\n" +
+			sdSeedInit +
+			`{"type":"assistant","message":{"content":[{"type":"text","text":"READY"}]}}` + "\n" +
+			`{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1,"usage":{"input_tokens":10,"cache_creation_input_tokens":40,"output_tokens":5},"model_usage_since_last_result":{"claude-opus-4-6":{"costUSD":0.02}}}` + "\n"
+		partialStream := `{"type":"result","subtype":"error_during_execution","is_error":true,"usage":{"input_tokens":30,"cache_creation_input_tokens":70,"output_tokens":15},"model_usage_since_last_result":{"claude-opus-4-6":{"costUSD":0.03}}}` + "\n"
+
+		proc := &sdMultiDrainProc{
+			outs:          map[int]string{},
+			states:        map[int]wf.HeadlessState{},
+			stopsByPid:    map[int]int{},
+			allStopped:    make(chan struct{}),
+			readyStream:   readyStream,
+			partialStream: partialStream,
+		}
+		defer proc.wg.Wait()
+
+		const handOutWindow = 3200 * time.Millisecond // wait = 1600ms, turnBy = 1200ms, drainLimit = 1400ms, by = 1600ms
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{def},
+			RunID:           "r-par-seed",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         "codex",
+			HandOutWindow:   handOutWindow,
+			HeadlessProcess: proc,
+			RunDir:          func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+
+		run, err := e.Run(def, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var lockContended bool
+		proc.postDrainHook = func() {
+			unlock, lerr := wf.FileJournal(state).Lock(run)
+			if lerr != nil {
+				t.Errorf("concurrent post-drain FileJournal.Lock: %v", lerr)
+				return
+			}
+			lockContended = true
+			proc.wg.Add(1)
+			go func() {
+				defer proc.wg.Done()
+				time.Sleep(35 * time.Millisecond)
+				unlock()
+			}()
+		}
+
+		co := wf.Coordinator{Harness: "codex", Session: "s-batch", Program: true}
+		ins, err := e.HandOutAs(run, 8, co)
+		if err != nil || len(ins) != 8 {
+			t.Fatalf("HandOutAs = %d instructions, err=%v; want 8", len(ins), err)
+		}
+		var claims []string
+		for _, in := range ins {
+			claims = append(claims, in.Claim)
+		}
+
+		from := time.Now()
+		ready, err := e.SeedShared(run, claims, 2, co, []string{"PATH=" + bin})
+		took := time.Since(from)
+		proc.wg.Wait()
+
+		if err != nil {
+			t.Fatalf("SeedShared failed under post-drain FileJournal contention after %s: %v", took, err)
+		}
+		// Total runtime must stay well within HandOutWindow (not serial multi-seed drains).
+		if took > handOutWindow {
+			t.Fatalf("SeedShared took %s, overrunning HandOutWindow (%s)", took, handOutWindow)
+		}
+		if !lockContended {
+			t.Fatalf("expected post-drain FileJournal lock contention hook to fire")
+		}
+
+		select {
+		case <-proc.allStopped:
+		default:
+			t.Fatalf("expected all 3 timed-out sibling seeds to be stopped together")
+		}
+
+		proc.mu.Lock()
+		sessions := slices.Clone(proc.sessions)
+		drainingBeforeAllStopped := proc.drainingPollsBeforeAllStopped
+		stops0 := proc.stopsByPid[5001]
+		stops1, stops2, stops3 := proc.stopsByPid[5002], proc.stopsByPid[5003], proc.stopsByPid[5004]
+		proc.mu.Unlock()
+
+		if len(sessions) != 4 {
+			t.Fatalf("started %d seeds, want 4", len(sessions))
+		}
+		if !slices.Equal(ready, []string{sessions[0]}) {
+			t.Fatalf("SeedShared ready = %v, want [%s]", ready, sessions[0])
+		}
+		if stops0 != 0 || stops1 != 1 || stops2 != 1 || stops3 != 1 {
+			t.Fatalf("Stop counts by launch = [%d, %d, %d, %d], want [0, 1, 1, 1]", stops0, stops1, stops2, stops3)
+		}
+		if drainingBeforeAllStopped != 0 {
+			t.Fatalf("observed %d drain-phase State polls before all 3 sibling Stops were signalled, want 0", drainingBeforeAllStopped)
+		}
+
+		recs, err := wf.ReadJournal(state, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var seedRecs []wf.HeadlessSeedData
+		for _, rec := range recs {
+			if rec.Kind != wf.JournalHeadlessSeeded {
+				continue
+			}
+			var d wf.HeadlessSeedData
+			if err := json.Unmarshal(rec.Data, &d); err != nil {
+				t.Fatal(err)
+			}
+			seedRecs = append(seedRecs, d)
+		}
+		// 4 reservations + 4 completion records = 8 records; final 4 must all have Reserved: false.
+		if len(seedRecs) != 8 {
+			t.Fatalf("JournalHeadlessSeeded count = %d, want 8 (%+v)", len(seedRecs), seedRecs)
+		}
+		for i := 4; i < 8; i++ {
+			if seedRecs[i].Reserved {
+				t.Fatalf("final seed record %d stayed Reserved: %+v", i, seedRecs[i])
+			}
+		}
+		if !seedRecs[4].OK || seedRecs[4].Usage == nil || seedRecs[4].Usage.TotalTokens != 615 || math.Abs(seedRecs[4].Usage.CostUSD-0.12) > 1e-9 {
+			t.Fatalf("group 0 completion record = %+v (usage=%+v), want OK with 615 tokens and $0.12", seedRecs[4], seedRecs[4].Usage)
+		}
+		if seedRecs[5].OK || seedRecs[5].Detail != "the seed did not end its turn in time" || seedRecs[5].Usage == nil || seedRecs[5].Usage.TotalTokens != 115 || math.Abs(seedRecs[5].Usage.CostUSD-0.03) > 1e-9 {
+			t.Fatalf("group 1 timed-out drained record = %+v (usage=%+v), want !OK timeout with 115 tokens and $0.03", seedRecs[5], seedRecs[5].Usage)
+		}
+		for _, idx := range []int{6, 7} {
+			if seedRecs[idx].OK || seedRecs[idx].Detail != "the seed did not end its turn in time" || seedRecs[idx].Usage != nil {
+				t.Fatalf("non-exited timed-out record %d = %+v, want !OK timeout with nil Usage", idx, seedRecs[idx])
+			}
+		}
+
+		rep, err := e.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Total.UnitCount != 2 || rep.Total.TotalTokens != 730 || math.Abs(rep.Total.CostUSD-0.15) > 1e-9 {
+			t.Fatalf("Usage total = %+v, want 2 exited seeds totalling 730 tokens and $0.15", rep.Total)
+		}
+
+		res0, err := e.SpawnWith(run, claims[0], co, []string{"PATH=" + bin}, wf.SpawnOptions{SingleShot: true, Seeds: ready})
+		if err != nil || res0.Seed != sessions[0] {
+			t.Fatalf("group 0 child SpawnWith = (%+v, %v), want Seed=%q", res0, err, sessions[0])
+		}
+		res1, err := e.SpawnWith(run, claims[2], co, []string{"PATH=" + bin}, wf.SpawnOptions{SingleShot: true, Seeds: ready})
+		if err != nil || res1.Seed != "" {
+			t.Fatalf("timed-out group 1 child SpawnWith = (%+v, %v), want fallback Seed=\"\"", res1, err)
+		}
+	})
+
+	t.Run("draining_seed_before_turn_deadline_stops_group_and_succeeds", func(t *testing.T) {
+		r := sdRig(t, "claude", sdSeedReady, 1)
+		var mu sync.Mutex
+		exited := false
+		r.p.state = func() wf.HeadlessState {
+			mu.Lock()
+			defer mu.Unlock()
+			if exited {
+				return wf.HeadlessExited
+			}
+			return wf.HeadlessDraining
+		}
+		claims := sdClaims(t, r)
+		// Wrap r.p via Stop observation: sdRig uses drProc whose Stop increments r.p.stops.
+		// Poll transitions HeadlessDraining -> Stop -> HeadlessExited on the next State check.
+		origState := r.p.state
+		pollsBeforeStop := 0
+		r.p.state = func() wf.HeadlessState {
+			if r.p.stops > 0 {
+				mu.Lock()
+				exited = true
+				mu.Unlock()
+			} else {
+				mu.Lock()
+				pollsBeforeStop++
+				mu.Unlock()
+			}
+			return origState()
+		}
+		ready, err := r.e.SeedShared(r.d.Run, claims, 1, r.d.Coordinator, r.d.Environ)
+		if err != nil || len(ready) != 1 || r.p.stops != 1 {
+			t.Fatalf("SeedShared on HeadlessDraining = %v, %v (stops=%d), want 1 ready seed after 1 group stop", ready, err, r.p.stops)
+		}
+		if pollsBeforeStop != 1 {
+			t.Fatalf("HeadlessDraining seed polled %d times before Stop, want 1 (immediate stop)", pollsBeforeStop)
+		}
+	})
 }

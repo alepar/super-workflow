@@ -276,7 +276,7 @@ func TestSpawnWindowExpiry(t *testing.T) {
 	h.now = h.now.Add(61 * time.Second) // 3m1s after the start
 	h.handOut(run, 0)
 	got := lostRecords(t, h, run)
-	if len(got) != 1 || got[0] != (wf.AttemptLostData{Name: unit.Name, Cause: "spawn expired"}) {
+	if len(got) != 1 || got[0].Name != unit.Name || got[0].Cause != "spawn expired" || got[0].Reason != "" {
 		t.Fatalf("attempt_lost = %+v, want one spawn expired", got)
 	}
 	again := h.handOut(run, 1)
@@ -350,7 +350,7 @@ func TestUnitLeaseExpiry(t *testing.T) {
 	h.now = h.now.Add(61 * time.Second) // 10m1s after the claim
 	h.handOut(run, 0)
 	got := askedThenDied(t, h, run, ins[0].Name) // a fetched unit's lease asks
-	if len(got) != 1 || got[0] != (wf.AttemptLostData{Name: ins[0].Name, Cause: wf.LostCauseDied}) {
+	if len(got) != 1 || got[0].Name != ins[0].Name || got[0].Cause != wf.LostCauseDied || got[0].Reason != "" {
 		t.Fatalf("attempt_lost = %+v, want one died", got)
 	}
 	if n := len(h.kind(run, wf.JournalLeaseExpired)); n != 0 {

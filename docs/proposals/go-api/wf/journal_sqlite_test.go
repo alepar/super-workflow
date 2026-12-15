@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -121,7 +122,7 @@ func TestSQLiteStoreCreatesRunDBAndCachesState(t *testing.T) {
 	if err := db.QueryRow(`SELECT MAX(seq) FROM events`).Scan(&maxSeq); err != nil {
 		t.Fatalf("events MAX(seq): %v", err)
 	}
-	if fmtVer != 1 || cacheVer != 1 || cachedSeq != maxSeq {
+	if fmtVer != 1 || cacheVer != 2 || cachedSeq != maxSeq {
 		t.Fatalf("store_meta = (fmt=%d, cache=%d, cachedSeq=%d), events maxSeq=%d", fmtVer, cacheVer, cachedSeq, maxSeq)
 	}
 }
@@ -163,7 +164,7 @@ func TestSQLiteStoreCacheSchemaVersionRebuilds(t *testing.T) {
 	if st.Phase == wf.RunEnded {
 		t.Fatalf("unexpected ended phase before submit")
 	}
-	// Next write rebuilds cache back to schema version 1.
+	// Next write rebuilds cache back to schema version 2.
 	if _, err := e.Submit(run, wf.Submission{Token: ins[0].Token, Output: json.RawMessage(`"ok"`)}); err != nil {
 		t.Fatalf("Submit after cache mismatch: %v", err)
 	}
@@ -176,8 +177,8 @@ func TestSQLiteStoreCacheSchemaVersionRebuilds(t *testing.T) {
 	if err := db.QueryRow(`SELECT cache_schema_version FROM store_meta WHERE id = 1`).Scan(&cacheVer); err != nil {
 		t.Fatal(err)
 	}
-	if cacheVer != 1 {
-		t.Fatalf("cache_schema_version after rebuild = %d, want 1", cacheVer)
+	if cacheVer != 2 {
+		t.Fatalf("cache_schema_version after rebuild = %d, want 2", cacheVer)
 	}
 }
 
@@ -329,5 +330,127 @@ func TestSQLiteStoreRewindForkIndependent(t *testing.T) {
 	}
 	if !reflect.DeepEqual(beforeSrc, afterSrc) {
 		t.Fatalf("source run changed after fork: %d -> %d recs", len(beforeSrc), len(afterSrc))
+	}
+}
+
+func TestSQLiteChildSettledUnitHistoryTimingAndOrder(t *testing.T) {
+	type rFan struct{}
+	type rDone struct{}
+	type rWork struct{}
+	type rChildDone struct{}
+	type rChildFail struct{}
+
+	buildDef := func(name string) *wf.Def {
+		type item struct{ Key string }
+		child := wf.New(name + "-child")
+		work := wf.NewAgent[rWork, string](child)
+		cdone := wf.NewTerminal[rChildDone](child, wf.Success)
+		wf.Yield(cdone, func(wf.Ctx) string { return "ok" })
+		cfail := wf.NewTerminal[rChildFail](child, wf.Stopped)
+		child.OnFailure(wf.Blocked, cfail)
+		work.Spec(wf.PromptText("do item"), wf.Retry[rWork](wf.Const(1), work.To(cfail, "failed")).NoRecovery())
+		work.Then(work.To(cdone, "done"))
+
+		def := wf.New(name)
+		fan := wf.NewMap[rFan, item, string, string](def,
+			wf.FromValues(item{Key: "k0"}, item{Key: "k1"}, item{Key: "k2"}),
+			func(it item) string { return it.Key },
+			wf.Typed[item, string](child),
+		)
+		done := wf.NewTerminal[rDone](def, wf.Success)
+		fail := wf.NewTerminal[rChildFail](def, wf.Stopped)
+		def.OnFailure(wf.Blocked, fail)
+		fan.Parallel(3).
+			OnSiblingFailure(wf.CancelSiblings).
+			Join(wf.AllSettled(), fan.To(done, "met"), fan.To(fail, "partial"))
+		return def
+	}
+
+	unitIdxAndStatus := func(units []wf.UnitStatus, name string) (int, wf.UnitStatus) {
+		for idx, u := range units {
+			if u.Name == name {
+				return idx, u
+			}
+		}
+		return -1, wf.UnitStatus{}
+	}
+
+	for _, mode := range []string{"wave_claimed", "unclaimed"} {
+		t.Run(mode, func(t *testing.T) {
+			for _, backend := range []string{"mem", "sqlite"} {
+				t.Run(backend, func(t *testing.T) {
+					def := buildDef("cancel-" + mode + "-" + backend)
+					now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+					var j wf.Journal
+					stateDir := t.TempDir()
+					if backend == "mem" {
+						j = wf.MemJournal()
+					} else {
+						j = wf.FileJournal(stateDir)
+					}
+					e := wf.NewEngine(j, wf.NewAdapters(), wf.EngineOptions{
+						Defs:      []*wf.Def{def},
+						Workspace: t.TempDir(),
+						StateRoot: stateDir,
+						RunID:     wf.RunID("cancel-" + mode + "-" + backend),
+						Clock:     func() time.Time { return now },
+					})
+					run, err := e.Run(def, nil, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					var ins []wf.Instruction
+					if mode == "wave_claimed" {
+						ins, err = e.Next(run, "")
+					} else {
+						ins, err = e.HandOut(run, 3)
+					}
+					if err != nil || len(ins) != 3 {
+						t.Fatalf("dispatch 3 = %v, %v", ins, err)
+					}
+					if mode == "unclaimed" {
+						now = now.Add(time.Second)
+						if _, err := e.PromptClaim(run, ins[0].Name, ins[0].Claim); err != nil {
+							t.Fatal(err)
+						}
+						if _, err := e.PromptClaim(run, ins[1].Name, ins[1].Claim); err != nil {
+							t.Fatal(err)
+						}
+					}
+
+					// item-0 succeeds at t=2s.
+					now = time.Date(2026, 6, 1, 12, 0, 2, 0, time.UTC)
+					if _, err := e.Done(run, ins[0].Name, wf.Submission{Output: json.RawMessage(`"ok"`)}); err != nil {
+						t.Fatal(err)
+					}
+
+					// item-1 fails at t=9s, cancelling item-2 via JournalChildSettled.
+					now = time.Date(2026, 6, 1, 12, 0, 9, 0, time.UTC)
+					if _, err := e.Failed(run, ins[1].Name, "boom"); err != nil {
+						t.Fatal(err)
+					}
+
+					st, err := e.Status(run)
+					if err != nil {
+						t.Fatal(err)
+					}
+					idx0, _ := unitIdxAndStatus(st.Units, ins[0].Name)
+					idx2, u2 := unitIdxAndStatus(st.Units, ins[2].Name)
+					if idx0 < 0 || idx2 < 0 {
+						t.Fatalf("missing units in Status: %+v", st.Units)
+					}
+					if u2.State != wf.UnitWithdrawn.String() {
+						t.Fatalf("%s item-2 state = %q, want %q", backend, u2.State, wf.UnitWithdrawn.String())
+					}
+					if idx2 >= idx0 {
+						t.Fatalf("%s item-2 (idx=%d, end=9s) must be ordered ahead of item-0 (idx=%d, end=2s); units=%+v", backend, idx2, idx0, st.Units)
+					}
+					if mode == "wave_claimed" && u2.Elapsed != 9*time.Second {
+						t.Fatalf("%s wave-claimed item-2 Elapsed = %v, want 9s", backend, u2.Elapsed)
+					}
+				})
+			}
+		})
 	}
 }

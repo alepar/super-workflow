@@ -46,8 +46,16 @@ func (o terminalOps[S]) execute(c *cycle, in *instance, n *node) error {
 		result = b
 	}
 	if in.ID == "" {
+		if err := c.retireRunningHeadless(); err != nil {
+			return err
+		}
 		c.killAllHeadless() // a child still running would outlive its run
-		return c.emit(in, JournalRunEnded, Accepted, RunEndedData{Terminal: n.name, Outcome: outcome, Result: result})
+		return c.emit(in, JournalRunEnded, Accepted, RunEndedData{
+			Terminal:         n.name,
+			Outcome:          outcome,
+			Result:           result,
+			CoordinatorFinal: c.captureCoordinatorFinal(),
+		})
 	}
 	// A child that delivers (a Success terminal, Partial or not) settled
 	// Accepted; any other terminal settles with the class of its last failed

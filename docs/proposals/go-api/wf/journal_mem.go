@@ -302,7 +302,7 @@ func (j *memJournal) loadCachedState(run RunID, def *Def, defHash string, _ Jour
 	return st, cachedFirst, cachedSeq, tail, true, nil
 }
 
-func (j *memJournal) saveCachedState(run RunID, st *runState, first JournalRecord, lastSeq int64, defHash string, roots PathRoots, dirtyIDs map[string]bool, allDirty bool) error {
+func (j *memJournal) saveCachedState(run RunID, st *runState, first JournalRecord, lastSeq int64, defHash string, roots PathRoots, dirtyIDs map[string]bool, allDirty bool, _ usageCacheDelta) error {
 	metaRaw, err := encodeRunMeta(st)
 	if err != nil {
 		return err
@@ -467,9 +467,9 @@ func (j *memJournal) unitHistoryEvents(run RunID, locked bool) ([]JournalRecord,
 	for i := range r.recs {
 		rec := r.recs[i]
 		switch rec.Kind {
-		case JournalHandedOut, JournalAttemptStarted, JournalMetadataAttached, JournalAttemptLost, JournalWithdrawn, JournalLateVote:
+		case JournalHandedOut, JournalAttemptStarted, JournalMetadataAttached, JournalAttemptLost, JournalWithdrawn, JournalLateVote, JournalHeadlessStarted, JournalChildSettled:
 			out = append(out, JournalRecord{Seq: rec.Seq, Kind: rec.Kind, Instance: rec.Instance, State: rec.State, Attempt: rec.Attempt, At: rec.At, Data: slices.Clone(rec.Data)})
-		case JournalAccepted, JournalRefused, JournalRouteOffCandidates, JournalPromptOffCandidates, JournalBackoffScheduled, JournalChildSettled:
+		case JournalAccepted, JournalRefused, JournalRouteOffCandidates, JournalPromptOffCandidates, JournalBackoffScheduled:
 			out = append(out, JournalRecord{Seq: rec.Seq, Kind: rec.Kind, Instance: rec.Instance, State: rec.State, Attempt: rec.Attempt, At: rec.At})
 		}
 	}
@@ -565,4 +565,22 @@ func (j *memJournal) artifactEvents(run RunID, _ JournalRecord, locked bool) ([]
 		}
 	}
 	return out, nil
+}
+
+func (j *memJournal) usageMaterializedState(run RunID, locked bool) (int64, bool, bool, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	r, err := j.runFor(run, locked)
+	if err != nil {
+		return 0, false, false, err
+	}
+	return r.recs[len(r.recs)-1].Seq, true, true, nil
+}
+
+func (j *memJournal) usageUnitsMatch(_ RunID, _ []UnitUsageRow, _ bool) (bool, error) {
+	return true, nil
+}
+
+func (j *memJournal) saveUsageTables(_ RunID, _ UsageReport, _ int64, _ bool) error {
+	return nil
 }

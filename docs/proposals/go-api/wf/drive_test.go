@@ -1,7 +1,9 @@
 package wf_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -179,5 +181,175 @@ func TestDriveAnswersOnlyADelegatedGate(t *testing.T) {
 		if j := e.journal(); strings.Contains(j, `"run_ended"`) {
 			t.Errorf("%s: the run ended", def)
 		}
+	}
+}
+
+func TestDriveStatusAndTailUseTailWindowWhileUsageReadsFullStream(t *testing.T) {
+	stateDir := t.TempDir()
+	ws := t.TempDir()
+	j := wf.FileJournal(stateDir)
+	d := singleStepHeadlessDef("drive-tail-window", "claude").Labels("worker")
+	p := newStreamProc()
+	opts := wf.EngineOptions{
+		Defs:            []*wf.Def{d},
+		RunID:           "r-tail",
+		StateRoot:       stateDir,
+		Workspace:       ws,
+		Harness:         "codex",
+		HeadlessProcess: p,
+		HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+			return wf.HarnessCheckedData{Available: true}
+		},
+	}
+	eng := wf.NewEngine(j, wf.NewAdapters(), opts).(*wf.Engine)
+	run, err := eng.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var driveOut bytes.Buffer
+	drv := &wf.RunDriver{
+		Run:         run,
+		Coordinator: wf.Coordinator{Harness: "codex", Session: "coord-tail"},
+		SingleShot:  true,
+		Out:         &driveOut,
+	}
+	state, err := drv.Step(eng)
+	if err != nil || state != wf.DriveGoing {
+		t.Fatalf("first Step = (%v, %v), want DriveGoing", state, err)
+	}
+
+	rs, err := eng.Status(run)
+	if err != nil || len(rs.Units) != 1 || rs.Units[0].Stream == "" {
+		t.Fatalf("Status = %+v, %v", rs, err)
+	}
+	unit := rs.Units[0]
+
+	// Write a >300 KiB multi-turn stream with an early byte-0 init model,
+	// early text message and turn-1 result usage/cost, >300 KiB of user
+	// tool_result padding, and a recent tool-only assistant event in the last
+	// 256 KiB tail window.
+	padLine := `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"` + strings.Repeat("z", 4096) + `"}]}}`
+	var lines []string
+	lines = append(lines,
+		`{"type":"system","subtype":"init","model":"claude-sonnet-4-6"}`,
+		`{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Early byte-0 message."}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":400,"cache_creation_input_tokens":100,"cache_read_input_tokens":2000,"output_tokens":50},"model_usage_since_last_result":{"claude-sonnet-4-6":{"costUSD":0.09}}}`,
+	)
+	for range 85 {
+		lines = append(lines, padLine)
+	}
+	lines = append(lines, `{"type":"assistant","message":{"id":"m2","content":[{"type":"tool_use","name":"Bash","input":{"command":"go test ./..."}}]}}`)
+	if err := os.WriteFile(unit.Stream, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step polls active status via ReadTailStream and renders the tail tool call.
+	driveOut.Reset()
+	state, err = drv.Step(eng)
+	if err != nil || state != wf.DriveGoing {
+		t.Fatalf("poll Step = (%v, %v), want DriveGoing", state, err)
+	}
+	if got := driveOut.String(); !strings.Contains(got, `tool: Bash {"command":"go test ./..."}`) {
+		t.Fatalf("RunDriver status missing tail tool call:\n%s", got)
+	}
+
+	// wf tail --json also uses ReadTailStream (256 KiB tail window: LastTool from tail,
+	// LastMessage empty because the only assistant text was >300 KiB earlier).
+	cfg := clConfig()
+	cfg.Defs = append(cfg.Defs, wf.Registration{Def: d})
+	var tailOut, tailErr bytes.Buffer
+	if code := wf.CLIWithEnv(cfg, []string{"tail", string(run), unit.Name, "--json", "--state-dir", stateDir}, &tailOut, &tailErr, func(string) string { return "" }); code != 0 {
+		t.Fatalf("wf tail exited %d: %s%s", code, tailOut.String(), tailErr.String())
+	}
+	var ut wf.UnitTail
+	if err := json.Unmarshal(tailOut.Bytes(), &ut); err != nil {
+		t.Fatal(err)
+	}
+	if ut.LastTool != `Bash {"command":"go test ./..."}` || ut.LastMessage != "" {
+		t.Fatalf("UnitTail from >300KiB stream = %+v, want tail LastTool and empty LastMessage", ut)
+	}
+
+	// Appending a >256 KiB tool_result line pushes the recent tool_use outside
+	// the 256 KiB tail window; ReadTailStream must fall back so neither
+	// RunDriver.status nor wf tail --json erases LastTool or LastMessage.
+	fHuge, err := os.OpenFile(unit.Stream, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fHuge.WriteString(`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"` + strings.Repeat("x", 300<<10) + `"}]}}` + "\n"); err != nil {
+		fHuge.Close()
+		t.Fatal(err)
+	}
+	fHuge.Close()
+
+	driveOut.Reset()
+	state, err = drv.Step(eng)
+	if err != nil || state != wf.DriveGoing {
+		t.Fatalf("poll Step after huge tool_result = (%v, %v), want DriveGoing", state, err)
+	}
+	if got := driveOut.String(); got != "" {
+		t.Fatalf("RunDriver status changed (erased LastTool) after >256KiB tool_result:\n%s", got)
+	}
+
+	tailOut.Reset()
+	tailErr.Reset()
+	if code := wf.CLIWithEnv(cfg, []string{"tail", string(run), unit.Name, "--json", "--state-dir", stateDir}, &tailOut, &tailErr, func(string) string { return "" }); code != 0 {
+		t.Fatalf("wf tail after huge tool_result exited %d: %s%s", code, tailOut.String(), tailErr.String())
+	}
+	var utHuge wf.UnitTail
+	if err := json.Unmarshal(tailOut.Bytes(), &utHuge); err != nil {
+		t.Fatal(err)
+	}
+	if utHuge.LastTool != `Bash {"command":"go test ./..."}` || utHuge.LastMessage != "Early byte-0 message." {
+		t.Fatalf("UnitTail after >256KiB tool_result = %+v, want preserved LastTool and LastMessage", utHuge)
+	}
+
+	// Append turn-2 completion, finish the unit, and verify Engine.Usage still
+	// reads from byte 0 (preserving byte-0 model and turn-1 + turn-2 tokens/cost).
+	f, err := os.OpenFile(unit.Stream, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","usage":{"input_tokens":100,"cache_creation_input_tokens":0,"cache_read_input_tokens":2500,"output_tokens":30},"model_usage_since_last_result":{"claude-sonnet-4-6":{"costUSD":0.03}}}` + "\n"); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	recs, err := wf.ReadJournal(stateDir, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claim string
+	for _, r := range recs {
+		if r.Kind != wf.JournalHandedOut {
+			continue
+		}
+		var hd wf.HandedOutData
+		if err := json.Unmarshal(r.Data, &hd); err != nil {
+			t.Fatal(err)
+		}
+		claim = hd.Token
+	}
+	if unit.State == "handed" {
+		if _, err := eng.PromptClaim(run, unit.Name, claim); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.live[unit.Pid] = false
+	if _, err := eng.Done(run, unit.Name, wf.Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := eng.Usage(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Total.TotalTokens != 680 || !rep.Total.CostReported || len(rep.Units) != 1 || rep.Units[0].Model != "claude-sonnet-4-6" {
+		t.Fatalf("Engine.Usage lost byte-0 stream telemetry: %+v", rep)
+	}
+	if diff := rep.Total.CostUSD - 0.12; diff < -1e-9 || diff > 1e-9 {
+		t.Fatalf("Total.CostUSD = %v, want 0.12", rep.Total.CostUSD)
 	}
 }

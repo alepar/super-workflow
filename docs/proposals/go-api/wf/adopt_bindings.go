@@ -368,13 +368,22 @@ func checkpointBefore(recs []JournalRecord, seq int64) int64 {
 
 // defNamed is the definition named name among d and its children.
 func defNamed(d *Def, name string) *Def {
-	if d.name == name {
-		return d
-	}
-	for _, ch := range d.children {
-		if found := defNamed(ch, name); found != nil {
-			return found
+	seen := map[*Def]bool{}
+	var walk func(*Def) *Def
+	walk = func(d *Def) *Def {
+		if d == nil || seen[d] {
+			return nil
 		}
+		seen[d] = true
+		if d.name == name {
+			return d
+		}
+		for _, ch := range d.childDefs() {
+			if found := walk(ch); found != nil {
+				return found
+			}
+		}
+		return nil
 	}
-	return nil
+	return walk(d)
 }

@@ -392,6 +392,8 @@ func (c *cycle) settledUnits(lastAt map[string]time.Time) []settledUnit {
 	byName := map[string]*info{}
 	var names []string
 	cur := map[string]string{} // instance -> the name of its open unit
+	nonMetaAt := map[string]time.Time{}
+	postEndMetaAt := map[string]time.Time{}
 	end := func(inst string, r JournalRecord, state UnitState) {
 		n := cur[inst]
 		if i := byName[n]; i != nil && !i.settled {
@@ -400,6 +402,9 @@ func (c *cycle) settledUnits(lastAt map[string]time.Time) []settledUnit {
 		delete(cur, inst)
 	}
 	for _, r := range c.queryUnitHistoryEvents() {
+		if !r.At.IsZero() && r.Kind != JournalMetadataAttached {
+			nonMetaAt[r.Instance] = r.At
+		}
 		switch r.Kind {
 		case JournalHandedOut, JournalAttemptStarted, JournalMetadataAttached, JournalAttemptLost, JournalWithdrawn, JournalLateVote, JournalHeadlessStarted:
 			d, err := decodeData(r)
@@ -429,6 +434,13 @@ func (c *cycle) settledUnits(lastAt map[string]time.Time) []settledUnit {
 					}
 				}
 			case *MetadataAttachedData:
+				if !r.At.IsZero() {
+					if d.State == UnitDone.String() || d.State == UnitFailed.String() || d.State == UnitWithdrawn.String() || d.State == "retired" {
+						postEndMetaAt[r.Instance] = r.At
+					} else {
+						nonMetaAt[r.Instance] = r.At
+					}
+				}
 				if i := byName[d.Name]; i != nil {
 					if d.Session != "" {
 						i.session = d.Session
@@ -468,8 +480,20 @@ func (c *cycle) settledUnits(lastAt map[string]time.Time) []settledUnit {
 			}
 		case JournalAccepted, JournalCompletedByObservation, JournalTransition:
 			end(r.Instance, r, UnitDone)
-		case JournalRefused:
+		case JournalRefused, JournalRouteOffCandidates, JournalPromptOffCandidates, JournalBackoffScheduled:
 			end(r.Instance, r, UnitFailed)
+		case JournalChildSettled:
+			if len(r.Data) > 0 {
+				if d, err := decodeData(r); err == nil {
+					if sd, ok := d.(*ChildSettledData); ok && !sd.Running {
+						st := UnitFailed
+						if sd.Cancelled {
+							st = UnitWithdrawn
+						}
+						end(sd.ID, r, st)
+					}
+				}
+			}
 		}
 	}
 	var out []settledUnit
@@ -482,7 +506,18 @@ func (c *cycle) settledUnits(lastAt map[string]time.Time) []settledUnit {
 			}
 			i.state = in.Unit.State
 			if !i.settled {
-				i.end = lastAt[i.inst]
+				if uu, ok := c.st.usageUnits[name]; ok && !uu.EndedAt.IsZero() {
+					i.end = uu.EndedAt
+				} else {
+					endAt := lastAt[i.inst]
+					if !postEndMetaAt[i.inst].IsZero() && !endAt.After(postEndMetaAt[i.inst]) {
+						endAt = nonMetaAt[i.inst]
+						if in.arrived.After(endAt) {
+							endAt = in.arrived
+						}
+					}
+					i.end = endAt
+				}
 			}
 		} else if !i.settled {
 			continue // a unit with no known end stays out of the settled list

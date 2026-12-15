@@ -185,9 +185,14 @@ type HeadlessProfile struct {
 	// subscription-only run refuses the harness.
 	SubscriptionLogin func(out []byte, exit int) bool
 	// Read reads the stdout stream HeadlessArgv's launch writes, at path
-	// stdout: how the child's turn ended and where it stopped. nil reads
-	// nothing.
+	// stdout, from byte 0: how the child's turn ended, where it stopped,
+	// and its accumulated token/cost usage. nil reads nothing.
 	Read func(stdout string) HeadlessReading
+	// ReadTail, when set, reads only the 256 KiB tail window of stdout for
+	// status and tail views (End, Detail, ResetsAt, LastTool, LastMessage),
+	// skipping byte-0 usage aggregation. ReadTailStream falls back to Read
+	// when ReadTail is nil.
+	ReadTail func(stdout string) HeadlessReading
 	// SystemFile says that HeadlessArgv passes HeadlessSpawn.SystemFile to
 	// the CLI as system-prompt text. false: the launch has no such channel,
 	// and the child gets its whole prompt on stdin.
@@ -206,6 +211,7 @@ var headlessProfiles = map[string]HeadlessProfile{
 			return ok && s.AuthMethod == claudeSubscription
 		},
 		Read:       claudeHeadlessRead,
+		ReadTail:   claudeHeadlessReadTail,
 		SystemFile: true,
 		Fork:       &HeadlessFork{SeedPrompt: claudeSeedPrompt, SeedOK: claudeSeedOK},
 	},
@@ -216,6 +222,7 @@ var headlessProfiles = map[string]HeadlessProfile{
 		Billing:           []string{"CODEX_API_KEY", "OPENAI_API_KEY"},
 		SubscriptionLogin: codexSubscriptionLogin,
 		Read:              codexHeadlessRead,
+		ReadTail:          codexHeadlessReadTail,
 	},
 }
 
@@ -256,6 +263,16 @@ func (p HeadlessProfile) ReadStream(stdout string) HeadlessReading {
 		return HeadlessReading{}
 	}
 	return p.Read(stdout)
+}
+
+// ReadTailStream reads the 256 KiB tail window of stdout via p.ReadTail
+// (falling back to p.ReadStream when p.ReadTail is nil), returning the zero
+// reading when the profile reads none.
+func (p HeadlessProfile) ReadTailStream(stdout string) HeadlessReading {
+	if p.ReadTail != nil {
+		return p.ReadTail(stdout)
+	}
+	return p.ReadStream(stdout)
 }
 
 // HeadlessFor is the named harness's Headless, or nil when it has none.

@@ -139,9 +139,10 @@ The engine guide's prompt template section has the full rules. Check the split w
   references used to route or join. Use `wf.NewArtifact` for bulky producer-owned files
   (passing `wf.Ref[T]` across `Sub`/`Map`/`SpawnGraph` boundaries) and `wf.NewRepoArtifact`
   for declared repository deliverables. Keep live mid-run state in the engine's SQLite
-  `run.db`, not in external trackers (`bd`, GitHub, Jira); reserve external tracker
-  adapters (`bd`) for workflow edges (reading launch parameters or optional end-of-run
-  marking such as `herdr-graph`).
+  `run.db` (which also materializes queryable `usage_units` and `usage_by_label` token and
+  reported cost tables for `wf usage` and SQL inspection), not in external trackers (`bd`,
+  GitHub, Jira); reserve external tracker adapters (`bd`) for workflow edges (reading launch
+  parameters or optional end-of-run marking such as `herdr-graph`).
 - **Write coordination:** Declare `Map` static writes with `Writes`, per-item writes with
   `ItemWrites`, and `SpawnGraph` per-node writes on `NodeSpec.Writes`. When steps or edge
   effects share a resource, create a lock with `d.Lock` and attach `wf.Hold` to the
@@ -180,7 +181,7 @@ before adopting a live journal.
 
 | Check | What to inspect |
 | --- | --- |
-| Lint and graph render | Run `d.Lint()`, `d.LintExec()` for executable arguments, and `d.LintSound()` for stops, refusal loops, and cycle bounds. `examples/tour/def_test.go` and `examples/spawngraph/def_test.go` also run `LintChecks` and `LintReachability`. Inspect with `go run ./cmd/workflow graph <def>`. |
+| Lint and graph render | Run `d.Lint()` (including `RuleLabel` / `"label-format"` validating `[a-z0-9][a-z0-9_-]*` on `.Labels(...)` across root and child definitions), `d.LintExec()` for executable arguments, and `d.LintSound()` for stops, refusal loops, and cycle bounds. `examples/tour/def_test.go` and `examples/spawngraph/def_test.go` also run `LintChecks` and `LintReachability`. Inspect with `go run ./cmd/workflow graph <def>` (which renders `labels=[...]` on labeled states). |
 | Journal relocation | `wftest.Check` runs `wf.CheckJournalRelocation`. Supply realistic roots and bound paths, fix any reported journal field, and re-run the consumer. |
 | Structure and hash | Compare baseline and candidate renders and hashes before adopting a live journal. |
 | Scripted paths and `SpawnGraph` | Drive representative results, adapter faults, and node outcomes (`wftest.SubmitAt`, `wftest.SubmitNode`, `wftest.FailNode`) into the real graph; assert route, terminal, dropped nodes, required evidence, and side effects. |

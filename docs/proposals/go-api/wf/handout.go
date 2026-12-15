@@ -47,6 +47,9 @@ type Coordinator struct {
 	// no more units than fit, the rest left for the next call. The JSON
 	// hand-out sets neither.
 	OutBytes, OutLines int
+	// Program marks a programmatic driver (such as wf drive) that invokes
+	// coordinator verbs without being an LLM coordinator session of its own.
+	Program bool
 }
 
 // childCap is how many children co runs at once: its declared count, else
@@ -290,7 +293,7 @@ func (c *cycle) bindSegment(co Coordinator) error {
 		}
 		// The record moves the segment's root (its fold), so the next call
 		// under co.Root matches and writes nothing: one record per change.
-		d := DegradedData{Kind: DegradedRootChanged, Root: co.Root, Cause: fmt.Sprintf("the coordinator's %s records root changed from %s to %s", bound, root, co.Root),
+		d := DegradedData{Kind: DegradedRootChanged, Session: co.Session, Root: co.Root, Cause: fmt.Sprintf("the coordinator's %s records root changed from %s to %s", bound, root, co.Root),
 			Action: "the run goes on: units handed out from here record the new root; a child claimed under the old one is still read there"}
 		if err := c.emitAs("", "", 0, JournalDegraded, 0, d); err != nil {
 			return err
@@ -310,7 +313,7 @@ func (c *cycle) bindSegment(co Coordinator) error {
 		// boundary verb re-issued with a corrected map opens a fresh segment.
 		return fmt.Errorf("%w (the segment is bound by %s): re-issue the boundary verb (wf resume, rewind or fork) with a corrected --model-map; never retry next", err, h)
 	}
-	if err := c.emitAs("", "", 0, JournalCoordinator, 0, CoordinatorData{Harness: co.Harness, Session: co.Session, Root: co.Root, SegmentStart: cur.Start, Models: &sm}); err != nil {
+	if err := c.emitAs("", "", 0, JournalCoordinator, 0, c.coordinatorRecordData(co, cur.Start, &sm)); err != nil {
 		return err
 	}
 	if err := c.checkChildHarnesses(h); err != nil {
@@ -398,10 +401,10 @@ func (c *cycle) knownCoordinator(session string) bool {
 
 // recordCoordinator journals a named session without driving the run.
 func (c *cycle) recordCoordinator(co Coordinator) error {
-	if co.Session == "" || c.st.lastCoordinator == co.Session {
+	if co.Session == "" || (c.st.lastCoordinator == co.Session && c.st.lastCoordProgram == co.Program) {
 		return nil
 	}
-	return c.emitAs("", "", 0, JournalCoordinator, 0, CoordinatorData{Harness: co.Harness, Session: co.Session, Root: co.Root})
+	return c.emitAs("", "", 0, JournalCoordinator, 0, c.coordinatorRecordData(co, 0, nil))
 }
 
 // meetCoordinator clears what earlier coordinators left, on every next from
@@ -416,6 +419,9 @@ func (c *cycle) recordCoordinator(co Coordinator) error {
 // An older session coming back clears nothing of a newer one's.
 func (c *cycle) meetCoordinator(co Coordinator) error {
 	if co.Session == "" {
+		if co.Program && c.st.activeCoord() != nil {
+			return c.emitAs("", "", 0, JournalCoordinator, 0, c.coordinatorRecordData(co, 0, nil))
+		}
 		return nil
 	}
 	if live, _ := c.liveCoordinator(co, c.admissionOf(co)); live != "" {

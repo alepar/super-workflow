@@ -223,6 +223,12 @@ func (a *Agent[S, O]) GitAuthority(g GitAuthority) *Agent[S, O] {
 	return a
 }
 
+// Labels attaches composable usage labels to this agent state.
+func (a *Agent[S, O]) Labels(labels ...string) *Agent[S, O] {
+	a.n.labels = append(a.n.labels, labels...)
+	return a
+}
+
 // Route chooses the next edge from the accepted output (free-form). The
 // candidates must list every edge fn may return: the walk never runs fn, so
 // render, hash and lint see the candidates and their effects, and the executor
@@ -685,6 +691,13 @@ func (s *Sub[S, I, R]) Observes(os ...Reader) *Sub[S, I, R] {
 // takes its Blocked route.
 func (s *Sub[S, I, R]) Retry(p RetryPolicy[S]) { s.k.retry = p.d }
 
+// Labels attaches composable usage labels to this Sub state, inherited by all
+// states in its spawned child instance.
+func (s *Sub[S, I, R]) Labels(labels ...string) *Sub[S, I, R] {
+	s.n.labels = append(s.n.labels, labels...)
+	return s
+}
+
 // ---------------------------------------------------------------- map
 
 // SiblingPolicy is the closed set of sibling-failure policies.
@@ -971,6 +984,13 @@ func (m *Map[S, I, K, R]) Join(p JoinPolicy, met, partial Edge[S]) *Map[S, I, K,
 	mu, pu := met.use(), partial.use()
 	m.k.join, m.k.met, m.k.partial = &p, &mu, &pu
 	m.n.routed = true
+	return m
+}
+
+// Labels attaches composable usage labels to this Map state, inherited by all
+// states in its spawned item child instances.
+func (m *Map[S, I, K, R]) Labels(labels ...string) *Map[S, I, K, R] {
+	m.n.labels = append(m.n.labels, labels...)
 	return m
 }
 

@@ -248,7 +248,7 @@ func familyStates(def *Def) map[Family][]Tier {
 				out[h.Family][h.Tier] = true
 			}
 		}
-		for _, ch := range d.children {
+		for _, ch := range d.childDefs() {
 			walk(ch)
 		}
 	}

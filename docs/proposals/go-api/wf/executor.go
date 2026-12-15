@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 )
 
@@ -937,10 +938,11 @@ type SubmittedData struct {
 // AcceptedData is the payload of accepted: the normalized output (agent) or
 // computed value (Computed), and the edge chosen for it.
 type AcceptedData struct {
-	Context  *CheckContexts `json:",omitempty"`
-	Output   json.RawMessage
-	Computed bool `json:",omitempty"`
-	Plan     EdgePlan
+	Context   *CheckContexts `json:",omitempty"`
+	Output    json.RawMessage
+	Computed  bool `json:",omitempty"`
+	Plan      EdgePlan
+	UnitUsage *UnitUsageSnapshot `json:",omitempty"`
 }
 
 // RejectedData is the payload of rejected: a token that is not the instance's
@@ -975,7 +977,8 @@ type RefusedData struct {
 	// Def.OnFailureAs (an Uncertain failure on the state's Blocked route);
 	// zero for the class's own route. Routed as Blocked, the reasons become
 	// the target's {blockedCause}, as on the Blocked route itself.
-	RoutedAs OutcomeClass `json:",omitempty"`
+	RoutedAs  OutcomeClass       `json:",omitempty"`
+	UnitUsage *UnitUsageSnapshot `json:",omitempty"`
 }
 
 // RecoveryView is a recovery instruction's evidence and choices: the unit,
@@ -1387,10 +1390,11 @@ type MigratedData struct {
 // RunEndedData is the payload of run_ended: the terminal reached and its
 // outcome.
 type RunEndedData struct {
-	Terminal string
-	Outcome  Outcome
-	Result   json.RawMessage `json:",omitempty"`
-	Cause    string          `json:",omitempty"` // why a run with no terminal stopped ("blocked: <cause>")
+	Terminal         string
+	Outcome          Outcome
+	Result           json.RawMessage           `json:",omitempty"`
+	Cause            string                    `json:",omitempty"` // why a run with no terminal stopped ("blocked: <cause>")
+	CoordinatorFinal *CoordinatorUsageSnapshot `json:",omitempty"`
 }
 
 // ChildSpawnedData is the payload of child_spawned: a Sub entry or a Map/SpawnGraph
@@ -1463,7 +1467,8 @@ type ChildSettledData struct {
 	// (PartialWhen): its Outcome is success or partial by that judgment. A
 	// delivered settle without it (a plain Success terminal, or one recorded
 	// before PartialWhen existed) reads "" through ChildOutcome.
-	Judged bool `json:",omitempty"`
+	Judged    bool               `json:",omitempty"`
+	UnitUsage *UnitUsageSnapshot `json:",omitempty"`
 }
 
 // childOutcome is what ChildOutcome reads for a settle: its outcome, or ""
@@ -1533,7 +1538,10 @@ type CoordinatorData struct {
 	// the tier -> model map the segment spawns with, resolved for its
 	// harness. A binding record without it is from before per-segment maps:
 	// the segment uses the start's Models, re-resolved for another harness.
-	Models *SegmentModels `json:",omitempty"`
+	Models    *SegmentModels            `json:",omitempty"`
+	Program   bool                      `json:",omitempty"`
+	Baseline  *CoordinatorUsageSnapshot `json:",omitempty"`
+	PrevFinal *CoordinatorUsageSnapshot `json:",omitempty"`
 }
 
 // SegmentModels is the tier -> model resolution one harness segment spawns
@@ -1606,7 +1614,8 @@ type BackoffScheduledData struct {
 	// what to fix before the retry.
 	Reasons []string `json:",omitempty"`
 	// ChildFailed marks a backoff the child's own failed verb scheduled.
-	ChildFailed bool `json:",omitempty"`
+	ChildFailed bool               `json:",omitempty"`
+	UnitUsage   *UnitUsageSnapshot `json:",omitempty"`
 }
 
 // HandedOutData is the payload of handed_out: the unit's name, the internal
@@ -1721,11 +1730,13 @@ type HeadlessSeedData struct {
 	Program   string // the CLI's executable, an absolute path
 	Home      string `json:",omitempty"` // the value of the CLI's login home variable, "" when unset
 	Session   string
-	Reserved  bool   `json:",omitempty"`
-	OK        bool   `json:",omitempty"`
-	Detail    string `json:",omitempty"`
-	Out       string `json:",omitempty"`
-	ErrLog    string `json:",omitempty"`
+	Reserved  bool           `json:",omitempty"`
+	OK        bool           `json:",omitempty"`
+	Detail    string         `json:",omitempty"`
+	Out       string         `json:",omitempty"`
+	ErrLog    string         `json:",omitempty"`
+	Labels    []string       `json:",omitempty"`
+	Usage     *harness.Usage `json:",omitempty"`
 }
 
 // HandOutSpawn is the model and effort a hand-out spawned its child with.
@@ -1778,7 +1789,8 @@ type MetadataAttachedData struct {
 	Tokens int `json:",omitempty"`
 	// Resolved marks metadata the engine found itself (the child's transcript
 	// by its claim token), not a sign of the child's life.
-	Resolved bool `json:",omitempty"`
+	Resolved  bool               `json:",omitempty"`
+	UnitUsage *UnitUsageSnapshot `json:",omitempty"`
 }
 
 // PromptFetchedData is the payload of prompt_fetched.
@@ -1840,7 +1852,8 @@ type AttemptLostData struct {
 	// Reason is LostCauseCap's exhaustion reason: the refused record that
 	// follows carries it, and a drive after a crash between the two
 	// journals that refusal (the fold keeps it pending).
-	Reason string `json:",omitempty"`
+	Reason    string             `json:",omitempty"`
+	UnitUsage *UnitUsageSnapshot `json:",omitempty"`
 }
 
 // Attempt-lost causes.
@@ -1859,8 +1872,9 @@ const (
 // WithdrawnData is the payload of withdrawn: a pending or handed unit that left
 // its source, or a seat freed by an early decide.
 type WithdrawnData struct {
-	Name   string
-	Reason string
+	Name      string
+	Reason    string
+	UnitUsage *UnitUsageSnapshot `json:",omitempty"`
 }
 
 // LateVoteData is the payload of late_vote: a started sibling's result after
@@ -1869,9 +1883,10 @@ type WithdrawnData struct {
 // tokens once, like a submission's.
 type LateVoteData struct {
 	Name       string
-	Output     json.RawMessage `json:",omitempty"`
-	Tokens     int             `json:",omitempty"`
-	Normalized string          `json:",omitempty"` // as SubmittedData.Normalized
+	Output     json.RawMessage    `json:",omitempty"`
+	Tokens     int                `json:",omitempty"`
+	Normalized string             `json:",omitempty"` // as SubmittedData.Normalized
+	UnitUsage  *UnitUsageSnapshot `json:",omitempty"`
 }
 
 // EffectStartedData is the payload of effect_started: the detached runner of a
@@ -1898,10 +1913,11 @@ type EffectStartedData struct {
 type RetriedData struct {
 	Child        string
 	Reason       string
-	Answer       string    `json:",omitempty"`
-	Plan         *EdgePlan `json:",omitempty"`
-	BlockedCause string    `json:",omitempty"`
-	ClassRoute   bool      `json:",omitempty"`
+	Answer       string             `json:",omitempty"`
+	Plan         *EdgePlan          `json:",omitempty"`
+	BlockedCause string             `json:",omitempty"`
+	ClassRoute   bool               `json:",omitempty"`
+	UnitUsage    *UnitUsageSnapshot `json:",omitempty"`
 }
 
 // RetryStop is the stop answer of an exhaustion halt (RetriedData.Answer).

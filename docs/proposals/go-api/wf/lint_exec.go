@@ -95,8 +95,8 @@ func execBinders(c *lintCtx) []execBinder {
 				}]()})
 			}
 		}
-		for _, ch := range d.children {
-			if ch != nil && ch.result != nil {
+		for _, ch := range d.childDefs() {
+			if ch.result != nil {
 				out = append(out, execBinder{d.name + " child " + ch.name + " result", ch.result})
 			}
 		}

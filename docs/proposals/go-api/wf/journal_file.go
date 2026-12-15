@@ -93,6 +93,7 @@ type fileRunLock struct {
 	f       *os.File
 	db      *sql.DB
 	roDB    *sql.DB
+	until   time.Time
 	claimed bool
 	torn    int64 // -1: none
 	// recorded is whether this lease wrote its holder record at
@@ -214,6 +215,10 @@ func (j *fileJournal) openLockedReadDB(run RunID, l *fileRunLock) (*sql.DB, erro
 func (j *fileJournal) runDir(run RunID) string { return filepath.Join(j.dir, "runs", string(run)) }
 
 func (j *fileJournal) Lock(run RunID) (func(), error) {
+	return j.lockBy(run, time.Time{})
+}
+
+func (j *fileJournal) lockBy(run RunID, by time.Time) (func(), error) {
 	if err := validRunID(run); err != nil {
 		return nil, err
 	}
@@ -223,7 +228,7 @@ func (j *fileJournal) Lock(run RunID) (func(), error) {
 	// Each Lock is its own lease: a yield takes the lock back into the same
 	// lease, and release lets go of this lease's lock only, never another
 	// call's that holds the run now.
-	l := &fileRunLock{}
+	l := &fileRunLock{until: by}
 	if err := j.acquire(run, l); err != nil {
 		return nil, err
 	}
@@ -269,8 +274,8 @@ func (j *fileJournal) acquire(run RunID, l *fileRunLock) error {
 		defer gate.Close() // closing the gate's only descriptor lets it go
 	}
 	deadline := time.Now().Add(fileLockWait)
-	if !j.until.IsZero() {
-		deadline = j.until
+	if u := earliestNonZero(j.until, l.until); !u.IsZero() {
+		deadline = u
 	}
 	start := time.Now()
 	printed := false
@@ -282,11 +287,28 @@ func (j *fileJournal) acquire(run RunID, l *fileRunLock) error {
 		fmt.Fprintf(j.progress, "waiting for the run: held by %s; this wait is normal and ends on its own, within %s, the most this call waits for the lock%s\n", heldBy(f), max(time.Until(deadline), 0).Round(time.Second), lockWaitTail(j.owner.Verb))
 	}
 	err = nil
-	if gate != nil {
-		err = flockWait(gate, deadline, start, waiting)
-	}
-	if err == nil {
-		err = flockWait(f, deadline, start, waiting)
+	if !time.Now().Before(deadline) {
+		// Non-blocking try: test the run lock first without seizing the
+		// turnstile gate so a best-effort try never forces an active
+		// multi-step writer to yieldTurn mid-cycle.
+		err = flockTry(f)
+		if err == nil && gate != nil {
+			if gerr := flockTry(gate); gerr != nil {
+				who := heldBy(f)
+				f.Close()
+				if !errors.Is(gerr, syscall.EWOULDBLOCK) {
+					return fmt.Errorf("lock run %s: %w", run, gerr)
+				}
+				return fmt.Errorf("%w: held by %s", ErrRunLocked, who)
+			}
+		}
+	} else {
+		if gate != nil {
+			err = flockWait(gate, deadline, start, waiting)
+		}
+		if err == nil {
+			err = flockWait(f, deadline, start, waiting)
+		}
 	}
 	if err != nil {
 		who := heldBy(f)
@@ -404,10 +426,48 @@ func flockWait(f *os.File, deadline, start time.Time, waiting func()) error {
 	}
 }
 
-// setLockDeadline makes every lock wait of j end at until, for a process
-// that must answer before its caller's tool call is cut off: the verb's
-// waits together, not each, stay under the limit. A journal that is not a
-// file journal is left as it is.
+func flockTry(f *os.File) error {
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		return err
+	}
+}
+
+func earliestNonZero(a, b time.Time) time.Time {
+	if a.IsZero() {
+		return b
+	}
+	if b.IsZero() || a.Before(b) {
+		return a
+	}
+	return b
+}
+
+// lockUntil is j.Lock(run) whose wait ends at by (or earlier when j already has
+// an earlier process-wide deadline). It never mutates j.until, so concurrent
+// callers across runs keep their own deadlines.
+func lockUntil(j Journal, run RunID, by time.Time) (func(), error) {
+	if by.IsZero() {
+		return j.Lock(run)
+	}
+	switch x := j.(type) {
+	case *fileJournal:
+		return x.lockBy(run, by)
+	case *rootedJournal:
+		return x.lockBy(run, by)
+	default:
+		return j.Lock(run)
+	}
+}
+
+// setLockDeadline makes every lock wait of j end at until, for a CLI process
+// initialized once before concurrent use that must answer before its caller's
+// tool call is cut off: the verb's waits together, not each, stay under the
+// limit. Per-call deadlines on a live Engine use lockUntil instead. A journal
+// that is not a file journal is left as it is.
 func setLockDeadline(j Journal, until time.Time) {
 	switch x := j.(type) {
 	case *fileJournal:

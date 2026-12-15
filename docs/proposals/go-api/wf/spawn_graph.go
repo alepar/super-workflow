@@ -313,6 +313,13 @@ func (g *SpawnGraph[S]) Join(p JoinPolicy, met, partial Edge[S]) *SpawnGraph[S] 
 	return g
 }
 
+// Labels attaches composable usage labels to this SpawnGraph state, inherited
+// by all states in its spawned template child instances.
+func (g *SpawnGraph[S]) Labels(labels ...string) *SpawnGraph[S] {
+	g.n.labels = append(g.n.labels, labels...)
+	return g
+}
+
 // ---------------------------------------------------------------- stepKind methods
 
 func (k *spawnGraphKind) syncChildren(d *Def) {

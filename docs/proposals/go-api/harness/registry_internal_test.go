@@ -204,8 +204,23 @@ func TestRegisteredHeadlessAdapterKeepsItsLaunchAndTakesAProfile(t *testing.T) {
 			t.Errorf("HeadlessBilling = %v", got)
 		}
 		p := HeadlessProfileFor("fake")
-		if p.SubscriptionLogin != nil || p.ReadStream("/nonexistent") != (HeadlessReading{}) {
+		if p.SubscriptionLogin != nil || p.ReadStream("/nonexistent") != (HeadlessReading{}) || p.ReadTailStream("/nonexistent") != (HeadlessReading{}) {
 			t.Errorf("a profile that sets neither proves a login or reads a stream: %+v", p)
+		}
+		fallbackOnly := HeadlessProfile{
+			Read: func(stdout string) HeadlessReading {
+				return HeadlessReading{LastMessage: "full:" + stdout, Tokens: 7}
+			},
+		}
+		if got := fallbackOnly.ReadTailStream("s"); got.LastMessage != "full:s" || got.Tokens != 7 {
+			t.Errorf("ReadTailStream without ReadTail must fall back to Read: %+v", got)
+		}
+		split := HeadlessProfile{
+			Read:     func(string) HeadlessReading { return HeadlessReading{LastMessage: "full", Tokens: 7} },
+			ReadTail: func(string) HeadlessReading { return HeadlessReading{LastMessage: "tail"} },
+		}
+		if split.ReadStream("s").LastMessage != "full" || split.ReadTailStream("s").LastMessage != "tail" || split.ReadTailStream("s").Tokens != 0 {
+			t.Errorf("split profile dispatch mismatch: full=%+v tail=%+v", split.ReadStream("s"), split.ReadTailStream("s"))
 		}
 		if err := RegisterHeadlessProfile("codex", HeadlessProfile{}); err == nil {
 			t.Error("RegisterHeadlessProfile after the registry was read must be refused")

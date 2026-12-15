@@ -61,7 +61,8 @@ type NextResult struct {
 	// childRunning is a started child of this coordinator in the result's
 	// snapshot. An offer alone does not establish that a child is running.
 	childRunning  bool
-	continuations *int // issued Stop decisions for an attached, ended run
+	continuations *int         // issued Stop decisions for an attached, ended run
+	usage         *UsageReport // grouped-by-label usage summary for an ended run
 }
 
 // BlockedView is a halt the run waits on a human for.
@@ -92,6 +93,33 @@ type StalledView struct {
 // once, the second in a row changes the question.
 const unprogressedAsk = 2
 
+// nextTerminalUsageMargin reserves wall-clock headroom at the end of a
+// blocking next for Engine.Usage and terminal output before NextWait's
+// timeout or the CLI's lockDeadline expires.
+const nextTerminalUsageMargin = 250 * time.Millisecond
+
+func clampNextDeadline(a, b time.Time) time.Time {
+	switch {
+	case a.IsZero():
+		return b
+	case b.IsZero() || a.Before(b):
+		return a
+	default:
+		return b
+	}
+}
+
+func nextTerminalDrainBudget(deadline time.Time) time.Duration {
+	if deadline.IsZero() {
+		return headlessExitDrainBound
+	}
+	remaining := time.Until(deadline) - nextTerminalUsageMargin
+	if remaining <= 0 {
+		return 0
+	}
+	return min(headlessExitDrainBound, remaining)
+}
+
 // NextWait is next <n> --wait (C1): the one call of the coordinator's loop.
 // It hands out up to n units to co and returns as soon as the run has
 // something for the coordinator: units to spawn, a human gate or manual
@@ -100,9 +128,19 @@ const unprogressedAsk = 2
 // ready (C2a), and neither is a wait state or a running command, which the
 // engine drives itself. Otherwise it blocks until timeout and reports it.
 func (e *Engine) NextWait(run RunID, n int, co Coordinator, timeout time.Duration) (NextResult, error) {
+	started := time.Now()
 	if timeout <= 0 {
-		timeout = capWait(DefaultNextWait)
+		if co.Wait > 0 {
+			timeout = capWait(co.Wait)
+		} else {
+			timeout = capWait(DefaultNextWait)
+		}
 	}
+	var j Journal
+	if e != nil {
+		j = e.j
+	}
+	deadline := clampNextDeadline(started.Add(timeout), lockDeadline(j))
 	// The admitted session is live while next blocks.
 	var release func()
 	var stop chan struct{}
@@ -119,7 +157,7 @@ func (e *Engine) NextWait(run RunID, n int, co Coordinator, timeout time.Duratio
 	claimedAtStart := -1
 	for {
 		var res NextResult
-		var done bool
+		var done, ended bool
 		var next, now time.Time
 		var changed <-chan struct{}
 		err := e.withCoordinatorNext(run, co, func(c *cycle) error {
@@ -162,6 +200,7 @@ func (e *Engine) NextWait(run RunID, n int, co Coordinator, timeout time.Duratio
 			// next 0 asks for no units: one pass, nothing to wait for.
 			done = n == 0 || len(res.Instructions) > 0 || res.Blocked != nil || len(res.Stalled) > 0 || res.Freed
 			if done {
+				ended = c.st.ended
 				if c.st.ended && c.st.turn != nil {
 					res.continuations = &c.st.turn.count
 				}
@@ -196,6 +235,12 @@ func (e *Engine) NextWait(run RunID, n int, co Coordinator, timeout time.Duratio
 		case err != nil:
 			return NextResult{}, err
 		case done:
+			if ended {
+				e.DrainEndedHeadless(run, nextTerminalDrainBudget(deadline))
+				if rep, uerr := e.Usage(run); uerr == nil {
+					res.usage = &rep
+				}
+			}
 			return res, nil
 		}
 		var wake <-chan time.Time
@@ -383,6 +428,10 @@ func RenderNext(r NextResult, harnessName string, l func(verb string, args ...st
 			if in.Counts != "" {
 				fmt.Fprintf(&b, "  %s%s\n", NextCountsLead, in.Counts)
 			}
+			if r.usage != nil && (r.usage.Total.UnitCount > 0 || r.usage.CoordinatorPartial) {
+				b.WriteString("  Usage by label:\n")
+				writeIndentedLines(&b, "    ", RenderUsage(*r.usage))
+			}
 			if in.Resume != "" {
 				fmt.Fprintf(&b, "  To resume this run later, run:\n  %s\n", in.Resume)
 			}
@@ -454,6 +503,24 @@ func RenderNext(r NextResult, harnessName string, l func(verb string, args ...st
 
 func indent(s string) string {
 	return "  " + strings.ReplaceAll(strings.TrimRight(s, "\n"), "\n", "\n  ")
+}
+
+func writeIndentedLines(b *strings.Builder, prefix, text string) {
+	atLineStart := true
+	for i := 0; i < len(text); i++ {
+		if atLineStart {
+			b.WriteString(prefix)
+			atLineStart = false
+		}
+		ch := text[i]
+		b.WriteByte(ch)
+		if ch == '\n' {
+			atLineStart = true
+		}
+	}
+	if !atLineStart {
+		b.WriteByte('\n')
+	}
 }
 
 func hasAgent(ins []Instruction) bool {

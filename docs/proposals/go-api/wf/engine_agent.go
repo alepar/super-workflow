@@ -352,6 +352,7 @@ func (o agentOps[S, O]) promptText(c *cycle, in *instance, n *node) (string, boo
 			if err != nil {
 				return "", false, err
 			}
+			rd.UnitUsage = c.captureUnitUsage(in, in.Unit, 0, true)
 			return "", false, c.emit(in, JournalPromptOffCandidates, Blocked, PromptOffCandidatesData{
 				Returned: ref, Candidates: p.candidates, RefusedData: rd,
 			})
@@ -639,7 +640,12 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 		if raw, err = c.citationsMarked(raw); err != nil {
 			return SubmitResult{}, err
 		}
-		if err := c.emit(in, JournalAccepted, Accepted, AcceptedData{Output: raw, Plan: plan, Context: contexts}); err != nil {
+		if err := c.emit(in, JournalAccepted, Accepted, AcceptedData{
+			Output:    raw,
+			Plan:      plan,
+			Context:   contexts,
+			UnitUsage: c.captureUnitUsage(in, in.Unit, s.Tokens, true),
+		}); err != nil {
 			return SubmitResult{}, err
 		}
 		return SubmitResult{Class: Accepted}, nil
@@ -666,7 +672,12 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 	if raw, err = c.citationsMarked(raw); err != nil {
 		return SubmitResult{}, err
 	}
-	if err := c.emit(in, JournalAccepted, Accepted, AcceptedData{Output: raw, Plan: plan, Context: contexts}); err != nil {
+	if err := c.emit(in, JournalAccepted, Accepted, AcceptedData{
+		Output:    raw,
+		Plan:      plan,
+		Context:   contexts,
+		UnitUsage: c.captureUnitUsage(in, in.Unit, s.Tokens, true),
+	}); err != nil {
 		return SubmitResult{}, err
 	}
 	return SubmitResult{Class: Accepted}, nil

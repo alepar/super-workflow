@@ -190,6 +190,50 @@ func TestAgyUsage(t *testing.T) {
 		if got != c.want || ok != c.ok {
 			t.Errorf("%s: Usage = %d, %v; want %d, %v", c.name, got, ok, c.want, c.ok)
 		}
+		detail, detailOK := For("agy").(UsageDetailer).UsageDetail(c.path)
+		if detailOK != c.ok || int(detail.TotalTokens) != c.want {
+			t.Errorf("%s: UsageDetail = (%+v, %v), want TotalTokens=%d, ok=%v", c.name, detail, detailOK, c.want, c.ok)
+		}
+	}
+
+	// Verify structured fields on edge fixture and synthetic multi-step transcript.
+	trailing, ok := For("agy").(UsageDetailer).UsageDetail(agyEdge("trailing-call"))
+	wantTrailing := Usage{
+		InputTokens:     100,
+		OutputTokens:    20,
+		CacheReadTokens: 5000,
+		TotalTokens:     120,
+		CostUSD:         0,
+		CostReported:    false,
+		UnpricedTurns:   1,
+		Model:           "gemini-3.8-flash-low",
+		Harness:         "agy",
+	}
+	if !ok || trailing != wantTrailing {
+		t.Fatalf("trailing-call UsageDetail = (%+v, %v), want (%+v, true)", trailing, ok, wantTrailing)
+	}
+
+	multi := filepath.Join(t.TempDir(), "multi.jsonl")
+	agyWrite(t, multi, []byte(strings.Join([]string{
+		`{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","model":"ignored-system-model","content":"hi"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-3.8-flash-low","input_tokens":400,"cache_read_tokens":1200,"cache_write_tokens":999,"thinking_tokens":888,"cost_usd":1.23,"output_tokens":60}`,
+		`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","model":"ignored-generic-model","input_tokens":999,"output_tokens":999}`,
+		`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":{"id":"gemini-4-carbon-high"},"input_tokens":500,"cache_read_tokens":2800,"costUSD":4.56,"output_tokens":90}`,
+	}, "\n")+"\n"))
+	gotMulti, ok := For("agy").(UsageDetailer).UsageDetail(multi)
+	wantMulti := Usage{
+		InputTokens:     900,
+		OutputTokens:    150,
+		CacheReadTokens: 4000,
+		TotalTokens:     1050,
+		CostUSD:         0,
+		CostReported:    false,
+		UnpricedTurns:   2,
+		Model:           "gemini-4-carbon-high",
+		Harness:         "agy",
+	}
+	if !ok || gotMulti != wantMulti {
+		t.Fatalf("multi UsageDetail = (%+v, %v), want (%+v, true)", gotMulti, ok, wantMulti)
 	}
 }
 

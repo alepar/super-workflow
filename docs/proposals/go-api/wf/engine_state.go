@@ -93,7 +93,8 @@ type runState struct {
 	// units: a later session replaced every earlier one.
 	coordOrder map[string]int
 	// lastCoordinator is the latest named drive recorded in journal order.
-	lastCoordinator string
+	lastCoordinator  string
+	lastCoordProgram bool
 	// childSessions identifies sessions named by the run's own child offers.
 	childSessions map[string]bool
 	// refusedChildSessions tracks self-caller refusals in the current segment.
@@ -126,6 +127,15 @@ type runState struct {
 	// detach is the lowest detach mode any intent launched on: a step-down is
 	// sticky for the run.
 	detach string
+
+	// Usage harvesting and coordinator diff state, folded purely from journal
+	// records and round-tripped in cachedRunMeta (sqliteCacheVersion >= 2).
+	usageUnits      map[string]foldedUnitUsage
+	usageOrder      []string
+	retiredHeadless map[string]HeadlessStartedData
+	coordSpans      []coordUsageSpan
+	activeCoordSpan int
+	endedAt         time.Time
 }
 
 // instance is one running copy of a definition: the run itself ("") or a Sub
@@ -581,6 +591,12 @@ func (st *runState) apply(r JournalRecord) error {
 		if !d.Computed {
 			in.acceptCoverage(r.State)
 			in.acceptHarness(r.State, st.unitHarness(in.Unit))
+			st.recordRetiredHeadless(in.Unit)
+			if d.UnitUsage != nil {
+				st.recordUnitUsage(*d.UnitUsage, r.At, false)
+			} else {
+				st.recordLegacyUnitUsage(in, in.Unit, r.State, r.At)
+			}
 		}
 		if u := in.Unit; u != nil && !u.State.terminal() && u.Bound != "" {
 			st.initIndex()
@@ -601,11 +617,11 @@ func (st *runState) apply(r JournalRecord) error {
 		in.Refusals++
 		in.RefusalFP, in.LastRefusal = d.Fingerprint, d.Reasons
 	case *RefusedData:
-		in.failed(st, r.Class, *d)
+		in.failed(st, r.Class, *d, r.State, r.At)
 	case *RouteOffCandidatesData:
-		in.failed(st, r.Class, d.RefusedData)
+		in.failed(st, r.Class, d.RefusedData, r.State, r.At)
 	case *PromptOffCandidatesData:
-		in.failed(st, r.Class, d.RefusedData)
+		in.failed(st, r.Class, d.RefusedData, r.State, r.At)
 	case *CleanupDeferredData:
 		if st.cleanups == nil {
 			st.cleanups = map[int64]queuedCleanup{}
@@ -657,7 +673,7 @@ func (st *runState) apply(r JournalRecord) error {
 			in.Pending.Open, in.Pending.OpenEffect, in.Pending.OpenRerun = 0, EffectData{}, nil
 			in.Pending.Done++
 			if !d.Applied {
-				in.settledNotApplied(st, d)
+				in.settledNotApplied(st, d, r.State, r.At)
 			}
 		case in.Cmd != nil && in.Cmd.Seq == d.Intent && in.Cmd.Result == nil:
 			if d.Applied {
@@ -668,7 +684,7 @@ func (st *runState) apply(r JournalRecord) error {
 				}
 				in.Cmd.Result = &EffectResultData{Intent: d.Intent, OK: true, Outcome: "settled", Result: res}
 			} else {
-				in.settledNotApplied(st, d)
+				in.settledNotApplied(st, d, r.State, r.At)
 			}
 		}
 	case *ObservedData:
@@ -742,6 +758,12 @@ func (st *runState) apply(r JournalRecord) error {
 		in.reissue()
 	case *BackoffScheduledData:
 		if u := in.Unit; u != nil && !u.State.terminal() {
+			st.recordRetiredHeadless(u)
+			if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
+				st.recordUnitUsage(*d.UnitUsage, r.At, false)
+			} else {
+				st.recordLegacyUnitUsage(in, u, r.State, r.At)
+			}
 			if d.ChildFailed {
 				st.noteFailedClaim(u, d.Class, d.Reasons)
 			}
@@ -812,6 +834,10 @@ func (st *runState) apply(r JournalRecord) error {
 		}
 		if r.Instance == "" {
 			st.ended, st.outcome, st.term = true, d.Outcome, d.Terminal
+			st.endedAt = r.At
+			if d.CoordinatorFinal != nil && d.CoordinatorFinal.Known && d.CoordinatorFinal.Session != "" {
+				st.applyCoordinatorFinal(*d.CoordinatorFinal, r.At)
+			}
 		}
 	case *ChildSpawnedData:
 		parent := st.insts[r.Instance]
@@ -925,8 +951,24 @@ func (st *runState) apply(r JournalRecord) error {
 		case d.Running:
 			// Settled for the join, attempt still running: the unit stays live.
 		case d.Cancelled:
+			if u := child.Unit; u != nil && !u.State.terminal() {
+				st.recordRetiredHeadless(u)
+				if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
+					st.recordUnitUsage(*d.UnitUsage, r.At, false)
+				} else {
+					st.recordLegacyUnitUsage(child, u, child.Cur, r.At)
+				}
+			}
 			child.endUnit(st, UnitWithdrawn)
 		default:
+			if u := child.Unit; u != nil && !u.State.terminal() {
+				st.recordRetiredHeadless(u)
+				if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
+					st.recordUnitUsage(*d.UnitUsage, r.At, false)
+				} else {
+					st.recordLegacyUnitUsage(child, u, child.Cur, r.At)
+				}
+			}
 			child.endUnit(st, UnitFailed)
 		}
 		if !child.BudgetStopped {
@@ -958,6 +1000,14 @@ func (st *runState) apply(r JournalRecord) error {
 		if in.heldUnit() != nil {
 			// A released hold: the held attempt ends failed and the next is queued,
 			// with no retry spent.
+			if u := in.Unit; u != nil && !u.State.terminal() {
+				st.recordRetiredHeadless(u)
+				if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
+					st.recordUnitUsage(*d.UnitUsage, r.At, false)
+				} else {
+					st.recordLegacyUnitUsage(in, u, r.State, r.At)
+				}
+			}
 			in.endUnit(st, UnitFailed)
 			in.reissue()
 			break
@@ -1059,6 +1109,9 @@ func (st *runState) apply(r JournalRecord) error {
 		st.noteCoordinator(d.Session)
 		if d.Session != "" {
 			st.lastCoordinator = d.Session
+			st.lastCoordProgram = d.Program
+		} else if d.Program {
+			st.lastCoordProgram = true
 		}
 		if cur := st.segment(); cur != nil && cur.Harness == "" && d.Session != "" && (d.SegmentStart == 0 || d.SegmentStart == cur.Start) {
 			// J1: the segment's first coordinator call binds it, harness and
@@ -1067,6 +1120,7 @@ func (st *runState) apply(r JournalRecord) error {
 			cur.Harness, cur.Root, cur.Session = normalizeHarness(d.Harness), d.Root, d.Session
 			cur.models = d.Models
 		}
+		st.foldCoordinatorData(*d, r.At)
 	case *WorldSnapshotData:
 	// Checkpoint metadata does not change workflow state.
 	case *RewoundData:
@@ -1100,6 +1154,7 @@ func (st *runState) apply(r JournalRecord) error {
 		}
 		st.openSegment(r.Seq, cause)
 		st.segment().mapGiven = data.(*RewoundData).ModelMap
+		st.clearUnfinalizedCoordOnRewind()
 
 	case *NoteData:
 		// Free text, except a fork's note of its source's segment binding:
@@ -1111,6 +1166,7 @@ func (st *runState) apply(r JournalRecord) error {
 		// An audit record: nothing to fold.
 	case *HeadlessSeedData:
 		st.seeds = append(st.seeds, *d)
+		st.foldHeadlessSeedUsage(*d, r.At)
 	case *HarnessCheckedData:
 		if st.harnessChecks == nil {
 			st.harnessChecks = map[string]HarnessCheckedData{}
@@ -1132,6 +1188,14 @@ func (st *runState) apply(r JournalRecord) error {
 			// The coordinator moved: later callers are checked against the
 			// root it is under now, not the one the segment was bound under.
 			cur.Root = d.Root
+			switch {
+			case d.Session != "":
+				st.updateCoordRoot(d.Session, d.Root, r.At)
+			case st.lastCoordinator != "":
+				st.updateCoordRoot(st.lastCoordinator, d.Root, r.At)
+			case cur.Session != "":
+				st.updateCoordRoot(cur.Session, d.Root, r.At)
+			}
 		}
 		if in != nil && d.Kind == DegradedUnstarted {
 			// The evidence a re-list of the same offer compares with.
@@ -1193,7 +1257,7 @@ func (st *runState) apply(r JournalRecord) error {
 }
 
 func (d *Def) child(name string) *Def {
-	for _, c := range d.children {
+	for _, c := range d.childDefs() {
 		if c.name == name {
 			return c
 		}
@@ -1275,9 +1339,9 @@ func (in *instance) reissue() {
 
 // settledNotApplied folds the decision a not-applied settlement journaled
 // with it: a free re-issue (Reissued), a fallback edge or a halt.
-func (in *instance) settledNotApplied(st *runState, d *EffectSettledData) {
+func (in *instance) settledNotApplied(st *runState, d *EffectSettledData, state string, at time.Time) {
 	if d.Refused != nil {
-		in.failed(st, Blocked, *d.Refused)
+		in.failed(st, Blocked, *d.Refused, state, at)
 		in.Reissued = in.Reissued || d.Reissued
 		return
 	}
@@ -1412,7 +1476,7 @@ var settledRunResult = json.RawMessage(`{"Exit":0,"Stdout":"","Stderr":""}`)
 
 // failed folds a failed attempt the Engine already decided: a fallback edge, a
 // halt or a re-issue.
-func (in *instance) failed(st *runState, class OutcomeClass, d RefusedData) {
+func (in *instance) failed(st *runState, class OutcomeClass, d RefusedData, state string, at time.Time) {
 	in.LastFail = class
 	in.CapPending = ""
 	blocked := in.LastBlocked
@@ -1420,8 +1484,16 @@ func (in *instance) failed(st *runState, class OutcomeClass, d RefusedData) {
 	if class == Stale && d.Plan == nil && !d.Halt && !d.Spent {
 		in.Stales++
 	}
-	if u := in.Unit; u != nil && !u.State.terminal() && d.ChildFailed {
-		st.noteFailedClaim(u, class, d.Reasons)
+	if u := in.Unit; u != nil && !u.State.terminal() {
+		st.recordRetiredHeadless(u)
+		if d.UnitUsage != nil {
+			st.recordUnitUsage(*d.UnitUsage, at, false)
+		} else {
+			st.recordLegacyUnitUsage(in, u, state, at)
+		}
+		if d.ChildFailed {
+			st.noteFailedClaim(u, class, d.Reasons)
+		}
 	}
 	in.endUnit(st, UnitFailed)
 	if d.Submitted {

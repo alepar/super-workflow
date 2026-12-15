@@ -193,8 +193,9 @@ func runFanoutJob(job fanoutJob, timeout time.Duration, start fanoutStarter) fan
 
 func collectFanoutEvidence(result *fanoutResult, records []JournalRecord, after int64, executable string) {
 	type transcript struct{ path, harness string }
+	type coordKey struct{ harness, session, root string }
 	children := map[string]transcript{}
-	coordinators := map[CoordinatorData]bool{}
+	coordinators := map[coordKey]bool{}
 	for _, record := range records {
 		if record.Seq <= after {
 			continue
@@ -203,7 +204,7 @@ func collectFanoutEvidence(result *fanoutResult, records []JournalRecord, after 
 		case JournalCoordinator:
 			var coordinator CoordinatorData
 			if json.Unmarshal(record.Data, &coordinator) == nil && coordinator.Session != "" {
-				coordinators[coordinator] = true
+				coordinators[coordKey{coordinator.Harness, coordinator.Session, coordinator.Root}] = true
 			}
 		case JournalAttemptStarted:
 			var d AttemptStartedData
@@ -236,13 +237,13 @@ func collectFanoutEvidence(result *fanoutResult, records []JournalRecord, after 
 	result.Coordinator = harness.CoordinatorEvidence{Known: len(coordinators) > 0, ChildVerbs: map[string]int{}}
 	for coordinator := range coordinators {
 		path, n, ok := "", 0, false
-		if t, has := harness.For(coordinator.Harness).(harness.Telemetry); has {
-			path = t.CoordinatorTranscript(coordinator.Root, coordinator.Session)
+		if t, has := harness.For(coordinator.harness).(harness.Telemetry); has {
+			path = t.CoordinatorTranscript(coordinator.root, coordinator.session)
 			n, ok = t.Usage(path)
 		}
 		coTokens += n
 		coKnown = coKnown && ok
-		evidence := harness.InspectCoordinator(path, coordinator.Harness, executable)
+		evidence := harness.InspectCoordinator(path, coordinator.harness, executable)
 		result.Coordinator.Known = result.Coordinator.Known && evidence.Known
 		result.Coordinator.Calls += evidence.Calls
 		for verb, n := range evidence.ChildVerbs {

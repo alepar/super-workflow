@@ -244,7 +244,7 @@ What it prints, one entry per line, each with the rule that applies to it:
 | `stalled <name>: its child ... has shown the engine no sign of life since <time>. Is it still running?` | look at that child with your own harness, without stopping it, then run the `heartbeat active` line, or `heartbeat died` only for a confirmed exit; if you cannot tell, run neither and run `next` again: it waits for a sign of life or the recheck, then asks again (section 8) |
 | `stalled <name>: you answered active <n> times in a row, and its child ... showed the engine no progress in between.` | look in that child's own thread: work you saw since the last question, `heartbeat active <name> --note '<what you saw>'`; a pending prompt, resolve it and `heartbeat active`; an error or a confirmed exit, `heartbeat died`; cannot tell, run neither and `next` again; when the recheck asks again and you still cannot tell, `heartbeat died` (section 8) |
 | `stopped:` | the run was stopped (section 9): start nothing, report it, quoting the text and the totals line under it, and end the session (exit 7) |
-| `ended: <terminal>, outcome <outcome>` | the run is over: write your final report now, quoting this line and the totals line under it (exit 7) |
+| `ended: <terminal>, outcome <outcome>` | the run is over: write your final report now, quoting this line and the totals line under it (exit 7); when the run recorded usage, an indented `Usage by label:` summary table follows under `ended:` |
 | `not started yet: <unit> was offered to you earlier ...` | heads a unit you were offered and never started. Under a new claim: start its child again, however often it comes back; a second child that starts is told the unit is taken. When the line says it is the same offer under the same claim: start its child again only if its earlier start is no longer running, since two children of it would both do the work (section 4) |
 | `offered <k>: ...` or `start as many of these ...` | how many to start of the spawn lines under it (with `n` left out) |
 | `a child finished` | a child settled and ready units wait beyond your `n`: run next again |
@@ -1681,6 +1681,15 @@ data.
 route, deciding checks and effect records. The unit name remains usable after
 it finishes. `workflow journal <run>` emits JSON Lines with numeric `Kind` and
 `Class` fields plus readable `KindName` and `ClassName` fields.
+
+`workflow usage <run> [--json]` (also `workflow usage --run-id <run> [--json]`,
+or `./super wf usage [--run-id <run>] [--json]`) prints token and reported USD
+cost totals grouped by label, with an inclusive row per label, a deduped
+`TOTAL` row, and a note when any transcript lacked a reported cost or when a
+coordinator usage is partial (baseline unavailable, or transcript rotated or
+compacted) (`--json` prints the `UsageReport`
+with `byLabel`, `total` and per-attempt `units`). Like `status`, it works on
+live and ended runs and is open to operators, coordinators and children.
 
 ### A coordinator verb that ends on an error
 

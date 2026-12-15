@@ -463,6 +463,8 @@ var wiProbes = map[string]wiProbe{
 	"retry --stop":                 {"exhausted", "retry w1 --stop", "retry w1"},
 	"status --json":                {"agent", "status w1 --json", "status w1"},
 	"lock --json":                  {"agent", "lock w1 --json", "lock w1"},
+	"usage --json":                 {"ended", "usage w1 --json", "usage w1"},
+	"usage --run-id":               {"ended", "usage --run-id w1", "usage --run-id w2"},
 	"heartbeat --session":          {"claimed", "heartbeat w1 died --session s1", "heartbeat w1 died"},
 	"heartbeat --note":             {"claimed", "heartbeat w1 active {name} --note seen", "heartbeat w1 active {name}"},
 

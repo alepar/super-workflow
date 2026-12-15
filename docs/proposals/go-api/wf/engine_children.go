@@ -140,7 +140,10 @@ func successful(ch *instance) bool {
 // settleChild journals child_settled for a child that has no terminal result.
 func (c *cycle) settleChild(parent, ch *instance, class OutcomeClass) error {
 	return c.emitAs(parent.ID, ch.Spawner, ch.Attempt, JournalChildSettled, class, ChildSettledData{
-		ID: ch.ID, State: ch.Spawner, Class: class,
+		ID:        ch.ID,
+		State:     ch.Spawner,
+		Class:     class,
+		UnitUsage: c.captureUnitUsage(ch, ch.Unit, 0, true),
 	})
 }
 
@@ -180,8 +183,13 @@ func (c *cycle) cancelTree(parent, ch *instance) error {
 	if _, err := c.checkOpen(ch); err != nil {
 		return err
 	}
+	c.killHeadless(ch.Unit)
 	return c.emitAs(parent.ID, ch.Spawner, ch.Attempt, JournalChildSettled, Rejected, ChildSettledData{
-		ID: ch.ID, State: ch.Spawner, Class: Rejected, Cancelled: true,
+		ID:        ch.ID,
+		State:     ch.Spawner,
+		Class:     Rejected,
+		Cancelled: true,
+		UnitUsage: c.captureUnitUsage(ch, ch.Unit, 0, true),
 	})
 }
 
@@ -531,6 +539,26 @@ func (o mapOps[S, I, K, R]) settleLoser(c *cycle, in, ch *instance, early bool) 
 		}
 	}
 	return c.cancelTree(in, ch)
+}
+
+// withdrawSettledUnit retires an early-settled child's still-claimed unit when
+// its child stops without a late done or failed (child exit, died report, or a
+// headless process stopped at RunEnded), stopping any headless child and
+// harvesting its usage.
+func (c *cycle) withdrawSettledUnit(in *instance, reason string) error {
+	if in == nil || !in.Settled {
+		return nil
+	}
+	u := in.Unit
+	if u == nil || !u.State.claimed() {
+		return nil
+	}
+	c.killHeadless(u)
+	return c.emit(in, JournalWithdrawn, 0, WithdrawnData{
+		Name:      u.Name,
+		Reason:    reason,
+		UnitUsage: c.captureUnitUsage(in, u, 0, false),
+	})
 }
 
 // failParent fails the Map state after cancelling every child still active, so

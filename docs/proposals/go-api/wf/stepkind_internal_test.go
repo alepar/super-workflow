@@ -163,6 +163,167 @@ func TestStepKindMultiTemplate(t *testing.T) {
 	}
 }
 
+func TestStepKindChildDefsWalkers(t *testing.T) {
+	type runOpts struct {
+		Enabled bool
+	}
+	type childIn struct {
+		Task string `json:"task"`
+	}
+	type childRes struct {
+		Summary string `json:"summary"`
+	}
+	type childTierStep struct{}
+	type childModelStep struct{}
+	type childDone struct{}
+	type parentDone struct{}
+	type parentStopped struct{}
+
+	parent := New("sk-parent")
+	opts := Options[runOpts](parent)
+	optField := Field(opts, func(v *runOpts) *bool { return &v.Enabled })
+	parent.Param("dir").Path(WorkspaceRelative)
+	pDone := NewTerminal[parentDone](parent, Success)
+	pStopped := NewTerminal[parentStopped](parent, Stopped)
+	parent.OnFailure(Blocked, pStopped)
+
+	child := New("sk-child").Labels("BAD_CHILD_LABEL")
+	child.Param("dir").Path(RunRelative)
+	cTier := NewAgent[childTierStep, struct{}](child)
+	cTier.Dispatch(OnFamily(FamilyNamed("codex")), ModelTier(TierStrong))
+	cModel := NewAgent[childModelStep, struct{}](child)
+	cModel.Dispatch(Model("custom-stepkind-model"))
+	cTerm := NewTerminal[childDone](child, Success)
+	cTier.Spec(PromptText("tier {{enabled}}", As("enabled", optField)), Retry(Const(1), cTier.To(cTerm, "exhausted")))
+	cTier.Then(cTier.To(cModel, "next"))
+	cModel.Spec(PromptText("model"), Retry(Const(1), cModel.To(cTerm, "exhausted")))
+	cModel.Then(cModel.To(cTerm, "ok"))
+	Yield(cTerm, func(Ctx) childRes { return childRes{} })
+	Typed[childIn, childRes](child)
+
+	// Attach child solely through stepKind.childDefs(); parent.children stays empty.
+	k := &multiChildKind{
+		base: base{"synth-graph"},
+		defs: []*Def{child},
+	}
+	n := parent.add("SynthChildHost", k)
+	doneEdge := n.to(pDone, "done")
+	k.trigs = []trigger{{u: edgeUse{e: doneEdge}, what: "synth done", single: "yes", why: "settled"}}
+	n.routed = true
+	if len(parent.children) != 0 {
+		t.Fatalf("parent.children len = %d, want 0", len(parent.children))
+	}
+
+	// 1. Inspect / inspectDef walks child via Def.childDefs().
+	view := Inspect(parent)
+	if len(view.Children) != 1 || view.Children[0].Name != "sk-child" {
+		t.Fatalf("Inspect.Children = %+v, want [sk-child]", view.Children)
+	}
+
+	// 2. (*Def).child and spawnedChild fallback resolve child.
+	if got := parent.child("sk-child"); got != child {
+		t.Fatalf("parent.child(sk-child) = %v, want child", got)
+	}
+	if got := parent.spawnedChild("RemovedSpawner", "sk-child"); got != child {
+		t.Fatalf("parent.spawnedChild fallback = %v, want child", got)
+	}
+
+	// 3. defNamed resolves child.
+	if got := defNamed(parent, "sk-child"); got != child {
+		t.Fatalf("defNamed(sk-child) = %v, want child", got)
+	}
+
+	// 4. execBinders includes child result type.
+	binders := execBinders(&lintCtx{d: parent})
+	if !slices.Contains(binders, execBinder{where: "sk-parent child sk-child result", t: reflect.TypeFor[childRes]()}) {
+		t.Fatalf("execBinders = %+v, want sk-child result binder", binders)
+	}
+
+	// 5. defShape and legacyRenames traverse child.
+	shape := defShape(parent)
+	if shape["sk-child/"] == "" || shape["sk-child/:seam"] == "" {
+		t.Fatalf("defShape missing sk-child entries: %v", shape)
+	}
+	legacyName := cTier.node().legacy
+	if legacyName == "" || legacyName == cTier.node().name {
+		legacyName = "wf.TestStepKindChildDefsWalkers.childTierStep·99"
+		cTier.node().legacy = legacyName
+	}
+	cyc := &cycle{
+		st: &runState{
+			def:   parent,
+			order: []string{"", "c1"},
+			insts: map[string]*instance{
+				"":   {ID: "", def: parent, Cur: "SynthChildHost"},
+				"c1": {ID: "c1", Parent: "", DefName: "sk-child", def: child, Cur: legacyName},
+			},
+		},
+	}
+	renames, renameProblems := cyc.legacyRenames(parent, shape, nil)
+	if len(renameProblems) != 0 || renames["sk-child/"+legacyName] != "sk-child/"+cTier.node().name {
+		t.Fatalf("legacyRenames = (%v, %v), want sk-child/%s -> sk-child/%s", renames, renameProblems, legacyName, cTier.node().name)
+	}
+
+	// 6. familyStates, collectTiers, and knownModels traverse child.
+	if got := familyStates(parent)[FamilyNamed("codex")]; !slices.Equal(got, []Tier{TierStrong}) {
+		t.Fatalf("familyStates[codex] = %v, want [strong]", got)
+	}
+	if got := collectTiers(parent); !slices.Equal(got, []Tier{TierStrong}) {
+		t.Fatalf("collectTiers = %v, want [strong]", got)
+	}
+	if got := knownModels(parent); !slices.Contains(got, "custom-stepkind-model") {
+		t.Fatalf("knownModels = %v, want custom-stepkind-model", got)
+	}
+
+	// 7. templateOptionInTree and templateInputSchema accept root Options in child.
+	if !templateOptionInTree(parent, child) {
+		t.Fatal("templateOptionInTree(parent, child) = false, want true")
+	}
+	if _, err := templateInputSchema(cTier.node()); err != nil {
+		t.Fatalf("templateInputSchema(child agent using parent option) = %v, want nil", err)
+	}
+
+	// 8. collectPathParamDeclarations and Def.Lint catch conflicting Param.Path bases and child RuleLabel.
+	if _, _, err := collectPathParamDeclarations(parent); err == nil {
+		t.Fatal("collectPathParamDeclarations succeeded despite conflicting dir PathBase")
+	}
+	problems := parent.Lint()
+	if !slices.ContainsFunc(problems, func(p Problem) bool { return p.Rule == RuleLabel && p.Path == "sk-parent/sk-child" }) {
+		t.Fatalf("Lint missing child RuleLabel: %+v", problems)
+	}
+	if !slices.ContainsFunc(problems, func(p Problem) bool { return p.Rule == RuleBuild && p.Path == "sk-parent" }) {
+		t.Fatalf("Lint missing conflicting PathBase RuleBuild: %+v", problems)
+	}
+
+	// 9. ruleSubRecursive detects a cycle through a stepKind.childDefs()-only edge, and defNamed terminates on cycles.
+	recRoot := New("sk-rec-root")
+	recChild := New("sk-rec-child")
+	type recEnd struct{}
+	rEnd := NewTerminal[recEnd](recRoot, Success)
+	cEnd := NewTerminal[recEnd](recChild, Success)
+	rn := recRoot.add("RecHost", &multiChildKind{base: base{"synth-graph"}, defs: []*Def{recChild}})
+	rn.to(rEnd, "done")
+	rn.routed = true
+	cn := recChild.add("RecBack", &multiChildKind{base: base{"synth-graph"}, defs: []*Def{recRoot}})
+	cn.to(cEnd, "done")
+	cn.routed = true
+	if !slices.ContainsFunc(recRoot.Lint(), func(p Problem) bool { return p.Rule == RuleSubRecursive }) {
+		t.Fatalf("recRoot.Lint() missed RuleSubRecursive across stepKind.childDefs(): %+v", recRoot.Lint())
+	}
+	if got := defNamed(recRoot, "nonexistent"); got != nil {
+		t.Fatalf("defNamed on cyclic tree = %v, want nil", got)
+	}
+
+	// 10. (*Def).freeze propagates to stepKind.childDefs()-only child.
+	if child.frozen.Load() {
+		t.Fatal("child unexpectedly frozen before parent.freeze()")
+	}
+	parent.freeze()
+	if !child.frozen.Load() {
+		t.Fatal("parent.freeze() did not freeze stepKind.childDefs()-only child")
+	}
+}
+
 type nodeState struct{ n *node }
 
 func (s nodeState) node() *node { return s.n }

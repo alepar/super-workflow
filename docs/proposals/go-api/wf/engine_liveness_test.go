@@ -159,7 +159,7 @@ func TestFetchedUnitWithoutTranscriptIsTimedOut(t *testing.T) {
 		t.Fatalf("handed out %+v before the coordinator answered", again)
 	}
 	lost := askedThenDied(t, h, run, ins.Name)
-	if len(lost) != 1 || lost[0] != (wf.AttemptLostData{Name: ins.Name, Cause: wf.LostCauseDied}) {
+	if len(lost) != 1 || lost[0].Name != ins.Name || lost[0].Cause != wf.LostCauseDied || lost[0].Reason != "" {
 		t.Fatalf("losses = %+v, want %s lost on the died answer", lost, ins.Name)
 	}
 	again := h.handOut(run, 1)
@@ -272,7 +272,7 @@ func TestStartedTranscriptAttachmentSpawnBoundary(t *testing.T) {
 				return
 			}
 			// Check the loss before any drive can repair it on our behalf.
-			if got := lostRecords(t, h, run); len(got) != 1 || got[0] != (wf.AttemptLostData{Name: ins.Name, Cause: wf.LostCauseSpawn}) {
+			if got := lostRecords(t, h, run); len(got) != 1 || got[0].Name != ins.Name || got[0].Cause != wf.LostCauseSpawn || got[0].Reason != "" {
 				t.Fatalf("late attachment losses = %+v, want original attempt lost to spawn", got)
 			}
 			if !errors.Is(err, wf.ErrRejected) {
@@ -391,7 +391,7 @@ func TestStartedTranscriptAttachmentLeaseBoundary(t *testing.T) {
 					}
 					return
 				}
-				if got := lostRecords(t, h, run); len(got) != 1 || got[0] != (wf.AttemptLostData{Name: original.Name, Cause: wf.LostCauseLease}) {
+				if got := lostRecords(t, h, run); len(got) != 1 || got[0].Name != original.Name || got[0].Cause != wf.LostCauseLease || got[0].Reason != "" {
 					t.Fatalf("late attachment losses = %+v, want original attempt lost to lease", got)
 				}
 				if !errors.Is(err, wf.ErrRejected) {
@@ -765,7 +765,7 @@ func TestHeartbeatDiedReissues(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := lostRecords(t, h, run)
-	if len(got) != 1 || got[0] != (wf.AttemptLostData{Name: ins.Name, Cause: wf.LostCauseDied}) {
+	if len(got) != 1 || got[0].Name != ins.Name || got[0].Cause != wf.LostCauseDied || got[0].Reason != "" {
 		t.Fatalf("attempt_lost = %+v, want one died for %s", got, ins.Name)
 	}
 	if err := h.e.Heartbeat(run, wf.HeartbeatTarget{Name: ins.Name}, true); !errors.Is(err, wf.ErrRejected) {
@@ -863,7 +863,7 @@ func TestHeartbeatDiedSessionOnlyThatSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := lostRecords(t, h, run)
-	if len(got) != 1 || got[0] != (wf.AttemptLostData{Name: ins[0].Name, Cause: wf.LostCauseOrphan}) {
+	if len(got) != 1 || got[0].Name != ins[0].Name || got[0].Cause != wf.LostCauseOrphan || got[0].Reason != "" {
 		t.Fatalf("attempt_lost = %+v, want only %s lost as an orphan", got, ins[0].Name)
 	}
 	if _, err := h.e.Done(run, ins[0].Name, wf.Submission{Output: json.RawMessage(`{}`)}); !errors.Is(err, wf.ErrRejected) {
@@ -1115,7 +1115,7 @@ func TestDiedAfterLeaseStallReissues(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := lostRecords(t, h, run)
-	if len(got) != 1 || got[0] != (wf.AttemptLostData{Name: ins.Name, Cause: wf.LostCauseDied}) {
+	if len(got) != 1 || got[0].Name != ins.Name || got[0].Cause != wf.LostCauseDied || got[0].Reason != "" {
 		t.Fatalf("attempt_lost = %+v, want one died for %s", got, ins.Name)
 	}
 	again := h.handOut(run, 1)
@@ -1141,7 +1141,7 @@ func TestDiedSessionAfterLeaseStallReissues(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := lostRecords(t, h, run)
-	if len(got) != 1 || got[0] != (wf.AttemptLostData{Name: ins.Name, Cause: wf.LostCauseOrphan}) {
+	if len(got) != 1 || got[0].Name != ins.Name || got[0].Cause != wf.LostCauseOrphan || got[0].Reason != "" {
 		t.Fatalf("attempt_lost = %+v, want one orphan for %s", got, ins.Name)
 	}
 	if again := h.handOut(run, 1); len(again) != 1 || again[0].Attempt != 2 {

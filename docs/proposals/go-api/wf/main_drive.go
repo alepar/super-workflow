@@ -159,6 +159,8 @@ type RunDriver struct {
 // error is returned. Any other error is the engine's.
 func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 	out := d.Out
+	co := d.Coordinator
+	co.Program = true
 	d.Paused = nil
 	locked := false
 	paused := false
@@ -203,7 +205,7 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 		more--
 		var res SpawnResult
 		ok := act(in, "its child could not be started", func() (err error) {
-			res, err = e.SpawnWith(d.Run, in.Claim, d.Coordinator, d.Environ, SpawnOptions{SingleShot: d.SingleShot, Seeds: d.seeds, NoSystemFile: d.NoSystemFile, NoUserTurn: d.NoUserTurn})
+			res, err = e.SpawnWith(d.Run, in.Claim, co, d.Environ, SpawnOptions{SingleShot: d.SingleShot, Seeds: d.seeds, NoSystemFile: d.NoSystemFile, NoUserTurn: d.NoUserTurn})
 			return err
 		})
 		switch {
@@ -224,7 +226,7 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 	for _, in := range waiting {
 		spawn(in)
 	}
-	ins, err := e.HandOutAs(d.Run, NextAuto, d.Coordinator)
+	ins, err := e.HandOutAs(d.Run, NextAuto, co)
 	switch {
 	case errors.Is(err, ErrRunLocked):
 		locked, ins = true, nil
@@ -242,7 +244,7 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 	if d.SingleShot && d.ForkMin > 0 {
 		// A seed that cannot be started or recorded costs its units nothing:
 		// each still gets its whole prompt.
-		seeds, err := e.SeedShared(d.Run, claims, d.ForkMin, d.Coordinator, d.Environ)
+		seeds, err := e.SeedShared(d.Run, claims, d.ForkMin, co, d.Environ)
 		d.seeds = append(d.seeds, seeds...)
 		switch {
 		case errors.Is(err, ErrRunLocked):
@@ -289,11 +291,16 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 		case InstructionWait:
 			// A timer or a backoff: a later step finds it due.
 		case InstructionEnded:
+			e.DrainEndedHeadless(d.Run, headlessExitDrainBound)
+			rep, uerr := e.Usage(d.Run)
 			if d.JSON {
 				_ = json.NewEncoder(out).Encode(DriveEndedReport{Ended: true, Outcome: in.Outcome, Terminal: in.Terminal})
 			} else {
 				d.status(e)
 				fmt.Fprintf(out, "ended: %s at %s\n", in.Outcome, in.Terminal)
+				if uerr == nil && (rep.Total.UnitCount > 0 || rep.CoordinatorPartial) {
+					fmt.Fprintf(out, "Usage by label:\n%s", RenderUsage(rep))
+				}
 			}
 			if in.Outcome == Success {
 				return DriveSucceeded, nil
@@ -360,6 +367,7 @@ func (c *cli) driveRun(row Subcommand, stateDir string, run RunID, f *flags) int
 		d.ForkMin = 0
 	}
 	d.Coordinator.Children = f.children
+	d.Coordinator.Program = true
 	d.Coordinator.OutBytes, d.Coordinator.OutLines = 0, 0 // a program's hand-out: no tool output limit
 	poll := f.poll
 	if poll == 0 {
@@ -409,7 +417,7 @@ func (d *RunDriver) status(e *Engine) {
 		return
 	}
 	view := RenderDriveStatus(rs, func(u UnitStatus) harness.HeadlessReading {
-		return harness.HeadlessProfileFor(u.Harness).ReadStream(u.Stream)
+		return harness.HeadlessProfileFor(u.Harness).ReadTailStream(u.Stream)
 	})
 	if view == d.shown {
 		return
@@ -486,7 +494,7 @@ func (c *cli) tailRun(row Subcommand, stateDir string, run RunID, f *flags) int 
 				return c.failf(exitRejected, "%s: unit %s has no headless child that was started: there is no stream to read", row.Name, u.Name)
 			}
 			t := UnitTail{Unit: u.Name, State: u.State, Harness: u.Harness, Pid: u.Pid, Stream: u.Stream}
-			r := harness.HeadlessProfileFor(u.Harness).ReadStream(u.Stream)
+			r := harness.HeadlessProfileFor(u.Harness).ReadTailStream(u.Stream)
 			t.Ended, t.EndDetail, t.LimitResets, t.LastTool, t.LastMessage = string(r.End), r.Detail, r.ResetsAt, r.LastTool, r.LastMessage
 			if f.json {
 				return c.printJSON(t)

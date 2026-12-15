@@ -220,7 +220,7 @@ func collectPathParamDeclarations(def *Def) (map[string]PathBase, map[string]boo
 				optional[name] = true
 			}
 		}
-		for _, child := range d.children {
+		for _, child := range d.childDefs() {
 			if err := visit(child); err != nil {
 				return err
 			}

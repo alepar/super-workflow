@@ -55,6 +55,7 @@ type Def struct {
 	input              reflect.Type
 	result             reflect.Type
 	migrations         []Migration
+	labels             []string
 	problems           []Problem
 	defaults           []failureDefault // OnFailure, in declaration order
 	classAliases       []failureAlias   // OnFailureAs, in declaration order
@@ -69,12 +70,42 @@ type Def struct {
 	frozen atomic.Bool
 }
 
+// childDefs lists every distinct non-nil child definition directly reachable
+// from d, in declaration order (d.children first, then any state's
+// stepKind.childDefs).
+func (d *Def) childDefs() []*Def {
+	if d == nil {
+		return nil
+	}
+	var out []*Def
+	var seen map[*Def]bool
+	add := func(c *Def) {
+		if c == nil || seen[c] {
+			return
+		}
+		if seen == nil {
+			seen = make(map[*Def]bool, len(d.children))
+		}
+		seen[c] = true
+		out = append(out, c)
+	}
+	for _, c := range d.children {
+		add(c)
+	}
+	for _, n := range d.nodes {
+		for _, c := range n.kind.childDefs() {
+			add(c)
+		}
+	}
+	return out
+}
+
 // freeze marks d and every child definition it reaches as complete.
 func (d *Def) freeze() {
 	if d == nil || d.frozen.Swap(true) {
 		return
 	}
-	for _, c := range d.children {
+	for _, c := range d.childDefs() {
 		c.freeze()
 	}
 }
@@ -306,6 +337,13 @@ func (d *Def) Migrations(ms ...Migration) *Def {
 	return d
 }
 
+// Labels attaches composable usage labels to this definition, inherited by all
+// states within it and its spawned child instances.
+func (d *Def) Labels(labels ...string) *Def {
+	d.labels = append(d.labels, labels...)
+	return d
+}
+
 func (d *Def) add(name string, k stepKind) *node {
 	n := &node{def: d, name: name, kind: k}
 	d.nodes = append(d.nodes, n)
@@ -352,6 +390,7 @@ type node struct {
 	aliased   []OutcomeClass                // the defaults Def.OnFailureAs added, in order (seal)
 	aliasAs   map[OutcomeClass]OutcomeClass // Def.OnFailureAs: the class each aliased default stands for (seal)
 	measure   string                        // Measure: the strict progress measure bounding its cycles
+	labels    []string
 }
 
 // stepKind is the per-kind behaviour of one state (agent, command, compute,
@@ -465,6 +504,7 @@ const (
 	RuleFetchCoverage       RuleID = "fetch-coverage"     // a note: coverage is known only in a paged run
 	RuleAuthorFence         RuleID = "author-fence"       // a note: a fenced block larger than a page blocks a paged run's unit
 	RuleLateRefusal         RuleID = "late-refusal"       // a note: a command or compute refuses after an agent's turn and the refusal only ends the run
+	RuleLabel               RuleID = "label-format"
 )
 
 // Severity says whether a finding fails lint or prints as advice.

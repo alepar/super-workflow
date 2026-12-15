@@ -65,9 +65,10 @@ type FailureOutcome struct {
 type UnitHeldData struct {
 	Name           string `json:",omitempty"`
 	Cause          string
-	Parked         bool   `json:",omitempty"`
-	ApprovalAction string `json:",omitempty"`
-	approvalHold   int64  // journal sequence of the approval report, set by the fold
+	Parked         bool               `json:",omitempty"`
+	ApprovalAction string             `json:",omitempty"`
+	UnitUsage      *UnitUsageSnapshot `json:",omitempty"`
+	approvalHold   int64              // journal sequence of the approval report, set by the fold
 }
 
 // HeldUnit is a held unit in RunStatus. Child is the instance holding it (""
@@ -87,7 +88,12 @@ const escalationNeedsDecision = "needs-your-decision"
 const approvalNeeded = "needs approval"
 
 func (c *cycle) holdApproval(in *instance, action string) (SubmitResult, error) {
-	if err := c.emit(in, JournalUnitHeld, 0, UnitHeldData{Name: in.Unit.Name, Cause: approvalNeeded, ApprovalAction: action}); err != nil {
+	if err := c.emit(in, JournalUnitHeld, 0, UnitHeldData{
+		Name:           in.Unit.Name,
+		Cause:          approvalNeeded,
+		ApprovalAction: action,
+		UnitUsage:      c.captureUnitUsage(in, in.Unit, 0, false),
+	}); err != nil {
 		return SubmitResult{}, err
 	}
 	return SubmitResult{Class: Accepted, Next: in.Cur, Failure: &FailureOutcome{
@@ -124,7 +130,11 @@ func (c *cycle) releaseHeld(in *instance, h *UnitHeldData) error {
 	if c.st.ended {
 		return fmt.Errorf("%w: run %s already ended", ErrRejected, c.run)
 	}
-	if err := c.emit(in, JournalRetried, 0, RetriedData{Child: in.ID, Reason: "held: " + h.Cause}); err != nil {
+	if err := c.emit(in, JournalRetried, 0, RetriedData{
+		Child:     in.ID,
+		Reason:    "held: " + h.Cause,
+		UnitUsage: c.captureUnitUsage(in, in.Unit, 0, true),
+	}); err != nil {
 		return err
 	}
 	return c.drive()

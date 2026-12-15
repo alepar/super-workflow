@@ -59,3 +59,95 @@ func TestPiUsageNothingRecorded(t *testing.T) {
 		t.Fatalf("missing file: Usage = (%d, %v), want (0, false)", n, ok)
 	}
 }
+
+func TestPiUsageDetailR2(t *testing.T) {
+	t.Parallel()
+	ud := For("pi").(UsageDetailer)
+
+	t.Run("all five kinds fixture", func(t *testing.T) {
+		got, ok := ud.UsageDetail("testdata/usage/pi-all-kinds.jsonl")
+		want := Usage{
+			InputTokens:      435,
+			OutputTokens:     95,
+			CacheReadTokens:  2350,
+			CacheWriteTokens: 31,
+			ReasoningTokens:  7,
+			TotalTokens:      561,
+			CostUSD:          0,
+			CostReported:     false,
+			UnpricedTurns:    5,
+			Model:            "deepseek/deepseek-v4.1-flash-1017",
+			Harness:          "pi",
+		}
+		if !ok || got != want {
+			t.Fatalf("UsageDetail(pi-all-kinds) =\n%+v (ok=%v)\nwant\n%+v", got, ok, want)
+		}
+	})
+
+	t.Run("fully priced across all five entry kinds with object models", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "priced.jsonl")
+		writeFile(t, p, strings.Join([]string{
+			piUsageHeader,
+			`{"type":"message","id":"m1","message":{"role":"assistant","model":"cfg-model","responseModel":{"id":"openrouter/anthropic/claude-sonnet-4-6"},"content":[{"type":"text","text":"x"}],"usage":{"input":100,"output":30,"cacheRead":500,"cacheWrite":20,"reasoning":10,"cost":{"input":0.01,"output":0.02,"cacheRead":0.005,"cacheWrite":0.005,"total":0.04}}}}`,
+			`{"type":"message","id":"m2","message":{"role":"toolResult","content":[{"type":"text","text":"ok"}],"usage":{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.01}}}}`,
+			`{"type":"usage","id":"u1","model":{"name":"aux-model"},"usage":{"input":20,"output":10,"cacheRead":100,"cacheWrite":5,"reasoning":4,"cost":{"total":0.02}}}`,
+			`{"type":"compaction","id":"c1","usage":{"input":200,"output":50,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.05}}}`,
+			`{"type":"branch_summary","id":"b1","responseModel":"final-branch-model","usage":{"input":30,"output":15,"cacheRead":50,"cacheWrite":10,"reasoning":2,"cost":{"total":0.03}}}`,
+		}, "\n")+"\n")
+		got, ok := ud.UsageDetail(p)
+		if !ok {
+			t.Fatal("expected ok == true")
+		}
+		if diff := got.CostUSD - 0.15; diff < -1e-9 || diff > 1e-9 {
+			t.Fatalf("CostUSD = %v, want 0.15", got.CostUSD)
+		}
+		got.CostUSD = 0.15
+		want := Usage{
+			InputTokens:      360,
+			OutputTokens:     110,
+			CacheReadTokens:  650,
+			CacheWriteTokens: 35,
+			ReasoningTokens:  16,
+			TotalTokens:      505,
+			CostUSD:          0.15,
+			CostReported:     true,
+			UnpricedTurns:    0,
+			Model:            "final-branch-model",
+			Harness:          "pi",
+		}
+		if got != want {
+			t.Fatalf("got\n%+v\nwant\n%+v", got, want)
+		}
+	})
+
+	t.Run("mixed priced and unpriced entries plus bare-float cost rejection", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "mixed.jsonl")
+		writeFile(t, p, strings.Join([]string{
+			piUsageHeader,
+			// Priced entry ($0.08).
+			`{"type":"message","id":"m1","message":{"role":"assistant","model":"priced-m","content":[],"usage":{"input":100,"output":20,"reasoning":5,"cost":{"total":0.08}}}}`,
+			// Unpriced subscription/free entry: cost.total == 0 alongside non-zero tokens.
+			`{"type":"message","id":"m2","message":{"role":"assistant","model":"sub-m","content":[],"usage":{"input":50,"output":10,"cost":{"total":0}}}}`,
+			// Non-schema bare float cost and speculative costUSD/reasoningTokens aliases are rejected as cost without dropping tokens.
+			`{"type":"usage","id":"u1","costUSD":9.99,"usage":{"input":30,"output":5,"reasoningTokens":99,"cost":0.42}}`,
+		}, "\n")+"\n")
+		got, ok := ud.UsageDetail(p)
+		if !ok {
+			t.Fatal("expected ok == true")
+		}
+		want := Usage{
+			InputTokens:     180,
+			OutputTokens:    35,
+			ReasoningTokens: 5,
+			TotalTokens:     215,
+			CostUSD:         0.08,
+			CostReported:    false,
+			UnpricedTurns:   2,
+			Model:           "sub-m",
+			Harness:         "pi",
+		}
+		if got != want {
+			t.Fatalf("got\n%+v\nwant\n%+v", got, want)
+		}
+	})
+}

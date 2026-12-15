@@ -583,3 +583,174 @@ func TestCodexResumeLine(t *testing.T) {
 		t.Errorf("ResumeLine with no thread ID = %q, want empty", got)
 	}
 }
+
+func TestUsageDetailAcrossHarnessesAndR1R2(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// OpenCode, Hermes, and Generic must not implement UsageDetailer.
+	for _, name := range []string{"opencode", "hermes", "generic", "nonesuch"} {
+		a := harness.For(name)
+		if _, ok := a.(harness.UsageDetailer); ok {
+			t.Errorf("%s must not implement UsageDetailer", name)
+		}
+		if u, ok := harness.ReadUsage(a, filepath.Join(dir, "any.jsonl")); ok || !u.IsZero() {
+			t.Errorf("ReadUsage(%s) = (%+v, %v), want (zero, false)", name, u, ok)
+		}
+	}
+
+	checkConsistent := func(t *testing.T, adapterName, path string, want harness.Usage, wantOK bool) {
+		t.Helper()
+		a := harness.For(adapterName)
+		ud, ok := a.(harness.UsageDetailer)
+		if !ok {
+			t.Fatalf("%s must implement UsageDetailer", adapterName)
+		}
+		got, gotOK := ud.UsageDetail(path)
+		if gotOK != wantOK {
+			t.Fatalf("%s UsageDetail ok = %v, want %v (got=%+v)", adapterName, gotOK, wantOK, got)
+		}
+		if wantOK {
+			if diff := got.CostUSD - want.CostUSD; diff < -1e-9 || diff > 1e-9 {
+				t.Fatalf("%s CostUSD = %v, want %v", adapterName, got.CostUSD, want.CostUSD)
+			}
+			got.CostUSD = want.CostUSD
+			if got != want {
+				t.Fatalf("%s UsageDetail =\n%+v\nwant\n%+v", adapterName, got, want)
+			}
+		} else if !got.IsZero() {
+			t.Fatalf("%s UsageDetail ok=false returned non-zero %+v", adapterName, got)
+		}
+		viaRead, viaOK := harness.ReadUsage(a, path)
+		if viaOK != wantOK {
+			t.Fatalf("%s ReadUsage ok = %v, want %v", adapterName, viaOK, wantOK)
+		}
+		if wantOK {
+			viaRead.CostUSD = want.CostUSD
+			if viaRead != want {
+				t.Fatalf("%s ReadUsage = %+v, want %+v", adapterName, viaRead, want)
+			}
+		}
+		telTokens, telOK := a.(harness.Telemetry).Usage(path)
+		if telOK != wantOK || telTokens != int(want.TotalTokens) {
+			t.Fatalf("%s Telemetry.Usage = (%d, %v), want (%d, %v)", adapterName, telTokens, telOK, want.TotalTokens, wantOK)
+		}
+	}
+
+	t.Run("claude 2.x ignores cost-state and speculative aliases while filtering <synthetic>", func(t *testing.T) {
+		p := filepath.Join(dir, "claude2.jsonl")
+		write(t, p, strings.Join([]string{
+			`{"type":"assistant","cost_usd":9.99,"message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":5000,"output_tokens":2}}}`,
+			`{"type":"assistant","cost_usd":9.99,"message":{"id":"m1","model":"","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":5000,"output_tokens":40}}}`,
+			`{"type":"assistant","message":{"id":"m2","model":"<synthetic>","usage":{"input_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":6000,"output_tokens":7}}}`,
+			`{"type":"cost-state","totalCostUSD":0.42,"modelUsage":{"claude-sonnet-4-6":{"costUSD":0.42}}}`,
+			`{"type":"result","total_cost_usd":0.42}`,
+		}, "\n")+"\n")
+		checkConsistent(t, "claude", p, harness.Usage{
+			InputTokens:      13,
+			OutputTokens:     47,
+			CacheReadTokens:  11000,
+			CacheWriteTokens: 100,
+			TotalTokens:      160,
+			CostUSD:          0,
+			CostReported:     false,
+			UnpricedTurns:    2,
+			Model:            "claude-sonnet-4-6",
+			Harness:          "claude",
+		}, true)
+	})
+
+	t.Run("claude legacy 1.x per-assistant costUSD deduplicated and model-as-object", func(t *testing.T) {
+		p := filepath.Join(dir, "claude1-priced.jsonl")
+		write(t, p, strings.Join([]string{
+			`{"type":"assistant","costUSD":0.01,"message":{"id":"m1","model":"<synthetic>","usage":{"input_tokens":20,"cache_creation_input_tokens":5,"cache_read_input_tokens":100,"output_tokens":2}}}`,
+			`{"type":"assistant","costUSD":0.04,"message":{"id":"m1","model":{"id":"claude-opus-4-6"},"usage":{"input_tokens":20,"cache_creation_input_tokens":5,"cache_read_input_tokens":100,"output_tokens":30}}}`,
+			`{"type":"assistant","costUSD":0.02,"message":{"id":"m2","model":"<synthetic>","usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":200,"output_tokens":15}}}`,
+		}, "\n")+"\n")
+		checkConsistent(t, "claude", p, harness.Usage{
+			InputTokens:      30,
+			OutputTokens:     45,
+			CacheReadTokens:  300,
+			CacheWriteTokens: 5,
+			TotalTokens:      80,
+			CostUSD:          0.06,
+			CostReported:     true,
+			UnpricedTurns:    0,
+			Model:            "claude-opus-4-6",
+			Harness:          "claude",
+		}, true)
+	})
+
+	t.Run("claude partial-cost messages report CostReported false while keeping priced sum", func(t *testing.T) {
+		p := filepath.Join(dir, "claude-partial.jsonl")
+		write(t, p, strings.Join([]string{
+			`{"type":"assistant","costUSD":0.05,"message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":50,"output_tokens":10}}}`,
+			`{"type":"assistant","message":{"id":"m2","model":"claude-sonnet-4-6","usage":{"input_tokens":40,"output_tokens":8}}}`,
+			`{"type":"assistant","costUSD":0,"message":{"id":"m3","model":"claude-sonnet-4-6","usage":{"input_tokens":30,"output_tokens":5}}}`,
+		}, "\n")+"\n")
+		checkConsistent(t, "claude", p, harness.Usage{
+			InputTokens:   120,
+			OutputTokens:  23,
+			TotalTokens:   143,
+			CostUSD:       0.05,
+			CostReported:  false,
+			UnpricedTurns: 2,
+			Model:         "claude-sonnet-4-6",
+			Harness:       "claude",
+		}, true)
+	})
+
+	t.Run("claude synthetic-only model yields empty Model for engine fallback", func(t *testing.T) {
+		p := filepath.Join(dir, "claude-synthetic-only.jsonl")
+		write(t, p, `{"type":"assistant","message":{"id":"m1","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}`+"\n")
+		checkConsistent(t, "claude", p, harness.Usage{
+			CostReported:  false,
+			UnpricedTurns: 1,
+			Model:         "",
+			Harness:       "claude",
+		}, true)
+	})
+
+	t.Run("codex rollout reads last token_count and only turn_context model", func(t *testing.T) {
+		p := filepath.Join(dir, "codex-rollout.jsonl")
+		write(t, p, strings.Join([]string{
+			`{"type":"session_meta","payload":{"model":"ignored-session-meta-model","model_provider":"openai"}}`,
+			`{"type":"turn_context","payload":{"cwd":"/repo","model":"gpt-6-luna"}}`,
+			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":5,"reasoning_output_tokens":1}}}}`,
+			`{"type":"event_msg","payload":{"type":"token_count","info":null}}`,
+			`{"type":"event_msg","payload":{"type":"token_count"}}`,
+			`{"type":"turn_context","payload":{"cwd":"/repo","model":{"id":"gpt-6.2-sol"}}}`,
+			`{"type":"event_msg","cost_usd":4.50,"payload":{"type":"token_count","total_cost_usd":4.50,"info":{"total_token_usage":{"input_tokens":3000,"cached_input_tokens":2500,"output_tokens":20,"reasoning_output_tokens":4}}}}`,
+		}, "\n")+"\n")
+		checkConsistent(t, "codex", p, harness.Usage{
+			InputTokens:     500,
+			OutputTokens:    20,
+			CacheReadTokens: 2500,
+			ReasoningTokens: 4,
+			TotalTokens:     520,
+			CostUSD:         0,
+			CostReported:    false,
+			UnpricedTurns:   2,
+			Model:           "gpt-6.2-sol",
+			Harness:         "codex",
+		}, true)
+	})
+
+	t.Run("codex rollout clamps cached > input to zero and handles missing token_count", func(t *testing.T) {
+		over := filepath.Join(dir, "codex-overcached.jsonl")
+		write(t, over, `{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":150,"output_tokens":12,"reasoning_output_tokens":3}}}}`+"\n")
+		checkConsistent(t, "codex", over, harness.Usage{
+			InputTokens:     0,
+			OutputTokens:    12,
+			CacheReadTokens: 150,
+			ReasoningTokens: 3,
+			TotalTokens:     12,
+			UnpricedTurns:   1,
+			Harness:         "codex",
+		}, true)
+
+		noUsage := filepath.Join(dir, "codex-empty.jsonl")
+		write(t, noUsage, `{"type":"turn_context","payload":{"model":"gpt-6.2-sol"}}`+"\n")
+		checkConsistent(t, "codex", noUsage, harness.Usage{}, false)
+	})
+}

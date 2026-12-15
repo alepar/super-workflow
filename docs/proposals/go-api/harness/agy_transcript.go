@@ -96,18 +96,19 @@ func agyListingParents(root, child string) []string {
 // meaning.
 
 type agyStep struct {
-	Index     int       `json:"-"` // step_index; 0 when absent (see HasIndex)
-	HasIndex  bool      `json:"-"` // the record carries a step_index
-	RawIndex  *int      `json:"step_index"`
-	Source    string    `json:"source"`
-	Type      string    `json:"type"`
-	Status    string    `json:"status"`
-	CreatedAt string    `json:"created_at"`
-	Content   string    `json:"content"`
-	Input     *int      `json:"input_tokens"`
-	Output    *int      `json:"output_tokens"`
-	CacheRead *int      `json:"cache_read_tokens"`
-	Calls     []agyCall `json:"tool_calls"`
+	Index     int             `json:"-"` // step_index; 0 when absent (see HasIndex)
+	HasIndex  bool            `json:"-"` // the record carries a step_index
+	RawIndex  *int            `json:"step_index"`
+	Source    string          `json:"source"`
+	Type      string          `json:"type"`
+	Status    string          `json:"status"`
+	CreatedAt string          `json:"created_at"`
+	Content   string          `json:"content"`
+	RawModel  json.RawMessage `json:"model"`
+	Input     *int            `json:"input_tokens"`
+	Output    *int            `json:"output_tokens"`
+	CacheRead *int            `json:"cache_read_tokens"`
+	Calls     []agyCall       `json:"tool_calls"`
 }
 
 // agyCall is one tool call of a PLANNER_RESPONSE: {name, args}.
@@ -154,20 +155,22 @@ func agySteps(path string, f func(agyStep), bad func()) bool {
 	})
 }
 
-// usage reports the step's token counts: input plus output, cache reads not
-// counted; false for a step that carries none.
-func (s agyStep) usage() (int, bool) {
-	if s.Type != agyResponse || (s.Input == nil && s.Output == nil) {
-		return 0, false
+// usage reports the step's token counts (input, output, cache reads); false
+// for a step that carries none.
+func (s agyStep) usage() (in, out, cacheRead int64, ok bool) {
+	if s.Type != agyResponse || (s.Input == nil && s.Output == nil && s.CacheRead == nil) {
+		return 0, 0, 0, false
 	}
-	n := 0
 	if s.Input != nil {
-		n += *s.Input
+		in = int64(*s.Input)
 	}
 	if s.Output != nil {
-		n += *s.Output
+		out = int64(*s.Output)
 	}
-	return n, true
+	if s.CacheRead != nil {
+		cacheRead = int64(*s.CacheRead)
+	}
+	return in, out, cacheRead, true
 }
 
 // agyTaskRef is the background task a RUNNING run_command result names
@@ -253,20 +256,44 @@ func agyWrapper(content string) (agyDelivery, bool) {
 
 // --- readers on agy (spec §4.3). They take a transcript path, never an env.
 
+// UsageDetail extracts structured token counts and model telemetry from an AGY
+// transcript_full.jsonl step log across PLANNER_RESPONSE steps. AGY transcripts
+// emit no monetary cost fields, so CostReported is always false.
+func (agy) UsageDetail(transcript string) (Usage, bool) {
+	var out Usage
+	seen := false
+	if !agySteps(transcript, func(s agyStep) {
+		if s.Type != agyResponse {
+			return
+		}
+		if m := decodeModelName(s.RawModel); m != "" {
+			out.Model = m
+		}
+		if in, o, cr, ok := s.usage(); ok {
+			seen = true
+			out.InputTokens += in
+			out.OutputTokens += o
+			out.CacheReadTokens += cr
+			if in != 0 || o != 0 || cr != 0 {
+				out.UnpricedTurns++
+			}
+		}
+	}, nil) || !seen {
+		return Usage{}, false
+	}
+	out.TotalTokens = out.InputTokens + out.OutputTokens
+	out.CostReported = false
+	out.CostUSD = 0
+	out.Harness = "agy"
+	return out, true
+}
+
 // Usage: the sum of input and output tokens over the transcript's
 // PLANNER_RESPONSE steps; cache reads are not counted. ok is false when the
 // file is unreadable or no step carries a count.
-func (agy) Usage(transcript string) (int, bool) {
-	total, seen := 0, false
-	if !agySteps(transcript, func(s agyStep) {
-		if n, ok := s.usage(); ok {
-			total += n
-			seen = true
-		}
-	}, nil) {
-		return 0, false
-	}
-	return total, seen
+func (a agy) Usage(transcript string) (int, bool) {
+	u, ok := a.UsageDetail(transcript)
+	return int(u.TotalTokens), ok
 }
 
 // agyEnd folds steps, in log order, into Ended's verdict: one fold serves the

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 )
 
 // lintCtx is what every graph-wide rule reads: the definition and the shared
@@ -50,6 +52,7 @@ var rules = []rule{
 	ruleAgentOutputPath,
 	ruleMaxlenTag,
 	ruleSendBack,
+	ruleLabel,
 }
 
 // stagedRules become rules once every client definition is migrated to
@@ -293,12 +296,10 @@ func lintDefInScope(d *Def, prefix string, seen map[*Def]bool, rs []rule, errors
 		p.Path = prefix + p.Path
 		out = append(out, p)
 	}
-	checkedHere := map[*Def]bool{}
-	for _, ch := range d.children {
-		if ch == nil || seen[ch] || checkedHere[ch] {
+	for _, ch := range d.childDefs() {
+		if seen[ch] {
 			continue
 		}
-		checkedHere[ch] = true
 		host := ""
 		for _, n := range d.nodes {
 			if slices.Contains(n.kind.childDefs(), ch) {
@@ -313,6 +314,25 @@ func lintDefInScope(d *Def, prefix string, seen map[*Def]bool, rs []rule, errors
 
 func defProblem(d *Def, r RuleID, format string, args ...any) Problem {
 	return Problem{Rule: r, Path: d.name, Msg: fmt.Sprintf(format, args...)}
+}
+
+// ruleLabel is RuleLabel: every raw label declared on a definition or state
+// must match form.UsageLabel.
+func ruleLabel(c *lintCtx) []Problem {
+	var out []Problem
+	for _, raw := range c.d.labels {
+		if _, err := form.Parse[form.UsageLabel](raw); err != nil {
+			out = append(out, defProblem(c.d, RuleLabel, "invalid label %q: %v", raw, err))
+		}
+	}
+	for _, n := range c.d.nodes {
+		for _, raw := range n.labels {
+			if _, err := form.Parse[form.UsageLabel](raw); err != nil {
+				out = append(out, n.problem(RuleLabel, "invalid label %q: %v", raw, err))
+			}
+		}
+	}
+	return out
 }
 
 func succs(n *node) []*node {
@@ -818,8 +838,8 @@ func ruleSubRecursive(c *lintCtx) []Problem {
 	seen := map[*Def]bool{}
 	var walk func(x *Def)
 	walk = func(x *Def) {
-		for _, ch := range x.children {
-			if found || ch == nil {
+		for _, ch := range x.childDefs() {
+			if found {
 				continue
 			}
 			if ch == c.d {

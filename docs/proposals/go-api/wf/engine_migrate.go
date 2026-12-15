@@ -246,7 +246,7 @@ func defShape(d *Def) map[string]string {
 	seen := map[*Def]bool{}
 	var walk func(d *Def)
 	walk = func(d *Def) {
-		if seen[d] {
+		if d == nil || seen[d] {
 			return
 		}
 		seen[d] = true
@@ -270,7 +270,7 @@ func defShape(d *Def) map[string]string {
 		if d.input != nil || d.result != nil {
 			out[d.name+"/:seam"] = typeShape(d.input) + " -> " + typeShape(d.result)
 		}
-		for _, ch := range d.children {
+		for _, ch := range d.childDefs() {
 			walk(ch)
 		}
 	}
@@ -302,7 +302,7 @@ func (c *cycle) legacyRenames(def *Def, shape map[string]string, recs []JournalR
 	walked := map[*Def]bool{}
 	var walk func(d *Def)
 	walk = func(d *Def) {
-		if walked[d] {
+		if d == nil || walked[d] {
 			return
 		}
 		walked[d] = true
@@ -312,7 +312,7 @@ func (c *cycle) legacyRenames(def *Def, shape map[string]string, recs []JournalR
 				cands[k] = append(cands[k], n.name)
 			}
 		}
-		for _, ch := range d.children {
+		for _, ch := range d.childDefs() {
 			walk(ch)
 		}
 	}

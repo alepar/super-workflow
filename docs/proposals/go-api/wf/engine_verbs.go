@@ -114,7 +114,9 @@ func (e *Engine) StartedNote(run RunID, name string, cl Claim) (string, error) {
 			if merged == end.Claim || in == nil {
 				return nil
 			}
-			return c.emit(in, JournalMetadataAttached, 0, lateAttach(name, state, merged))
+			d := lateAttach(name, state, merged)
+			d.UnitUsage = c.captureEndedTranscriptUsage(name, end, merged)
+			return c.emit(in, JournalMetadataAttached, 0, d)
 		}
 		in, u, err := c.liveUnit("started", name)
 		if err != nil {
@@ -226,6 +228,7 @@ func (e *Engine) AttachUsage(run RunID, name string, tokens int) error {
 		}
 		d := lateAttach(name, end.State, unitClaim{})
 		d.Tokens = tokens
+		d.UnitUsage = c.captureAttachedTokenUsage(name, end, tokens)
 		return c.emit(in, JournalMetadataAttached, 0, d)
 	})
 }
@@ -605,7 +608,14 @@ func (e *Engine) DoneEscalated(run RunID, name string, s Submission, escalated [
 			// A seat settled for its join while it ran: its output is a late
 			// vote, and the decision is never reopened.
 			res = SubmitResult{Class: Accepted}
-			if err := c.emit(in, JournalLateVote, 0, LateVoteData{Name: name, Output: s.Output, Tokens: s.Tokens, Normalized: s.Normalized}); err != nil {
+			_, u, _ := c.st.unitByName(name)
+			if err := c.emit(in, JournalLateVote, 0, LateVoteData{
+				Name:       name,
+				Output:     s.Output,
+				Tokens:     s.Tokens,
+				Normalized: s.Normalized,
+				UnitUsage:  c.captureUnitUsage(in, u, s.Tokens, true),
+			}); err != nil {
 				return err
 			}
 			if c.e.opts.deferPostSubmit {
@@ -692,6 +702,10 @@ func (e *Engine) refuseMissingOutput(run RunID, name, path string, escalated []D
 		}
 		reasons := []string{"no output file at " + path}
 		if in.Refusals > 0 && in.RefusalFP == missingOutputFP {
+			c.searchNow = true
+			if err := c.resolveChildren(); err != nil {
+				return err
+			}
 			if res, err = c.refuse(in, in.node(), reasons, missingOutputFP); err != nil {
 				return err
 			}
@@ -759,7 +773,12 @@ func (e *Engine) FailedEscalated(run RunID, name, reason string, class FailureCl
 			return err
 		}
 		if in.Settled {
-			if err := c.emit(in, JournalWithdrawn, 0, WithdrawnData{Name: name, Reason: "late failure"}); err != nil {
+			_, u, _ := c.st.unitByName(name)
+			if err := c.emit(in, JournalWithdrawn, 0, WithdrawnData{
+				Name:      name,
+				Reason:    "late failure",
+				UnitUsage: c.captureUnitUsage(in, u, 0, false),
+			}); err != nil {
 				return err
 			}
 			return c.drainCleanups()

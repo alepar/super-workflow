@@ -99,3 +99,27 @@ func TestSQLiteLoadCacheSnapshotIsolation(t *testing.T) {
 		})
 	}
 }
+
+func TestMemJournalUnitHistoryPreservesChildSettledData(t *testing.T) {
+	j := MemJournal().(*memJournal)
+	run := RunID("mem-hist-1")
+	unlock, err := j.Lock(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	payload, err := json.Marshal(ChildSettledData{ID: "child-2", Cancelled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Append(JournalRecord{Run: run, Kind: JournalChildSettled, Data: payload}); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := j.unitHistoryEvents(run, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 || string(recs[0].Data) != string(payload) {
+		t.Fatalf("memJournal.unitHistoryEvents = %+v, want preserved ChildSettledData %s", recs, payload)
+	}
+}

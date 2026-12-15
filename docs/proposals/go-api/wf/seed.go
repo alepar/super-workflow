@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
@@ -79,11 +80,7 @@ type seedLaunch struct {
 // journal's lock waits at all; a wait the engine was already given a
 // shorter limit for keeps it.
 func (e *Engine) withRunBy(run RunID, by time.Time, f func(c *cycle) error) error {
-	if prev := lockDeadline(e.j); prev.IsZero() || by.Before(prev) {
-		setLockDeadline(e.j, by)
-		defer setLockDeadline(e.j, prev)
-	}
-	return e.withRun(run, f)
+	return e.withRunModeBy(run, by, false, nil, nil, f)
 }
 
 // SeedShared starts a seed session for every prompt part that at least min
@@ -131,6 +128,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			n          int
 			first      seedLaunch
 			sharedFile string
+			labels     []string
 		}
 		var groups []*group
 		seen := map[string]bool{}
@@ -181,14 +179,21 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			if _, reserved := c.st.seedOf(data); reserved {
 				continue
 			}
+			_, _, unitLabels := c.st.pinnedUnitIdentity(in, u.Name, in.Cur)
 			i := 0
 			for ; i < len(groups) && !groups[i].first.data.sameLaunch(data); i++ {
 			}
 			if i < len(groups) {
 				groups[i].n++
+				groups[i].labels = intersectSortedLabels(groups[i].labels, unitLabels)
 				continue
 			}
-			groups = append(groups, &group{n: 1, first: seedLaunch{data: data, fork: fork, env: env, dir: dir}, sharedFile: file})
+			groups = append(groups, &group{
+				n:          1,
+				first:      seedLaunch{data: data, fork: fork, env: env, dir: dir},
+				sharedFile: file,
+				labels:     unitLabels,
+			})
 		}
 		for _, g := range groups {
 			if g.n < min {
@@ -198,6 +203,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				break
 			}
 			l := g.first
+			l.data.Labels = g.labels
 			hl := harness.HeadlessFor(l.data.Harness)
 			if l.data.Session = hl.HeadlessSession(""); l.data.Session == "" {
 				continue // the CLI names its own sessions: there is none to copy by name
@@ -249,26 +255,102 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 	if len(launches) == 0 {
 		return nil, nil
 	}
+	reserve := wait / 8
+	if reserve < 100*time.Millisecond {
+		reserve = 100 * time.Millisecond
+	}
+	if quarter := wait / 4; reserve > quarter {
+		reserve = quarter
+	}
+	drainLimit := by.Add(-reserve)
+	turnLimit := turnBy
+	if drainLimit.Before(turnLimit) {
+		turnLimit = drainLimit
+	}
+	sleepUntil := func(deadline time.Time) {
+		d := headlessPoll / 4
+		if rem := time.Until(deadline); rem < d {
+			d = rem
+		}
+		if d > 0 {
+			time.Sleep(d)
+		}
+	}
+	stopped := make([]bool, len(launches))
+	anyTimedOut := false
+	for {
+		running := false
+		for i, l := range launches {
+			if l.proc.Status == "" {
+				continue
+			}
+			state := p.State(l.proc)
+			if state == HeadlessDraining && !stopped[i] {
+				_ = p.Stop(l.proc)
+				stopped[i] = true
+				state = p.State(l.proc)
+			}
+			if state != HeadlessExited {
+				running = true
+			}
+		}
+		if !running {
+			break
+		}
+		if !time.Now().Before(turnLimit) {
+			for i, l := range launches {
+				if l.proc.Status != "" && p.State(l.proc) != HeadlessExited {
+					if !stopped[i] {
+						_ = p.Stop(l.proc)
+						stopped[i] = true
+					}
+					l.data.Detail = "the seed did not end its turn in time"
+					anyTimedOut = true
+				}
+			}
+			break
+		}
+		sleepUntil(turnLimit)
+	}
+	if anyTimedOut {
+		stopWait := wait / 8
+		if stopWait > headlessExitDrainBound {
+			stopWait = headlessExitDrainBound
+		}
+		stopBy := time.Now().Add(stopWait)
+		if drainLimit.Before(stopBy) {
+			stopBy = drainLimit
+		}
+		for {
+			draining := false
+			for _, l := range launches {
+				if l.proc.Status != "" && p.State(l.proc) != HeadlessExited {
+					draining = true
+					break
+				}
+			}
+			if !draining || !time.Now().Before(stopBy) {
+				break
+			}
+			sleepUntil(stopBy)
+		}
+	}
 	for _, l := range launches {
 		l.data.Reserved = false
 		if l.proc.Status == "" {
 			continue
 		}
-		for p.State(l.proc) != HeadlessExited {
-			if !time.Now().Before(turnBy) {
-				_ = p.Stop(l.proc)
-				l.data.Detail = "the seed did not end its turn in time"
-				break
+		timedOut := l.data.Detail != ""
+		if p.State(l.proc) == HeadlessExited {
+			reading := readHeadlessStream(l.data.Harness, l.data.Out)
+			if u, ok := normalizeHeadlessUsage(reading, l.data.Harness, l.data.Model); ok {
+				l.data.Usage = &u
 			}
-			time.Sleep(headlessPoll / 4)
+			if !timedOut {
+				l.data.Detail = reading.Detail
+				l.data.OK = l.fork.SeedOK(l.data.Out)
+			}
 		}
-		if l.data.Detail != "" {
-			continue
-		}
-		if read := harness.HeadlessProfileFor(l.data.Harness).Read; read != nil {
-			l.data.Detail = read(l.data.Out).Detail
-		}
-		l.data.OK = l.fork.SeedOK(l.data.Out)
 	}
 	var ready []string
 	err = ErrRunLocked
@@ -287,7 +369,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			break
 		}
 		if err != nil {
-			time.Sleep(headlessPoll / 4)
+			sleepUntil(by)
 		}
 	}
 	if err != nil {
@@ -299,4 +381,17 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 		}
 	}
 	return ready, nil
+}
+
+func intersectSortedLabels(a, b []string) []string {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	var out []string
+	for _, s := range a {
+		if slices.Contains(b, s) {
+			out = append(out, s)
+		}
+	}
+	return out
 }

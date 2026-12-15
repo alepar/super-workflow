@@ -358,7 +358,7 @@ func templateOptionInTree(owner, def *Def) bool {
 			return false
 		}
 		seen[current] = true
-		return slices.ContainsFunc(current.children, reaches)
+		return slices.ContainsFunc(current.childDefs(), reaches)
 	}
 	return reaches(owner)
 }

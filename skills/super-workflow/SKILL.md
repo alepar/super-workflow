@@ -68,6 +68,7 @@ including retries, re-entry, and failed producers.
 | Prompt text every unit of a step shares | `{{#shared}}` ... `{{/shared}}` in the step's typed template, so sibling children can read it from the provider's prompt cache. |
 | Per-model-class prompt guidance | Pass `wf.ModelClass()` to `PromptTemplate` (binds `MODEL_CLASS` as an Enum: `compact`, `standard`, `frontier`, `unknown`) and branch with `{{#if MODEL_CLASS is compact}}...{{/if}}`. |
 | Delivered result with work outstanding | `PartialWhen` on a success terminal; a child ending `Partial` settles `Accepted`. Read readiness at parent via `wf.ChildOutcome` or yielded fields. |
+| Usage attribution by phase or role | Call `.Labels(labels ...string)` on `Agent`, `Sub`, `Map`, `SpawnGraph`, or `Def` (`[a-z0-9][a-z0-9_-]*`; multiple calls accumulate). Units inherit the sorted deduplicated union of their own, their `Def`'s, and every ancestor spawner/definition's labels; the driving coordinator session is labeled `"coordinator"`. Totals print at run end and via `wf usage`. |
 
 Read [Workflow recovery, contracts, and verification](workflow-checks.md) for `SpawnGraph`
 composition, shared prompt parts, typed contracts, single immutable assessment design, write coordination, and
@@ -124,9 +125,11 @@ stdout's run ID and stderr's bootstrap, including the exact re-entry command.
 - To replace a coordinator session, hand the successor the same run ID, printed `next`
   command, workspace, and state. An operator stop needs the engine's printed
   `resume --operator --reason` command and an operator decision before work continues.
-- When the run ends, verify its status and delivered artifacts. Keep the full run by default;
-  only delete a run directory after the user approves cleanup and delivered outputs are
-  copied and verified outside it.
+- When the run ends, verify its status, delivered artifacts, and the grouped-by-label usage
+  summary (or inspect live or completed runs anytime with `workflow usage <run> [--json]` /
+  `wf usage [--run-id <id>] [--json]`). Keep the full run by default; only delete a run
+  directory after the user approves cleanup and delivered outputs are copied and verified
+  outside it.
 
 For the driving protocol and recovery commands, read `COORDINATOR.md` beside the engine
 module's `README.md`. For a rebuild, reuse the original verified snapshot or restore the

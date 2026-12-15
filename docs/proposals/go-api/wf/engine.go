@@ -352,6 +352,10 @@ type cycle struct {
 	defHash            string
 	dirtyInsts         map[string]bool
 	allDirty           bool
+	usageDirty         bool
+	usageFullDirty     bool
+	dirtyUsageUnits    map[string]bool
+	usageCleanFrom     int64
 	appended           bool
 	st                 *runState
 	// dry folds records into st without appending them (validate): the
@@ -482,7 +486,27 @@ func (c *cycle) allRecords() []JournalRecord {
 	return c.loadedRecs
 }
 
+func (c *cycle) markUsageDirtyFor(r JournalRecord) {
+	unitName, dirty, full := dirtyUsageForRecord(c.st, r)
+	if !dirty {
+		return
+	}
+	c.usageDirty = true
+	if full {
+		c.usageFullDirty = true
+		c.dirtyUsageUnits = nil
+		return
+	}
+	if !c.usageFullDirty && unitName != "" {
+		if c.dirtyUsageUnits == nil {
+			c.dirtyUsageUnits = map[string]bool{}
+		}
+		c.dirtyUsageUnits[unitName] = true
+	}
+}
+
 func (c *cycle) markDirtyFor(r JournalRecord) {
+	c.markUsageDirtyFor(r)
 	if c.allDirty {
 		return
 	}
@@ -504,7 +528,7 @@ func (c *cycle) flushCache(verbErr error) error {
 	if c.dry || c.st == nil || c.lastSeq <= 0 {
 		return nil
 	}
-	if !c.appended && !c.allDirty && len(c.dirtyInsts) == 0 {
+	if !c.appended && !c.allDirty && !c.usageDirty && len(c.dirtyInsts) == 0 {
 		return nil
 	}
 	if !c.appended && verbErr != nil {
@@ -518,7 +542,13 @@ func (c *cycle) flushCache(verbErr error) error {
 	if defHash == "" && c.st.def != nil {
 		defHash = c.st.def.Hash()
 	}
-	err := s.saveCachedState(c.run, c.st, c.firstRec, c.lastSeq, defHash, PathRoots{}, c.dirtyInsts, c.allDirty)
+	usage := usageCacheDelta{
+		cleanFrom: c.usageCleanFrom,
+		dirty:     c.usageDirty,
+		full:      c.usageFullDirty,
+		units:     c.dirtyUsageUnits,
+	}
+	err := s.saveCachedState(c.run, c.st, c.firstRec, c.lastSeq, defHash, PathRoots{}, c.dirtyInsts, c.allDirty, usage)
 	if err != nil {
 		if !c.appended || errors.Is(err, ErrJournalNotLocked) {
 			// Disposable cache warm-up (or a lock lost during yield/suspend)
@@ -530,6 +560,10 @@ func (c *cycle) flushCache(verbErr error) error {
 	}
 	c.dirtyInsts = nil
 	c.allDirty = false
+	c.usageDirty = false
+	c.usageFullDirty = false
+	c.dirtyUsageUnits = nil
+	c.usageCleanFrom = c.lastSeq
 	c.appended = false
 	return nil
 }
@@ -605,8 +639,11 @@ func (e *Engine) loadLockedFromCache(s stateStore, run RunID, dry bool, storeChe
 	}
 	st := pre.st
 	lastSeq := pre.lastSeq
+	usageCleanFrom := pre.lastSeq
 	dirtyIDs := pre.dirtyIDs
 	allDirty := pre.allDirty
+	var usageDirty, usageFullDirty bool
+	var dirtyUsageUnits map[string]bool
 	pre.st, pre.dirtyIDs = nil, nil
 	if maxSeq > lastSeq {
 		tail, err := s.readEventsAfter(run, lastSeq, first, true)
@@ -617,6 +654,18 @@ func (e *Engine) loadLockedFromCache(s stateStore, run RunID, dry bool, storeChe
 			h(len(tail))
 		}
 		for _, r := range tail {
+			if unitName, uDirty, uFull := dirtyUsageForRecord(st, r); uDirty {
+				usageDirty = true
+				if uFull {
+					usageFullDirty = true
+					dirtyUsageUnits = nil
+				} else if !usageFullDirty && unitName != "" {
+					if dirtyUsageUnits == nil {
+						dirtyUsageUnits = map[string]bool{}
+					}
+					dirtyUsageUnits[unitName] = true
+				}
+			}
 			if err := st.apply(r); err != nil {
 				return nil, nil, false, err
 			}
@@ -641,15 +690,19 @@ func (e *Engine) loadLockedFromCache(s stateStore, run RunID, dry bool, storeChe
 		}
 	}
 	c := &cycle{
-		e:          e,
-		run:        run,
-		firstRec:   first,
-		lastSeq:    lastSeq,
-		defHash:    def.Hash(),
-		dirtyInsts: dirtyIDs,
-		allDirty:   allDirty,
-		st:         st,
-		dry:        dry,
+		e:               e,
+		run:             run,
+		firstRec:        first,
+		lastSeq:         lastSeq,
+		defHash:         def.Hash(),
+		dirtyInsts:      dirtyIDs,
+		allDirty:        allDirty,
+		usageDirty:      usageDirty,
+		usageFullDirty:  usageFullDirty,
+		dirtyUsageUnits: dirtyUsageUnits,
+		usageCleanFrom:  usageCleanFrom,
+		st:              st,
+		dry:             dry,
 	}
 	return c, def, true, nil
 }
@@ -769,13 +822,17 @@ func (e *Engine) withRunChecked(run RunID, check func([]JournalRecord) error, f 
 }
 
 func (e *Engine) withRunMode(run RunID, dry bool, check func([]JournalRecord) error, storeCheck func(stateStore, JournalRecord) error, f func(c *cycle) error) error {
+	return e.withRunModeBy(run, time.Time{}, dry, check, storeCheck, f)
+}
+
+func (e *Engine) withRunModeBy(run RunID, by time.Time, dry bool, check func([]JournalRecord) error, storeCheck func(stateStore, JournalRecord) error, f func(c *cycle) error) error {
 	// The fold of the records committed so far runs before the lock is
 	// taken; under it only the records appended since are folded (foldUnder).
 	pre := e.preFold(run)
 	if h := preFoldedHook; h != nil {
 		h(run)
 	}
-	unlock, err := e.j.Lock(run)
+	unlock, err := lockUntil(e.j, run, by)
 	if err != nil {
 		return err
 	}
@@ -1679,12 +1736,7 @@ func (e *Engine) status(run RunID, strict bool) (RunStatus, error) {
 			// An unbound segment whose map its harness refuses shows none.
 			rs.Models = modelsIfAny(c.currentModels(""))
 		}
-		if c.st.ended {
-			rs.Phase = RunEnded
-		}
-		if _, held := c.heldAt(); held || c.waitingOnHolds() {
-			rs.Phase = RunBlocked // the run waits for a Retry: a halt, or holds alone
-		}
+		rs.Phase = c.runPhase()
 		for _, id := range c.st.order {
 			in := c.st.insts[id]
 			rs.Instances = append(rs.Instances, InstanceStatus{
@@ -2386,6 +2438,7 @@ func (c *cycle) reloadWith(pre *prefolded, recs []JournalRecord) error {
 	c.loadedRecs, c.firstRec, c.lastSeq, c.defHash, c.st = recs, recs[0], recs[len(recs)-1].Seq, def.Hash(), st
 	c.dryRecs, c.dirtyInsts = nil, nil
 	c.allDirty = c.e.isSQLiteRun(c.run)
+	c.usageDirty, c.usageFullDirty, c.dirtyUsageUnits, c.usageCleanFrom = false, false, nil, 0
 	c.issuing = nil
 	c.polled, c.transient, c.detached = nil, nil, nil
 	c.requeried, c.unstatable, c.turnWaitingMaps = nil, nil, nil
@@ -3021,6 +3074,7 @@ func (c *cycle) failAs(in *instance, n *node, class OutcomeClass, reasons []stri
 		rd.Recovery = true
 	}
 	from := c.st.qualified(in)
+	rd.UnitUsage = c.captureUnitUsage(in, in.Unit, 0, true)
 	if err := c.emit(in, JournalRefused, class, rd); err != nil {
 		return err
 	}
@@ -3029,7 +3083,11 @@ func (c *cycle) failAs(in *instance, n *node, class OutcomeClass, reasons []stri
 
 // halt journals a blocked halt without consulting any route (used mid-transition).
 func (c *cycle) halt(in *instance, reasons ...string) error {
-	return c.emit(in, JournalRefused, Blocked, RefusedData{Reasons: reasons, Halt: true})
+	return c.emit(in, JournalRefused, Blocked, RefusedData{
+		Reasons:   reasons,
+		Halt:      true,
+		UnitUsage: c.captureUnitUsage(in, in.Unit, 0, true),
+	})
 }
 
 // failErr fails the attempt Blocked on err, unless err is a definition bug
@@ -3213,6 +3271,7 @@ func (c *cycle) route(in *instance, n *node, fn func(Ctx) edgeUse, out any, ctx 
 	if err != nil {
 		return u, false, err
 	}
+	rd.UnitUsage = c.captureUnitUsage(in, in.Unit, 0, true)
 	return u, false, c.emit(in, JournalRouteOffCandidates, Blocked, RouteOffCandidatesData{
 		Returned: describeUse(u), Candidates: names, RefusedData: rd,
 	})

@@ -827,66 +827,156 @@ func eachLine(path string, f func([]byte)) bool {
 	}
 }
 
-// Usage sums each assistant message of a Claude transcript once. A streamed
-// message is written as several lines with one id; the last one holds its
-// final output count.
-func (claude) Usage(transcript string) (int, bool) {
-	type usage struct {
-		Input      int `json:"input_tokens"`
-		CacheWrite int `json:"cache_creation_input_tokens"`
-		Output     int `json:"output_tokens"`
+type claudeAssistantUsage struct {
+	Input      int64 `json:"input_tokens"`
+	CacheWrite int64 `json:"cache_creation_input_tokens"`
+	CacheRead  int64 `json:"cache_read_input_tokens"`
+	Output     int64 `json:"output_tokens"`
+}
+
+func isRealClaudeModel(m string) bool {
+	return m != "" && m != "<synthetic>"
+}
+
+// UsageDetail extracts structured token and legacy reported USD cost metrics
+// from a Claude JSONL transcript, deduplicating streamed assistant records by
+// message.id (last wins) and ignoring client-estimated Claude 2.x cost-state
+// entries.
+func (claude) UsageDetail(transcript string) (Usage, bool) {
+	type msgEntry struct {
+		usage   claudeAssistantUsage
+		costUSD *float64
+		model   string
 	}
-	byID := map[string]usage{}
+	byID := map[string]msgEntry{}
+	var order []string
 	if !eachLine(transcript, func(line []byte) {
 		var e struct {
-			Type    string `json:"type"`
+			Type    string   `json:"type"`
+			CostUSD *float64 `json:"costUSD"`
 			Message struct {
-				ID    string `json:"id"`
-				Usage *usage `json:"usage"`
+				ID       string                `json:"id"`
+				RawModel json.RawMessage       `json:"model"`
+				Usage    *claudeAssistantUsage `json:"usage"`
 			} `json:"message"`
 		}
 		if json.Unmarshal(line, &e) != nil || e.Type != "assistant" || e.Message.ID == "" || e.Message.Usage == nil {
 			return
 		}
-		byID[e.Message.ID] = *e.Message.Usage
-	}) || len(byID) == 0 {
-		return 0, false
+		prev, seen := byID[e.Message.ID]
+		if !seen {
+			order = append(order, e.Message.ID)
+		}
+		m := decodeModelName(e.Message.RawModel)
+		if !isRealClaudeModel(m) && isRealClaudeModel(prev.model) {
+			m = prev.model
+		}
+		byID[e.Message.ID] = msgEntry{
+			usage:   *e.Message.Usage,
+			costUSD: e.CostUSD,
+			model:   m,
+		}
+	}) || len(order) == 0 {
+		return Usage{}, false
 	}
-	n := 0
-	for _, u := range byID {
-		n += u.Input + u.CacheWrite + u.Output
+	var out Usage
+	for _, id := range order {
+		m := byID[id]
+		out.InputTokens += m.usage.Input
+		out.CacheWriteTokens += m.usage.CacheWrite
+		out.CacheReadTokens += m.usage.CacheRead
+		out.OutputTokens += m.usage.Output
+		if isRealClaudeModel(m.model) {
+			out.Model = m.model
+		}
+		hasTokens := m.usage.Input != 0 || m.usage.CacheWrite != 0 || m.usage.CacheRead != 0 || m.usage.Output != 0
+		if usd, priced := entryCost(m.costUSD, hasTokens); priced {
+			out.CostUSD += usd
+		} else {
+			out.UnpricedTurns++
+		}
 	}
-	return n, true
+	out.TotalTokens = out.InputTokens + out.CacheWriteTokens + out.OutputTokens
+	out.CostReported = out.UnpricedTurns == 0
+	out.Harness = "claude"
+	return out, true
+}
+
+// Usage sums each assistant message of a Claude transcript once. A streamed
+// message is written as several lines with one id; the last one holds its
+// final output count.
+func (c claude) Usage(transcript string) (int, bool) {
+	u, ok := c.UsageDetail(transcript)
+	return int(u.TotalTokens), ok
+}
+
+// UsageDetail reads the last cumulative token_count total_token_usage and the
+// last turn_context model from a Codex rollout JSONL transcript. Codex rollouts
+// emit no monetary cost fields, so CostReported is always false.
+func (codex) UsageDetail(transcript string) (Usage, bool) {
+	var last Usage
+	var model string
+	var unpricedTurns int64
+	found := false
+	if !eachLine(transcript, func(line []byte) {
+		var e struct {
+			Type    string `json:"type"`
+			Payload struct {
+				Type     string          `json:"type"`
+				RawModel json.RawMessage `json:"model"`
+				Info     *struct {
+					Total *struct {
+						Input     int64 `json:"input_tokens"`
+						Cached    int64 `json:"cached_input_tokens"`
+						Output    int64 `json:"output_tokens"`
+						Reasoning int64 `json:"reasoning_output_tokens"`
+					} `json:"total_token_usage"`
+				} `json:"info"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(line, &e) != nil {
+			return
+		}
+		if e.Type == "turn_context" {
+			if m := decodeModelName(e.Payload.RawModel); m != "" {
+				model = m
+			}
+			return
+		}
+		if e.Payload.Type != "token_count" || e.Payload.Info == nil || e.Payload.Info.Total == nil {
+			return
+		}
+		t := e.Payload.Info.Total
+		in := max(int64(0), t.Input-t.Cached)
+		last = Usage{
+			InputTokens:     in,
+			OutputTokens:    t.Output,
+			CacheReadTokens: t.Cached,
+			ReasoningTokens: t.Reasoning,
+			TotalTokens:     in + t.Output,
+		}
+		found = true
+		if in != 0 || t.Cached != 0 || t.Output != 0 || t.Reasoning != 0 {
+			unpricedTurns++
+		}
+	}) || !found {
+		return Usage{}, false
+	}
+	last.UnpricedTurns = unpricedTurns
+	last.CostReported = false
+	last.CostUSD = 0
+	last.Model = model
+	last.Harness = "codex"
+	return last, true
 }
 
 // Usage is the last cumulative token_count of a Codex rollout. Its
 // input_tokens include the cached ones. The total is the thread's: a rollout
 // forked with its parent's turns counts those turns too (a unit spawns with
 // fork_turns "none", so it has none).
-func (codex) Usage(transcript string) (int, bool) {
-	n, found := 0, false
-	if !eachLine(transcript, func(line []byte) {
-		var e struct {
-			Payload struct {
-				Type string `json:"type"`
-				Info *struct {
-					Total struct {
-						Input  int `json:"input_tokens"`
-						Cached int `json:"cached_input_tokens"`
-						Output int `json:"output_tokens"`
-					} `json:"total_token_usage"`
-				} `json:"info"`
-			} `json:"payload"`
-		}
-		if json.Unmarshal(line, &e) != nil || e.Payload.Type != "token_count" || e.Payload.Info == nil {
-			return
-		}
-		t := e.Payload.Info.Total
-		n, found = t.Input-t.Cached+t.Output, true
-	}) {
-		return 0, false
-	}
-	return n, found
+func (c codex) Usage(transcript string) (int, bool) {
+	u, ok := c.UsageDetail(transcript)
+	return int(u.TotalTokens), ok
 }
 
 // Usage reads nothing: the generic harness knows no transcript format.

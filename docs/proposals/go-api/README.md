@@ -116,6 +116,47 @@ each fan-out is let out. A fan-out child the budget stops before it starts
 settles for its join and is not run again on resume. When the join then
 takes an edge, the run ends there instead of stopping.
 
+### Labeled usage statistics
+
+Attach composable usage labels to `Agent`, `Sub`, `Map`, `SpawnGraph`, or `Def`
+with `.Labels(labels ...string)`. Labels follow `form.UsageLabel`
+(`[a-z0-9][a-z0-9_-]*`, validated by `Def.Lint()` rule `wf.RuleLabel` /
+`"label-format"`), accumulate across calls, and leave `Def.Hash()` unchanged
+when unset. Each retired or held agent attempt inherits the sorted, deduplicated
+union of labels from its own state, its `Def`, and every ancestor spawner state
+and `Def`; prompt-cache seed sessions (`seed:<session>`) inherit the label
+intersection of their seeded group, and driving LLM coordinator sessions carry
+`"coordinator"` (computed as `after - before` across coordinator snapshots, with
+`Coordinator.Program` suppressing outer-shell attribution under `wf drive`).
+
+Adapters that read transcripts implement `harness.UsageDetailer`
+(`UsageDetail(transcript) (harness.Usage, bool)`), queried via
+`harness.ReadUsage(adapter, transcript)` (unwrapping adapter decorators and
+falling back to `Telemetry.Usage`), while headless CLI readers populate
+`harness.HeadlessReading.Usage`. The engine maintains no price table: `CostUSD`
+and `CostReported` reflect only monetary cost reported directly by the transcript
+or headless stream, and self-reported `RunBudget.Tokens` accounting is unchanged.
+
+`Engine.Usage(run)` returns an immutable `wf.UsageReport` (rendered for humans
+with `wf.RenderUsage`) and materializes two SQLite tables in `<run-dir>/run.db`
+(rebuilt deterministically on replay, crash recovery, or pre-upgrade `run.db`
+opens):
+
+- `usage_units` (`PRIMARY KEY (run_id, unit_name)`): per-attempt, prompt-cache
+  seed, and `"coordinator"` rows with `instance_id`, `state`, `harness`, `model`,
+  `labels_json`, `input_tokens`, `output_tokens`, `cache_read_tokens`,
+  `cache_write_tokens`, `reasoning_tokens`, `total_tokens`, `cost_usd`,
+  `cost_reported`, `partial`, and `ended_at`.
+- `usage_by_label` (`PRIMARY KEY (run_id, label)`): inclusive per-label totals
+  (`is_total = 0`) plus one deduped `TOTAL` row (`is_total = 1`) with
+  `unit_count`, `unreported_cost_units`, token totals, `cost_usd`, and
+  `cost_reported`.
+
+Terminal `wf next` and `wf drive` print the `Usage by label:` table when a run
+ends with recorded usage, and `workflow usage <run> [--json]` (also
+`workflow usage --run-id <id> [--json]` or `./super wf usage [--run-id <id>]
+[--json]`) queries live or completed runs on demand.
+
 ### Your own adapter and exactly-once effects
 
 An adapter runtime (`wf.AdapterRuntime`) performs its ops' effects with

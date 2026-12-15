@@ -69,6 +69,7 @@ type DefView struct {
 	Assets             map[string]string `json:",omitempty"`
 	Name               string
 	Version            int
+	Labels             []string    `json:"labels,omitempty"`
 	States             []StateView // declaration order; States[0] is the start
 	Params             []string
 	ParamPaths         map[string]PathBase `json:",omitempty"`
@@ -88,6 +89,7 @@ type DefView struct {
 type StateView struct {
 	IntValues         []GateIntValueView `json:",omitempty"`
 	Path, Name, Kind  string             // Path = "def/child/State"
+	Labels            []string           `json:"labels,omitempty"`
 	Intent            string             `json:",omitempty"`
 	EquivalentAnswers string             `json:",omitempty"`
 	Outcome           string             // terminals
@@ -199,7 +201,7 @@ type PolicyView struct{ Gate, Answer, When, Park string }
 func inspectDef(d *Def, prefix, assetRoot string, onPath map[*Def]bool, withAssets bool) DefView {
 	onPath[d] = true
 	defer delete(onPath, d)
-	v := DefView{def: d, Name: d.name, Version: d.version, Enums: map[string][]string{}}
+	v := DefView{def: d, Name: d.name, Version: d.version, Labels: canonicalLabels(d.labels), Enums: map[string][]string{}}
 	if len(d.pathParams) > 0 {
 		v.ParamPaths = map[string]PathBase{}
 		for name, base := range d.pathParams {
@@ -255,13 +257,10 @@ func inspectDef(d *Def, prefix, assetRoot string, onPath map[*Def]bool, withAsse
 	if withAssets {
 		v.Assets, _ = assetContents(assetRoot, v.States)
 	}
-	seen := map[*Def]bool{}
-	for _, c := range d.children {
-		if c == nil || seen[c] || onPath[c] {
-			continue
+	for _, c := range d.childDefs() {
+		if !onPath[c] {
+			v.Children = append(v.Children, inspectDef(c, prefix+d.name+"/", assetRoot, onPath, withAssets))
 		}
-		seen[c] = true
-		v.Children = append(v.Children, inspectDef(c, prefix+d.name+"/", assetRoot, onPath, withAssets))
 	}
 	return v
 }
@@ -306,7 +305,7 @@ func inspectStates(d *Def, path string) []StateView {
 	d.seal()
 	out := make([]StateView, 0, len(d.nodes))
 	for _, n := range d.nodes {
-		sv := StateView{Path: path + "/" + n.name, Name: n.name, Kind: n.kind.kindName(), node: n, children: n.kind.childDefs()}
+		sv := StateView{Path: path + "/" + n.name, Name: n.name, Kind: n.kind.kindName(), Labels: canonicalLabels(n.labels), node: n, children: n.kind.childDefs()}
 		for _, e := range n.edges {
 			ev := EdgeView{Label: e.label, To: targetName(n, e.to), Timeout: e.timeout, Ends: e.ends, EndsOutcome: e.endsOutcome, Unreachable: e.unreachable, UnreachableReason: e.unreachableReason}
 			if e.when != nil {

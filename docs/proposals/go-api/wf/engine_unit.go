@@ -213,8 +213,9 @@ func (u *unit) offer(claim, session string, call, segment int64, spawn *HandOutS
 		origin := offerOrigin{Session: session, Call: call, Segment: segment}
 		if spawn != nil {
 			origin.ErrLog = spawn.ErrLog
-			if spawn.TemplateTarget != nil || spawn.ModelClass != "" {
-				origin.Spawn = spawn
+			if spawn.TemplateTarget != nil || spawn.ModelClass != "" || spawn.Model != "" {
+				sp := *spawn
+				origin.Spawn = &sp
 			}
 		}
 		u.Origins[claim] = origin
@@ -513,7 +514,10 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			st.coordinators[d.Session] = d.Harness
 			st.noteCoordinator(d.Session)
 			if d.Session != "" {
-				st.lastCoordinator = d.Session
+				if st.lastCoordinator != d.Session {
+					st.lastCoordinator = d.Session
+					st.lastCoordProgram = false
+				}
 				if st.coordLastAt == nil {
 					st.coordLastAt = map[string]time.Time{}
 				}
@@ -704,6 +708,10 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			return true, corrupt(r, "attempt_lost: no live unit %q", d.Name)
 		}
 		if d.Cause != LostCauseFork { // a fork's orphan is not this run's loss
+			st.recordRetiredHeadless(u)
+			if d.UnitUsage != nil && u.State.claimed() && u.Claim != nil && !u.waveClaim() {
+				st.recordUnitUsage(*d.UnitUsage, r.At, false)
+			}
 			if in.Lost == nil {
 				in.Lost = map[string]int{}
 			}
@@ -749,6 +757,11 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		}
 		if !u.State.claimed() {
 			st.turns-- // a unit withdrawn before its start costs no turn
+		} else if !st.forkOrphans[d.Name] {
+			st.recordRetiredHeadless(u)
+			if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
+				st.recordUnitUsage(*d.UnitUsage, r.At, false)
+			}
 		}
 		u.State = UnitWithdrawn
 		st.retire(u, "")
@@ -768,18 +781,27 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 				st.failedClaims[u.Bound] = failedClaim{Name: u.Name, ApprovalAction: d.ApprovalAction}
 			}
 		}
+		if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
+			st.recordUnitUsage(*d.UnitUsage, r.At, false)
+		}
 		u.State, u.Held = UnitHeld, d
 	case *LateVoteData:
 		_, u, ok := st.unitByName(d.Name)
 		if !ok || !u.State.claimed() {
 			return true, corrupt(r, "late_vote: no started unit %q", d.Name)
 		}
-		u.State = UnitDone
-		st.retire(u, UnitDone.String())
+		st.recordRetiredHeadless(u)
 		if d.Tokens > 0 {
 			st.tokens += d.Tokens
 			st.addUnitTokens(d.Name, d.Tokens)
 		}
+		if d.UnitUsage != nil {
+			st.recordUnitUsage(*d.UnitUsage, r.At, false)
+		} else {
+			st.recordLegacyUnitUsage(in, u, r.State, r.At)
+		}
+		u.State = UnitDone
+		st.retire(u, UnitDone.String())
 	case *MetadataAttachedData:
 		add := unitClaim{Harness: d.Harness, Session: d.Session, Agent: d.Agent, Transcript: d.Transcript, Context: d.Context, Root: d.Root, Env: d.Env}
 		if _, u, ok := st.unitByName(d.Name); ok {
@@ -802,6 +824,10 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		}
 		e, ok := st.endedUnits[d.Name]
 		if !ok {
+			if st.retired[d.Name] && d.UnitUsage != nil && d.Tokens == 0 && add == (unitClaim{}) {
+				st.recordUnitUsage(*d.UnitUsage, r.At, true)
+				return true, nil
+			}
 			return true, corrupt(r, "metadata_attached: no unit %q", d.Name)
 		}
 		merged, ok := e.Claim.merge(add)
@@ -813,6 +839,11 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		if d.Tokens > 0 {
 			st.tokens += d.Tokens
 			st.addUnitTokens(d.Name, d.Tokens)
+		}
+		if d.UnitUsage != nil {
+			st.recordUnitUsage(*d.UnitUsage, r.At, true)
+		} else if d.Tokens > 0 {
+			st.updateLegacyAttachedTokens(d.Name)
 		}
 	case *EffectStartedData:
 		if in.Cmd == nil || in.Cmd.Seq != d.Intent {

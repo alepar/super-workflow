@@ -46,6 +46,7 @@ docs/proposals/go-api/examples/unavailable/def.go
 docs/proposals/go-api/form/form.go
 docs/proposals/go-api/form/formtest/formtest.go
 docs/proposals/go-api/form/kinds.go
+docs/proposals/go-api/form/label.go
 docs/proposals/go-api/form/paths.go
 docs/proposals/go-api/form/revs.go
 docs/proposals/go-api/form/templates.go
@@ -82,6 +83,7 @@ docs/proposals/go-api/harness/testdata/started/hermes-child.log
 docs/proposals/go-api/harness/testdata/started/hermes-context-truncated.log
 docs/proposals/go-api/harness/testdata/started/pi-child.jsonl
 docs/proposals/go-api/harness/testdata/started/pi-coordinator.jsonl
+docs/proposals/go-api/harness/usage.go
 docs/proposals/go-api/internal/foldcheck/foldcheck.go
 docs/proposals/go-api/internal/harnessfixture/files.go
 docs/proposals/go-api/opencode/super-workflow.js
@@ -286,6 +288,9 @@ docs/proposals/go-api/wf/template_models.go
 docs/proposals/go-api/wf/template_render.go
 docs/proposals/go-api/wf/template_shared.go
 docs/proposals/go-api/wf/types.go
+docs/proposals/go-api/wf/usage_model.go
+docs/proposals/go-api/wf/usage_render.go
+docs/proposals/go-api/wf/usage_runtime.go
 docs/proposals/go-api/wftest/agent_steps.go
 docs/proposals/go-api/wftest/calibrate.go
 docs/proposals/go-api/wftest/calibrate_recorded.go

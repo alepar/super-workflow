@@ -73,7 +73,7 @@ const nextWaitMargin = 10 * time.Second
 // childUnitVerbs act on the child's own unit. Children can also use the
 // read-only views shared with coordinators and people.
 var childUnitVerbs = map[string]bool{"prompt": true, "validate": true, "done": true, "failed": true}
-var childReadVerbs = map[string]bool{"status": true, "explain": true, "journal": true, "lock": true}
+var childReadVerbs = map[string]bool{"status": true, "explain": true, "journal": true, "lock": true, "usage": true}
 
 // childCaller reports whether the caller's environment says it is a child
 // of a coordinator (Codex's thread, Hermes's delegated-child marker): such a

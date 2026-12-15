@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -295,16 +296,38 @@ func piText(content json.RawMessage) string {
 	return b.String()
 }
 
-// piUsage is the token count pi records on an entry. Reasoning and total
-// fields are ignored: reasoning is already inside Output.
-type piUsage struct{ Input, Output, CacheRead, CacheWrite int }
+// piUsage is the token and cost telemetry pi records on a session entry.
+// Reasoning is already included in Output for TotalTokens.
+type piUsage struct {
+	Input      int64           `json:"input"`
+	Output     int64           `json:"output"`
+	CacheRead  int64           `json:"cacheRead"`
+	CacheWrite int64           `json:"cacheWrite"`
+	Reasoning  int64           `json:"reasoning"`
+	Cost       json.RawMessage `json:"cost"`
+}
+
+func (u *piUsage) totalCost() *float64 {
+	if u == nil || len(u.Cost) == 0 {
+		return nil
+	}
+	var c struct {
+		Total *float64 `json:"total"`
+	}
+	if json.Unmarshal(u.Cost, &c) != nil {
+		return nil
+	}
+	return c.Total
+}
 
 // piRecord is one session entry as the adapter reads it.
 type piRecord struct {
-	Type      string
-	ID        string
-	TargetID  string `json:"targetId"`
-	Timestamp string
+	Type          string
+	ID            string
+	TargetID      string `json:"targetId"`
+	Timestamp     string
+	Model         json.RawMessage `json:"model"`
+	ResponseModel json.RawMessage `json:"responseModel"`
 	// Usage is the token count of usage, compaction and branch_summary
 	// entries, which carry it at the top level.
 	Usage   *piUsage
@@ -312,9 +335,11 @@ type piRecord struct {
 		Role       string
 		StopReason string
 		// ErrorMessage is why an error stop failed.
-		ErrorMessage string
-		Content      json.RawMessage
-		Usage        *piUsage
+		ErrorMessage  string
+		Content       json.RawMessage
+		Model         json.RawMessage `json:"model"`
+		ResponseModel json.RawMessage `json:"responseModel"`
+		Usage         *piUsage
 	}
 }
 
@@ -725,33 +750,67 @@ func (pi) Resolve(root, session string, wants []Want) map[Want]Child {
 // CoordinatorTranscript: the session's own file.
 func (pi) CoordinatorTranscript(root, session string) string { return piFile(root, session) }
 
-// Usage sums input, cache writes and output (pi counts reasoning in output;
-// cache reads are not counted) over everything the session recorded:
-// assistant and tool-result messages, usage entries, and compaction and
-// branch_summary entries. ok is false only when none of them records usage.
-func (pi) Usage(transcript string) (int, bool) {
-	n, seen := 0, false
+// UsageDetail sums structured token and reported USD cost metrics across all
+// five usage-bearing pi session entry kinds (assistant and toolResult messages,
+// usage, compaction, and branch_summary entries).
+func (pi) UsageDetail(transcript string) (Usage, bool) {
+	var out Usage
+	seen := false
 	if !eachLine(transcript, func(line []byte) {
 		var r piRecord
 		if json.Unmarshal(line, &r) != nil {
 			return
 		}
 		var u *piUsage
+		var m string
 		switch r.Type {
 		case "message":
 			if r.Message.Role == "assistant" || r.Message.Role == "toolResult" {
 				u = r.Message.Usage
+				m = cmp.Or(
+					decodeModelName(r.Message.ResponseModel),
+					decodeModelName(r.Message.Model),
+					decodeModelName(r.ResponseModel),
+					decodeModelName(r.Model),
+				)
 			}
 		case "usage", "compaction", "branch_summary":
 			u = r.Usage
+			m = cmp.Or(decodeModelName(r.ResponseModel), decodeModelName(r.Model))
+		}
+		if m != "" {
+			out.Model = m
 		}
 		if u != nil {
-			n, seen = n+u.Input+u.CacheWrite+u.Output, true
+			seen = true
+			out.InputTokens += u.Input
+			out.OutputTokens += u.Output
+			out.CacheReadTokens += u.CacheRead
+			out.CacheWriteTokens += u.CacheWrite
+			out.ReasoningTokens += u.Reasoning
+			hasTokens := u.Input != 0 || u.Output != 0 || u.CacheRead != 0 || u.CacheWrite != 0 || u.Reasoning != 0
+			if usd, ok := entryCost(u.totalCost(), hasTokens); ok {
+				out.CostUSD += usd
+			} else {
+				out.UnpricedTurns++
+			}
 		}
 	}) || !seen {
-		return 0, false
+		return Usage{}, false
 	}
-	return n, true
+	out.TotalTokens = out.InputTokens + out.CacheWriteTokens + out.OutputTokens
+	out.CostReported = out.UnpricedTurns == 0
+	out.Harness = "pi"
+	return out, true
+}
+
+// Usage sums input, cache writes and output (pi counts reasoning in output;
+// cache reads are not counted) over everything the session recorded:
+// assistant and tool-result messages, usage entries, and compaction and
+// branch_summary entries. ok is false only when none of them records usage.
+func (p pi) Usage(transcript string) (int, bool) {
+	u, ok := p.UsageDetail(transcript)
+	return int(u.TotalTokens), ok
 }
 
 // piEnd is the end rule over the raw lines of a session's tail, in order. It
