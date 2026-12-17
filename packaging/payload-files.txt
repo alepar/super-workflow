@@ -333,6 +333,8 @@ docs/proposals/go-api/wftest/protocol_start.go
 docs/proposals/go-api/wftest/runner.go
 docs/proposals/go-api/wftest/trace_paths.go
 docs/proposals/go-api/wftest/wftest.go
+skills/super-workflow-eval/SKILL.md
+skills/super-workflow-eval/agents/openai.yaml
 skills/super-workflow/SKILL.md
 skills/super-workflow/agents/openai.yaml
 skills/super-workflow/verify-release.py
