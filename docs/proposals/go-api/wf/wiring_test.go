@@ -465,6 +465,12 @@ var wiProbes = map[string]wiProbe{
 	"lock --json":                  {"agent", "lock w1 --json", "lock w1"},
 	"usage --json":                 {"ended", "usage w1 --json", "usage w1"},
 	"usage --run-id":               {"ended", "usage --run-id w1", "usage --run-id w2"},
+	"usage --since-seq":            {"ended", "usage w1 --since-seq 0 --since-rewind", "usage w1 --since-rewind"},
+	"usage --since-rewind":         {"ended", "usage w1 --since-rewind", "usage w1"},
+	"outputs --json":               {"ended", "outputs w1 --json", "outputs w1"},
+	"outputs --run-id":             {"ended", "outputs --run-id w1", "outputs --run-id w2"},
+	"outputs --since-seq":          {"ended", "outputs w1 --since-seq 999 --json", "outputs w1 --json"},
+	"outputs --since-rewind":       {"ended", "outputs w1 --since-rewind", "outputs w1"},
 	"heartbeat --session":          {"claimed", "heartbeat w1 died --session s1", "heartbeat w1 died"},
 	"heartbeat --note":             {"claimed", "heartbeat w1 active {name} --note seen", "heartbeat w1 active {name}"},
 

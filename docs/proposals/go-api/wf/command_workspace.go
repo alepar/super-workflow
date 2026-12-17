@@ -1,6 +1,8 @@
 package wf
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
@@ -52,11 +54,27 @@ func (e *Engine) resultLines(run RunID, r NextResult) func(string, ...string) st
 // commandLines is for CLI rendering outside a locked cycle. Resolve the root
 // from the run, not the CLI process's current directory or an optional flag.
 func (e *Engine) commandLines(run RunID) (func(string, ...string) string, error) {
+	ws := ""
 	status, err := e.Status(run)
-	if err != nil {
+	switch {
+	case err == nil:
+		ws = status.Workspace
+	case errors.Is(err, ErrDefChanged):
+		recs, rerr := e.readRecords(run)
+		if rerr != nil {
+			return nil, err
+		}
+		var started RunStartedData
+		if json.Unmarshal(recs[0].Data, &started) == nil {
+			ws = started.Workspace
+		}
+		if ws == "" {
+			ws = e.opts.Workspace
+		}
+	default:
 		return nil, err
 	}
 	return func(verb string, args ...string) string {
-		return e.workspaceCommand(status.Workspace, e.opts.VerbLine(run, verb, args...))
+		return e.workspaceCommand(ws, e.opts.VerbLine(run, verb, args...))
 	}, nil
 }

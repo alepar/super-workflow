@@ -215,6 +215,16 @@ const unchangedStepBacks = 3
 // when the binary is the run's own, or, when the binary's source differs,
 // because the change is in code this check cannot see.
 func (e *Engine) RewindUnchanged(run RunID, changed []string, out string) (UnchangedReport, error) {
+	return e.rewindUnchanged(run, changed, out, false)
+}
+
+// RewindUnchangedDryRun computes the UnchangedReport for run without creating
+// a fork, modifying out, or writing any files.
+func (e *Engine) RewindUnchangedDryRun(run RunID, changed []string) (UnchangedReport, error) {
+	return e.rewindUnchanged(run, changed, "", true)
+}
+
+func (e *Engine) rewindUnchanged(run RunID, changed []string, out string, dryRun bool) (UnchangedReport, error) {
 	if err := e.CheckBoundaryModelMap(run); err != nil {
 		return UnchangedReport{}, err
 	}
@@ -229,7 +239,7 @@ func (e *Engine) RewindUnchanged(run RunID, changed []string, out string) (Uncha
 	if started.StateIDs == nil {
 		return UnchangedReport{}, fmt.Errorf("%w: rewind --to unchanged: run %s was recorded before per-state identities; pick a checkpoint with --to <seq> and adopt the fork", ErrRejected, run)
 	}
-	if started.Snapshots && out == "" {
+	if started.Snapshots && out == "" && !dryRun {
 		return UnchangedReport{}, fmt.Errorf("%w: rewind --to unchanged: snapshot runs need --out <new directory>", ErrRejected)
 	}
 	if !slices.ContainsFunc(recs, func(r JournalRecord) bool { return r.Kind == JournalRunEnded }) {
@@ -240,6 +250,17 @@ func (e *Engine) RewindUnchanged(run RunID, changed []string, out string) (Uncha
 	def, err := e.defFor(recs[0])
 	if err != nil {
 		return UnchangedReport{}, err
+	}
+	var boundary rewindBoundary
+	if e.hasRewindBoundary() && (!started.Snapshots || dryRun) {
+		runDir := ""
+		if e.opts.RunDir != nil {
+			runDir = e.opts.RunDir(run)
+		}
+		boundary, err = e.resolveRewindBoundary(def, started, started.Workspace, runDir, e.opts.StateRoot)
+		if err != nil {
+			return UnchangedReport{}, err
+		}
 	}
 	roots := assetRoots(def, e.opts.Assets)
 	if roots == nil {
@@ -289,6 +310,9 @@ func (e *Engine) RewindUnchanged(run RunID, changed []string, out string) (Uncha
 			continue
 		}
 		rep.Cut, rep.Kept, rep.Applied = kept[len(kept)-1].Seq, len(kept), appliedDropped(recs, kept)
+		if dryRun {
+			return rep, nil
+		}
 		mark := func(d *RewoundData) { d.To, d.OperatorChosen = "unchanged", true }
 		if started.Snapshots {
 			fork, err := e.forkSnapshot(run, rep.Cut, out, mark)
@@ -299,6 +323,7 @@ func (e *Engine) RewindUnchanged(run RunID, changed []string, out string) (Uncha
 			return rep, nil
 		}
 		d := RewoundData{From: run, Seq: rep.Cut, State: div.State, Applied: rep.Applied}
+		boundary.apply(&d)
 		mark(&d)
 		fork, err := e.writeRewind(run, kept, d)
 		rep.Run = fork.Run
@@ -307,7 +332,14 @@ func (e *Engine) RewindUnchanged(run RunID, changed []string, out string) (Uncha
 	if len(rep.SteppedBy) == 0 {
 		return rep, fmt.Errorf("%w: rewind --to unchanged: run %s has no checkpoint before %s (seq %d)", ErrRejected, run, div.State, div.Seq)
 	}
-	return rep, fmt.Errorf("%w: rewind --to unchanged: the current definition adopts no cut before %s (seq %d): %s", ErrRejected, div.State, div.Seq, strings.Join(rep.SteppedBy, "; "))
+	var reasons strings.Builder
+	for i, s := range rep.SteppedBy {
+		if i > 0 {
+			reasons.WriteString("; ")
+		}
+		reasons.WriteString(s)
+	}
+	return rep, fmt.Errorf("%w: rewind --to unchanged: the current definition adopts no cut before %s (seq %d): %s", ErrRejected, div.State, div.Seq, reasons.String())
 }
 
 // firstDivergence is the first record that runs a state (any record naming
@@ -421,20 +453,53 @@ func (c *cli) rewindUnchanged(e *Engine, stateDir string, run RunID, f *flags) i
 	if f.changed != "" {
 		changed = strings.Split(f.changed, ",")
 	}
-	rep, err := e.RewindUnchanged(run, changed, f.forkOut)
-	for _, s := range rep.SteppedBy {
-		fmt.Fprintf(c.stderr, "  stepped back: %s\n", s)
+	var (
+		rep UnchangedReport
+		err error
+	)
+	if f.dryRun {
+		rep, err = e.RewindUnchangedDryRun(run, changed)
+	} else {
+		rep, err = e.RewindUnchanged(run, changed, f.forkOut)
+	}
+	if !f.json {
+		for _, s := range rep.SteppedBy {
+			fmt.Fprintf(c.stderr, "  stepped back: %s\n", s)
+		}
 	}
 	if err != nil {
 		return c.fromError("dev rewind", err)
 	}
-	fmt.Fprintln(c.stdout, rep.Run)
 	d := rep.Diverged
 	at := d.State
 	if d.Instance != "" {
 		at += " (" + d.Instance + ")"
 	}
-	fmt.Fprintf(c.stderr, "first change: %s at seq %d (%s): %s\n", at, d.Seq, d.Kind, strings.Join(d.Why, ", "))
+	why := strings.Join(d.Why, ", ")
+	if f.dryRun {
+		if f.json {
+			return c.printJSON(rep)
+		}
+		fmt.Fprintf(c.stdout, "first change: %s at seq %d (%s): %s\n", at, d.Seq, d.Kind, why)
+		fmt.Fprintf(c.stdout, "would keep %d records of %s up to seq %d\n", rep.Kept, run, rep.Cut)
+		for _, a := range rep.Applied {
+			fmt.Fprintf(c.stdout, "  applied after that point, not undone: %s\n", a)
+		}
+		fmt.Fprintf(c.stdout, "note: %s\n", rep.Caveat)
+		return exitOK
+	}
+	if f.json {
+		if rep.Snapshot == nil {
+			if _, err := os.Stat(filepath.Join(stateDir, runIDFile)); err == nil {
+				if err := os.WriteFile(filepath.Join(stateDir, runIDFile), []byte(string(rep.Run)+"\n"), 0o644); err != nil {
+					return c.failf(exitInfra, "dev rewind: %v", err)
+				}
+			}
+		}
+		return c.printJSON(rep)
+	}
+	fmt.Fprintln(c.stdout, rep.Run)
+	fmt.Fprintf(c.stderr, "first change: %s at seq %d (%s): %s\n", at, d.Seq, d.Kind, why)
 	fmt.Fprintf(c.stderr, "kept %d records of %s up to seq %d in %s\n", rep.Kept, run, rep.Cut, rep.Run)
 	for _, a := range rep.Applied {
 		fmt.Fprintf(c.stderr, "  applied after that point, not undone: %s\n", a)

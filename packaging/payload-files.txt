@@ -49,6 +49,7 @@ docs/proposals/go-api/form/kinds.go
 docs/proposals/go-api/form/label.go
 docs/proposals/go-api/form/paths.go
 docs/proposals/go-api/form/revs.go
+docs/proposals/go-api/form/rewind.go
 docs/proposals/go-api/form/templates.go
 docs/proposals/go-api/fsx/fsx.go
 docs/proposals/go-api/fsx/runtime.go
@@ -228,6 +229,7 @@ docs/proposals/go-api/wf/next_wait.go
 docs/proposals/go-api/wf/observe.go
 docs/proposals/go-api/wf/observed_blob.go
 docs/proposals/go-api/wf/options.go
+docs/proposals/go-api/wf/outputs.go
 docs/proposals/go-api/wf/paged_delivery.go
 docs/proposals/go-api/wf/path_encoding.go
 docs/proposals/go-api/wf/path_param_bind.go

@@ -1417,9 +1417,11 @@ refused, listing each state that vanished or changed: that is when a
 `Migration` is needed. Run creation journals the definition's shape for
 this; a journal from before it compares state names only.
 
-`workflow dev rewind <run> --to unchanged [--changed <def>/<state>[,...]]`
+`workflow dev rewind <run> --to unchanged [--changed <def>/<state>[,...]] [--dry-run] [--json]`
 forks the run at the longest prefix this binary's definition leaves
-unchanged, then the fork is adopted with `next --adopt` as below. Run
+unchanged, then the fork is adopted with `next --adopt` as below. With
+`--dry-run`, it computes and prints the report without creating a fork or
+requiring `--out` on a snapshot run. Run
 creation and every migration record each state's identity: its shape,
 prompt (with the content of the assets it reads), checks, edges, and the
 whole declared view. The cut lands before the first record that runs a state
@@ -1436,6 +1438,15 @@ refuses. If this binary's source differs from the run's build stamp, it
 says the change is in code it cannot see and asks for `--changed` or
 `--to <seq>`. Otherwise it says nothing changed. A journal from before
 per-state identities is refused; pick a checkpoint with `--to <seq>`.
+
+`workflow dev rewind` also supports `--to before:<state>` (with `--out` on a
+snapshot run) to cut at the latest restorable checkpoint strictly before
+`<state>`'s entry (refusing with candidate checkpoint seqs if `<state>` was
+entered more than once), `--halt-before STATE[,STATE]` to override the fork's
+breakpoints (empty clears inherited breakpoints), `--param k=v` (repeatable) to
+override validated run parameters on the fork, and `--json` for machine-readable
+output. `workflow dev checkpoints <run> [--json]` lists recorded world
+checkpoints of `<run>` without modifying the run.
 
 `workflow dev rewind <run> --to died` forks a run that died into a new run
 that carries on from there; the source is left as it was. The point "died" is
@@ -1688,8 +1699,16 @@ cost totals grouped by label, with an inclusive row per label, a deduped
 `TOTAL` row, and a note when any transcript lacked a reported cost or when a
 coordinator usage is partial (baseline unavailable, or transcript rotated or
 compacted) (`--json` prints the `UsageReport`
-with `byLabel`, `total` and per-attempt `units`). Like `status`, it works on
-live and ended runs and is open to operators, coordinators and children.
+with `byLabel`, `total` and per-attempt `units`). Pass `--since-seq N` or
+`--since-rewind` (mutually exclusive) to scope the report to work strictly after
+that journal sequence number or the latest `rewound` record. Like `status`, it
+works on live and ended runs and is open to operators, coordinators and children.
+
+`workflow outputs <run> [--since-seq N | --since-rewind] [--json]` (also
+`workflow outputs --run-id <run>`) prints a sequence-ordered list of accepted
+state outputs (`state:<def>/<state>`), artifacts from accepted submissions
+(`artifact:<name>`), and non-empty settled child yields (`yield:<def>/<state>`).
+Like `usage`, it is read-only and open to operators, coordinators and children.
 
 ### A coordinator verb that ends on an error
 

@@ -1,14 +1,19 @@
 package wf
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 )
 
 // Rewind is a fork, never a truncation (converge E2). Rewind(run, "died")
@@ -52,6 +57,15 @@ type RewoundData struct {
 	// Relocated names each untyped run_started value the fork rewrote from
 	// the source roots to its own ("Params.handoff"), an earlier revision.
 	Relocated []string `json:",omitempty"`
+	// HaltBefore and HaltBeforeSet are the --halt-before override given for
+	// the fork. When HaltBeforeSet is true, folding replaces
+	// run_started.HaltBefore with HaltBefore (empty clears breakpoints).
+	HaltBefore    []string `json:",omitempty"`
+	HaltBeforeSet bool     `json:",omitempty"`
+	// Params and ParamPaths are the --param overrides given for the fork,
+	// merged onto run_started.Params and run_started.ParamPaths when folded.
+	Params     map[string]string   `json:",omitempty"`
+	ParamPaths map[string]PathBase `json:",omitempty"`
 }
 
 // RewindReport is what Rewind made.
@@ -66,6 +80,9 @@ const rewindLimit = 100
 // Rewind forks run at point to; only "died" is supported.
 func (e *Engine) Rewind(run RunID, to string) (RewindReport, error) {
 	if to != "died" {
+		if _, ok := form.ParseBeforeTarget(to); ok {
+			return RewindReport{}, fmt.Errorf("%w: rewind: --to %q requires --out <new directory> on a snapshot run", ErrRejected, to)
+		}
 		return RewindReport{}, fmt.Errorf("%w: rewind: --to %q: only --to died is supported yet", ErrRejected, to)
 	}
 	if err := e.CheckBoundaryModelMap(run); err != nil {
@@ -90,12 +107,28 @@ func (e *Engine) Rewind(run RunID, to string) (RewindReport, error) {
 	if started.Snapshots {
 		return RewindReport{}, fmt.Errorf("%w: snapshot runs require dev rewind --out <new directory>", ErrRejected)
 	}
+	var boundary rewindBoundary
+	if e.hasRewindBoundary() {
+		def, err := e.defFor(recs[0])
+		if err != nil {
+			return RewindReport{}, err
+		}
+		runDir := ""
+		if e.opts.RunDir != nil {
+			runDir = e.opts.RunDir(run)
+		}
+		boundary, err = e.resolveRewindBoundary(def, started, started.Workspace, runDir, e.opts.StateRoot)
+		if err != nil {
+			return RewindReport{}, err
+		}
+	}
 	chain, state, err := diedAt(recs)
 	if err != nil {
 		return RewindReport{}, fmt.Errorf("%w: rewind: run %s: %v", ErrRejected, run, err)
 	}
 	kept := forkRecords(recs, chain)
 	d := RewoundData{From: run, Seq: kept[len(kept)-1].Seq, State: state, Applied: appliedDropped(recs, kept)}
+	boundary.apply(&d)
 	return e.writeRewind(run, kept, d)
 }
 
@@ -259,7 +292,103 @@ func forkIdentity(d RewoundData) string {
 	if len(d.ModelMap) > 0 {
 		id += " model-map " + mapText(d.ModelMap)
 	}
+	if d.HaltBeforeSet || len(d.Params) > 0 || len(d.ParamPaths) > 0 {
+		haltBefore := slices.Clone(d.HaltBefore)
+		slices.Sort(haltBefore)
+		raw, _ := json.Marshal(struct {
+			HaltBeforeSet bool                `json:"haltBeforeSet,omitempty"`
+			HaltBefore    []string            `json:"haltBefore,omitempty"`
+			Params        map[string]string   `json:"params,omitempty"`
+			ParamPaths    map[string]PathBase `json:"paramPaths,omitempty"`
+		}{
+			HaltBeforeSet: d.HaltBeforeSet,
+			HaltBefore:    haltBefore,
+			Params:        d.Params,
+			ParamPaths:    d.ParamPaths,
+		})
+		sum := sha256.Sum256(raw)
+		id += " boundary sha256:" + hex.EncodeToString(sum[:])
+	}
 	return id
+}
+
+type rewindBoundary struct {
+	haltBefore    []string
+	haltBeforeSet bool
+	params        map[string]string
+	paramPaths    map[string]PathBase
+}
+
+func (b rewindBoundary) apply(d *RewoundData) {
+	if b.haltBeforeSet {
+		d.HaltBefore = slices.Clone(b.haltBefore)
+		d.HaltBeforeSet = true
+	}
+	if len(b.params) > 0 {
+		d.Params = maps.Clone(b.params)
+	}
+	if len(b.paramPaths) > 0 {
+		d.ParamPaths = maps.Clone(b.paramPaths)
+	}
+}
+
+func (e *Engine) hasRewindBoundary() bool {
+	return e.opts.BoundaryHaltBeforeSet || len(e.opts.BoundaryHaltBefore) > 0 || len(e.opts.BoundaryParams) > 0
+}
+
+func (e *Engine) resolveRewindBoundary(def *Def, started RunStartedData, workspace, runDir, stateRoot string) (rewindBoundary, error) {
+	var b rewindBoundary
+	if e.opts.BoundaryHaltBeforeSet || len(e.opts.BoundaryHaltBefore) > 0 {
+		targets, err := resolveBreakpoints(def, e.opts.BoundaryHaltBefore)
+		if err != nil {
+			return rewindBoundary{}, err
+		}
+		b.haltBefore = targets
+		b.haltBeforeSet = true
+	}
+	if len(e.opts.BoundaryParams) > 0 {
+		normalized := def.normalizeAliases(e.opts.BoundaryParams)
+		declared := collectDeclaredParams(def)
+		for _, k := range slices.Sorted(maps.Keys(normalized)) {
+			if !declared[k] {
+				if _, existed := started.Params[k]; !existed {
+					return rewindBoundary{}, fmt.Errorf("%w: --param: unknown parameter %q on %s", ErrRejected, k, def.name)
+				}
+			}
+		}
+		values, bases, err := normalizePathParams(def, normalized, workspace, runDir, stateRoot)
+		if err != nil {
+			return rewindBoundary{}, err
+		}
+		b.params = values
+		if len(bases) > 0 {
+			b.paramPaths = bases
+		}
+	}
+	return b, nil
+}
+
+func collectDeclaredParams(def *Def) map[string]bool {
+	declared := map[string]bool{}
+	seen := map[*Def]bool{}
+	var visit func(*Def)
+	visit = func(d *Def) {
+		if d == nil || seen[d] {
+			return
+		}
+		seen[d] = true
+		for _, p := range d.params {
+			declared[p.name] = true
+		}
+		for name := range d.pathParams {
+			declared[name] = true
+		}
+		for _, child := range d.childDefs() {
+			visit(child)
+		}
+	}
+	visit(def)
+	return declared
 }
 
 // CheckBoundaryModelMap refuses the engine's BoundaryModelMap against run's
@@ -613,11 +742,21 @@ func (e *Engine) RewindInto(run RunID, to, out string) (SnapshotFork, error) {
 // record as --to died does. A seq that is no available checkpoint is
 // refused, naming the nearest ones before and after it.
 func (e *Engine) rewindToCheckpoint(run RunID, to, out string) (SnapshotFork, error) {
+	var recs []JournalRecord
+	if target, ok := form.ParseBeforeTarget(to); ok {
+		if err := e.withRecords(run, func(rs []JournalRecord) { recs = rs }); err != nil {
+			return SnapshotFork{}, err
+		}
+		seq, err := e.resolveBeforeCheckpoint(run, recs, target)
+		if err != nil {
+			return SnapshotFork{}, err
+		}
+		return e.forkSnapshot(run, seq, out, func(d *RewoundData) { d.To, d.OperatorChosen = to, true })
+	}
 	seq, err := strconv.ParseInt(to, 10, 64)
 	if err != nil || seq < 1 {
-		return SnapshotFork{}, fmt.Errorf("%w: --to takes died or a checkpoint's journal seq, not %q", ErrRejected, to)
+		return SnapshotFork{}, fmt.Errorf("%w: --to takes died, before:<state>, or a checkpoint's journal seq, not %q", ErrRejected, to)
 	}
-	var recs []JournalRecord
 	if err := e.withRecords(run, func(rs []JournalRecord) { recs = rs }); err != nil {
 		return SnapshotFork{}, err
 	}
@@ -625,6 +764,179 @@ func (e *Engine) rewindToCheckpoint(run RunID, to, out string) (SnapshotFork, er
 		return SnapshotFork{}, fmt.Errorf("%w: %s", ErrRejected, why)
 	}
 	return e.forkSnapshot(run, seq, out, func(d *RewoundData) { d.To, d.OperatorChosen = to, true })
+}
+
+func (e *Engine) resolveBeforeCheckpoint(run RunID, recs []JournalRecord, target string) (int64, error) {
+	def, err := e.defFor(recs[0])
+	if err != nil {
+		return 0, err
+	}
+	targets, err := resolveBreakpoints(def, []string{target})
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s", ErrRejected, strings.ReplaceAll(err.Error(), "--halt-before", "--to before:"))
+	}
+	want := targets[0]
+	st := &runState{def: def, insts: map[string]*instance{}}
+	st.initIndex()
+	type visitCut struct {
+		inst, state   string
+		checkpointSeq int64
+		open          bool
+	}
+	var visits []visitCut
+	var lastAvail int64
+	for _, r := range recs {
+		prevAvail := lastAvail
+		switch r.Kind {
+		case JournalWorldSnapshot:
+			var w WorldSnapshotData
+			if json.Unmarshal(r.Data, &w) == nil && w.Unavailable == "" {
+				lastAvail = r.Seq
+				for i := range visits {
+					if visits[i].open && visits[i].inst == r.Instance && visits[i].state == r.State {
+						visits[i].checkpointSeq = r.Seq
+						visits[i].open = false
+					}
+				}
+			}
+		case JournalTransition, JournalScopeReset:
+		default:
+			if r.State != "" {
+				for i := range visits {
+					if visits[i].open && visits[i].inst == r.Instance && visits[i].state == r.State {
+						visits[i].open = false
+					}
+				}
+			}
+		}
+		if err := st.apply(r); err != nil {
+			return 0, err
+		}
+		switch r.Kind {
+		case JournalRunStarted:
+			if in := st.insts[""]; in != nil && in.Cur != "" && st.breakpointPath(in) == want {
+				visits = append(visits, visitCut{inst: in.ID, state: in.Cur, checkpointSeq: prevAvail, open: prevAvail == 0})
+			}
+		case JournalChildSpawned:
+			var d ChildSpawnedData
+			if json.Unmarshal(r.Data, &d) == nil {
+				if in := st.insts[d.ID]; in != nil && in.Cur != "" && st.breakpointPath(in) == want {
+					visits = append(visits, visitCut{inst: in.ID, state: in.Cur, checkpointSeq: prevAvail, open: prevAvail == 0})
+				}
+			}
+		case JournalTransition:
+			if in := st.insts[r.Instance]; in != nil && st.breakpointPath(in) == want {
+				visits = append(visits, visitCut{inst: in.ID, state: in.Cur, checkpointSeq: prevAvail})
+			}
+		}
+	}
+	switch len(visits) {
+	case 0:
+		return 0, fmt.Errorf("%w: --to before:%s: state %q was never entered in run %s", ErrRejected, target, target, run)
+	case 1:
+		if visits[0].checkpointSeq == 0 {
+			return 0, fmt.Errorf("%w: --to before:%s: run %s has no restorable checkpoint before %q", ErrRejected, target, run, target)
+		}
+		return visits[0].checkpointSeq, nil
+	default:
+		var b strings.Builder
+		for i, v := range visits {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			if v.checkpointSeq > 0 {
+				b.WriteString(strconv.FormatInt(v.checkpointSeq, 10))
+			} else {
+				b.WriteString("none")
+			}
+		}
+		return 0, fmt.Errorf("%w: --to before:%s: state %q was entered %d times; choose an explicit checkpoint with --to <seq>: %s", ErrRejected, target, target, len(visits), b.String())
+	}
+}
+
+// Checkpoint is one recorded world snapshot in a run's journal.
+type Checkpoint struct {
+	Seq         int64  `json:"seq"`
+	State       string `json:"state,omitempty"`
+	Instance    string `json:"instance,omitempty"`
+	Attempt     int    `json:"attempt,omitempty"`
+	Before      string `json:"before,omitempty"`
+	Unavailable string `json:"unavailable,omitempty"`
+}
+
+// Checkpoints returns every world snapshot record in run's journal in sequence order.
+func (e *Engine) Checkpoints(run RunID) ([]Checkpoint, error) {
+	recs, err := e.readRecords(run)
+	if err != nil {
+		return nil, err
+	}
+	out := []Checkpoint{}
+	for _, r := range recs {
+		if r.Kind != JournalWorldSnapshot {
+			continue
+		}
+		var w WorldSnapshotData
+		if err := json.Unmarshal(r.Data, &w); err != nil {
+			continue
+		}
+		before := ""
+		if w.Before != 0 {
+			before = w.Before.String()
+		}
+		out = append(out, Checkpoint{
+			Seq:         r.Seq,
+			State:       r.State,
+			Instance:    r.Instance,
+			Attempt:     r.Attempt,
+			Before:      before,
+			Unavailable: w.Unavailable,
+		})
+	}
+	return out, nil
+}
+
+// RenderCheckpoints formats checkpoints as an aligned table.
+func RenderCheckpoints(cps []Checkpoint) string {
+	rows := make([][]string, 0, len(cps)+1)
+	rows = append(rows, []string{"SEQ", "STATE", "INSTANCE", "ATTEMPT", "BEFORE", "UNAVAILABLE"})
+	for _, cp := range cps {
+		attempt := ""
+		if cp.Attempt > 0 {
+			attempt = strconv.Itoa(cp.Attempt)
+		}
+		rows = append(rows, []string{
+			strconv.FormatInt(cp.Seq, 10),
+			cp.State,
+			cp.Instance,
+			attempt,
+			cp.Before,
+			cp.Unavailable,
+		})
+	}
+	return renderTable(rows)
+}
+
+func lastRewindSeq(recs []JournalRecord) (int64, bool) {
+	for i := len(recs) - 1; i >= 0; i-- {
+		if recs[i].Kind == JournalRewound {
+			return recs[i].Seq, true
+		}
+	}
+	return 0, false
+}
+
+// LastRewindSeq returns the sequence number of the latest JournalRewound record
+// in run, or ErrRejected if the run has never been rewound.
+func (e *Engine) LastRewindSeq(run RunID) (int64, error) {
+	recs, err := e.readRecords(run)
+	if err != nil {
+		return 0, err
+	}
+	seq, ok := lastRewindSeq(recs)
+	if !ok {
+		return 0, fmt.Errorf("%w: run %s has never been rewound", ErrRejected, run)
+	}
+	return seq, nil
 }
 
 // checkpointAt is why record seq of recs is no restorable checkpoint ("" when

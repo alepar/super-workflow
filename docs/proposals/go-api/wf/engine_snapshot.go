@@ -652,6 +652,16 @@ func (e *Engine) forkSnapshot(run RunID, seq int64, out string, mark func(*Rewou
 	if err != nil {
 		return SnapshotFork{}, err
 	}
+	var boundary rewindBoundary
+	if e.hasRewindBoundary() {
+		forkWorkspace := filepath.Join(out, "workspace")
+		forkStateDir := filepath.Join(out, "state")
+		forkRunDir := filepath.Join(forkStateDir, "runs", string(run))
+		boundary, err = e.resolveRewindBoundary(def, *st.started, forkWorkspace, forkRunDir, forkStateDir)
+		if err != nil {
+			return SnapshotFork{}, err
+		}
+	}
 	if err = os.MkdirAll(filepath.Dir(out), 0700); err != nil {
 		return SnapshotFork{}, err
 	}
@@ -796,6 +806,7 @@ func (e *Engine) forkSnapshot(run RunID, seq int64, out string, mark func(*Rewou
 		// publication starts, even if the caller observes an interrupted write.
 		complete = true
 		rd := RewoundData{From: run, Seq: seq, State: "snapshot " + strconv.FormatInt(seq, 10), Source: &source, Omitted: omitted, Relocated: relocated}
+		boundary.apply(&rd)
 		if mark != nil {
 			mark(&rd)
 		}

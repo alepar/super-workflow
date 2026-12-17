@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 	"io"
@@ -1103,15 +1104,29 @@ var Subcommands = []Subcommand{
 	},
 	{
 		Name:    "usage",
-		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--run-id id", "--json"},
-		Summary: "print token and reported cost usage grouped by label (--json: the UsageReport as JSON)",
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--run-id id", "--since-seq N", "--since-rewind", "--json"},
+		Summary: "print token and reported cost usage grouped by label (--since-seq N or --since-rewind scopes to records after that point; --json: the UsageReport as JSON)",
 		handle:  (*cli).driveUsage,
 		subject: "run id",
 		define: func(fs *flag.FlagSet, f *flags) {
 			fs.Func("run-id", "run id to inspect", runIDFlag(&f.runID))
+			defineSinceFlags(fs, f)
 			fs.BoolVar(&f.json, "json", false, "print the UsageReport as JSON")
 		},
 		act: (*cli).usageRun,
+	},
+	{
+		Name:    "outputs",
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--run-id id", "--since-seq N", "--since-rewind", "--json"},
+		Summary: "print accepted state outputs, accepted-submission artifacts, and settled child yields ordered by journal seq (--since-seq N or --since-rewind scopes to records after that point; --json: the OutputsReport as JSON)",
+		handle:  (*cli).driveUsage,
+		subject: "run id",
+		define: func(fs *flag.FlagSet, f *flags) {
+			fs.Func("run-id", "run id to inspect", runIDFlag(&f.runID))
+			defineSinceFlags(fs, f)
+			fs.BoolVar(&f.json, "json", false, "print the OutputsReport as JSON")
+		},
+		act: (*cli).outputsRun,
 	},
 }
 
@@ -1412,7 +1427,10 @@ type cli struct {
 	disposition *refusalDisposition
 	// boundaryModelMap: the --model-map a resume, rewind or fork journals on
 	// the segment boundary it opens.
-	boundaryModelMap map[string]string
+	boundaryModelMap      map[string]string
+	boundaryHaltBefore    []string
+	boundaryHaltBeforeSet bool
+	boundaryParams        map[string]string
 	// manufactured marks the runs this call starts (wf dev manufacture).
 	manufactured *ManufacturedData
 	// owner is what this call's run-lock record says it runs for.
@@ -1483,6 +1501,7 @@ type flags struct {
 	singleShot                                                        bool // spawn --single-shot
 	pagedPromptsSet                                                   bool // --paged-prompts was given, true or false
 	haltBefore                                                        []string
+	haltBeforeSet                                                     bool
 	haltBeforeLaunch                                                  bool
 	page                                                              int
 	number                                                            *int
@@ -1515,6 +1534,8 @@ type flags struct {
 	seedFork, systemFile, driveSingleShot              bool // drive's --seed-fork, --system-file, --single-shot
 	stagger                                            time.Duration
 	since                                              int64
+	sinceSeq                                           int64
+	sinceSeqSet, sinceRewind                           bool
 	timeout                                            time.Duration
 	exit                                               int
 	stdoutFile, to, observe, operator, evidence        string
@@ -1712,7 +1733,37 @@ func (c *cli) driveUsage(row Subcommand, args []string) int {
 	if h := afterPreflight; h != nil {
 		h(row.Name)
 	}
-	return c.usageRun(row, stateDir, f.runID, &f)
+	return row.act(c, row, stateDir, f.runID, &f)
+}
+
+func defineSinceFlags(fs *flag.FlagSet, f *flags) {
+	fs.Func("since-seq", "include only records with journal seq strictly greater than N", func(v string) error {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("--since-seq %q is not an integer: %w", v, err)
+		}
+		f.sinceSeq = n
+		f.sinceSeqSet = true
+		return nil
+	})
+	fs.BoolVar(&f.sinceRewind, "since-rewind", false, "include only records strictly after the latest rewound record")
+}
+
+func (c *cli) resolveSinceSeq(e *Engine, run RunID, verb string, f *flags) (int64, int) {
+	if f.sinceSeqSet && f.sinceRewind {
+		return 0, c.failf(exitUsage, "%s: --since-seq and --since-rewind are mutually exclusive", verb)
+	}
+	if f.sinceSeqSet && f.sinceSeq < 0 {
+		return 0, c.failf(exitUsage, "%s: --since-seq must be 0 or more", verb)
+	}
+	if f.sinceRewind {
+		seq, err := e.LastRewindSeq(run)
+		if err != nil {
+			return 0, c.fromError(verb, err)
+		}
+		return seq, exitOK
+	}
+	return f.sinceSeq, exitOK
 }
 
 func (c *cli) usageRun(row Subcommand, stateDir string, run RunID, f *flags) int {
@@ -1724,7 +1775,11 @@ func (c *cli) usageRun(row Subcommand, stateDir string, run RunID, f *flags) int
 		if !ok {
 			return c.failf(exitUsage, "%s: this executor does not report usage", row.Name)
 		}
-		rep, err := e.Usage(run)
+		sinceSeq, code := c.resolveSinceSeq(e, run, row.Name, f)
+		if code != exitOK {
+			return code
+		}
+		rep, err := e.UsageSince(run, sinceSeq)
 		if err != nil {
 			return c.fromError(row.Name, err)
 		}
@@ -1732,6 +1787,31 @@ func (c *cli) usageRun(row Subcommand, stateDir string, run RunID, f *flags) int
 			return c.printJSON(rep)
 		}
 		fmt.Fprint(c.stdout, RenderUsage(rep))
+		return exitOK
+	})
+}
+
+func (c *cli) outputsRun(row Subcommand, stateDir string, run RunID, f *flags) int {
+	if f.runID != "" && f.runID != run {
+		return c.failf(exitUsage, "%s: positional run id %s conflicts with --run-id %s", row.Name, run, f.runID)
+	}
+	return c.withEngine(row, stateDir, func(x Executor) int {
+		e, ok := x.(*Engine)
+		if !ok {
+			return c.failf(exitUsage, "%s: this executor does not report outputs", row.Name)
+		}
+		sinceSeq, code := c.resolveSinceSeq(e, run, row.Name, f)
+		if code != exitOK {
+			return code
+		}
+		rep, err := e.Outputs(run, sinceSeq)
+		if err != nil {
+			return c.fromError(row.Name, err)
+		}
+		if f.json {
+			return c.printJSON(rep)
+		}
+		fmt.Fprint(c.stdout, RenderOutputs(rep))
 		return exitOK
 	})
 }
@@ -1886,7 +1966,13 @@ func (c *cli) verbHelp(row Subcommand, usage string) int {
 
 // withEngine builds the engine over the state directory and hands it to do.
 func (c *cli) withEngine(row Subcommand, stateDir string, do func(Executor) int) int {
-	x, err := c.engine(stateDir, EngineOptions{Adopt: c.adopt, BoundaryModelMap: c.boundaryModelMap})
+	x, err := c.engine(stateDir, EngineOptions{
+		Adopt:                 c.adopt,
+		BoundaryModelMap:      c.boundaryModelMap,
+		BoundaryHaltBefore:    c.boundaryHaltBefore,
+		BoundaryHaltBeforeSet: c.boundaryHaltBeforeSet,
+		BoundaryParams:        c.boundaryParams,
+	})
 	if err != nil {
 		return c.failf(exitInfra, "%s: %v", row.Name, err)
 	}
@@ -3096,15 +3182,23 @@ var devStarted = Subcommand{
 var DevSubcommands = []Subcommand{
 	{
 		Name:    "rewind",
-		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--to died", "--out dir", "--changed def/state[,def/state]", "--model-map key=model[,key=model]"},
-		Summary: "fork <run> at the state that died, a checkpoint, or (--to unchanged) before the first state this binary's definition changed, into a new run that carries on from there (the source is left as it was); resume the fork with next --adopt on a fixed binary",
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--to died|SEQ|before:STATE|unchanged", "--out dir", "--changed def/state[,def/state]", "--model-map key=model[,key=model]", "--halt-before STATE[,STATE]", "--param k=v", "--dry-run", "--json"},
+		Summary: "fork <run> at the state that died, a checkpoint (or before:<state>), or (--to unchanged) before the first state this binary's definition changed, into a new run that carries on from there (the source is left as it was); resume the fork with next --adopt on a fixed binary",
 		handle:  (*cli).drive,
 		subject: "run id",
 		define: func(fs *flag.FlagSet, f *flags) {
-			fs.StringVar(&f.to, "to", "", "where to fork: died (the state whose decision ended the run, or a halted state), or a checkpoint's journal seq (with --out), to run again what followed it")
+			fs.StringVar(&f.to, "to", "", "where to fork: died, a checkpoint's journal seq (with --out), before:<state> (with --out), or unchanged")
 			fs.StringVar(&f.forkOut, "out", "", "restore a snapshot into a new directory containing workspace and state")
 			fs.StringVar(&f.changed, "changed", "", "with --to unchanged: states whose code changed in ways their declaration does not show (<definition>/<state>, comma-separated); the cut lands before the first run of any of them")
 			fs.StringVar(&f.modelMap, "model-map", "", "tier, all or model = model[,...]: the models the fork spawns with")
+			fs.Func("halt-before", "override the fork's --halt-before breakpoint states (comma-separated names or qualified paths; empty clears)", func(v string) error {
+				f.haltBeforeSet = true
+				f.haltBefore = append(f.haltBefore, form.SplitCommaList(v)...)
+				return nil
+			})
+			fs.Var(&f.params, "param", "override a run parameter k=v on the fork (repeatable)")
+			fs.BoolVar(&f.dryRun, "dry-run", false, "with --to unchanged: report the divergence and cut without creating a fork")
+			fs.BoolVar(&f.json, "json", false, "print the report as JSON")
 		},
 		act: func(c *cli, row Subcommand, stateDir string, run RunID, f *flags) int {
 			if f.to == "" {
@@ -3116,6 +3210,22 @@ var DevSubcommands = []Subcommand{
 			if f.changed != "" && f.to != "unchanged" {
 				return c.failf(exitUsage, "dev rewind: --changed needs --to unchanged")
 			}
+			if f.dryRun && f.to != "unchanged" {
+				return c.failf(exitUsage, "dev rewind: --dry-run needs --to unchanged")
+			}
+			if len(f.params) > 0 {
+				params := make(map[string]string, len(f.params))
+				for _, kv := range f.params {
+					k, v, ok := form.ParseParamKV(kv)
+					if !ok {
+						return c.failf(exitUsage, "dev rewind: --param %q is not k=v", kv)
+					}
+					params[k] = v
+				}
+				c.boundaryParams = params
+			}
+			c.boundaryHaltBefore = f.haltBefore
+			c.boundaryHaltBeforeSet = f.haltBeforeSet
 			return c.withEngine(row, stateDir, func(x Executor) int {
 				e := x.(*Engine)
 				if f.to == "unchanged" {
@@ -3126,6 +3236,9 @@ var DevSubcommands = []Subcommand{
 					if err != nil {
 						return c.fromError("dev rewind", err)
 					}
+					if f.json {
+						return c.printJSON(rep)
+					}
 					fmt.Fprintf(c.stdout, "%s\n", rep.Run)
 					fmt.Fprintf(c.stderr, "restored checkpoint %d into %s; state: %s\n", rep.Seq, rep.Workspace, rep.StateDir)
 					c.reportInstalled(rep)
@@ -3134,6 +3247,14 @@ var DevSubcommands = []Subcommand{
 				rep, err := e.Rewind(run, f.to)
 				if err != nil {
 					return c.fromError("dev rewind", err)
+				}
+				if f.json {
+					if _, err := os.Stat(filepath.Join(stateDir, runIDFile)); err == nil {
+						if err := os.WriteFile(filepath.Join(stateDir, runIDFile), []byte(string(rep.Run)+"\n"), 0o644); err != nil {
+							return c.failf(exitInfra, "dev rewind: %v", err)
+						}
+					}
+					return c.printJSON(rep)
 				}
 				fmt.Fprintln(c.stdout, rep.Run)
 				if h := betweenLocksHook; h != nil {
@@ -3217,7 +3338,31 @@ var devReplay = Subcommand{
 	},
 }
 
-func init() { DevSubcommands = append(DevSubcommands, devReplay) }
+var devCheckpoints = Subcommand{
+	Name:    "checkpoints",
+	Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--json"},
+	Summary: "list recorded world checkpoints of <run> in sequence order (--json: JSON array of Checkpoint)",
+	handle:  (*cli).drive,
+	subject: "run id",
+	define: func(fs *flag.FlagSet, f *flags) {
+		fs.BoolVar(&f.json, "json", false, "print the checkpoints as JSON")
+	},
+	act: func(c *cli, row Subcommand, stateDir string, run RunID, f *flags) int {
+		return c.withEngine(row, stateDir, func(x Executor) int {
+			cps, err := x.(*Engine).Checkpoints(run)
+			if err != nil {
+				return c.fromError("dev checkpoints", err)
+			}
+			if f.json {
+				return c.printJSON(cps)
+			}
+			fmt.Fprint(c.stdout, RenderCheckpoints(cps))
+			return exitOK
+		})
+	},
+}
+
+func init() { DevSubcommands = append(DevSubcommands, devReplay, devCheckpoints) }
 
 // findDevRow is the `dev` verb named name.
 func findDevRow(name string) (Subcommand, bool) {

@@ -471,7 +471,6 @@ call	wf/result_run_paths.go	cycle.citationsMarked	strings.HasPrefix	1	seed, uncl
 call	wf/result_run_paths.go	resultPathError.Error	strings.HasPrefix	1	seed, unclassified
 call	wf/result_run_paths.go	resultPathWalk.cites	strings.HasPrefix	1	seed, unclassified
 call	wf/result_run_paths.go	resultPathWalk.value	strings.HasPrefix	2	seed, unclassified
-call	wf/rewind_unchanged.go	Engine.RewindUnchanged	strings.Join	1	F9 state identity
 call	wf/rewind_unchanged.go	changedParts	strings.Cut	1	F9 state identity
 call	wf/rewind_unchanged.go	changedParts	strings.Fields	1	F9 state identity
 call	wf/rewind_unchanged.go	cli.rewindUnchanged	strings.Join	1	F9 state identity

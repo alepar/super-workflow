@@ -306,3 +306,74 @@ func TestOptionalPathParamNormalizeResolveLintAndTemplate(t *testing.T) {
 		t.Fatalf("set prompt = %v, %v", insSet, err)
 	}
 }
+
+func TestRewoundPathBaseCarriesToSuccessor(t *testing.T) {
+	workspace, state, external := t.TempDir(), t.TempDir(), t.TempDir()
+	cfg := filepath.Join(external, "cfg")
+	started, err := json.Marshal(RunStartedData{
+		Def: "boundary", Workspace: workspace,
+		Params:     map[string]string{"input": "old"},
+		ParamPaths: map[string]PathBase{"input": WorkspaceRelative},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewound, err := json.Marshal(RewoundData{
+		From: "prior", Seq: 1,
+		Params:     map[string]string{"input": cfg},
+		ParamPaths: map[string]PathBase{"input": externalPathBase},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pred, err := endedStart([]JournalRecord{
+		{Kind: JournalRunStarted, Data: started},
+		{Kind: JournalRewound, Data: rewound},
+		{Kind: JournalRunEnded},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := New("boundary")
+	d.Param("input").Path(WorkspaceRelative)
+	values, bases, err := normalizeSuccessorPathParams(d, nil, workspace, filepath.Join(state, "runs/new"), state, filepath.Join(state, "runs/old"), pred)
+	if err != nil || values["input"] != cfg || bases["input"] != externalPathBase {
+		t.Fatalf("successor rejected valid rewind path override: values=%v bases=%v error=%v", values, bases, err)
+	}
+}
+
+func TestForkIdentityUnambiguousAndCompatible(t *testing.T) {
+	// Legacy format without boundary overrides stays identical.
+	if got := forkIdentity(RewoundData{From: "r1", Seq: 7}); got != "r1 7" {
+		t.Fatalf("legacy forkIdentity = %q, want %q", got, "r1 7")
+	}
+	if got := forkIdentity(RewoundData{From: "r1", Seq: 7, ModelMap: map[string]string{"a": "b"}}); got != "r1 7 model-map a=b" {
+		t.Fatalf("legacy model-map forkIdentity = %q", got)
+	}
+	// Comma in param value vs two separate params must differ.
+	a := forkIdentity(RewoundData{From: "r1", Seq: 7, Params: map[string]string{"label": "a,topic=b"}})
+	b := forkIdentity(RewoundData{From: "r1", Seq: 7, Params: map[string]string{"label": "a", "topic": "b"}})
+	if a == b {
+		t.Fatalf("comma collision in forkIdentity Params: %q", a)
+	}
+	// Comma in HaltBefore element vs two elements must differ.
+	h1 := forkIdentity(RewoundData{From: "r1", Seq: 7, HaltBeforeSet: true, HaltBefore: []string{"a,b"}})
+	h2 := forkIdentity(RewoundData{From: "r1", Seq: 7, HaltBeforeSet: true, HaltBefore: []string{"a", "b"}})
+	if h1 == h2 {
+		t.Fatalf("comma collision in forkIdentity HaltBefore: %q", h1)
+	}
+	// HaltBeforeSet=true with empty clears and must differ from unset.
+	hEmpty := forkIdentity(RewoundData{From: "r1", Seq: 7, HaltBeforeSet: true})
+	hEmptySlice := forkIdentity(RewoundData{From: "r1", Seq: 7, HaltBeforeSet: true, HaltBefore: []string{}})
+	if hEmpty == "r1 7" {
+		t.Fatalf("HaltBeforeSet=true collided with unset: %q", hEmpty)
+	}
+	if hEmpty != hEmptySlice {
+		t.Fatalf("nil vs empty HaltBefore slice differed: %q vs %q", hEmpty, hEmptySlice)
+	}
+	// Order of HaltBefore is canonicalized.
+	hRev := forkIdentity(RewoundData{From: "r1", Seq: 7, HaltBeforeSet: true, HaltBefore: []string{"b", "a"}})
+	if h2 != hRev {
+		t.Fatalf("HaltBefore order affected forkIdentity: %q vs %q", h2, hRev)
+	}
+}

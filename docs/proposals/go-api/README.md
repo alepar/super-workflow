@@ -153,9 +153,26 @@ opens):
   `cost_reported`.
 
 Terminal `wf next` and `wf drive` print the `Usage by label:` table when a run
-ends with recorded usage, and `workflow usage <run> [--json]` (also
-`workflow usage --run-id <id> [--json]` or `./super wf usage [--run-id <id>]
-[--json]`) queries live or completed runs on demand.
+ends with recorded usage, and `workflow usage <run> [--since-seq N | --since-rewind] [--json]`
+(also `workflow usage --run-id <id> [--since-seq N | --since-rewind] [--json]` or
+`./super wf usage [--run-id <id>] [--since-seq N | --since-rewind] [--json]`) queries
+live or completed runs on demand; `--since-seq` and `--since-rewind` scope the report
+to work strictly after that journal sequence number (or the latest `rewound` record)
+without modifying cached full-run SQLite usage tables.
+
+`workflow outputs <run> [--since-seq N | --since-rewind] [--json]` (also
+`--run-id <id>`) prints accepted state outputs (`state:<def>/<state>`),
+artifacts from accepted submissions (`artifact:<name>`), and non-empty settled
+child yields (`yield:<def>/<state>`) ordered by journal sequence number.
+
+For snapshot rewind and checkpoint A/B replay, `workflow dev checkpoints <run> [--json]`
+lists recorded world checkpoints (`seq`, `state`, `instance`, `attempt`, `before`,
+`unavailable`). `workflow dev rewind` additionally accepts `--to before:<state>`
+(refusing when `<state>` was entered multiple times, listing candidate seqs),
+`--halt-before STATE[,STATE]` (overriding the fork's breakpoint set; empty clears),
+`--param k=v` (repeatable parameter override validated and merged onto the fork),
+`--dry-run` (with `--to unchanged`, making `--out` optional and creating no files),
+and `--json`.
 
 ### Your own adapter and exactly-once effects
 

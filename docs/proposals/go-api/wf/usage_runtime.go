@@ -3,6 +3,7 @@ package wf
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
 	"slices"
@@ -1195,6 +1196,21 @@ func accumulateUsageRow(dst *LabelUsage, row UnitUsageRow) {
 // materialized usage tables, Usage best-effort materializes usage_units and
 // usage_by_label.
 func (e *Engine) Usage(run RunID) (UsageReport, error) {
+	return e.UsageSince(run, 0)
+}
+
+// UsageSince computes the UsageReport of run counting only work and coordinator
+// spans strictly after journal sequence number sinceSeq. When sinceSeq is 0, it
+// returns the full run report and best-effort materializes SQLite usage tables;
+// when sinceSeq > 0, it folds from the journal in memory without touching
+// cached full-run usage tables.
+func (e *Engine) UsageSince(run RunID, sinceSeq int64) (UsageReport, error) {
+	if sinceSeq < 0 {
+		return UsageReport{}, fmt.Errorf("%w: --since-seq must be 0 or more", ErrRejected)
+	}
+	if sinceSeq > 0 {
+		return e.usageSinceSlice(run, sinceSeq)
+	}
 	var (
 		rep             UsageReport
 		lastSeq         int64
@@ -1204,60 +1220,7 @@ func (e *Engine) Usage(run RunID) (UsageReport, error) {
 		committedRep    UsageReport
 	)
 	err := e.withReadOnly(run, func(c *cycle) error {
-		var liveCoord map[int]harness.Usage
-		var liveHeadless map[string]harness.Usage
-		var exitedHeadless map[string]bool
-		resolvedNewHeadless := false
-
-		if !c.e.recordedReplay {
-			if idx := c.st.activeCoordSpan - 1; idx >= 0 && idx < len(c.st.coordSpans) {
-				sp := c.st.coordSpans[idx]
-				if !sp.FinalKnown {
-					if u, ok := c.e.readCoordinatorUsage(sp.Harness, sp.Root, sp.Session); ok {
-						liveCoord = map[int]harness.Usage{idx: u}
-					}
-				}
-			}
-			c.st.eachUnfinalizedHeadless(func(name string, hs HeadlessStartedData) bool {
-				if c.e.headlessProcess().State(hs) == HeadlessExited {
-					if exitedHeadless == nil {
-						exitedHeadless = map[string]bool{}
-					}
-					exitedHeadless[name] = true
-				}
-				r := readHeadlessStream(hs.Harness, hs.Out)
-				if u, ok := normalizeHeadlessUsage(r, hs.Harness, ""); ok {
-					if prev, hasPrev := c.st.usageUnits[name]; hasPrev {
-						u.Harness = cmp.Or(u.Harness, prev.Usage.Harness)
-						u.Model = cmp.Or(u.Model, prev.Usage.Model)
-						if u != prev.Usage {
-							resolvedNewHeadless = true
-						}
-					} else {
-						resolvedNewHeadless = true
-					}
-					if liveHeadless == nil {
-						liveHeadless = map[string]harness.Usage{}
-					}
-					liveHeadless[name] = u
-				}
-				return true
-			})
-		}
-
-		phase := c.runPhase()
-		rep = c.st.usageReport(run, phase, liveCoord, liveHeadless)
-		ended = c.st.ended
-		lastSeq = c.lastSeq
-		if !ended {
-			committedRep = c.st.usageReport(run, phase, nil, nil)
-			complete = true
-			resolvedAnyLive = false
-		} else {
-			committedRep = rep
-			complete = c.st.endedUsageComplete(liveCoord, exitedHeadless)
-			resolvedAnyLive = complete || len(liveCoord) > 0 || resolvedNewHeadless || len(exitedHeadless) > 0
-		}
+		rep, committedRep, ended, lastSeq, complete, resolvedAnyLive = c.sampleAndReportUsage(run)
 		return nil
 	})
 	if err != nil {
@@ -1265,4 +1228,129 @@ func (e *Engine) Usage(run RunID) (UsageReport, error) {
 	}
 	e.ensureSQLiteUsageMaterialized(run, committedRep, lastSeq, ended, complete, resolvedAnyLive)
 	return rep, nil
+}
+
+func (e *Engine) usageSinceSlice(run RunID, sinceSeq int64) (UsageReport, error) {
+	recs, err := e.readRecords(run)
+	if err != nil {
+		return UsageReport{}, err
+	}
+	def, err := e.defFor(recs[0])
+	if err != nil {
+		return UsageReport{}, err
+	}
+	st := &runState{def: def, insts: map[string]*instance{}}
+	st.initIndex()
+	var (
+		cutDone     bool
+		preCutUnits map[string]bool
+	)
+	resetUsage := func() {
+		if len(st.usageUnits) > 0 {
+			preCutUnits = make(map[string]bool, len(st.usageUnits))
+			for name := range st.usageUnits {
+				preCutUnits[name] = true
+			}
+		}
+		st.usageUnits = nil
+		st.usageOrder = nil
+		st.retiredHeadless = nil
+		st.coordSpans = nil
+		st.activeCoordSpan = 0
+		cutDone = true
+	}
+	for i, r := range recs {
+		if !cutDone && r.Seq > sinceSeq {
+			resetUsage()
+		}
+		if i == 0 && r.Kind != JournalRunStarted {
+			return UsageReport{}, fmt.Errorf("%w: first record is %s, not run_started", ErrCorruptJournal, r.Kind)
+		}
+		if err := st.apply(r); err != nil {
+			return UsageReport{}, err
+		}
+	}
+	if !cutDone {
+		resetUsage()
+	}
+	if len(preCutUnits) > 0 && len(st.usageUnits) > 0 {
+		for name := range preCutUnits {
+			delete(st.usageUnits, name)
+			delete(st.retiredHeadless, name)
+		}
+		st.usageOrder = slices.DeleteFunc(st.usageOrder, func(name string) bool {
+			return preCutUnits[name]
+		})
+	}
+	c := &cycle{
+		e:          e,
+		run:        run,
+		loadedRecs: recs,
+		firstRec:   recs[0],
+		lastSeq:    recs[len(recs)-1].Seq,
+		defHash:    def.Hash(),
+		st:         st,
+		dry:        true,
+		lockFree:   true,
+	}
+	rep, _, _, _, _, _ := c.sampleAndReportUsage(run)
+	return rep, nil
+}
+
+func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, ended bool, lastSeq int64, complete, resolvedAnyLive bool) {
+	var liveCoord map[int]harness.Usage
+	var liveHeadless map[string]harness.Usage
+	var exitedHeadless map[string]bool
+	resolvedNewHeadless := false
+
+	if !c.e.recordedReplay {
+		if idx := c.st.activeCoordSpan - 1; idx >= 0 && idx < len(c.st.coordSpans) {
+			sp := c.st.coordSpans[idx]
+			if !sp.FinalKnown {
+				if u, ok := c.e.readCoordinatorUsage(sp.Harness, sp.Root, sp.Session); ok {
+					liveCoord = map[int]harness.Usage{idx: u}
+				}
+			}
+		}
+		c.st.eachUnfinalizedHeadless(func(name string, hs HeadlessStartedData) bool {
+			if c.e.headlessProcess().State(hs) == HeadlessExited {
+				if exitedHeadless == nil {
+					exitedHeadless = map[string]bool{}
+				}
+				exitedHeadless[name] = true
+			}
+			r := readHeadlessStream(hs.Harness, hs.Out)
+			if u, ok := normalizeHeadlessUsage(r, hs.Harness, ""); ok {
+				if prev, hasPrev := c.st.usageUnits[name]; hasPrev {
+					u.Harness = cmp.Or(u.Harness, prev.Usage.Harness)
+					u.Model = cmp.Or(u.Model, prev.Usage.Model)
+					if u != prev.Usage {
+						resolvedNewHeadless = true
+					}
+				} else {
+					resolvedNewHeadless = true
+				}
+				if liveHeadless == nil {
+					liveHeadless = map[string]harness.Usage{}
+				}
+				liveHeadless[name] = u
+			}
+			return true
+		})
+	}
+
+	phase := c.runPhase()
+	rep = c.st.usageReport(run, phase, liveCoord, liveHeadless)
+	ended = c.st.ended
+	lastSeq = c.lastSeq
+	if !ended {
+		committedRep = c.st.usageReport(run, phase, nil, nil)
+		complete = true
+		resolvedAnyLive = false
+	} else {
+		committedRep = rep
+		complete = c.st.endedUsageComplete(liveCoord, exitedHeadless)
+		resolvedAnyLive = complete || len(liveCoord) > 0 || resolvedNewHeadless || len(exitedHeadless) > 0
+	}
+	return rep, committedRep, ended, lastSeq, complete, resolvedAnyLive
 }

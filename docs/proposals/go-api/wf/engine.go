@@ -105,13 +105,22 @@ type EngineOptions struct {
 	// BoundaryModelMap is the --model-map a resume, rewind or fork journals
 	// on the segment boundary it opens; nil carries the map on.
 	BoundaryModelMap map[string]string
-	RunID            RunID                                // --run-id: resumes when its journal exists
-	Clock            func() time.Time                     // default time.Now
-	Nonce            func() string                        // default crypto/rand hex
-	SubmitLine       func(run RunID, token string) string // default "workflow submit <run> --token <t> --output <file>"
-	SettleLine       func(run RunID, effect int64) string // default "workflow settle <run> --effect <id> --applied|--not-applied"
-	AnswerLine       func(run RunID, gate string) string  // default "workflow answer <run> --gate <state> --value <value>"
-	RunBudget        RunBudget                            // journaled on run_started (run --budget over Registration.Budget); zero means no budget
+	// BoundaryHaltBefore and BoundaryHaltBeforeSet are the --halt-before
+	// override a rewind or fork journals on RewoundData. When
+	// BoundaryHaltBeforeSet is true with an empty slice, the fork clears any
+	// inherited breakpoints.
+	BoundaryHaltBefore    []string
+	BoundaryHaltBeforeSet bool
+	// BoundaryParams are the --param overrides a rewind or fork journals on
+	// RewoundData, merged onto run_started.Params when folded.
+	BoundaryParams map[string]string
+	RunID          RunID                                // --run-id: resumes when its journal exists
+	Clock          func() time.Time                     // default time.Now
+	Nonce          func() string                        // default crypto/rand hex
+	SubmitLine     func(run RunID, token string) string // default "workflow submit <run> --token <t> --output <file>"
+	SettleLine     func(run RunID, effect int64) string // default "workflow settle <run> --effect <id> --applied|--not-applied"
+	AnswerLine     func(run RunID, gate string) string  // default "workflow answer <run> --gate <state> --value <value>"
+	RunBudget      RunBudget                            // journaled on run_started (run --budget over Registration.Budget); zero means no budget
 	// ResumeBudget is resume --budget: the limits it names change the run
 	// budget in force from this resume on; nil leaves it as it is.
 	ResumeBudget *BudgetChange
@@ -876,6 +885,28 @@ func (e *Engine) withRunModeBy(run RunID, by time.Time, dry bool, check func([]J
 // process that runs it (an effect calling wf status on its own run, an earlier revision).
 // Like withDryRun, it migrates and loses fork orphans in memory only. A
 // journal that cannot read without its lock is read under it.
+// readRecords reads run's committed journal records without taking the run lock
+// when the journal supports lock-free reads, otherwise under the lock.
+func (e *Engine) readRecords(run RunID) ([]JournalRecord, error) {
+	if e.hasCommittedReader() {
+		if cr, ok := e.j.(committedReader); ok {
+			recs, err := cr.ReadCommitted(run)
+			if err != nil {
+				return nil, err
+			}
+			if len(recs) == 0 {
+				return nil, fmt.Errorf("%w: %s", ErrUnknownRun, run)
+			}
+			return recs, nil
+		}
+	}
+	var recs []JournalRecord
+	if err := e.withRecords(run, func(rs []JournalRecord) { recs = rs }); err != nil {
+		return nil, err
+	}
+	return recs, nil
+}
+
 func (e *Engine) withReadOnly(run RunID, f func(c *cycle) error) error {
 	return e.readOnly(run, false, f)
 }
@@ -1071,7 +1102,39 @@ func endedStart(recs []JournalRecord) (*RunStartedData, error) {
 	if !ok {
 		return nil, fmt.Errorf("run %s: its first record is not run_started", recs[0].Run)
 	}
+	for _, r := range recs[1:] {
+		if r.Kind != JournalRewound {
+			continue
+		}
+		var rw RewoundData
+		if err := json.Unmarshal(r.Data, &rw); err != nil {
+			continue
+		}
+		applyRewoundOverrides(started, rw)
+	}
 	return started, nil
+}
+
+func applyRewoundOverrides(started *RunStartedData, rw RewoundData) {
+	if rw.HaltBeforeSet {
+		started.HaltBefore = slices.Clone(rw.HaltBefore)
+	}
+	if len(rw.Params) > 0 {
+		if started.Params == nil {
+			started.Params = map[string]string{}
+		}
+		for k, v := range rw.Params {
+			started.Params[k] = v
+		}
+	}
+	if len(rw.ParamPaths) > 0 {
+		if started.ParamPaths == nil {
+			started.ParamPaths = map[string]PathBase{}
+		}
+		for k, v := range rw.ParamPaths {
+			started.ParamPaths[k] = v
+		}
+	}
 }
 
 // runAt resumes run id when its journal exists, returning its run_started when

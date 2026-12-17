@@ -1153,8 +1153,9 @@ func (st *runState) apply(r JournalRecord) error {
 			cause = SegmentFork
 		}
 		st.openSegment(r.Seq, cause)
-		st.segment().mapGiven = data.(*RewoundData).ModelMap
+		st.segment().mapGiven = d.ModelMap
 		st.clearUnfinalizedCoordOnRewind()
+		applyRewoundOverrides(st.started, *d)
 
 	case *NoteData:
 		// Free text, except a fork's note of its source's segment binding:

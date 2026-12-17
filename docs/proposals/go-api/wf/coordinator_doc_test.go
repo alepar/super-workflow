@@ -53,12 +53,31 @@ func TestDocsEngineFindsChildren(t *testing.T) {
 	// The removed claim guidance: hook fields, the session_meta lookup and
 	// started after every spawn.
 	for path, text := range docs {
-		for _, gone := range []string{"session_meta", "subagentstart", "agent_transcript_path", "after each spawn", "--since"} {
-			if strings.Contains(norm(text), gone) {
+		nt := norm(text)
+		for _, gone := range []string{"session_meta", "subagentstart", "agent_transcript_path", "after each spawn"} {
+			if strings.Contains(nt, gone) {
 				t.Errorf("%s still names %q", path, gone)
 			}
 		}
+		if hasBareSinceFlag(nt) {
+			t.Errorf("%s still names %q", path, "--since")
+		}
 	}
+}
+
+func hasBareSinceFlag(s string) bool {
+	for i := 0; i < len(s); {
+		j := strings.Index(s[i:], "--since")
+		if j < 0 {
+			return false
+		}
+		end := i + j + len("--since")
+		if end == len(s) || (s[end] != '-' && (s[end] < 'a' || s[end] > 'z')) {
+			return true
+		}
+		i = end
+	}
+	return false
 }
 
 // norm folds whitespace and case, so a phrase matches across line breaks.
