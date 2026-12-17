@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.12.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.12.0`. GitHub installs use `plugin-v0.12.0`.
+
+### What changed
+
+- The plugin includes the `super-workflow-eval` skill for checkpoint-based A/B tests. It shows how to fork a baseline and candidate from the same checkpoint, drive both to the same stop boundary, and compare outputs and usage from that slice.
+- The skill separates cases used for iteration from held-out cases used to validate a candidate. It covers parameter and model overrides, shape changes, and full-run acceptance checks.
+
 ## v0.11.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
