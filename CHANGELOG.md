@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.11.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.11.0`. GitHub installs use `plugin-v0.11.0`.
+
+### What changed
+
+- `wf dev checkpoints` lists recorded world snapshots and identifies checkpoints that could not be restored. On snapshot runs, `wf dev rewind --to before:<state>` selects a checkpoint before the named state. If the state was visited more than once, the command reports the candidate sequence numbers.
+- `wf dev rewind` accepts a new breakpoint set with `--halt-before` and repeatable parameter overrides with `--param`. `--to unchanged --dry-run --json` reports the proposed cut without creating a fork.
+- `wf outputs` lists accepted state outputs, artifacts from accepted submissions, and settled child yields in journal order. Use `--since-seq` or `--since-rewind` to scope the report. The same flags on `wf usage` report usage for the slice without updating the full-run usage tables.
+
+### Upgrading
+
+- Use v0.11.0 or later to drive or continue forks created with breakpoint or parameter overrides. Their `rewound` records store the overrides and path bases.
+
 ## v0.10.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
