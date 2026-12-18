@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.15.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.15.0`. GitHub installs use `plugin-v0.15.0`.
+
+### What changed
+
+- The authoring skill includes guidance on token and KV-cache efficiency. It covers shared prompt prefixes, trajectory forks, deterministic command and compute work, bounded tool output, and review fan-out.
+- The efficiency patterns draw on the completed workflow token analysis and cross-model fork experiments.
+
 ## v0.14.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
