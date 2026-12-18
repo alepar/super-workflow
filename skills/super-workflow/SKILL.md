@@ -75,6 +75,40 @@ Read [Workflow recovery, contracts, and verification](workflow-checks.md) for `S
 composition, shared prompt parts, typed contracts, single immutable assessment design, write coordination, and
 verification checks.
 
+## Design for token and KV-cache efficiency
+
+Input re-reads and cache rewrites dominate multi-agent workflow cost, and turn count drives
+most of the variance. Design around **zero-copy tokens**: never ask an agent to re-emit
+content it just read, and offload mechanical work to `Command`/`Compute`.
+
+- **Zero-copy trajectory forking (`wf.ForkFrom` + `wf.Forked()`):** When a `Map` or
+  `SpawnGraph` fan-out needs agentic exploration of the same code or spec before branching,
+  run one terse, read-only explorer agent that opens only the shared files/diff and submits
+  a minimal done output (never summarizing what it read). Attach `wf.ForkFrom(explorer)` on
+  the downstream `Agent`, `Map`, or `SpawnGraph` so headless siblings fork that trajectory
+  (with an automatic 1-turn target-model bridge fork on cross-model fan-outs at
+  `>= DefaultForkMin` on Claude/Codex, and a clean fresh fallback elsewhere). Pair with
+  `wf.Forked()` (`{{#if FORKED}}...{{else}}...{{/if}}`) so forked children skip redundant
+  reads while fresh fallbacks remain self-contained.
+- **Static shared prefixes (`{{#shared}}` and `Command` bundles):** When the shared context
+  is computable ahead of time (diff, file list, spec), gather it in a `Command` and place
+  it in `{{#shared}}...{{/shared}}` ahead of all per-unit fields rather than spending an
+  explorer turn.
+
+| Use this | Avoid this |
+| --- | --- |
+| `{{#shared}}...{{/shared}}` ordered run -> wave -> unit, with unique IDs, timestamps, and lens names **after** it | Putting timestamps, unit IDs, scratch paths, or lens names ahead of shared prompt text |
+| `wf.ForkFrom` + `wf.Forked()` from a terse, read-only explorer scoped to what **every** sibling needs, with a complete fresh fallback | Broad "read everything" explorers (every sibling pays per-turn read rent), forking a writer's state, or requiring a fork hit for correctness |
+| A `Command` file bundle in `{{#shared}}` when the shared read set is computable | Paying an explorer or cross-model bridge to read files you already know, or letting a weak explorer narrate reasoning before strong siblings fork |
+| `Command` and `Compute` for deterministic work (tests, rebases, key dedupe, joins, report tables), routing to an `Agent` only on failure | Using an `Agent` to count rows, transcribe logs, restate inputs, or rebuild tables |
+| Typed minimal outputs (IDs, verdicts, artifact/commit refs) and one shared copy of large inputs | Duplicating goals/diffs across nested fields or asking a model to copy or re-emit content it read |
+| Bounded command output that spills large logs (>20K tokens) to a file with a short preview and path | Unbounded stdout in tool output, silent middle-truncation, or mid-step history edits |
+| Splitting long work at step boundaries with typed artifact handoffs | Single mega-units that trigger mid-session compaction (rewrites prefix and drops detail) |
+| Fixed model, effort, tools, and cwd across a session or forked wave | Changing tools, model, or effort mid-session, or mixing tool sets across siblings in one wave |
+| Low effort/tier first with escalation on a real automated check (tests/`wf.Check`); keep scouts and judges at full effort | Lowering effort on unchecked defect search (scouts/judges) or picking tiers by token price instead of cost per verified success |
+| 2–3 diverse review lenses, follow-up rounds scoped to changed files, and deterministic stop after a dry round | 9–10 default reviewers, re-reviewing unchanged artifacts, or adding an LLM judge just to decide when to stop |
+| Plain tools, free reasoning, and small typed JSON outputs; monitor cache writes and uncached tokens via `wf usage` | Output-compression wrappers, compact JSON substitutes, or trusting a high cache hit rate without checking uncached rewrites |
+
 ## Build a one-off
 
 In a framework checkout, the module is `docs/proposals/go-api`. For an installed Claude Code
