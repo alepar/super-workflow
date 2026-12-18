@@ -286,10 +286,14 @@ func (c *cli) previewPromptTemplate(name string, states []previewTemplateState, 
 	}
 	ctx.target = templateTarget(f.model, f.harness)
 	modelClassInputs := map[string]bool{}
+	forkedInputs := map[string]bool{}
 	for _, in := range state.node.kind.(*agentKind).prompt.inputs {
 		if in != nil {
-			if d := in.inputRef(); d.kind == "model-class" {
+			switch d := in.inputRef(); d.kind {
+			case "model-class":
 				modelClassInputs[templateInputName(d)] = true
+			case "forked":
+				forkedInputs[templateInputName(d)] = true
 			}
 		}
 	}
@@ -300,6 +304,9 @@ func (c *cli) previewPromptTemplate(name string, states []previewTemplateState, 
 		if modelClassInputs[name] {
 			raw, _ := json.Marshal(resolveModelClass(f.model, f.harness))
 			return raw, true, nil
+		}
+		if forkedInputs[name] {
+			return json.RawMessage("false"), true, nil
 		}
 		return nil, false, nil
 	}

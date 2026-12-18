@@ -213,7 +213,7 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 			if !d.JSON {
 				fmt.Fprintf(out, "started %s on %s: pid %d\n", res.Unit, res.Harness, res.Pid)
 			}
-			if res.Seed == "" { // a copy of a seed reads the part from cache whenever it starts
+			if res.Seed == "" && res.ForkOf == "" { // a forked child reads the prefix from cache whenever it starts
 				d.stagger(res.Shared, more > 0)
 			}
 		case locked:

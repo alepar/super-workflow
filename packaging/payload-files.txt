@@ -179,6 +179,7 @@ docs/proposals/go-api/wf/fanout_plan.go
 docs/proposals/go-api/wf/fanout_run.go
 docs/proposals/go-api/wf/feed_split.go
 docs/proposals/go-api/wf/fetch_coverage.go
+docs/proposals/go-api/wf/fork_from.go
 docs/proposals/go-api/wf/fork_rebase.go
 docs/proposals/go-api/wf/gate_int.go
 docs/proposals/go-api/wf/handout.go

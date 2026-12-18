@@ -43,12 +43,17 @@ type scope struct {
 	c          *cycle
 	in         *instance
 	modelClass string
+	forked     bool
 }
 
 func (c *cycle) scope(in *instance) scope { return scope{c: c, in: in} }
 
 func (c *cycle) scopeWithModelClass(in *instance, modelClass string) scope {
 	return scope{c: c, in: in, modelClass: modelClass}
+}
+
+func (c *cycle) scopeWithPromptContext(in *instance, modelClass string, forked bool) scope {
+	return scope{c: c, in: in, modelClass: modelClass, forked: forked}
 }
 
 func (s scope) resolvedModelClass() string {
@@ -816,6 +821,8 @@ func (s scope) inputValues(inputs []Input) ([]promptInput, error) {
 			}
 		case "model-class":
 			pi.value = s.resolvedModelClass()
+		case "forked":
+			pi.value = strconv.FormatBool(s.forked)
 		case "child-input":
 			if len(s.in.Input) == 0 {
 				return nil, fmt.Errorf("%w: the instance has no input", ErrUnresolved)

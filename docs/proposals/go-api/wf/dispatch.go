@@ -67,6 +67,9 @@ type DispatchHints struct {
 	Shell bool `json:"shell,omitempty"`
 	// Browser says the state's units need interactive browser access.
 	Browser bool `json:"browser,omitempty"`
+	// ForkFrom names the upstream agent state whose session trajectory this
+	// state's units fork when run as single-shot headless children.
+	ForkFrom string `json:"forkFrom,omitempty"`
 }
 
 // String is the canonical form that render and the hash read: fixed field
@@ -103,6 +106,9 @@ func (h DispatchHints) String() string {
 	if h.Browser {
 		parts = append(parts, "browser")
 	}
+	if h.ForkFrom != "" {
+		parts = append(parts, "fork-from="+h.ForkFrom)
+	}
 	return strings.Join(parts, " ")
 }
 
@@ -119,6 +125,7 @@ const (
 	dispatchNetwork
 	dispatchShell
 	dispatchBrowser
+	dispatchForkFrom
 )
 
 // Tier is an abstract model tier.
@@ -133,13 +140,15 @@ const (
 
 var dispatchTiers = []Tier{TierLight, TierStandard, TierStrong, TierTop}
 
-// DispatchOption sets one hint on an agent state. It is sealed: build one with
-// Model, Effort, AgentType, ModelTier, StallAfter, OnFamily, Writable, Network,
-// Shell or Browser. See DispatchHints for what the hints own.
+// DispatchOption sets one hint on an agent, Map, or SpawnGraph state. It is
+// sealed: build one with Model, Effort, AgentType, ModelTier, StallAfter,
+// OnFamily, Writable, Network, Shell, Browser, or ForkFrom. See DispatchHints
+// for what the hints own.
 type DispatchOption struct {
-	field dispatchField
-	value string
-	dur   time.Duration
+	field    dispatchField
+	value    string
+	dur      time.Duration
+	forkFrom *node
 }
 
 // Model hints the model of the agent's subagent.
@@ -207,6 +216,19 @@ func Shell() DispatchOption { return DispatchOption{field: dispatchShell} }
 // web UI inspection.
 func Browser() DispatchOption { return DispatchOption{field: dispatchBrowser} }
 
+// ForkFrom declares that this state's single-shot headless units fork the
+// session trajectory of upstream (an upstream Agent state in the same or an
+// enclosing definition). Usable on Agent.Dispatch, Map.Dispatch, and
+// SpawnGraph.Dispatch; when upstream has no compatible exited headless session,
+// children fall back cleanly to a fresh session.
+func ForkFrom(upstream State) DispatchOption {
+	var n *node
+	if upstream != nil {
+		n = upstream.node()
+	}
+	return DispatchOption{field: dispatchForkFrom, forkFrom: n}
+}
+
 // hintsOf folds the options; a repeated option is a lint problem, so which of
 // its values wins does not matter.
 func hintsOf(opts []DispatchOption) DispatchHints {
@@ -233,6 +255,10 @@ func hintsOf(opts []DispatchOption) DispatchHints {
 			h.Shell = true
 		case dispatchBrowser:
 			h.Browser = true
+		case dispatchForkFrom:
+			if o.forkFrom != nil {
+				h.ForkFrom = o.forkFrom.name
+			}
 		}
 	}
 	return h
@@ -277,8 +303,24 @@ func lintDispatch(n *node, opts []DispatchOption) []Problem {
 				out = append(out, n.problem(RuleDispatchHint, "stall-after must be positive"))
 			}
 		case dispatchWritable, dispatchNetwork, dispatchShell, dispatchBrowser:
+		case dispatchForkFrom:
+			if o.forkFrom == nil {
+				out = append(out, n.problem(RuleDispatchHint, "nil ForkFrom upstream state"))
+			}
 		default:
 			out = append(out, n.problem(RuleDispatchHint, "zero DispatchOption"))
+		}
+	}
+	return out
+}
+
+// lintCompositeDispatch checks DispatchOptions declared on a Map or SpawnGraph
+// state, where only ForkFrom is permitted.
+func lintCompositeDispatch(n *node, opts []DispatchOption) []Problem {
+	out := lintDispatch(n, opts)
+	for _, o := range opts {
+		if o.field != 0 && o.field != dispatchForkFrom {
+			out = append(out, n.problem(RuleDispatchHint, "%s state Dispatch only accepts ForkFrom, got %s", n.kind.kindName(), hintsOf([]DispatchOption{o})))
 		}
 	}
 	return out

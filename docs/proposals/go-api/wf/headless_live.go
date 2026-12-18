@@ -232,7 +232,7 @@ func (c *cycle) harvestHeadlessUsage() error {
 			return true
 		}
 		r := readHeadlessStream(hs.Harness, hs.Out)
-		if r.Usage.IsZero() && r.Tokens <= 0 && !headlessStreamPresent(hs) {
+		if r.Usage.IsZero() && r.Tokens <= 0 && r.Session == "" && !headlessStreamPresent(hs) {
 			return true
 		}
 		end, inEnded := c.st.endedUnits[name]
@@ -241,10 +241,14 @@ func (c *cycle) harvestHeadlessUsage() error {
 			endedState = "retired"
 		}
 		d := lateAttach(name, endedState, unitClaim{})
-		if inEnded && c.st.unitTokens[name] == 0 && r.Tokens > 0 {
-			d.Tokens = r.Tokens
+		if inEnded && end.Claim.Agent == "" && r.Session != "" {
+			d.Agent = r.Session
+			d.Resolved = true
 		}
 		snap := c.buildFinalHeadlessSnapshot(name, hs, r)
+		if inEnded && c.st.unitTokens[name] == 0 && snap.HasUsage && snap.Usage.TotalTokens > 0 {
+			d.Tokens = int(snap.Usage.TotalTokens)
+		}
 		d.UnitUsage = &snap
 		if err := c.emit(in, JournalMetadataAttached, 0, d); err != nil {
 			harvestErr = err
@@ -259,6 +263,15 @@ func (c *cycle) harvestHeadlessUsage() error {
 // unfinalized retired headless child processes of run to reach HeadlessExited,
 // then runs one locked harvestHeadlessUsage pass to commit final stream usage.
 func (e *Engine) DrainEndedHeadless(run RunID, maxWait time.Duration) {
+	e.drainHeadlessUnits(run, nil, maxWait, true)
+}
+
+// drainHeadlessUnits waits up to maxWait outside the run lock for unfinalized
+// retired headless child processes (restricted to filter when filter != nil) to
+// reach HeadlessExited, then runs one locked harvestHeadlessUsage pass. When
+// forceStopOnTimeout is false (draining an upstream ForkFrom unit during a live
+// run), normal running children are never killed on timeout.
+func (e *Engine) drainHeadlessUnits(run RunID, filter map[string]bool, maxWait time.Duration, forceStopOnTimeout bool) {
 	if e == nil || e.recordedReplay {
 		return
 	}
@@ -271,6 +284,9 @@ func (e *Engine) DrainEndedHeadless(run RunID, maxWait time.Duration) {
 		}
 		p := c.e.headlessProcess()
 		c.st.eachUnfinalizedHeadless(func(name string, hs HeadlessStartedData) bool {
+			if filter != nil && !filter[name] {
+				return true
+			}
 			if _, ok := c.harvestableHeadlessInst(name); !ok {
 				return true
 			}
@@ -314,7 +330,7 @@ func (e *Engine) DrainEndedHeadless(run RunID, maxWait time.Duration) {
 		return allExited
 	}
 	canPoll := maxWait > 0 && time.Now().Before(pollDeadline)
-	if len(pending) > 0 && !stepPending(!canPoll) && canPoll {
+	if len(pending) > 0 && !stepPending(!canPoll && forceStopOnTimeout) && canPoll {
 		allExited := false
 		for {
 			rem := time.Until(pollDeadline)
@@ -327,7 +343,7 @@ func (e *Engine) DrainEndedHeadless(run RunID, maxWait time.Duration) {
 				break
 			}
 		}
-		if !allExited {
+		if !allExited && forceStopOnTimeout {
 			stepPending(true)
 		}
 	}

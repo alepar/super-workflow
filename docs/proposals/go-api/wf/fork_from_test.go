@@ -1,0 +1,1580 @@
+package wf_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
+)
+
+type (
+	ffPreScout struct{}
+	ffScout    struct{}
+	ffReview   struct{}
+	ffCompute  struct{}
+	ffCommand  struct{}
+	ffSub      struct{}
+	ffMap      struct{}
+	ffGraph    struct{}
+	ffDone     struct{}
+	ffStop     struct{}
+
+	ffOut struct {
+		Summary string   `json:"summary" description:"Summary text"`
+		Items   []string `json:"items,omitempty" description:"Fan-out items"`
+	}
+)
+
+func hasProblemRule(ps []wf.Problem, want wf.RuleID) bool {
+	for _, p := range ps {
+		if p.Rule == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestForkFromInspectRenderHashAndLint(t *testing.T) {
+	t.Parallel()
+
+	buildAgentPair := func(withFork bool) *wf.Def {
+		d := wf.New("ff-pair")
+		scout := wf.NewAgent[ffScout, ffOut](d)
+		rev := wf.NewAgent[ffReview, ffOut](d)
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+
+		scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Then(scout.To(rev, "next"))
+
+		rev.Spec(wf.PromptText("review"), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+		if withFork {
+			rev.Dispatch(wf.ForkFrom(scout))
+		}
+		rev.Then(rev.To(done, "done"))
+		return d
+	}
+
+	baseDef := buildAgentPair(false)
+	forkDef := buildAgentPair(true)
+	if ps := baseDef.Lint(); len(ps) != 0 {
+		t.Fatalf("baseDef.Lint() = %v", ps)
+	}
+	if ps := forkDef.Lint(); len(ps) != 0 {
+		t.Fatalf("forkDef.Lint() = %v", ps)
+	}
+	if baseDef.Hash() == forkDef.Hash() {
+		t.Fatalf("ForkFrom must change definition hash (%s)", baseDef.Hash())
+	}
+	view := wf.Inspect(forkDef)
+	if got := view.States[1].Dispatch; got != "fork-from=ffScout" {
+		t.Fatalf("StateView.Dispatch = %q, want fork-from=ffScout", got)
+	}
+	if rendered := forkDef.Render(); !strings.Contains(rendered, "dispatch: fork-from=ffScout") {
+		t.Fatalf("Render missing dispatch line:\n%s", rendered)
+	}
+
+	// Ancestor ForkFrom on Map and SpawnGraph: valid lint, Inspect, and Hash invariance when unset.
+	buildComposite := func(mapFork, graphFork, childOverride bool) *wf.Def {
+		mkChild := func(name string, up wf.State) wf.Child[string, ffOut] {
+			cd := wf.New(name)
+			a := wf.NewAgent[ffReview, ffOut](cd)
+			okT := wf.NewTerminal[ffDone](cd, wf.Success)
+			stopT := wf.NewTerminal[ffStop](cd, wf.Stopped)
+			cd.OnFailure(wf.Blocked, stopT)
+			cd.OnFailure(wf.Unavailable, stopT)
+			a.Spec(wf.PromptText("child"), wf.Retry[ffReview](wf.Const(1), a.To(stopT, "x")))
+			if up != nil {
+				a.Dispatch(wf.ForkFrom(up))
+			}
+			a.Then(a.To(okT, "ok"))
+			wf.Yield(okT, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
+			wf.Yield(stopT, func(wf.Ctx) ffOut { return ffOut{} })
+			return wf.Typed[string, ffOut](cd)
+		}
+
+		d := wf.New("ff-composite")
+		scout := wf.NewAgent[ffScout, ffOut](d)
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+
+		var childUp wf.State
+		if childOverride {
+			childUp = scout
+		}
+		m := wf.NewMap[ffMap](d, wf.FromValues("a", "b"), func(s string) string { return s }, mkChild("map-child", childUp))
+		if mapFork {
+			m.Dispatch(wf.ForkFrom(scout))
+		}
+		g := wf.NewSpawnGraph[ffGraph](d, func(wf.Ctx) (wf.GraphSpec, error) {
+			return wf.GraphSpec{Nodes: []wf.NodeSpec{{ID: "n1", Template: "t1", Input: "a"}}}, nil
+		})
+		g.Template("t1", mkChild("graph-child", childUp).Def())
+		g.Bounds(wf.GraphBounds{MaxNodes: 4, MaxDepth: 2})
+		if graphFork {
+			g.Dispatch(wf.ForkFrom(scout))
+		}
+
+		scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Then(scout.To(m, "fanout"))
+		m.Join(wf.AllSettled(), m.To(g, "to-graph"), m.To(stop, "map-partial"))
+		g.Join(wf.AllSettled(), g.To(done, "done"), g.To(stop, "graph-partial"))
+		return d
+	}
+
+	compPlain := buildComposite(false, false, false)
+	compFork := buildComposite(true, true, true)
+	if ps := compPlain.Lint(); len(ps) != 0 {
+		t.Fatalf("compPlain.Lint() = %v", ps)
+	}
+	if ps := compFork.Lint(); len(ps) != 0 {
+		t.Fatalf("compFork.Lint() = %v", ps)
+	}
+	if compPlain.Hash() == compFork.Hash() {
+		t.Fatal("Map/SpawnGraph ForkFrom must change definition hash")
+	}
+	compView := wf.Inspect(compFork)
+	if compView.States[3].Dispatch != "fork-from=ffScout" || compView.States[4].Dispatch != "fork-from=ffScout" {
+		t.Fatalf("composite StateView.Dispatch = (%q, %q)", compView.States[3].Dispatch, compView.States[4].Dispatch)
+	}
+
+	// Invalid ForkFrom declarations must all report RuleDispatchHint.
+	t.Run("lint_rejections", func(t *testing.T) {
+		otherDef := buildAgentPair(false)
+		foreignAgent := wf.NewAgent[ffPreScout, ffOut](otherDef)
+		_ = foreignAgent
+
+		cases := map[string]func() *wf.Def{
+			"nil upstream": func() *wf.Def {
+				d := buildAgentPair(false)
+				// Add nil ForkFrom to second state.
+				d2 := wf.New("nil-up")
+				a := wf.NewAgent[ffScout, ffOut](d2)
+				done := wf.NewTerminal[ffDone](d2, wf.Success)
+				stop := wf.NewTerminal[ffStop](d2, wf.Stopped)
+				d2.OnFailure(wf.Blocked, stop)
+				a.Spec(wf.PromptText("p"), wf.Retry[ffScout](wf.Const(1), a.To(stop, "x")))
+				a.Dispatch(wf.ForkFrom(nil))
+				a.Then(a.To(done, "ok"))
+				_ = d
+				return d2
+			},
+			"self fork": func() *wf.Def {
+				d := wf.New("self-up")
+				a := wf.NewAgent[ffScout, ffOut](d)
+				done := wf.NewTerminal[ffDone](d, wf.Success)
+				stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+				d.OnFailure(wf.Blocked, stop)
+				a.Spec(wf.PromptText("p"), wf.Retry[ffScout](wf.Const(1), a.To(stop, "x")))
+				a.Dispatch(wf.ForkFrom(a))
+				a.Then(a.To(done, "ok"))
+				return d
+			},
+			"non-agent compute upstream": func() *wf.Def {
+				d := wf.New("comp-up")
+				comp := wf.NewCompute[ffCompute, ffOut](d, func(wf.Ctx) (ffOut, error) { return ffOut{}, nil })
+				a := wf.NewAgent[ffReview, ffOut](d)
+				done := wf.NewTerminal[ffDone](d, wf.Success)
+				stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+				d.OnFailure(wf.Blocked, stop)
+				comp.Then(comp.To(a, "next"))
+				a.Spec(wf.PromptText("p"), wf.Retry[ffReview](wf.Const(1), a.To(stop, "x")))
+				a.Dispatch(wf.ForkFrom(comp))
+				a.Then(a.To(done, "ok"))
+				return d
+			},
+			"non-agent command upstream": func() *wf.Def {
+				d := wf.New("cmd-up")
+				cmd := wf.NewCommand[ffCommand](d, "true")
+				a := wf.NewAgent[ffReview, ffOut](d)
+				done := wf.NewTerminal[ffDone](d, wf.Success)
+				stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+				d.OnFailure(wf.Blocked, stop)
+				cmd.Then(cmd.To(a, "next"))
+				a.Spec(wf.PromptText("p"), wf.Retry[ffReview](wf.Const(1), a.To(stop, "x")))
+				a.Dispatch(wf.ForkFrom(cmd))
+				a.Then(a.To(done, "ok"))
+				return d
+			},
+			"downstream state": func() *wf.Def {
+				d := wf.New("down-up")
+				scout := wf.NewAgent[ffScout, ffOut](d)
+				rev := wf.NewAgent[ffReview, ffOut](d)
+				done := wf.NewTerminal[ffDone](d, wf.Success)
+				stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+				d.OnFailure(wf.Blocked, stop)
+				scout.Spec(wf.PromptText("s"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+				scout.Dispatch(wf.ForkFrom(rev))
+				scout.Then(scout.To(rev, "next"))
+				rev.Spec(wf.PromptText("r"), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+				rev.Then(rev.To(done, "ok"))
+				return d
+			},
+			"unrelated definition": func() *wf.Def {
+				foreign := wf.New("foreign")
+				fa := wf.NewAgent[ffPreScout, ffOut](foreign)
+				fdone := wf.NewTerminal[ffDone](foreign, wf.Success)
+				fstop := wf.NewTerminal[ffStop](foreign, wf.Stopped)
+				foreign.OnFailure(wf.Blocked, fstop)
+				fa.Spec(wf.PromptText("f"), wf.Retry[ffPreScout](wf.Const(1), fa.To(fstop, "x")))
+				fa.Then(fa.To(fdone, "ok"))
+
+				d := wf.New("host")
+				a := wf.NewAgent[ffScout, ffOut](d)
+				done := wf.NewTerminal[ffDone](d, wf.Success)
+				stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+				d.OnFailure(wf.Blocked, stop)
+				a.Spec(wf.PromptText("p"), wf.Retry[ffScout](wf.Const(1), a.To(stop, "x")))
+				a.Dispatch(wf.ForkFrom(fa))
+				a.Then(a.To(done, "ok"))
+				return d
+			},
+			"ancestor state downstream of spawner": func() *wf.Def {
+				d := wf.New("anc-down")
+				late := wf.NewAgent[ffScout, ffOut](d)
+				done := wf.NewTerminal[ffDone](d, wf.Success)
+				stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+				d.OnFailure(wf.Blocked, stop)
+
+				cd := wf.New("sub-child")
+				ca := wf.NewAgent[ffReview, ffOut](cd)
+				cok := wf.NewTerminal[ffDone](cd, wf.Success)
+				cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
+				cd.OnFailure(wf.Blocked, cstop)
+				ca.Spec(wf.PromptText("c"), wf.Retry[ffReview](wf.Const(1), ca.To(cstop, "x")))
+				ca.Dispatch(wf.ForkFrom(late))
+				ca.Then(ca.To(cok, "ok"))
+				wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{} })
+				wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
+
+				sub := wf.NewSub[ffSub](d, wf.Typed[string, ffOut](cd), func(wf.Ctx) string { return "in" })
+				sub.Exits(wf.OnExit[ffDone](sub.To(late, "next")), wf.OnExit[ffStop](sub.To(stop, "stop")))
+				late.Spec(wf.PromptText("l"), wf.Retry[ffScout](wf.Const(1), late.To(stop, "x")))
+				late.Then(late.To(done, "done"))
+				return d
+			},
+			"duplicate ForkFrom": func() *wf.Def {
+				d := wf.New("dup-ff")
+				scout := wf.NewAgent[ffScout, ffOut](d)
+				rev := wf.NewAgent[ffReview, ffOut](d)
+				done := wf.NewTerminal[ffDone](d, wf.Success)
+				stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+				d.OnFailure(wf.Blocked, stop)
+				scout.Spec(wf.PromptText("s"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+				scout.Then(scout.To(rev, "next"))
+				rev.Spec(wf.PromptText("r"), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+				rev.Dispatch(wf.ForkFrom(scout), wf.ForkFrom(scout))
+				rev.Then(rev.To(done, "ok"))
+				return d
+			},
+			"non-ForkFrom option on Map": func() *wf.Def {
+				cd := wf.New("mc")
+				ca := wf.NewAgent[ffReview, ffOut](cd)
+				cok := wf.NewTerminal[ffDone](cd, wf.Success)
+				cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
+				cd.OnFailure(wf.Blocked, cstop)
+				ca.Spec(wf.PromptText("c"), wf.Retry[ffReview](wf.Const(1), ca.To(cstop, "x")))
+				ca.Then(ca.To(cok, "ok"))
+				wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{} })
+				wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
+
+				d := wf.New("bad-map-disp")
+				done := wf.NewTerminal[ffDone](d, wf.Success)
+				stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+				m := wf.NewMap[ffMap](d, wf.FromValues("a"), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
+				m.Dispatch(wf.Writable())
+				m.Join(wf.AllSettled(), m.To(done, "ok"), m.To(stop, "partial"))
+				return d
+			},
+			"non-ForkFrom option on SpawnGraph": func() *wf.Def {
+				cd := wf.New("gc")
+				ca := wf.NewAgent[ffReview, ffOut](cd)
+				cok := wf.NewTerminal[ffDone](cd, wf.Success)
+				cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
+				cd.OnFailure(wf.Blocked, cstop)
+				ca.Spec(wf.PromptText("c"), wf.Retry[ffReview](wf.Const(1), ca.To(cstop, "x")))
+				ca.Then(ca.To(cok, "ok"))
+				wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{} })
+				wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
+
+				d := wf.New("bad-sg-disp")
+				done := wf.NewTerminal[ffDone](d, wf.Success)
+				stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+				g := wf.NewSpawnGraph[ffGraph](d, func(wf.Ctx) (wf.GraphSpec, error) {
+					return wf.GraphSpec{Nodes: []wf.NodeSpec{{ID: "n1", Template: "t1", Input: "a"}}}, nil
+				})
+				g.Template("t1", wf.Typed[string, ffOut](cd).Def())
+				g.Bounds(wf.GraphBounds{MaxNodes: 2, MaxDepth: 2})
+				g.Dispatch(wf.ModelTier(wf.TierLight))
+				g.Join(wf.AllSettled(), g.To(done, "ok"), g.To(stop, "partial"))
+				return d
+			},
+		}
+		for name, mk := range cases {
+			t.Run(name, func(t *testing.T) {
+				ps := mk().Lint()
+				if !hasProblemRule(ps, wf.RuleDispatchHint) {
+					t.Fatalf("expected RuleDispatchHint, got %v", ps)
+				}
+			})
+		}
+	})
+}
+
+// ffScriptedProc is a thread-safe HeadlessProcess test double that serves
+// per-launch stdout streams and per-pid liveness transitions.
+type ffScriptedProc struct {
+	mu      sync.Mutex
+	starts  int
+	argvs   [][]string
+	stdins  []string
+	outs    map[int]string
+	states  map[int]wf.HeadlessState
+	stops   map[int]int
+	onStart func(idx int, pid int, argv []string, stdout string)
+}
+
+func newFFProc() *ffScriptedProc {
+	return &ffScriptedProc{
+		outs:   map[int]string{},
+		states: map[int]wf.HeadlessState{},
+		stops:  map[int]int{},
+	}
+}
+
+func (p *ffScriptedProc) Start(argv, _ []string, _, stdin, stdout, _, _ string) (int, uint64, error) {
+	inBytes, _ := os.ReadFile(stdin)
+	if err := os.MkdirAll(filepath.Dir(stdout), 0o755); err != nil {
+		return 0, 0, err
+	}
+	p.mu.Lock()
+	p.starts++
+	idx := p.starts
+	pid := 7000 + idx
+	p.argvs = append(p.argvs, slices.Clone(argv))
+	p.stdins = append(p.stdins, string(inBytes))
+	p.outs[pid] = stdout
+	p.states[pid] = wf.HeadlessExited
+	hook := p.onStart
+	p.mu.Unlock()
+
+	if hook != nil {
+		hook(idx, pid, argv, stdout)
+	}
+	return pid, uint64(pid), nil
+}
+
+func (p *ffScriptedProc) State(h wf.HeadlessStartedData) wf.HeadlessState {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if st, ok := p.states[h.Pid]; ok {
+		return st
+	}
+	return wf.HeadlessExited
+}
+
+func (p *ffScriptedProc) Stop(h wf.HeadlessStartedData) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stops[h.Pid]++
+	p.states[h.Pid] = wf.HeadlessExited
+	return nil
+}
+
+func (p *ffScriptedProc) Sandboxed() string { return "" }
+
+func makeStubBins(t *testing.T) string {
+	t.Helper()
+	bin := t.TempDir()
+	for _, name := range []string{"claude", "codex"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return bin
+}
+
+func codexTurnStream(threadID string, input, cached, output int64) string {
+	return `{"type":"thread.started","thread_id":"` + threadID + `"}` + "\n" +
+		`{"type":"turn.started"}` + "\n" +
+		`{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"READY"}}` + "\n" +
+		`{"type":"turn.completed","usage":{"input_tokens":` + jsonNumber(input) + `,"cached_input_tokens":` + jsonNumber(cached) + `,"output_tokens":` + jsonNumber(output) + `}}` + "\n"
+}
+
+func jsonNumber(n int64) string {
+	b, _ := json.Marshal(n)
+	return string(b)
+}
+
+func TestForkFromSameModelDirectForkEphemeralAndForkedFlag(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+	assets := t.TempDir()
+	const childTmpl = `{{#if FORKED}}
+FORKED-DELTA-CONTEXT for {{item}}.
+{{else}}
+FULL-STANDALONE-CONTEXT for {{item}}.
+{{/if}}
+`
+	if err := os.WriteFile(filepath.Join(assets, "review.tmpl.md"), []byte(childTmpl), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assets, "plain.tmpl.md"), []byte("Scout work.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cd := wf.New("rev-item")
+	rev := wf.NewAgent[ffReview, ffOut](cd)
+	cok := wf.NewTerminal[ffDone](cd, wf.Success)
+	cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
+	cd.OnFailure(wf.Blocked, cstop)
+	cd.OnFailure(wf.Unavailable, cstop)
+	rev.Spec(
+		wf.PromptTemplate("{assets}/review.tmpl.md", wf.Forked(), wf.Label("item", wf.ChildInput())),
+		wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")),
+	)
+	rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+	rev.Then(rev.To(cok, "ok"))
+	wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
+	wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
+	cd.Assets(assets)
+
+	def := wf.New("ff-same-model")
+	pre := wf.NewAgent[ffPreScout, ffOut](def)
+	scout := wf.NewAgent[ffScout, ffOut](def)
+	fan := wf.NewMap[ffMap](def, wf.FromValues("lane-a", "lane-b", "lane-c"), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
+	done := wf.NewTerminal[ffDone](def, wf.Success)
+	stop := wf.NewTerminal[ffStop](def, wf.Stopped)
+	def.OnFailure(wf.Blocked, stop)
+	def.OnFailure(wf.Unavailable, stop)
+
+	pre.Spec(wf.PromptTemplate("{assets}/plain.tmpl.md"), wf.Retry[ffPreScout](wf.Const(1), pre.To(stop, "x")))
+	pre.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+	pre.Then(pre.To(scout, "to-scout"))
+
+	scout.Spec(wf.PromptTemplate("{assets}/plain.tmpl.md"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+	scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(pre))
+	scout.Then(scout.To(fan, "to-fan"))
+
+	fan.Dispatch(wf.ForkFrom(scout))
+	fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
+	def.Assets(assets)
+
+	if ps := def.Lint(); len(ps) != 0 {
+		t.Fatalf("Lint: %v", ps)
+	}
+
+	// Verify offline `wf prompt render` defaults FORKED to false and accepts FORKED=true override.
+	var stdout, stderr bytes.Buffer
+	code := wf.CLI(wf.MainConfig{Defs: []wf.Registration{{Def: def}}}, []string{
+		"prompt", "render", "--def", "ff-same-model", "--state", "ff-same-model/rev-item/ffReview",
+		"--inputs", writeJSONFile(t, `{"item":"lane-a"}`),
+	}, &stdout, &stderr)
+	if code != 0 || !strings.Contains(stdout.String(), "FULL-STANDALONE-CONTEXT") || strings.Contains(stdout.String(), "FORKED-DELTA-CONTEXT") {
+		t.Fatalf("offline prompt render default FORKED failed (code=%d):\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = wf.CLI(wf.MainConfig{Defs: []wf.Registration{{Def: def}}}, []string{
+		"prompt", "render", "--def", "ff-same-model", "--state", "ff-same-model/rev-item/ffReview",
+		"--inputs", writeJSONFile(t, `{"item":"lane-a","FORKED":true}`),
+	}, &stdout, &stderr)
+	if code != 0 || !strings.Contains(stdout.String(), "FORKED-DELTA-CONTEXT") || strings.Contains(stdout.String(), "FULL-STANDALONE-CONTEXT") {
+		t.Fatalf("offline prompt render FORKED=true failed (code=%d):\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
+	}
+
+	state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+	proc := newFFProc()
+	threads := []string{"thread-prescout", "thread-scout", "thread-c1", "thread-c2", "thread-c3"}
+	proc.onStart = func(idx, _ int, _ []string, out string) {
+		tid := threads[idx-1]
+		_ = os.WriteFile(out, []byte(codexTurnStream(tid, int64(100*idx), 0, int64(10*idx))), 0o600)
+	}
+
+	e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+		Defs:            []*wf.Def{def},
+		RunID:           "r-same",
+		StateRoot:       state,
+		Workspace:       ws,
+		Harness:         "claude",
+		HeadlessProcess: proc,
+		HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+			return wf.HarnessCheckedData{Available: true}
+		},
+		RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+	}).(*wf.Engine)
+
+	run, err := e.Run(def, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var drvOut bytes.Buffer
+	drv := &wf.RunDriver{
+		Run:         run,
+		Coordinator: wf.Coordinator{Harness: "claude", Session: "coord-1"},
+		Environ:     []string{"PATH=" + bin, "CODEX_HOME=/home/cx"},
+		SingleShot:  true,
+		ForkMin:     wf.DefaultForkMin,
+		Out:         &drvOut,
+	}
+
+	// Step 1: PreScout starts fresh (no fork, no --ephemeral).
+	if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
+		t.Fatalf("PreScout Step = %v, %v", st, err)
+	}
+	if slices.Contains(proc.argvs[0], "fork") || slices.Contains(proc.argvs[0], "--ephemeral") {
+		t.Fatalf("PreScout argv should be fresh: %q", proc.argvs[0])
+	}
+	if _, err := e.Done(run, "ffPreScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"pre"}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 2: Scout forks PreScout, and because Map forks from Scout, Scout omits --ephemeral!
+	if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
+		t.Fatalf("Scout Step = %v, %v", st, err)
+	}
+	if !slices.Contains(proc.argvs[1], "fork") || !slices.Contains(proc.argvs[1], "thread-prescout") || slices.Contains(proc.argvs[1], "--ephemeral") {
+		t.Fatalf("Scout argv must fork thread-prescout WITHOUT --ephemeral (it is a fork target): %q", proc.argvs[1])
+	}
+	if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"scout"}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 3: Map[3] same-model ForkFrom(Scout) — zero seeds/bridges, all 3 children fork thread-scout WITH --ephemeral!
+	drvOut.Reset()
+	if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
+		t.Fatalf("Map Step = %v, %v", st, err)
+	}
+	if strings.Contains(drvOut.String(), "seeded ") || proc.starts != 5 {
+		t.Fatalf("same-model ForkFrom must not start a bridge seed: starts=%d, out=%s", proc.starts, drvOut.String())
+	}
+	for i := 2; i < 5; i++ {
+		argv, stdin := proc.argvs[i], proc.stdins[i]
+		if !slices.Contains(argv, "fork") || !slices.Contains(argv, "thread-scout") || !slices.Contains(argv, "--ephemeral") {
+			t.Fatalf("leaf child %d argv = %q, want fork thread-scout with --ephemeral", i, argv)
+		}
+		if !strings.Contains(stdin, "FORKED-DELTA-CONTEXT") || strings.Contains(stdin, "FULL-STANDALONE-CONTEXT") {
+			t.Fatalf("leaf child %d stdin did not render FORKED=true:\n%s", i, stdin)
+		}
+	}
+
+	recs, err := wf.ReadJournal(state, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pendingFork, startedFork *wf.HeadlessStartedData
+	for _, record := range recs {
+		if record.Kind != wf.JournalHeadlessStarted {
+			continue
+		}
+		var launch wf.HeadlessStartedData
+		if err := json.Unmarshal(record.Data, &launch); err != nil {
+			t.Fatal(err)
+		}
+		if launch.Name != "ffMap/lane-a/ffReview#1" {
+			continue
+		}
+		if launch.Pid == 0 {
+			pendingFork = &launch
+		} else {
+			startedFork = &launch
+		}
+	}
+	if startedFork == nil || startedFork.ForkBaseline == nil {
+		t.Fatalf("test setup has no real fork baseline: %+v", startedFork)
+	}
+	if pendingFork == nil || pendingFork.ForkOf != startedFork.ForkOf || pendingFork.ForkBaseline == nil || *pendingFork.ForkBaseline != *startedFork.ForkBaseline {
+		t.Fatalf("pre-launch reservation lost fork accounting: pending=%+v started=%+v", pendingFork, startedFork)
+	}
+	var forkedFetchHash, forkedClaim string
+	for _, r := range recs {
+		if r.Kind != wf.JournalPromptFetched {
+			continue
+		}
+		var pf wf.PromptFetchedData
+		if json.Unmarshal(r.Data, &pf) == nil && pf.Name == "ffMap/lane-a/ffReview#1" {
+			forkedFetchHash = pf.PromptHash
+			forkedClaim = pf.Claim
+			break
+		}
+	}
+	if forkedFetchHash == "" || forkedClaim == "" {
+		t.Fatalf("missing initial JournalPromptFetched for ffMap/lane-a/ffReview#1: hash=%q claim=%q", forkedFetchHash, forkedClaim)
+	}
+	// Non-forked PromptFetch on the same claimed child must render FORKED=false and produce the exact same PromptHash!
+	nonForkedFetch, err := e.PromptFetch(run, "ffMap/lane-a/ffReview#1", forkedClaim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(nonForkedFetch.Prompt, "FULL-STANDALONE-CONTEXT") || strings.Contains(nonForkedFetch.Prompt, "FORKED-DELTA-CONTEXT") {
+		t.Fatalf("non-forked PromptFetch should render FORKED=false:\n%s", nonForkedFetch.Prompt)
+	}
+	if forkedFetchHash != nonForkedFetch.PromptHash {
+		t.Fatalf("PromptHash drift: forked single-shot=%q vs non-forked=%q", forkedFetchHash, nonForkedFetch.PromptHash)
+	}
+}
+
+func TestForkFromCrossModelBridgeDirectBelowMinAndRetryFallback(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+
+	runCase := func(t *testing.T, childHarness string, items []string, forkMin int, failBridge bool) (*ffScriptedProc, string, wf.RunID, *wf.Engine, *wf.RunDriver) {
+		t.Helper()
+		assets := t.TempDir()
+		const childTmpl = `{{#if FORKED}}FORKED-BODY {{item}}{{else}}FRESH-BODY {{item}}{{/if}}` + "\n"
+		if err := os.WriteFile(filepath.Join(assets, "child.tmpl.md"), []byte(childTmpl), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(assets, "scout.tmpl.md"), []byte("Scout.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cd := wf.New("xm-item")
+		rev := wf.NewAgent[ffReview, ffOut](cd)
+		cok := wf.NewTerminal[ffDone](cd, wf.Success)
+		cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
+		cd.OnFailure(wf.Blocked, cstop)
+		cd.OnFailure(wf.Unavailable, cstop)
+		rev.Spec(
+			wf.PromptTemplate("{assets}/child.tmpl.md", wf.Forked(), wf.Label("item", wf.ChildInput())),
+			wf.Retry[ffReview](wf.Const(2), rev.To(cstop, "x")),
+		)
+		rev.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed(childHarness)))
+		rev.Then(rev.To(cok, "ok"))
+		wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
+		wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
+		cd.Assets(assets)
+
+		def := wf.New("ff-xmodel-" + childHarness)
+		scout := wf.NewAgent[ffScout, ffOut](def)
+		fan := wf.NewMap[ffMap](def, wf.FromValues(items...), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
+		done := wf.NewTerminal[ffDone](def, wf.Success)
+		stop := wf.NewTerminal[ffStop](def, wf.Stopped)
+		def.OnFailure(wf.Blocked, stop)
+		def.OnFailure(wf.Unavailable, stop)
+
+		scout.Spec(wf.PromptTemplate("{assets}/scout.tmpl.md"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed(childHarness)))
+		scout.Then(scout.To(fan, "fan"))
+
+		fan.Dispatch(wf.ForkFrom(scout))
+		fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
+		def.Assets(assets)
+
+		coordHarness := "claude"
+		if childHarness == "claude" {
+			coordHarness = "codex"
+		}
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		proc := newFFProc()
+		proc.onStart = func(idx, _ int, argv []string, out string) {
+			if childHarness == "codex" {
+				if failBridge && idx == 2 {
+					_ = os.WriteFile(out, []byte(`{"type":"thread.started","thread_id":"bridge-bad"}`+"\n"+`{"type":"error","message":"boom"}`+"\n"), 0o600)
+					return
+				}
+				tid := "cx-scout"
+				if idx == 2 && len(items) >= forkMin && forkMin > 0 {
+					tid = "cx-bridge"
+				} else if idx >= 2 {
+					tid = "cx-child-" + jsonNumber(int64(idx))
+				}
+				_ = os.WriteFile(out, []byte(codexTurnStream(tid, 200, 0, 20)), 0o600)
+				return
+			}
+			// Claude stream: 1-turn guarded stream for bridge (Seed), normal turn-ended stream for agents.
+			if slices.Contains(argv, "--settings") {
+				if failBridge {
+					_ = os.WriteFile(out, []byte(sdSeedGuard+sdSeedInit+`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{}}]}}`+"\n"+sdSeedOK), 0o600)
+					return
+				}
+				_ = os.WriteFile(out, []byte(sdSeedGuard+sdSeedTurn), 0o600)
+				return
+			}
+			_ = os.WriteFile(out, []byte(drTurnEnded), 0o600)
+		}
+
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{def},
+			RunID:           "r-xm",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         coordHarness,
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(def, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drv := &wf.RunDriver{
+			Run:         run,
+			Coordinator: wf.Coordinator{Harness: coordHarness, Session: "coord-xm"},
+			Environ:     []string{"PATH=" + bin},
+			SingleShot:  true,
+			ForkMin:     forkMin,
+			Out:         &bytes.Buffer{},
+		}
+		if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
+			t.Fatalf("Scout Step = %v, %v", st, err)
+		}
+		if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"s"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
+			t.Fatalf("Fan Step = %v, %v", st, err)
+		}
+		return proc, state, run, e, drv
+	}
+
+	t.Run("below_ForkMin_forks_upstream_directly_without_bridge", func(t *testing.T) {
+		proc, _, _, _, _ := runCase(t, "codex", []string{"a", "b"}, 3, false)
+		// 1 scout + 2 direct cross-model children = 3 starts (no bridge!).
+		if proc.starts != 3 {
+			t.Fatalf("starts = %d, want 3 (no bridge below ForkMin)", proc.starts)
+		}
+		for i := 1; i < 3; i++ {
+			if !slices.Contains(proc.argvs[i], "fork") || !slices.Contains(proc.argvs[i], "cx-scout") {
+				t.Fatalf("child %d argv = %q, want direct fork of cx-scout", i, proc.argvs[i])
+			}
+			if !strings.Contains(proc.stdins[i], "FORKED-BODY") {
+				t.Fatalf("child %d stdin missing FORKED-BODY:\n%s", i, proc.stdins[i])
+			}
+		}
+	})
+
+	for _, h := range []string{"codex", "claude"} {
+		t.Run("at_ForkMin_runs_1_turn_bridge_then_forks_children_"+h, func(t *testing.T) {
+			proc, state, run, e, drv := runCase(t, h, []string{"a", "b", "c"}, 3, false)
+			// 1 scout + 1 bridge + 3 children = 5 starts.
+			if proc.starts != 5 {
+				t.Fatalf("%s: starts = %d, want 5 (1 scout + 1 bridge + 3 children)", h, proc.starts)
+			}
+			scoutSession := "cx-scout"
+			bridgeSession := "cx-bridge"
+			if h == "claude" {
+				scoutSession = argAfter(proc.argvs[0], "--session-id")
+				bridgeSession = argAfter(proc.argvs[1], "--session-id")
+				if argAfter(proc.argvs[1], "--resume") != scoutSession || !slices.Contains(proc.argvs[1], "--fork-session") || !slices.Contains(proc.argvs[1], "--settings") {
+					t.Fatalf("claude bridge argv = %q", proc.argvs[1])
+				}
+			} else {
+				if !slices.Contains(proc.argvs[1], "fork") || !slices.Contains(proc.argvs[1], scoutSession) || slices.Contains(proc.argvs[1], "--ephemeral") {
+					t.Fatalf("codex bridge argv = %q", proc.argvs[1])
+				}
+			}
+			for i := 2; i < 5; i++ {
+				if h == "claude" {
+					if argAfter(proc.argvs[i], "--resume") != bridgeSession {
+						t.Fatalf("claude child %d did not fork bridge %s: %q", i, bridgeSession, proc.argvs[i])
+					}
+				} else {
+					if !slices.Contains(proc.argvs[i], bridgeSession) || !slices.Contains(proc.argvs[i], "--ephemeral") {
+						t.Fatalf("codex child %d did not fork bridge %s with --ephemeral: %q", i, bridgeSession, proc.argvs[i])
+					}
+				}
+				if !strings.Contains(proc.stdins[i], "FORKED-BODY") {
+					t.Fatalf("%s child %d stdin missing FORKED-BODY:\n%s", h, i, proc.stdins[i])
+				}
+			}
+
+			// Verify retry fallback: children exited without done (turn-ended), so next Step restarts them fresh with FORKED=false!
+			if _, err := drv.Step(e); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := drv.Step(e); err != nil {
+				t.Fatal(err)
+			}
+			if proc.starts != 8 {
+				t.Fatalf("%s: after retry starts = %d, want 8", h, proc.starts)
+			}
+			for i := 5; i < 8; i++ {
+				if slices.Contains(proc.argvs[i], "--resume") || slices.Contains(proc.argvs[i], "fork") {
+					t.Fatalf("%s retry child %d must NOT fork: %q", h, i, proc.argvs[i])
+				}
+				if !strings.Contains(proc.stdins[i], "FRESH-BODY") || strings.Contains(proc.stdins[i], "FORKED-BODY") {
+					t.Fatalf("%s retry child %d stdin must render FORKED=false:\n%s", h, i, proc.stdins[i])
+				}
+			}
+			_ = state
+			_ = run
+		})
+	}
+
+	t.Run("failed_bridge_falls_back_to_direct_cross_model_fork", func(t *testing.T) {
+		proc, _, _, _, _ := runCase(t, "codex", []string{"a", "b", "c"}, 3, true)
+		if proc.starts != 5 {
+			t.Fatalf("starts = %d, want 5", proc.starts)
+		}
+		for i := 2; i < 5; i++ {
+			if !slices.Contains(proc.argvs[i], "fork") || !slices.Contains(proc.argvs[i], "cx-scout") {
+				t.Fatalf("child %d should fall back to direct fork of cx-scout: %q", i, proc.argvs[i])
+			}
+			if !strings.Contains(proc.stdins[i], "FORKED-BODY") {
+				t.Fatalf("child %d stdin should still have FORKED-BODY on direct fork:\n%s", i, proc.stdins[i])
+			}
+		}
+	})
+}
+
+func TestForkFromDrainsRunningUpstreamOutsideLock(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+	assets := t.TempDir()
+	if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED{{else}}FRESH{{/if}}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := wf.New("ff-drain")
+	scout := wf.NewAgent[ffScout, ffOut](d)
+	rev := wf.NewAgent[ffReview, ffOut](d)
+	done := wf.NewTerminal[ffDone](d, wf.Success)
+	stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+	d.OnFailure(wf.Blocked, stop)
+	d.OnFailure(wf.Unavailable, stop)
+
+	scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+	scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+	scout.Then(scout.To(rev, "next"))
+
+	rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+	rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
+	rev.Then(rev.To(done, "done"))
+	d.Assets(assets)
+
+	state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+	proc := newFFProc()
+	var scoutPid int
+	var scoutOut string
+	proc.onStart = func(idx, pid int, _ []string, out string) {
+		if idx == 1 {
+			proc.mu.Lock()
+			scoutPid = pid
+			scoutOut = out
+			proc.states[pid] = wf.HeadlessRunning
+			proc.mu.Unlock()
+			return
+		}
+		_ = os.WriteFile(out, []byte(codexTurnStream("thread-rev", 300, 0, 30)), 0o600)
+	}
+
+	e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+		Defs:            []*wf.Def{d},
+		RunID:           "r-drain",
+		StateRoot:       state,
+		Workspace:       ws,
+		Harness:         "claude",
+		HeadlessProcess: proc,
+		HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+			return wf.HarnessCheckedData{Available: true}
+		},
+		RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+	}).(*wf.Engine)
+	run, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := wf.Coordinator{Harness: "claude", Session: "c1"}
+	env := []string{"PATH=" + bin}
+	ins, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(ins) != 1 {
+		t.Fatalf("HandOutAs scout: %v", err)
+	}
+	if _, err := e.SpawnWith(run, ins[0].Claim, co, env, wf.SpawnOptions{SingleShot: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Scout calls Done while its process is still HeadlessRunning and stdout hasn't flushed yet!
+	if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	ins2, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(ins2) != 1 {
+		t.Fatalf("HandOutAs rev: %v", err)
+	}
+
+	// Flush Scout's closing stream and mark HeadlessExited 80ms into SpawnWith's outside-lock drain.
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		_ = os.WriteFile(scoutOut, []byte(codexTurnStream("thread-scout-drained", 150, 0, 20)), 0o600)
+		proc.mu.Lock()
+		proc.states[scoutPid] = wf.HeadlessExited
+		proc.mu.Unlock()
+	}()
+
+	res, err := e.SpawnWith(run, ins2[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ForkOf != "thread-scout-drained" || !slices.Contains(proc.argvs[1], "thread-scout-drained") || !strings.Contains(proc.stdins[1], "FORKED") {
+		t.Fatalf("SpawnWith did not drain and fork Scout: res=%+v, argv=%q, stdin=%s", res, proc.argvs[1], proc.stdins[1])
+	}
+	proc.mu.Lock()
+	stops := proc.stops[scoutPid]
+	proc.mu.Unlock()
+	if stops != 0 {
+		t.Fatalf("upstream drain must not kill running Scout (stops=%d)", stops)
+	}
+}
+
+func TestForkFromGracefulFallbacks(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+
+	t.Run("cross_harness_and_codex_writable_and_home_mismatch_and_done_when", func(t *testing.T) {
+		assets := t.TempDir()
+		if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED{{else}}FRESH{{/if}}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Cross-harness: claude Scout -> codex Review -> fresh launch, FORKED=false.
+		{
+			d := wf.New("ff-xh")
+			scout := wf.NewAgent[ffScout, ffOut](d)
+			rev := wf.NewAgent[ffReview, ffOut](d)
+			done := wf.NewTerminal[ffDone](d, wf.Success)
+			stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+			d.OnFailure(wf.Blocked, stop)
+			d.OnFailure(wf.Unavailable, stop)
+			scout.Spec(wf.PromptText("s"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+			scout.Dispatch(wf.OnFamily(wf.FamilyNamed("claude")))
+			scout.Then(scout.To(rev, "next"))
+			rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+			rev.Dispatch(wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
+			rev.Then(rev.To(done, "done"))
+			d.Assets(assets)
+
+			state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+			proc := newFFProc()
+			e := wf.NewEngine(wf.MemJournal(), wf.NewAdapters(), wf.EngineOptions{
+				Defs: []*wf.Def{d}, RunID: "r1", StateRoot: state, Workspace: ws, Harness: "pi",
+				HeadlessProcess: proc,
+				HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+					return wf.HarnessCheckedData{Available: true}
+				},
+				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+			}).(*wf.Engine)
+			run, _ := e.Run(d, nil, nil)
+			co := wf.Coordinator{Harness: "pi", Session: "c1"}
+			env := []string{"PATH=" + bin}
+			ins, _ := e.HandOutAs(run, 1, co)
+			_, _ = e.SpawnWith(run, ins[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
+			_, _ = e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"s"}`)})
+			ins, _ = e.HandOutAs(run, 1, co)
+			res, err := e.SpawnWith(run, ins[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
+			if err != nil || res.ForkOf != "" || slices.Contains(proc.argvs[1], "fork") || !strings.Contains(proc.stdins[1], "FRESH") {
+				t.Fatalf("cross-harness fallback failed: res=%+v err=%v argv=%q stdin=%s", res, err, proc.argvs[1], proc.stdins[1])
+			}
+		}
+
+		// 2. Codex Writable child (WritableFork=false) vs Home mismatch -> both launch fresh with FORKED=false.
+		for _, writable := range []bool{true, false} {
+			d := wf.New("ff-cx-fb")
+			scout := wf.NewAgent[ffScout, ffOut](d)
+			rev := wf.NewAgent[ffReview, ffOut](d)
+			done := wf.NewTerminal[ffDone](d, wf.Success)
+			stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+			d.OnFailure(wf.Blocked, stop)
+			d.OnFailure(wf.Unavailable, stop)
+			scout.Spec(wf.PromptText("s"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+			scout.Dispatch(wf.OnFamily(wf.FamilyNamed("codex")))
+			scout.Then(scout.To(rev, "next"))
+			rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+			opts := []wf.DispatchOption{wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout)}
+			if writable {
+				opts = append(opts, wf.Writable())
+			}
+			rev.Dispatch(opts...)
+			rev.Then(rev.To(done, "done"))
+			d.Assets(assets)
+
+			state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+			proc := newFFProc()
+			proc.onStart = func(_, _ int, _ []string, out string) {
+				_ = os.WriteFile(out, []byte(codexTurnStream("cx-s1", 100, 0, 10)), 0o600)
+			}
+			e := wf.NewEngine(wf.MemJournal(), wf.NewAdapters(), wf.EngineOptions{
+				Defs: []*wf.Def{d}, RunID: "r2", StateRoot: state, Workspace: ws, Harness: "claude",
+				HeadlessProcess: proc,
+				HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+					return wf.HarnessCheckedData{Available: true}
+				},
+				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+			}).(*wf.Engine)
+			run, _ := e.Run(d, nil, nil)
+			co := wf.Coordinator{Harness: "claude", Session: "c1"}
+			env1 := []string{"PATH=" + bin, "CODEX_HOME=/home/a"}
+			env2 := env1
+			if !writable {
+				env2 = []string{"PATH=" + bin, "CODEX_HOME=/home/b"} // home mismatch
+			}
+			ins, _ := e.HandOutAs(run, 1, co)
+			_, _ = e.SpawnWith(run, ins[0].Claim, co, env1, wf.SpawnOptions{SingleShot: true})
+			_, _ = e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"s"}`)})
+			ins, _ = e.HandOutAs(run, 1, co)
+			res, err := e.SpawnWith(run, ins[0].Claim, co, env2, wf.SpawnOptions{SingleShot: true})
+			if err != nil || res.ForkOf != "" || slices.Contains(proc.argvs[1], "fork") || !strings.Contains(proc.stdins[1], "FRESH") {
+				t.Fatalf("writable=%v fallback failed: res=%+v err=%v argv=%q stdin=%s", writable, res, err, proc.argvs[1], proc.stdins[1])
+			}
+		}
+
+		// 3. DoneWhen on upstream (visit 1 ran agent, visit 2 completed via DoneWhen) -> visit 2 Review launches fresh!
+		{
+			obs := wf.Observe[bool]("fake", "ready", nil)
+			readyFlag := false
+			reg := wf.NewAdapters()
+			if err := reg.Register(boolObsAdapter{ready: &readyFlag}); err != nil {
+				t.Fatal(err)
+			}
+
+			d := wf.New("ff-donewhen")
+			round := d.Counter("round")
+			scout := wf.NewAgent[ffScout, ffOut](d)
+			rev := wf.NewAgent[ffReview, ffOut](d)
+			done := wf.NewTerminal[ffDone](d, wf.Success)
+			stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+			d.OnFailure(wf.Blocked, stop)
+			d.OnFailure(wf.Unavailable, stop)
+
+			wf.DoneWhen(scout, obs, "ready")
+			scout.Spec(wf.PromptText("s"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+			scout.Dispatch(wf.OnFamily(wf.FamilyNamed("claude")))
+			scout.Then(scout.To(rev, "next"))
+
+			rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+			rev.Dispatch(wf.OnFamily(wf.FamilyNamed("claude")), wf.ForkFrom(scout))
+			back := rev.To(scout, "again").With(round.Inc())
+			toDone := rev.To(done, "done")
+			rev.Route(func(_ ffOut, c wf.Ctx) wf.Edge[ffReview] {
+				if c.Count(round) == 0 {
+					return back
+				}
+				return toDone
+			}, back, toDone)
+			d.Assets(assets)
+
+			state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+			proc := newFFProc()
+			e := wf.NewEngine(wf.MemJournal(), reg, wf.EngineOptions{
+				Defs: []*wf.Def{d}, RunID: "r3", StateRoot: state, Workspace: ws, Harness: "codex",
+				HeadlessProcess: proc,
+				HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+					return wf.HarnessCheckedData{Available: true}
+				},
+				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+			}).(*wf.Engine)
+			run, _ := e.Run(d, nil, nil)
+			co := wf.Coordinator{Harness: "codex", Session: "c1"}
+			env := []string{"PATH=" + bin}
+
+			// Visit 1: Scout runs as agent, Review forks Scout!
+			ins, _ := e.HandOutAs(run, 1, co)
+			spScout, _ := e.SpawnWith(run, ins[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
+			_, _ = e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"v1"}`)})
+			ins, _ = e.HandOutAs(run, 1, co)
+			res1, err := e.SpawnWith(run, ins[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
+			if err != nil || res1.ForkOf != spScout.Session || !strings.Contains(proc.stdins[1], "FORKED") {
+				t.Fatalf("visit 1 Review should fork Scout: res=%+v err=%v", res1, err)
+			}
+
+			// Flip DoneWhen true for Visit 2 of Scout -> CompletedByObservation clears AcceptedUnits!
+			readyFlag = true
+			_, _ = e.Done(run, "ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"r1"}`)})
+			ins, _ = e.HandOutAs(run, 1, co)
+			if len(ins) != 1 || ins[0].Name != "ffReview#2" {
+				t.Fatalf("expected ffReview#2 after DoneWhen on ffScout, got %+v", ins)
+			}
+			res2, err := e.SpawnWith(run, ins[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
+			if err != nil || res2.ForkOf != "" || slices.Contains(proc.argvs[2], "--resume") || !strings.Contains(proc.stdins[2], "FRESH") {
+				t.Fatalf("visit 2 Review after DoneWhen must NOT fork visit 1 session: res=%+v err=%v argv=%q stdin=%s", res2, err, proc.argvs[2], proc.stdins[2])
+			}
+		}
+	})
+}
+
+type boolObsAdapter struct{ ready *bool }
+
+func (a boolObsAdapter) Ops() []string { return []string{"fake.ready"} }
+func (a boolObsAdapter) Read(_ string, _ wf.ObservationDesc) (json.RawMessage, error) {
+	return json.Marshal(*a.ready)
+}
+func (a boolObsAdapter) Apply(string, wf.ExternalEffect) (json.RawMessage, error) { return nil, nil }
+func (a boolObsAdapter) Check(string, wf.ExternalEffect) (wf.EffectStatus, error) {
+	return wf.EffectUnknown, nil
+}
+
+func TestForkFromCumulativeUsageSubtractionBudgetAndSQLiteCache(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+
+	t.Run("codex_2_hop_subtraction_and_run_token_budget_and_sqlite_reopen", func(t *testing.T) {
+		cd := wf.New("u-item").Labels("review")
+		rev := wf.NewAgent[ffReview, ffOut](cd)
+		cok := wf.NewTerminal[ffDone](cd, wf.Success)
+		cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
+		cd.OnFailure(wf.Blocked, cstop)
+		cd.OnFailure(wf.Unavailable, cstop)
+		rev.Spec(wf.PromptText("rev"), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
+		rev.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed("codex")))
+		rev.Then(rev.To(cok, "ok"))
+		wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
+		wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
+
+		d := wf.New("ff-usage-codex")
+		scout := wf.NewAgent[ffScout, ffOut](d).Labels("scout")
+		fan := wf.NewMap[ffMap](d, wf.FromValues("a", "b", "c"), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+		scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+		scout.Then(scout.To(fan, "fan"))
+		fan.Dispatch(wf.ForkFrom(scout))
+		fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
+
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		proc := newFFProc()
+		// Start 1: Scout -> Input:1000 (1200-200), CacheRead:200, Output:100 => Total:1100
+		// Start 2: Bridge -> cumulative Input:1050 (2250-1200), CacheRead:1200, Output:110 => Total:1160 (delta=60)
+		// Start 3,4: Child 1,2 -> cumulative Input:1250 (3450-2200), CacheRead:2200, Output:190 => Total:1440 (delta=280 each)
+		// Start 5: Child 3 -> rollover test (cumulative lower than bridge baseline: Total:500 => clamped delta=0)
+		proc.onStart = func(idx, _ int, _ []string, out string) {
+			switch idx {
+			case 1:
+				_ = os.WriteFile(out, []byte(codexTurnStream("t-scout", 1200, 200, 100)), 0o600)
+			case 2:
+				_ = os.WriteFile(out, []byte(codexTurnStream("t-bridge", 2250, 1200, 110)), 0o600)
+			case 3, 4:
+				_ = os.WriteFile(out, []byte(codexTurnStream("t-c"+jsonNumber(int64(idx)), 3450, 2200, 190)), 0o600)
+			case 5:
+				_ = os.WriteFile(out, []byte(codexTurnStream("t-c5", 400, 100, 50)), 0o600)
+			}
+		}
+
+		j := wf.FileJournal(state)
+		mkEngine := func(jr wf.Journal) *wf.Engine {
+			return wf.NewEngine(jr, wf.NewAdapters(), wf.EngineOptions{
+				Defs:            []*wf.Def{d},
+				RunID:           "r-u-cx",
+				StateRoot:       state,
+				Workspace:       ws,
+				Harness:         "claude",
+				RunBudget:       wf.RunBudget{Tokens: 2000},
+				HeadlessProcess: proc,
+				HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+					return wf.HarnessCheckedData{Available: true}
+				},
+				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+			}).(*wf.Engine)
+		}
+		e := mkEngine(j)
+		// RunBudget.Tokens = 2000: true agent unit deltas = 1100 + 280 + 280 + 0 = 1660 (<= 2000).
+		// Without cumulative subtraction, 1100 + 1440 + 1440 + 350 = 4330 would trip BudgetStopped!
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drv := &wf.RunDriver{
+			Run:         run,
+			Coordinator: wf.Coordinator{Harness: "claude", Session: "c1"},
+			Environ:     []string{"PATH=" + bin},
+			SingleShot:  true,
+			ForkMin:     3,
+			Out:         &bytes.Buffer{},
+		}
+		if _, err := drv.Step(e); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"s"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := drv.Step(e); err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range []string{"a", "b", "c"} {
+			if _, err := e.Done(run, "ffMap/"+item+"/ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.DrainEndedHeadless(run, time.Second)
+		st, err := e.Status(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Phase != wf.RunEnded || st.Outcome != wf.Success || st.BudgetStop != "" {
+			t.Fatalf("Status = %+v, want ended Success without budget stop", st)
+		}
+		// 1100 (scout) + 280 + 280 + 0 (clamped) = 1660 unit tokens (bridge is a seed row, not a unit token).
+		if st.Tokens != 1660 {
+			t.Fatalf("Status.Tokens = %d, want 1660 (exact per-unit deltas)", st.Tokens)
+		}
+
+		// Open a fresh FileJournal over the same SQLite run.db to exercise state_cache decode/foldcheck with sqliteCacheVersion=3.
+		j2 := wf.FileJournal(state)
+		e2 := mkEngine(j2)
+		rep, err := e2.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Total across all rows (including seed:t-bridge's 60 delta tokens) = 1660 + 60 = 1720.
+		if rep.Total.TotalTokens != 1720 || rep.Total.UnitCount != 5 {
+			t.Fatalf("UsageReport.Total = %+v, want 5 rows totalling 1720 tokens", rep.Total)
+		}
+	})
+
+	t.Run("claude_cumulative_total_cost_usd_vs_since_last_and_rollover", func(t *testing.T) {
+		for _, useSinceLast := range []bool{false, true} {
+			d := wf.New("ff-usage-claude")
+			scout := wf.NewAgent[ffScout, ffOut](d)
+			rev := wf.NewAgent[ffReview, ffOut](d)
+			done := wf.NewTerminal[ffDone](d, wf.Success)
+			stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+			d.OnFailure(wf.Blocked, stop)
+			d.OnFailure(wf.Unavailable, stop)
+			scout.Spec(wf.PromptText("s"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+			scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("claude")))
+			scout.Then(scout.To(rev, "next"))
+			rev.Spec(wf.PromptText("r"), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+			rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("claude")), wf.ForkFrom(scout))
+			rev.Then(rev.To(done, "done"))
+
+			state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+			proc := newFFProc()
+			proc.onStart = func(idx, _ int, _ []string, out string) {
+				if idx == 1 {
+					// Scout costs $0.20
+					_ = os.WriteFile(out, []byte(`{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.20,"usage":{"input_tokens":100,"output_tokens":50}}`+"\n"), 0o600)
+					return
+				}
+				if useSinceLast {
+					// total_cost_usd is cumulative $0.28, since_last is delta $0.08 -> must NOT double-subtract!
+					_ = os.WriteFile(out, []byte(`{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.28,"usage":{"input_tokens":60,"output_tokens":30},"model_usage_since_last_result":{"claude-opus-4-6":{"costUSD":0.08}}}`+"\n"), 0o600)
+				} else {
+					// No since_last: total_cost_usd is cumulative $0.28 -> subtract $0.20 => $0.08!
+					_ = os.WriteFile(out, []byte(`{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.28,"usage":{"input_tokens":60,"output_tokens":30}}`+"\n"), 0o600)
+				}
+			}
+			e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+				Defs: []*wf.Def{d}, RunID: "r-cl", StateRoot: state, Workspace: ws, Harness: "codex",
+				HeadlessProcess: proc,
+				HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+					return wf.HarnessCheckedData{Available: true}
+				},
+				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+			}).(*wf.Engine)
+			run, _ := e.Run(d, nil, nil)
+			co := wf.Coordinator{Harness: "codex", Session: "c1"}
+			env := []string{"PATH=" + bin}
+			ins, _ := e.HandOutAs(run, 1, co)
+			_, _ = e.SpawnWith(run, ins[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
+			_, _ = e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"s"}`)})
+			ins, _ = e.HandOutAs(run, 1, co)
+			_, _ = e.SpawnWith(run, ins[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
+			_, _ = e.Done(run, "ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"r"}`)})
+			e.DrainEndedHeadless(run, time.Second)
+
+			rep, err := e.Usage(run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rep.Units) != 2 || math.Abs(rep.Units[0].CostUSD-0.20) > 1e-9 || math.Abs(rep.Units[1].CostUSD-0.08) > 1e-9 || !rep.Total.CostReported || math.Abs(rep.Total.CostUSD-0.28) > 1e-9 {
+				t.Fatalf("useSinceLast=%v: unexpected Claude usage units=%+v total=%+v", useSinceLast, rep.Units, rep.Total)
+			}
+		}
+	})
+}
+
+func writeJSONFile(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "in.json")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+type failJournal struct {
+	wf.Journal
+	mu   sync.Mutex
+	down bool
+	err  error
+}
+
+func (j *failJournal) Append(r wf.JournalRecord) error {
+	j.mu.Lock()
+	down := j.down
+	err := j.err
+	j.mu.Unlock()
+	if down {
+		return err
+	}
+	return j.Journal.Append(r)
+}
+
+func TestForkFromInterruptedSpawnPreservesBaselineOnRecovery(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+	d := wf.New("ff-interrupted")
+	scout := wf.NewAgent[ffScout, ffOut](d)
+	rev := wf.NewAgent[ffReview, ffOut](d)
+	done := wf.NewTerminal[ffDone](d, wf.Success)
+	stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+	d.OnFailure(wf.Blocked, stop)
+	d.OnFailure(wf.Unavailable, stop)
+
+	scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+	scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+	scout.Then(scout.To(rev, "next"))
+
+	rev.Spec(wf.PromptText("rev"), wf.Retry[ffReview](wf.Const(2), rev.To(stop, "x")))
+	rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
+	rev.Then(rev.To(done, "done"))
+
+	state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+	errJournalDown := errors.New("journal append interrupted after process start")
+	fj := &failJournal{Journal: wf.FileJournal(state), err: errJournalDown}
+	proc := newFFProc()
+	proc.onStart = func(idx, _ int, _ []string, out string) {
+		switch idx {
+		case 1:
+			// Scout: 1000 input + 100 output = 1100 total tokens.
+			_ = os.WriteFile(out, []byte(codexTurnStream("t-scout-crash", 1000, 0, 100)), 0o600)
+		case 2:
+			// Forked Review child starts and writes cumulative 2250 input (1000 cached => 1250 uncached) + 150 output = 1400 cumulative TotalTokens (delta = 300),
+			// then the journal fails before the PID-bearing HeadlessStartedData commits!
+			_ = os.WriteFile(out, []byte(codexTurnStream("t-rev-crashed", 2250, 1000, 150)), 0o600)
+			fj.mu.Lock()
+			fj.down = true
+			fj.mu.Unlock()
+		}
+	}
+
+	e := wf.NewEngine(fj, wf.NewAdapters(), wf.EngineOptions{
+		Defs:            []*wf.Def{d},
+		RunID:           "r-crash-fork",
+		StateRoot:       state,
+		Workspace:       ws,
+		Harness:         "claude",
+		HeadlessProcess: proc,
+		HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+			return wf.HarnessCheckedData{Available: true}
+		},
+		RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+	}).(*wf.Engine)
+
+	run, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := wf.Coordinator{Harness: "claude", Session: "c1"}
+	env := []string{"PATH=" + bin}
+
+	ins, err := e.HandOutAs(run, 1, co)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.SpawnWith(run, ins[0].Claim, co, env, wf.SpawnOptions{SingleShot: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	ins2, err := e.HandOutAs(run, 1, co)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.SpawnWith(run, ins2[0].Claim, co, env, wf.SpawnOptions{SingleShot: true}); !errors.Is(err, errJournalDown) {
+		t.Fatalf("SpawnWith err = %v, want %v", err, errJournalDown)
+	}
+
+	// Restore journal: the detached child survived the interrupted SpawnWith (only Pid==0 reservation is in journal)
+	// and submits Done; harvested usage must subtract Scout's 1100 baseline -> 300 delta (1400 total, not 2500).
+	fj.mu.Lock()
+	fj.down = false
+	fj.mu.Unlock()
+	if _, err := e.Done(run, "ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"done"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	e.DrainEndedHeadless(run, time.Second)
+
+	rep, err := e.Usage(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Units) != 2 || rep.Units[0].TotalTokens != 1100 || rep.Units[1].TotalTokens != 300 || rep.Total.TotalTokens != 1400 {
+		t.Fatalf("interrupted forked child double-counted inherited tokens: units=%+v total=%+v", rep.Units, rep.Total)
+	}
+}
+
+func TestOlderCodexWithoutForkSubcommandFallsBackToFreshExec(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+	makeOlderCodexBin := func(t *testing.T) string {
+		t.Helper()
+		bin := t.TempDir()
+		const oldCodex = "#!/bin/sh\nif [ \"$1\" = \"exec\" ] && [ \"$2\" = \"fork\" ]; then\n  echo \"error: unrecognized subcommand 'fork'\" >&2\n  exit 2\nfi\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(oldCodex), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return bin
+	}
+
+	t.Run("shared_template_falls_back_to_fresh_inline_without_seeding_or_pausing", func(t *testing.T) {
+		assets := t.TempDir()
+		const tmpl = "{{#shared}}\nSHARED-RULES-BLOCK\n{{/shared}}\nWorker item {{item}}.\n"
+		if err := os.WriteFile(filepath.Join(assets, "work.tmpl.md"), []byte(tmpl), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cd := wf.New("old-cx-item")
+		rev := wf.NewAgent[ffReview, ffOut](cd)
+		cok := wf.NewTerminal[ffDone](cd, wf.Success)
+		cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
+		cd.OnFailure(wf.Blocked, cstop)
+		cd.OnFailure(wf.Unavailable, cstop)
+		rev.Spec(wf.PromptTemplate("{assets}/work.tmpl.md", wf.Label("item", wf.ChildInput())), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
+		rev.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed("codex")))
+		rev.Then(rev.To(cok, "ok"))
+		wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
+		wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
+
+		d := wf.New("old-cx-shared")
+		fan := wf.NewMap[ffMap](d, wf.FromValues("a", "b", "c"), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+		fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
+		d.Assets(assets)
+
+		state, ws, bin := t.TempDir(), t.TempDir(), makeOlderCodexBin(t)
+		proc := newFFProc()
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{d},
+			RunID:           "r-old-shared",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         "claude",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		drv := &wf.RunDriver{
+			Run:         run,
+			Coordinator: wf.Coordinator{Harness: "claude", Session: "c1"},
+			Environ:     []string{"PATH=" + bin},
+			SingleShot:  true,
+			ForkMin:     3,
+			Out:         &out,
+		}
+		if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
+			t.Fatalf("drv.Step = %v, %v (older Codex without fork must not pause drive)", st, err)
+		}
+		if proc.starts != 3 || strings.Contains(out.String(), "seeded ") {
+			t.Fatalf("expected 3 fresh starts and 0 seeds, got starts=%d out=%s", proc.starts, out.String())
+		}
+		for i := 0; i < 3; i++ {
+			if slices.Contains(proc.argvs[i], "fork") {
+				t.Fatalf("child %d must not use codex exec fork on older CLI: %q", i, proc.argvs[i])
+			}
+			if !strings.Contains(proc.stdins[i], "SHARED-RULES-BLOCK") || !strings.Contains(proc.stdins[i], "Worker item ") {
+				t.Fatalf("child %d must receive whole #shared prompt inline:\n%s", i, proc.stdins[i])
+			}
+		}
+	})
+
+	t.Run("fork_from_falls_back_to_fresh_exec_and_forked_false", func(t *testing.T) {
+		assets := t.TempDir()
+		if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED-ONLY{{else}}FRESH-FALLBACK{{/if}}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		d := wf.New("old-cx-forkfrom")
+		scout := wf.NewAgent[ffScout, ffOut](d)
+		rev := wf.NewAgent[ffReview, ffOut](d)
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+		scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+		scout.Then(scout.To(rev, "next"))
+		rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+		rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
+		rev.Then(rev.To(done, "done"))
+		d.Assets(assets)
+
+		state, ws, bin := t.TempDir(), t.TempDir(), makeOlderCodexBin(t)
+		proc := newFFProc()
+		proc.onStart = func(idx, _ int, _ []string, out string) {
+			_ = os.WriteFile(out, []byte(codexTurnStream("t-old-"+jsonNumber(int64(idx)), 100, 0, 10)), 0o600)
+		}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{d},
+			RunID:           "r-old-ff",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         "claude",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drv := &wf.RunDriver{
+			Run:         run,
+			Coordinator: wf.Coordinator{Harness: "claude", Session: "c1"},
+			Environ:     []string{"PATH=" + bin},
+			SingleShot:  true,
+			ForkMin:     1,
+			Out:         &bytes.Buffer{},
+		}
+		if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
+			t.Fatalf("Scout Step = %v, %v", st, err)
+		}
+		if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
+			t.Fatalf("Review Step = %v, %v", st, err)
+		}
+		if slices.Contains(proc.argvs[1], "fork") || !strings.Contains(proc.stdins[1], "FRESH-FALLBACK") || strings.Contains(proc.stdins[1], "FORKED-ONLY") {
+			t.Fatalf("older Codex ForkFrom did not fall back cleanly: argv=%q stdin=%s", proc.argvs[1], proc.stdins[1])
+		}
+	})
+}

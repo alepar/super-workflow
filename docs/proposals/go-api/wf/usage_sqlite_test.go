@@ -1659,7 +1659,7 @@ func TestSQLiteUsageTablesSelfHealingSandboxedRunEndedLegacyFallbackAndImmutable
 			t.Fatalf("usage_by_label rows =\n  %+v\nwant\n  %+v", got, want)
 		}
 	}
-	verifySQLTables(2)
+	verifySQLTables(sqliteCacheVersion)
 
 	// Partial-schema self-healing: usage_units and usage_by_label exist (empty),
 	// while store_meta lacks usage_seq / usage_complete entirely (exercising
@@ -1704,7 +1704,7 @@ func TestSQLiteUsageTablesSelfHealingSandboxedRunEndedLegacyFallbackAndImmutable
 	if _, err := eFresh.Usage(run); err != nil {
 		t.Fatal(err)
 	}
-	verifySQLTables(2)
+	verifySQLTables(sqliteCacheVersion)
 
 	// True v1 pre-upgrade run.db self-healing: v1 store_meta schema (no usage_seq
 	// column, cache_schema_version = 1 so sqliteLoadCache discards the v1 cache

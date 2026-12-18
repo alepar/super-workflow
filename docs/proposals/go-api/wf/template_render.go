@@ -184,11 +184,27 @@ func templateArtifactBlock(artifacts []templateArtifact) string {
 }
 
 func (c *cycle) renderTypedTemplate(in *instance, n *node, submit string, target prompttmpl.Target, modelClass string) (string, map[string]string, []ObservedData, bool, error) {
-	full, _, originals, reads, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, modelClass, false)
+	full, _, originals, reads, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, modelClass, false, false)
 	return full, originals, reads, ok, err
 }
 
-func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, omitShared bool) (string, string, map[string]string, []ObservedData, bool, error) {
+func forkedInputNames(k *agentKind) map[string]bool {
+	var out map[string]bool
+	for _, in := range k.prompt.inputs {
+		if in == nil {
+			continue
+		}
+		if d := in.inputRef(); d.kind == "forked" {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[templateInputName(d)] = true
+		}
+	}
+	return out
+}
+
+func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, omitShared, forked bool) (string, string, map[string]string, []ObservedData, bool, error) {
 	k := n.kind.(*agentKind)
 	t, err := c.checkedTemplate(in, n)
 	if errors.Is(err, ErrDefChanged) {
@@ -292,23 +308,35 @@ func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit string, ta
 	preamble := c.promptPreamble(in, n)
 	fullText := preamble + rendered.Prompt
 	deliveredText := fullText
-	if omitShared {
-		if program := t.programs[section]; program != nil && program.HasShared() {
-			omitCtx := ctx
-			omitCtx.target.OmitShared = true
-			omitted, err := assembleTemplate(n, t, section, source, omitCtx)
-			if errors.Is(err, ErrUnavailable) {
-				return "", "", nil, nil, false, c.fail(in, n, Unavailable, []string{err.Error()}, "")
+	program := t.programs[section]
+	needOmit := omitShared && program != nil && program.HasShared()
+	forkedNames := forkedInputNames(k)
+	needForked := forked && len(forkedNames) > 0
+	if needOmit || needForked {
+		deliveredCtx := ctx
+		deliveredCtx.target.OmitShared = needOmit
+		deliveredSource := source
+		if needForked {
+			scDelivered := c.scopeWithPromptContext(in, modelClass, true)
+			deliveredSource = func(name string) (json.RawMessage, bool, error) {
+				if forkedNames[name] {
+					return scDelivered.templateInput(n, name)
+				}
+				return source(name)
 			}
-			if err != nil {
-				return "", "", nil, nil, false, c.failErr(in, n, err)
-			}
-			if len(omitted.Unresolved) != 0 {
-				err := fmt.Errorf("live template is missing context for slots %v", omitted.Unresolved)
-				return "", "", nil, nil, false, c.failErr(in, n, err)
-			}
-			deliveredText = preamble + omitted.Prompt
 		}
+		delivered, err := assembleTemplate(n, t, section, deliveredSource, deliveredCtx)
+		if errors.Is(err, ErrUnavailable) {
+			return "", "", nil, nil, false, c.fail(in, n, Unavailable, []string{err.Error()}, "")
+		}
+		if err != nil {
+			return "", "", nil, nil, false, c.failErr(in, n, err)
+		}
+		if len(delivered.Unresolved) != 0 {
+			err := fmt.Errorf("live template is missing context for slots %v", delivered.Unresolved)
+			return "", "", nil, nil, false, c.failErr(in, n, err)
+		}
+		deliveredText = preamble + delivered.Prompt
 	}
 	return fullText, deliveredText, originals, reads, true, nil
 }

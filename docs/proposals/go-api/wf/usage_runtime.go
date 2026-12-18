@@ -15,14 +15,15 @@ import (
 // foldedUnitUsage is the pure journal-folded usage state of one retired/held
 // agent attempt or completed prompt-cache seed session.
 type foldedUnitUsage struct {
-	Unit          string
-	Instance      string
-	State         string
-	Labels        []string
-	Usage         harness.Usage
-	HasUsage      bool
-	HeadlessFinal bool
-	EndedAt       time.Time
+	Unit            string
+	Instance        string
+	State           string
+	Labels          []string
+	Usage           harness.Usage
+	CumulativeUsage *harness.Usage `json:",omitempty"`
+	HasUsage        bool
+	HeadlessFinal   bool
+	EndedAt         time.Time
 }
 
 // coordUsageSpan is the pure journal-folded baseline/final state of one
@@ -71,6 +72,57 @@ func normalizeHeadlessUsage(r harness.HeadlessReading, defaultHarness, defaultMo
 	u.Harness = cmp.Or(u.Harness, normalizeHarness(defaultHarness))
 	u.Model = cmp.Or(u.Model, defaultModel)
 	return u, true
+}
+
+// normalizeForkedHeadlessUsage computes both the per-unit delta usage and the
+// raw cumulative lineage usage for a headless reading. For harnesses whose
+// forked streams report cumulative lineage counters or cumulative session cost
+// (HeadlessFork.CumulativeForkTokens / CumulativeForkCost), baseline is
+// subtracted from delta and clamped at zero on rollover.
+func normalizeForkedHeadlessUsage(r harness.HeadlessReading, defaultHarness, defaultModel, forkOf string, baseline *harness.Usage) (delta, raw harness.Usage, ok bool) {
+	raw, ok = normalizeHeadlessUsage(r, defaultHarness, defaultModel)
+	if !ok {
+		return harness.Usage{}, harness.Usage{}, false
+	}
+	delta = raw
+	if forkOf == "" || baseline == nil {
+		return delta, raw, true
+	}
+	fork := harness.HeadlessProfileFor(delta.Harness).Fork
+	if fork == nil {
+		return delta, raw, true
+	}
+	if fork.CumulativeForkTokens {
+		sub := func(a, b int64) int64 {
+			if a <= b {
+				return 0
+			}
+			return a - b
+		}
+		delta.InputTokens = sub(raw.InputTokens, baseline.InputTokens)
+		delta.OutputTokens = sub(raw.OutputTokens, baseline.OutputTokens)
+		delta.CacheReadTokens = sub(raw.CacheReadTokens, baseline.CacheReadTokens)
+		delta.CacheWriteTokens = sub(raw.CacheWriteTokens, baseline.CacheWriteTokens)
+		delta.ReasoningTokens = sub(raw.ReasoningTokens, baseline.ReasoningTokens)
+		delta.TotalTokens = sub(raw.TotalTokens, baseline.TotalTokens)
+	}
+	if fork.CumulativeForkCost && baseline.CostUSD > 0 {
+		if r.CumulativeCost {
+			if raw.CostUSD < baseline.CostUSD {
+				delta.CostUSD = 0
+				delta.CostReported = false
+			} else {
+				d := raw.CostUSD - baseline.CostUSD
+				if d < 1e-12 {
+					d = 0
+				}
+				delta.CostUSD = d
+			}
+		} else if raw.CostReported {
+			raw.CostUSD += baseline.CostUSD
+		}
+	}
+	return delta, raw, true
 }
 
 // isHeadlessFinal reports whether name's retired headless stream usage has been
@@ -214,10 +266,12 @@ func (c *cycle) captureUnitUsage(in *instance, u *unit, explicitTokens int, ente
 	tokens := max(explicitTokens, c.st.unitTokens[u.Name])
 
 	var usage harness.Usage
+	var cumulativeUsage *harness.Usage
 	var hasUsage, headlessFinal bool
 
 	if hs := headlessOf(u); hs != nil {
 		unitHarness = cmp.Or(normalizeHarness(hs.Harness), unitHarness)
+		fallbackModel = cmp.Or(fallbackModel, hs.Model)
 		readable := c.st.hasReadableHeadlessStream(*hs)
 		// Poll exit state before reading hs.Out so HeadlessExited happens-before
 		// the stream read and captureUnitUsage never seals HeadlessFinal=true
@@ -227,9 +281,15 @@ func (c *cycle) captureUnitUsage(in *instance, u *unit, explicitTokens int, ente
 		if !c.e.recordedReplay && readable {
 			r = readHeadlessStream(hs.Harness, hs.Out)
 		}
-		if streamUsage, ok := normalizeHeadlessUsage(r, unitHarness, fallbackModel); ok {
+		deltaTokens := 0
+		if streamUsage, rawUsage, ok := normalizeForkedHeadlessUsage(r, unitHarness, fallbackModel, hs.ForkOf, hs.ForkBaseline); ok {
 			usage = streamUsage
+			rawCopy := rawUsage
+			cumulativeUsage = &rawCopy
 			hasUsage = true
+			if streamUsage.TotalTokens > 0 {
+				deltaTokens = int(streamUsage.TotalTokens)
+			}
 		} else {
 			if tokens > 0 {
 				usage = harness.Usage{TotalTokens: int64(tokens), UnpricedTurns: 1}
@@ -242,8 +302,9 @@ func (c *cycle) captureUnitUsage(in *instance, u *unit, explicitTokens int, ente
 			headlessFinal = true
 		} else {
 			hasStreamUsage := !r.Usage.IsZero() || r.Tokens > 0
-			needsBudgetHarvest := entersEndedUnits && tokens == 0 && r.Tokens > 0
-			headlessFinal = exited && (hasStreamUsage || headlessStreamPresent(*hs)) && !needsBudgetHarvest
+			needsBudgetHarvest := entersEndedUnits && tokens == 0 && deltaTokens > 0
+			needsSessionHarvest := entersEndedUnits && hs.Session == "" && u.Claim.Agent == "" && r.Session != ""
+			headlessFinal = exited && (hasStreamUsage || headlessStreamPresent(*hs)) && !needsBudgetHarvest && !needsSessionHarvest
 		}
 	} else {
 		var readOK bool
@@ -262,13 +323,14 @@ func (c *cycle) captureUnitUsage(in *instance, u *unit, explicitTokens int, ente
 	}
 
 	return &UnitUsageSnapshot{
-		Unit:          u.Name,
-		Instance:      instID,
-		State:         stateName,
-		Labels:        labels,
-		Usage:         usage,
-		HasUsage:      hasUsage,
-		HeadlessFinal: headlessFinal,
+		Unit:            u.Name,
+		Instance:        instID,
+		State:           stateName,
+		Labels:          labels,
+		Usage:           usage,
+		CumulativeUsage: cumulativeUsage,
+		HasUsage:        hasUsage,
+		HeadlessFinal:   headlessFinal,
 	}
 }
 
@@ -338,8 +400,14 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 	existing := c.st.usageUnits[name]
 	instID, stateName, labels := c.st.pinnedUnitIdentity(nil, name, "")
 	defaultHarness := cmp.Or(normalizeHarness(hs.Harness), existing.Usage.Harness)
-	usage, hasUsage := normalizeHeadlessUsage(r, defaultHarness, existing.Usage.Model)
-	if !hasUsage {
+	defaultModel := cmp.Or(existing.Usage.Model, hs.Model)
+	usage, rawUsage, hasUsage := normalizeForkedHeadlessUsage(r, defaultHarness, defaultModel, hs.ForkOf, hs.ForkBaseline)
+	var cumulativeUsage *harness.Usage
+	if hasUsage {
+		rawCopy := rawUsage
+		cumulativeUsage = &rawCopy
+	} else {
+		cumulativeUsage = existing.CumulativeUsage
 		switch {
 		case existing.HasUsage:
 			usage = existing.Usage
@@ -350,7 +418,7 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 				TotalTokens:   int64(c.st.unitTokens[name]),
 				UnpricedTurns: 1,
 				Harness:       defaultHarness,
-				Model:         existing.Usage.Model,
+				Model:         defaultModel,
 			}
 			hasUsage = true
 		default:
@@ -359,13 +427,14 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 		}
 	}
 	return UnitUsageSnapshot{
-		Unit:          name,
-		Instance:      instID,
-		State:         stateName,
-		Labels:        labels,
-		Usage:         usage,
-		HasUsage:      hasUsage,
-		HeadlessFinal: true,
+		Unit:            name,
+		Instance:        instID,
+		State:           stateName,
+		Labels:          labels,
+		Usage:           usage,
+		CumulativeUsage: cumulativeUsage,
+		HasUsage:        hasUsage,
+		HeadlessFinal:   true,
 	}
 }
 
@@ -535,19 +604,30 @@ func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preser
 		}
 	}
 	usage := snap.Usage
+	cum := snap.CumulativeUsage
 	if exists {
 		usage.Harness = cmp.Or(usage.Harness, prev.Usage.Harness)
 		usage.Model = cmp.Or(usage.Model, prev.Usage.Model)
+		if cum == nil {
+			cum = prev.CumulativeUsage
+		}
+	}
+	if cum != nil {
+		cumCopy := *cum
+		cumCopy.Harness = cmp.Or(cumCopy.Harness, usage.Harness)
+		cumCopy.Model = cmp.Or(cumCopy.Model, usage.Model)
+		cum = &cumCopy
 	}
 	st.usageUnits[snap.Unit] = foldedUnitUsage{
-		Unit:          snap.Unit,
-		Instance:      instID,
-		State:         stateName,
-		Labels:        labels,
-		Usage:         usage,
-		HasUsage:      snap.HasUsage || (exists && prev.HasUsage && usage.HasTokens()),
-		HeadlessFinal: headlessFinal,
-		EndedAt:       endedAt,
+		Unit:            snap.Unit,
+		Instance:        instID,
+		State:           stateName,
+		Labels:          labels,
+		Usage:           usage,
+		CumulativeUsage: cum,
+		HasUsage:        snap.HasUsage || (exists && prev.HasUsage && usage.HasTokens()),
+		HeadlessFinal:   headlessFinal,
+		EndedAt:         endedAt,
 	}
 }
 
@@ -623,13 +703,19 @@ func (st *runState) foldHeadlessSeedUsage(d HeadlessSeedData, at time.Time) {
 	u := *d.Usage
 	u.Harness = cmp.Or(u.Harness, normalizeHarness(d.Harness))
 	u.Model = cmp.Or(u.Model, d.Model)
+	cum := d.CumulativeUsage
+	if cum == nil && d.ForkOf == "" {
+		uCopy := u
+		cum = &uCopy
+	}
 	st.recordUnitUsage(UnitUsageSnapshot{
-		Unit:     "seed:" + d.Session,
-		Instance: "",
-		State:    "seed",
-		Labels:   canonicalLabels(d.Labels),
-		Usage:    u,
-		HasUsage: true,
+		Unit:            "seed:" + d.Session,
+		Instance:        "",
+		State:           "seed",
+		Labels:          canonicalLabels(d.Labels),
+		Usage:           u,
+		CumulativeUsage: cum,
+		HasUsage:        true,
 	}, at, false)
 }
 
@@ -1320,7 +1406,7 @@ func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, 
 				exitedHeadless[name] = true
 			}
 			r := readHeadlessStream(hs.Harness, hs.Out)
-			if u, ok := normalizeHeadlessUsage(r, hs.Harness, ""); ok {
+			if u, _, ok := normalizeForkedHeadlessUsage(r, hs.Harness, hs.Model, hs.ForkOf, hs.ForkBaseline); ok {
 				if prev, hasPrev := c.st.usageUnits[name]; hasPrev {
 					u.Harness = cmp.Or(u.Harness, prev.Usage.Harness)
 					u.Model = cmp.Or(u.Model, prev.Usage.Model)

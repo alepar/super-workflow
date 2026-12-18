@@ -9,13 +9,14 @@ import (
 // UnitUsageSnapshot records harvested transcript/stream usage and resolved
 // labels for a settled or held agent unit.
 type UnitUsageSnapshot struct {
-	Unit          string        `json:"unit"`
-	Instance      string        `json:"instance,omitempty"`
-	State         string        `json:"state"`
-	Labels        []string      `json:"labels,omitempty"`
-	Usage         harness.Usage `json:"usage,omitzero"`
-	HasUsage      bool          `json:"hasUsage,omitempty"`
-	HeadlessFinal bool          `json:"headlessFinal,omitempty"`
+	Unit            string         `json:"unit"`
+	Instance        string         `json:"instance,omitempty"`
+	State           string         `json:"state"`
+	Labels          []string       `json:"labels,omitempty"`
+	Usage           harness.Usage  `json:"usage,omitzero"`
+	CumulativeUsage *harness.Usage `json:"cumulativeUsage,omitempty"`
+	HasUsage        bool           `json:"hasUsage,omitempty"`
+	HeadlessFinal   bool           `json:"headlessFinal,omitempty"`
 }
 
 // CoordinatorUsageSnapshot records a baseline or final transcript reading for

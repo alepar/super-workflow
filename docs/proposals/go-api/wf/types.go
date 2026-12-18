@@ -426,6 +426,9 @@ type stepKind interface {
 	// classRoutes returns kind-owned failure-class routes outside RetryPolicy
 	// (nil for kinds that carry class routes only on RetryPolicy, or none).
 	classRoutes() map[OutcomeClass]edgeUse
+	// dispatchOptions returns the DispatchOptions declared on this state (nil
+	// for kinds that carry none).
+	dispatchOptions() []DispatchOption
 	// triggers returns kind-specific route triggers for dead-end analysis.
 	triggers(n *node) []trigger
 	// view fills the kind's part of the shared walk (Inspect); Render, Mermaid

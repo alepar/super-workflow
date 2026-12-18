@@ -206,6 +206,10 @@ type instance struct {
 	// Harnesses is the canonical harness that produced the output each
 	// agent state last accepted, by state (HarnessOf).
 	Harnesses map[string]string `json:",omitempty"`
+	// AcceptedUnits maps each agent state to the unit name of its latest
+	// non-computed accepted attempt (cleared when DoneWhen completes a visit
+	// without an agent session).
+	AcceptedUnits map[string]string `json:",omitempty"`
 
 	// Refusals counts the submission_refused records of the open instruction
 	// and RefusalFP is the last one's fingerprint: every new token (an
@@ -591,6 +595,11 @@ func (st *runState) apply(r JournalRecord) error {
 		if !d.Computed {
 			in.acceptCoverage(r.State)
 			in.acceptHarness(r.State, st.unitHarness(in.Unit))
+			unitName := ""
+			if in.Unit != nil {
+				unitName = in.Unit.Name
+			}
+			in.acceptUnit(r.State, unitName)
 			st.recordRetiredHeadless(in.Unit)
 			if d.UnitUsage != nil {
 				st.recordUnitUsage(*d.UnitUsage, r.At, false)
@@ -605,6 +614,7 @@ func (st *runState) apply(r JournalRecord) error {
 		in.endUnit(st, UnitDone)
 		in.chose(d.Plan)
 	case *CompletedByObservationData:
+		in.acceptUnit(r.State, "")
 		in.chose(d.Plan)
 	case *RejectedData:
 		// An audit record: a rejected token changes nothing.
@@ -1290,6 +1300,20 @@ func (in *instance) acceptCoverage(state string) {
 	in.Coverage[state] = f
 }
 
+func (in *instance) acceptUnit(state, unitName string) {
+	if unitName == "" {
+		delete(in.AcceptedUnits, state)
+		if len(in.AcceptedUnits) == 0 {
+			in.AcceptedUnits = nil
+		}
+		return
+	}
+	if in.AcceptedUnits == nil {
+		in.AcceptedUnits = map[string]string{}
+	}
+	in.AcceptedUnits[state] = unitName
+}
+
 // chose holds the instance in transition on a chosen edge.
 func (in *instance) chose(p EdgePlan) {
 	in.Pending, in.Phase, in.Cmd = &pendingEdge{Plan: p}, phaseTransition, nil
@@ -1386,6 +1410,12 @@ func (in *instance) rename(states map[string]string, cur string) {
 			in.Harnesses[n] = v
 		}
 	}
+	for old, v := range in.AcceptedUnits {
+		if n := name(old); n != old {
+			delete(in.AcceptedUnits, old)
+			in.AcceptedUnits[n] = v
+		}
+	}
 	for old, v := range in.Visits {
 		if n := name(old); n != old {
 			delete(in.Visits, old)
@@ -1443,8 +1473,9 @@ func (in *instance) rename(states map[string]string, cur string) {
 	}
 }
 
-// nodeDispatchHints applies any SpawnGraph NodeSpec Tier/Family overrides
-// recorded on in or its ancestors over hints.
+// nodeDispatchHints applies any SpawnGraph NodeSpec Tier/Family overrides and
+// inherited Map/SpawnGraph ForkFrom hints recorded on in or its ancestors over
+// hints.
 func (st *runState) nodeDispatchHints(in *instance, hints DispatchHints) DispatchHints {
 	var tierSet, familySet bool
 	for cur := in; cur != nil && cur.ID != ""; cur = st.insts[cur.Parent] {
@@ -1458,6 +1489,11 @@ func (st *runState) nodeDispatchHints(in *instance, hints DispatchHints) Dispatc
 		}
 		if tierSet && familySet {
 			break
+		}
+	}
+	if hints.ForkFrom == "" {
+		if up := effectiveForkFromNode(st, in); up != nil {
+			hints.ForkFrom = up.name
 		}
 	}
 	return hints

@@ -272,6 +272,10 @@ func templateSourceField(n *node, d inputDesc) (prompttmpl.Field, error) {
 		return prompttmpl.Field{
 			Type: &prompttmpl.Type{Kind: prompttmpl.Enum, Values: slices.Clone(modelClassValues)},
 		}, nil
+	case "forked":
+		return prompttmpl.Field{
+			Type: &prompttmpl.Type{Kind: prompttmpl.Flag},
+		}, nil
 	case "option-field":
 		option, err := templateOptionField(d)
 		if err != nil {
@@ -581,6 +585,8 @@ func (s scope) templateSourceValue(n *node, d inputDesc) (json.RawMessage, error
 		return json.Marshal(why)
 	case "model-class":
 		return json.Marshal(s.resolvedModelClass())
+	case "forked":
+		return json.Marshal(s.forked)
 	case "child-input":
 		return s.templateWireDocument(s.in.Input, d)
 	case "option-field":

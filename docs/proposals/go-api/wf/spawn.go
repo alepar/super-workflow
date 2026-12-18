@@ -31,6 +31,7 @@ type SpawnResult struct {
 	ErrLog  string
 	Shared  string // HeadlessStartedData.Shared
 	Seed    string // HeadlessStartedData.Seed
+	ForkOf  string // HeadlessStartedData.ForkOf
 }
 
 // HeadlessProcess starts and checks the processes of headless children.
@@ -237,6 +238,23 @@ type SpawnOptions struct {
 
 // SpawnWith is Spawn with options.
 func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []string, o SpawnOptions) (SpawnResult, error) {
+	if o.SingleShot && claim != "" && defsHaveForkFrom(e.opts.Defs) {
+		var upUnit string
+		_ = e.withReadOnly(run, func(c *cycle) error {
+			if c.st.ended || c.st.paused {
+				return nil
+			}
+			in, u, ok := c.st.unitByName(c.unitByClaim(claim))
+			if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstChild(claim) {
+				return nil
+			}
+			upUnit = c.pendingForkUpstreamUnit(in)
+			return nil
+		})
+		if upUnit != "" {
+			e.drainHeadlessUnits(run, map[string]bool{upUnit: true}, headlessExitDrainBound, false)
+		}
+	}
 	var res SpawnResult
 	err := e.withRun(run, func(c *cycle) error {
 		if claim == "" {
@@ -330,11 +348,67 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if err := makeChildLogDir(c.e.opts.StateRoot, filepath.Dir(errLog)); err != nil {
 			return fmt.Errorf("spawn: create the child log directory: %w", err)
 		}
-		started := HeadlessStartedData{Handle: handle, Name: u.Name, Claim: claim, Harness: target, Session: session, ErrLog: errLog, Out: outFile, Status: statusFile}
+		program := c.resolveHeadlessProgram(target, hl, env, verified)
+		var fork *harness.HeadlessFork
+		if o.SingleShot {
+			if fk := c.forks(target); fk != nil && (effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0) && c.forkSupportedForProgram(target, fk, program, env, dir) {
+				fork = fk
+			}
+		}
+		home := envValue(env, hl.HeadlessHome())
+		started := HeadlessStartedData{
+			Handle:    handle,
+			Name:      u.Name,
+			Claim:     claim,
+			Harness:   target,
+			Session:   session,
+			ErrLog:    errLog,
+			Out:       outFile,
+			Status:    statusFile,
+			Model:     d.Model,
+			Effort:    d.Effort,
+			Workspace: c.workspace(),
+			Program:   program,
+			Home:      home,
+		}
 		c.commandHarness = target
 		defer func() { c.commandHarness = "" }()
 		brief := c.brief(claim)
 		systemFile, forkOf := "", ""
+		var forkBaseline *harness.Usage
+		forkedFromUpstream := false
+		if o.SingleShot && u.firstChild(claim) {
+			if fork != nil && (!d.Writable || fork.WritableFork) {
+				if up, ok := c.resolveForkUpstream(in); ok && up.matchesContext(target, c.workspace(), program, home) {
+					switch {
+					case d.Model == up.Model && d.Effort == up.Effort:
+						forkOf = up.Session
+						forkBaseline = up.CumulativeUsage
+						forkedFromUpstream = true
+					case fork.CrossModel:
+						wantBridge := HeadlessSeedData{
+							ForkOf:    up.Session,
+							Harness:   target,
+							Model:     d.Model,
+							Effort:    d.Effort,
+							Workspace: c.workspace(),
+							Program:   program,
+							Home:      home,
+						}
+						if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridge.Session != "" && slices.Contains(o.Seeds, bridge.Session) {
+							forkOf = bridge.Session
+							started.Seed = bridge.Session
+							forkBaseline = bridge.CumulativeUsage
+							forkedFromUpstream = true
+						} else {
+							forkOf = up.Session
+							forkBaseline = up.CumulativeUsage
+							forkedFromUpstream = true
+						}
+					}
+				}
+			}
+		}
 		// The part of the prompt the definition declared common to the
 		// unit's siblings goes to a single-shot child apart from the rest,
 		// where its launch has a place for it: only when a file or a seed
@@ -344,7 +418,8 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		// reports what is wrong with the template.
 		split := false
 		var sharedData []sharedDataFile
-		if runDir := c.e.opts.RunDir; o.SingleShot && (!o.NoSystemFile || len(o.Seeds) > 0) && runDir != nil && runDir(c.run) != "" && c.splitsPrompt(target) {
+		canSplit := (!o.NoSystemFile && c.splitsPrompt(target)) || (fork != nil && len(o.Seeds) > 0)
+		if runDir := c.e.opts.RunDir; forkOf == "" && o.SingleShot && canSplit && runDir != nil && runDir(c.run) != "" {
 			var err error
 			systemFile, started.Shared, sharedData, split, err = c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim), runDir(c.run), filepath.Join(runDir(c.run), "prompt", "shared"))
 			if err != nil {
@@ -355,27 +430,22 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			// nor prompt.
 			// Only a unit's first child is one: a child started again
 			// may be so because the copy could not find its seed.
-			if split && c.forks(target) != nil && !d.Writable && u.firstChild(claim) {
-				want := HeadlessSeedData{Shared: started.Shared, Harness: target, Model: d.Model, Effort: d.Effort, Workspace: c.workspace(), Program: verified, Home: envValue(env, hl.HeadlessHome())}
-				if want.Program == "" {
-					prog := hl.HeadlessArgv(c.headless().applySpawn(target, harness.HeadlessSpawn{}))[0]
-					if b := c.headless().bin(target); b != "" {
-						prog = b
-					}
-					want.Program = executableOn(envValue(env, "PATH"), prog)
-				}
-				if seed, _ := c.st.seedOf(want); seed.OK && slices.Contains(o.Seeds, seed.Session) {
-					systemFile, forkOf, started.Seed = "", seed.Session, seed.Session
+			if split && fork != nil && !d.Writable && u.firstChild(claim) {
+				want := HeadlessSeedData{Shared: started.Shared, Harness: target, Model: d.Model, Effort: d.Effort, Workspace: c.workspace(), Program: program, Home: home}
+				if seed, _ := c.st.seedOf(want); seed.OK && seed.Session != "" && slices.Contains(o.Seeds, seed.Session) {
+					systemFile, forkOf, started.Seed, forkBaseline = "", seed.Session, seed.Session, seed.CumulativeUsage
 				}
 			}
-			if forkOf == "" && o.NoSystemFile {
+			if forkOf == "" && (o.NoSystemFile || !c.splitsPrompt(target)) {
 				systemFile, started.Shared, sharedData, split = "", "", nil, false
 			}
 		}
 		if o.NoUserTurn && systemFile == "" && forkOf == "" {
-			o.SingleShot, started.Shared, sharedData = false, "", nil
+			o.SingleShot, started.Shared, sharedData, forkedFromUpstream = false, "", nil, false
 		}
 		started.SingleShot = o.SingleShot
+		started.ForkOf = forkOf
+		started.ForkBaseline = forkBaseline
 		if o.SingleShot {
 			// The launch is recorded before the claim, with no process yet:
 			// its status file does not exist, which reads as an exited
@@ -389,14 +459,16 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			// is read as running, and stopped, through it, though its pid
 			// was never journaled. A failure this call still sees is
 			// offered at once (spawnFailed). The part and the seed are
-			// recorded with the started process, as they always were.
+			// recorded with the started process, as they always were, while
+			// ForkOf and ForkBaseline stay on the pre-launch record so an
+			// interrupted launch still subtracts inherited fork usage.
 			pending := started
 			pending.Shared, pending.Seed = "", ""
 			if err := c.emit(in, JournalHeadlessStarted, 0, pending); err != nil {
 				return err
 			}
 			var err error
-			if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}, split); err != nil {
+			if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}, split, forkedFromUpstream); err != nil {
 				return c.spawnFailed(in, o, started, err)
 			}
 			if block := sharedDataBlock(sharedData); block != "" {
@@ -412,7 +484,19 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if err := os.WriteFile(briefFile, []byte(brief), 0o600); err != nil {
 			return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write the brief: %w", err))
 		}
-		hs := c.headless().applySpawn(target, harness.HeadlessSpawn{Model: d.Model, Effort: d.Effort, Session: session, Workspace: c.workspace(), StateDir: c.e.opts.StateRoot, WF: c.e.opts.Binary, Writable: d.Writable, SystemFile: systemFile, ForkOf: forkOf})
+		ephemeral := forkOf != "" && !isForkTarget(c.st.def, in.node())
+		hs := c.headless().applySpawn(target, harness.HeadlessSpawn{
+			Model:      d.Model,
+			Effort:     d.Effort,
+			Session:    session,
+			Workspace:  c.workspace(),
+			StateDir:   c.e.opts.StateRoot,
+			WF:         c.e.opts.Binary,
+			Writable:   d.Writable,
+			SystemFile: systemFile,
+			ForkOf:     forkOf,
+			Ephemeral:  ephemeral,
+		})
 		argv, err := headlessArgv(c.headless(), target, hl, hs, c.run, u.Name)
 		if err != nil {
 			return c.spawnFailed(in, o, started, err)
@@ -432,7 +516,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			}
 			return c.spawnFailed(in, o, started, err)
 		}
-		res = SpawnResult{Unit: u.Name, Harness: target, Pid: pid, Session: session, ErrLog: errLog, Shared: started.Shared, Seed: started.Seed}
+		res = SpawnResult{Unit: u.Name, Harness: target, Pid: pid, Session: session, ErrLog: errLog, Shared: started.Shared, Seed: started.Seed, ForkOf: started.ForkOf}
 		return nil
 	})
 	return res, err
@@ -442,13 +526,13 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 // its child who gets it on stdin: the fetch the child would have made, made
 // for it. A paged run serves its feed as one page in an envelope nothing
 // overflows, so the text is the same feed a fetching child reads.
-func (c *cycle) singleShotPrompt(name, claim string, who harness.Caller, omitShared bool) (string, error) {
+func (c *cycle) singleShotPrompt(name, claim string, who harness.Caller, omitShared, forked bool) (string, error) {
 	head := toolWorkdirAdvice(c.workspace())
 	if c.st.started.PagedPrompts {
 		page, err := c.fetchPage(name, claim, who, PromptPageRequest{Envelope: wholePromptEnvelope}, nil)
 		return head + page.Delivered, err
 	}
-	f, err := c.fetchPrompt(name, claim, who, true, omitShared)
+	f, err := c.fetchPrompt(name, claim, who, true, omitShared, forked)
 	return head + f.Prompt, err
 }
 
@@ -749,6 +833,9 @@ func ParseHeadlessCmd(v string) (string, []string, error) {
 
 // envValue is the value of name in environ, "" when unset.
 func envValue(environ []string, name string) string {
+	if name == "" {
+		return ""
+	}
 	for _, kv := range environ {
 		if k, v, ok := strings.Cut(kv, "="); ok && k == name {
 			return v

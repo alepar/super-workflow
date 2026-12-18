@@ -26,6 +26,11 @@ const (
 	// the stream of a seed that answered both its messages.
 	sdSeedHead  = sdSeedGuard + sdSeedInit
 	sdSeedReady = sdSeedGuard + sdSeedTurn + sdSeedTurn
+
+	sdCodexSeedReady = `{"type":"thread.started","thread_id":"019d-codex-seed"}` + "\n" +
+		`{"type":"turn.started"}` + "\n" +
+		`{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"READY"}}` + "\n" +
+		`{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":5}}` + "\n"
 )
 
 // sdRig is spRig's run before its first step, driven with forkMin, with a
@@ -185,20 +190,80 @@ func TestAFailedSeedLeavesItsUnitsTheirOwnPrompt(t *testing.T) {
 }
 
 // No seed is started below the threshold, with forking off, or for a
-// harness whose launch cannot copy a session.
+// launch that cannot copy a session (such as a custom --headless-cmd).
 func TestNoSeedWhereItWouldNotPay(t *testing.T) {
 	for name, c := range map[string]struct {
-		family  string
-		forkMin int
-	}{"below the threshold": {"claude", 2}, "off": {"claude", 0}, "a harness that cannot fork": {"codex", 1}} {
-		r := sdRig(t, c.family, sdSeedReady, c.forkMin)
-		if c.family == "codex" {
-			r.d.Coordinator.Harness = "claude"
+		family    string
+		forkMin   int
+		customCmd bool
+	}{"below the threshold": {"claude", 2, false}, "off": {"claude", 0, false}, "a launch that cannot fork": {"codex", 1, true}} {
+		var r *drRig
+		if c.customCmd {
+			state, bin := t.TempDir(), t.TempDir()
+			if err := os.WriteFile(filepath.Join(bin, "codex"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			opts := wf.EngineOptions{
+				HandOutWindow: 4 * time.Second,
+				RunDir:        func(run wf.RunID) string { return filepath.Join(state, "runs", string(run)) },
+				Headless:      &wf.HeadlessConfig{Cmd: map[string][]string{"codex": {"codex", "exec"}}},
+			}
+			def := spDef(t, "seed-custom", "codex")
+			r = newDrRig(t, def, "claude", sdCodexSeedReady, opts)
+			r.def, r.runDir = def, opts.RunDir(r.d.Run)
+			r.d.ForkMin, r.d.Environ = c.forkMin, []string{"PATH=" + bin}
+		} else {
+			r = sdRig(t, c.family, sdSeedReady, c.forkMin)
 		}
 		r.step(wf.DriveGoing)
-		if r.p.starts != 1 || len(sdSeeds(t, r)) != 0 || slices.Contains(r.p.argv, "--resume") {
+		if r.p.starts != 1 || len(sdSeeds(t, r)) != 0 || slices.Contains(r.p.argv, "--resume") || slices.Contains(r.p.argv, "fork") {
 			t.Errorf("%s: %d starts, %d seeds, launch %q", name, r.p.starts, len(sdSeeds(t, r)), r.p.argv)
 		}
+	}
+}
+
+func TestDriveSeedsCodexSharedPartAndForksItsChildren(t *testing.T) {
+	state, bin := t.TempDir(), t.TempDir()
+	for _, name := range []string{"claude", "codex"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := wf.EngineOptions{HandOutWindow: 4 * time.Second, RunDir: func(run wf.RunID) string { return filepath.Join(state, "runs", string(run)) }}
+	def := spDef(t, "seed-codex", "codex")
+	r := newDrRig(t, def, "claude", sdCodexSeedReady, opts)
+	r.def, r.runDir = def, opts.RunDir(r.d.Run)
+	r.d.ForkMin, r.d.Environ = 1, []string{"PATH=" + bin, "CODEX_HOME=/home/cx"}
+
+	out := r.step(wf.DriveGoing)
+	if r.p.starts != 2 || !strings.Contains(out, "seeded 1 shared prompt part(s)") {
+		t.Fatalf("%d starts, want a seed and a child:\n%s", r.p.starts, out)
+	}
+	seedArgv, childArgv := r.p.argvs[0], r.p.argvs[1]
+	if slices.Contains(seedArgv, "fork") || slices.Contains(seedArgv, "--ephemeral") || argAfter(seedArgv, "-s") != "read-only" {
+		t.Errorf("unexpected codex seed argv: %q", seedArgv)
+	}
+	if !strings.Contains(r.p.stdins[0], "# Role\n\nYou review one lane of a change.") || !strings.Contains(r.p.stdins[0], "READY") || strings.Contains(r.p.stdins[0], "Your lane is") {
+		t.Errorf("unexpected codex seed stdin:\n%s", r.p.stdins[0])
+	}
+	if !slices.Contains(childArgv, "fork") || !slices.Contains(childArgv, "--ephemeral") || !slices.Contains(childArgv, "019d-codex-seed") {
+		t.Errorf("unexpected codex forked child argv: %q", childArgv)
+	}
+	if !strings.Contains(r.p.stdins[1], "Your lane is `security`.") || strings.Contains(r.p.stdins[1], "# Role") {
+		t.Errorf("unexpected codex forked child stdin:\n%s", r.p.stdins[1])
+	}
+	seeds := sdSeeds(t, r)
+	if len(seeds) != 2 || !seeds[0].Reserved || seeds[0].Session != "" || seeds[1].Reserved || !seeds[1].OK || seeds[1].Session != "019d-codex-seed" || seeds[1].Home != "/home/cx" {
+		t.Fatalf("unexpected codex seed records: %+v", seeds)
+	}
+	started := journalOf(t, r, wf.JournalHeadlessStarted)
+	if last := started[len(started)-1]; last.Seed != "019d-codex-seed" || last.ForkOf != "019d-codex-seed" || last.Shared != seeds[1].Shared {
+		t.Errorf("unexpected codex launch record: %+v", last)
+	}
+	// Retry (!firstChild) falls back to fresh session with whole prompt on stdin.
+	r.step(wf.DriveGoing)
+	if r.step(wf.DriveGoing); r.p.starts != 3 || slices.Contains(r.p.argv, "fork") || !strings.Contains(r.p.stdin, "# Role") {
+		t.Errorf("retry should get whole prompt without fork: %d starts, %q\n%s", r.p.starts, r.p.argv, r.p.stdin)
 	}
 }
 
@@ -455,10 +520,15 @@ func TestEachDeliveryCanBeTurnedOffByItself(t *testing.T) {
 		"only the file":             {"claude", 0, false, true, file},
 		"no seed, no file":          {"claude", 0, true, false, stdin},
 		"all off":                   {"claude", 0, true, true, fetch},
-		"a harness with stdin only": {"codex", 1, false, false, stdin},
-		"and with that off":         {"codex", 1, false, true, fetch},
+		"codex with seed":           {"codex", 1, false, false, seed},
+		"a harness with stdin only": {"codex", 0, false, false, stdin},
+		"and with that off":         {"codex", 0, false, true, fetch},
 	} {
-		r := sdRig(t, c.family, sdSeedReady, c.forkMin)
+		stream := sdSeedReady
+		if c.family == "codex" {
+			stream = sdCodexSeedReady
+		}
+		r := sdRig(t, c.family, stream, c.forkMin)
 		if c.family == "codex" {
 			r.d.Coordinator.Harness = "claude"
 		}
@@ -468,7 +538,7 @@ func TestEachDeliveryCanBeTurnedOffByItself(t *testing.T) {
 		last, in := started[len(started)-1], r.p.stdin
 		got := fetch
 		switch whole := strings.Contains(in, "Your lane is"); {
-		case slices.Contains(r.p.argv, "--resume"):
+		case slices.Contains(r.p.argv, "--resume") || slices.Contains(r.p.argv, "fork"):
 			got = seed
 		case argAfter(r.p.argv, "--append-system-prompt-file") != "":
 			got = file
@@ -478,7 +548,7 @@ func TestEachDeliveryCanBeTurnedOffByItself(t *testing.T) {
 		if got != c.want || last.SingleShot != (c.want != fetch) || (last.Shared != "") != (c.want == seed || c.want == file) {
 			t.Errorf("%s: the child got its prompt by %s, want %s (launch record %+v):\n%q\n%s", name, got, c.want, last, r.p.argv, in)
 		}
-		if c.want == stdin && c.family == "claude" && !strings.Contains(in, "# Role") {
+		if c.want == stdin && !strings.Contains(in, "# Role") {
 			t.Errorf("%s: the shared part is not in the child's prompt:\n%s", name, in)
 		}
 	}

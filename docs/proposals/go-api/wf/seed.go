@@ -35,7 +35,7 @@ var seedAfterStart func() error
 // of seed s: every field that shapes the prefix the two send, and where
 // the CLI keeps the session.
 func (s HeadlessSeedData) sameLaunch(d HeadlessSeedData) bool {
-	return s.Shared == d.Shared && s.Harness == d.Harness && s.Model == d.Model && s.Effort == d.Effort && s.Workspace == d.Workspace && s.Program == d.Program && s.Home == d.Home
+	return s.Shared == d.Shared && s.ForkOf == d.ForkOf && s.Harness == d.Harness && s.Model == d.Model && s.Effort == d.Effort && s.Workspace == d.Workspace && s.Program == d.Program && s.Home == d.Home
 }
 
 // seedOf is the run's seed for a launch like want, and whether one was
@@ -117,6 +117,37 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 	// No seed is reserved or started after startBy: one started later
 	// would have no time for its turn.
 	by, turnBy, startBy := from.Add(wait), from.Add(wait*3/4), from.Add(wait/4)
+	if !time.Now().Before(startBy) {
+		return nil, nil
+	}
+	var pendingUp map[string]bool
+	if defsHaveForkFrom(e.opts.Defs) {
+		_ = e.withReadOnly(run, func(c *cycle) error {
+			if c.st.ended || c.st.paused {
+				return nil
+			}
+			for _, claim := range claims {
+				in, u, ok := c.st.unitByName(c.unitByClaim(claim))
+				if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstChild(claim) {
+					continue
+				}
+				if upUnit := c.pendingForkUpstreamUnit(in); upUnit != "" {
+					if pendingUp == nil {
+						pendingUp = map[string]bool{}
+					}
+					pendingUp[upUnit] = true
+				}
+			}
+			return nil
+		})
+	}
+	if len(pendingUp) > 0 {
+		drainWait := wait / 8
+		if drainWait > headlessExitDrainBound {
+			drainWait = headlessExitDrainBound
+		}
+		e.drainHeadlessUnits(run, pendingUp, drainWait, false)
+	}
 	var launches []*seedLaunch
 	p := e.headlessProcess()
 	err := e.withRunBy(run, by, func(c *cycle) error {
@@ -129,6 +160,25 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			first      seedLaunch
 			sharedFile string
 			labels     []string
+		}
+		addGroup := func(groups []*group, data HeadlessSeedData, fork *harness.HeadlessFork, env []string, dir, sharedFile string, unitLabels []string) []*group {
+			if _, reserved := c.st.seedOf(data); reserved {
+				return groups
+			}
+			i := 0
+			for ; i < len(groups) && !groups[i].first.data.sameLaunch(data); i++ {
+			}
+			if i < len(groups) {
+				groups[i].n++
+				groups[i].labels = intersectSortedLabels(groups[i].labels, unitLabels)
+				return groups
+			}
+			return append(groups, &group{
+				n:          1,
+				first:      seedLaunch{data: data, fork: fork, env: env, dir: dir},
+				sharedFile: sharedFile,
+				labels:     unitLabels,
+			})
 		}
 		var groups []*group
 		seen := map[string]bool{}
@@ -144,13 +194,22 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			target := u.ChildHarness
 			fork, hl := c.forks(target), harness.HeadlessFor(target)
 			d := c.dispatchForOffer(in, u, claim)
-			if fork == nil || hl == nil || d.Writable {
+			if fork == nil || hl == nil {
+				continue
+			}
+			hasForkFrom := effectiveForkFromNode(c.st, in) != nil && (!d.Writable || fork.WritableFork)
+			if !hasForkFrom && d.Writable {
 				continue
 			}
 			sharedDir := filepath.Join(runDir(c.run), "prompt", "shared")
-			file, hash, _, ok, err := c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim), runDir(c.run), sharedDir)
-			if err != nil || !ok {
-				continue // the unit's own spawn reports a prompt that does not render
+			var file, hash string
+			var hasShared bool
+			if !hasForkFrom {
+				var err error
+				file, hash, _, hasShared, err = c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim), runDir(c.run), sharedDir)
+				if err != nil || !hasShared {
+					continue // the unit's own spawn reports a prompt that does not render
+				}
 			}
 			dir := c.workspace()
 			if dir == "" {
@@ -161,39 +220,53 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				parent = "wf-" + claim
 			}
 			env := append(childEnv(environ, c.headless(), target, hl, ""), harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent)
-			program, err := subscriptionLaunch(c.headless(), target, hl, env, dir)
+			verifiedVer, err := versionLaunch(c.headless(), target, hl, env, dir, c.e.opts.HeadlessProcess != nil)
+			if err != nil {
+				continue // the unit's own spawn reports the version problem
+			}
+			verified, err := subscriptionLaunch(c.headless(), target, hl, env, dir)
 			if err != nil {
 				continue // the unit's own spawn reports the login
 			}
-			if program == "" {
-				prog := hl.HeadlessArgv(c.headless().applySpawn(target, harness.HeadlessSpawn{}))[0]
-				if b := c.headless().bin(target); b != "" {
-					prog = b
-				}
-				program = executableOn(envValue(env, "PATH"), prog)
+			if verified == "" {
+				verified = verifiedVer
 			}
-			if program == "" {
+			program := c.resolveHeadlessProgram(target, hl, env, verified)
+			if program == "" || !c.forkSupportedForProgram(target, fork, program, env, dir) {
 				continue
 			}
-			data := HeadlessSeedData{Shared: hash, Harness: target, Model: d.Model, Effort: d.Effort, Workspace: c.workspace(), Program: program, Home: envValue(env, hl.HeadlessHome())}
-			if _, reserved := c.st.seedOf(data); reserved {
-				continue
-			}
+			home := envValue(env, hl.HeadlessHome())
 			_, _, unitLabels := c.st.pinnedUnitIdentity(in, u.Name, in.Cur)
-			i := 0
-			for ; i < len(groups) && !groups[i].first.data.sameLaunch(data); i++ {
+			if hasForkFrom {
+				if up, upOK := c.resolveForkUpstream(in); upOK && up.matchesContext(target, c.workspace(), program, home) {
+					if d.Model == up.Model && d.Effort == up.Effort {
+						continue // same model/effort: SpawnWith forks upstream directly
+					}
+					if fork.CrossModel && fork.BridgePrompt != nil && fork.BridgeOK != nil {
+						data := HeadlessSeedData{
+							ForkOf:       up.Session,
+							ForkBaseline: up.CumulativeUsage,
+							Harness:      target,
+							Model:        d.Model,
+							Effort:       d.Effort,
+							Workspace:    c.workspace(),
+							Program:      program,
+							Home:         home,
+						}
+						groups = addGroup(groups, data, fork, env, dir, "", unitLabels)
+						continue
+					}
+				}
+				if d.Writable {
+					continue
+				}
+				file, hash, _, hasShared, err = c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim), runDir(c.run), sharedDir)
+				if err != nil || !hasShared {
+					continue
+				}
 			}
-			if i < len(groups) {
-				groups[i].n++
-				groups[i].labels = intersectSortedLabels(groups[i].labels, unitLabels)
-				continue
-			}
-			groups = append(groups, &group{
-				n:          1,
-				first:      seedLaunch{data: data, fork: fork, env: env, dir: dir},
-				sharedFile: file,
-				labels:     unitLabels,
-			})
+			data := HeadlessSeedData{Shared: hash, Harness: target, Model: d.Model, Effort: d.Effort, Workspace: c.workspace(), Program: program, Home: home}
+			groups = addGroup(groups, data, fork, env, dir, file, unitLabels)
 		}
 		for _, g := range groups {
 			if g.n < min {
@@ -205,12 +278,24 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			l := g.first
 			l.data.Labels = g.labels
 			hl := harness.HeadlessFor(l.data.Harness)
-			if l.data.Session = hl.HeadlessSession(""); l.data.Session == "" {
-				continue // the CLI names its own sessions: there is none to copy by name
+			l.data.Session = hl.HeadlessSession("")
+			stem := l.data.Session
+			if stem == "" {
+				stem = newHandle()
 			}
-			argv := hl.HeadlessArgv(c.headless().applySpawn(l.data.Harness, harness.HeadlessSpawn{Model: l.data.Model, Effort: l.data.Effort, Session: l.data.Session, Workspace: c.workspace(), StateDir: c.e.opts.StateRoot, WF: c.e.opts.Binary, Seed: true}))
+			argv := hl.HeadlessArgv(c.headless().applySpawn(l.data.Harness, harness.HeadlessSpawn{
+				Model:     l.data.Model,
+				Effort:    l.data.Effort,
+				Session:   l.data.Session,
+				Workspace: c.workspace(),
+				StateDir:  c.e.opts.StateRoot,
+				WF:        c.e.opts.Binary,
+				Seed:      true,
+				ForkOf:    l.data.ForkOf,
+			}))
 			argv[0] = l.data.Program
-			base := filepath.Join(runDir(c.run), "prompt", "shared", "seed-"+l.data.Session)
+			sharedDir := filepath.Join(runDir(c.run), "prompt", "shared")
+			base := filepath.Join(sharedDir, "seed-"+stem)
 			l.data.Out, l.data.ErrLog = base+".stdout", base+".stderr"
 			l.data.Reserved = true
 			if err := c.emitAs("", "", 0, JournalHeadlessSeeded, 0, l.data); err != nil {
@@ -219,9 +304,21 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			// Started under the lock that reserved it: nothing stops the
 			// run between the two.
 			launches = append(launches, &l)
-			shared, err := os.ReadFile(g.sharedFile)
+			err := makeChildLogDir(runDir(c.run), sharedDir)
+			var stdin string
 			if err == nil {
-				err = os.WriteFile(base+".brief", []byte(l.fork.SeedPrompt(string(shared))), 0o600)
+				if l.data.ForkOf != "" {
+					stdin = l.fork.BridgePrompt()
+				} else {
+					var shared []byte
+					shared, err = os.ReadFile(g.sharedFile)
+					if err == nil {
+						stdin = l.fork.SeedPrompt(string(shared))
+					}
+				}
+			}
+			if err == nil {
+				err = os.WriteFile(base+".brief", []byte(stdin), 0o600)
 			}
 			if err != nil {
 				l.data.Detail = err.Error()
@@ -343,12 +440,22 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 		timedOut := l.data.Detail != ""
 		if p.State(l.proc) == HeadlessExited {
 			reading := readHeadlessStream(l.data.Harness, l.data.Out)
-			if u, ok := normalizeHeadlessUsage(reading, l.data.Harness, l.data.Model); ok {
-				l.data.Usage = &u
+			if l.data.Session == "" {
+				l.data.Session = reading.Session
+			}
+			if delta, raw, ok := normalizeForkedHeadlessUsage(reading, l.data.Harness, l.data.Model, l.data.ForkOf, l.data.ForkBaseline); ok {
+				l.data.Usage = &delta
+				l.data.CumulativeUsage = &raw
 			}
 			if !timedOut {
 				l.data.Detail = reading.Detail
-				l.data.OK = l.fork.SeedOK(l.data.Out)
+				okStream := false
+				if l.data.ForkOf != "" {
+					okStream = l.fork.BridgeOK != nil && l.fork.BridgeOK(l.data.Out)
+				} else {
+					okStream = l.fork.SeedOK != nil && l.fork.SeedOK(l.data.Out)
+				}
+				l.data.OK = l.data.Session != "" && okStream
 			}
 		}
 	}

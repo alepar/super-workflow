@@ -1706,6 +1706,21 @@ type HeadlessStartedData struct {
 	// Seed is the seed session the child was started as a copy of
 	// (HeadlessSeedData.Session), "" for a child with a session of its own.
 	Seed string `json:",omitempty"`
+	// Model, Effort, Workspace, Program, and Home pin the launch context of
+	// the headless child so downstream wf.ForkFrom states verify session
+	// compatibility before forking.
+	Model     string `json:",omitempty"`
+	Effort    string `json:",omitempty"`
+	Workspace string `json:",omitempty"`
+	Program   string `json:",omitempty"`
+	Home      string `json:",omitempty"`
+	// ForkOf is the parent session ID actually forked by this launch (an
+	// upstream agent session, a 1-turn cross-model bridge session, or a
+	// #shared seed session).
+	ForkOf string `json:",omitempty"`
+	// ForkBaseline is the raw cumulative lineage usage of ForkOf at fork
+	// time, subtracted for harnesses with cumulative fork counters/costs.
+	ForkBaseline *harness.Usage `json:",omitempty"`
 }
 
 // HeadlessSeedData is one seed session: a headless session that was sent a
@@ -1737,6 +1752,16 @@ type HeadlessSeedData struct {
 	ErrLog    string         `json:",omitempty"`
 	Labels    []string       `json:",omitempty"`
 	Usage     *harness.Usage `json:",omitempty"`
+	// ForkOf is non-empty on a 1-turn cross-model bridge fork, naming the
+	// upstream parent session it forked; empty on a fresh #shared seed.
+	ForkOf string `json:",omitempty"`
+	// ForkBaseline is the parent session's raw cumulative lineage usage
+	// subtracted to compute Usage on a cross-model bridge fork.
+	ForkBaseline *harness.Usage `json:",omitempty"`
+	// CumulativeUsage is this seed or bridge session's raw un-subtracted
+	// cumulative lineage usage, passed as ForkBaseline to children that fork
+	// from it.
+	CumulativeUsage *harness.Usage `json:",omitempty"`
 }
 
 // HandOutSpawn is the model and effort a hand-out spawned its child with.

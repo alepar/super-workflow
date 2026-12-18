@@ -636,6 +636,19 @@ func (modelClassInput) inputRef() inputDesc {
 // branch with {{#if MODEL_CLASS is compact}} or {{#match MODEL_CLASS}}.
 func ModelClass() Input { return modelClassInput{} }
 
+type forkedInput struct{}
+
+func (forkedInput) inputRef() inputDesc {
+	return inputDesc{kind: "forked", name: "FORKED"}
+}
+
+// Forked refers to whether this agent launch forked an upstream agent's
+// trajectory (wf.ForkFrom). It evaluates to false at instruction issue,
+// offline preview, non-forked prompt fetches, and fresh fallbacks, and to true
+// only in the prompt delivered to a child that forked its upstream session. In
+// a PromptTemplate it binds as a Flag for {{#if FORKED}}...{{else}}...{{/if}}.
+func Forked() Input { return forkedInput{} }
+
 // Prompt is an agent prompt template plus its typed input-reference list,
 // rendered beside the state.
 type Prompt struct {

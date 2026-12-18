@@ -102,6 +102,13 @@ func fakeHeadlessMain() int {
 		}
 		fmt.Println(name + " 9.9.9 (fake)")
 		return 0
+	case "exec fork --help":
+		if name != "codex" || os.Getenv("WF_TEST_FAKE_NO_FORK") == "1" {
+			fmt.Fprintln(os.Stderr, "error: unrecognized subcommand 'fork'")
+			return 2
+		}
+		fmt.Println("Usage: codex exec fork [OPTIONS] [SESSION_ID] [PROMPT]")
+		return 0
 	case "login status":
 		if os.Getenv("WF_TEST_FAKE_LOGIN") == "no" {
 			fmt.Fprintln(os.Stderr, "Not logged in")

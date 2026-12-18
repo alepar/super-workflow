@@ -53,6 +53,7 @@ var rules = []rule{
 	ruleMaxlenTag,
 	ruleSendBack,
 	ruleLabel,
+	ruleForkFrom,
 }
 
 // stagedRules become rules once every client definition is migrated to

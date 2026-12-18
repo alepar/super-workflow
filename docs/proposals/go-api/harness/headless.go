@@ -126,13 +126,24 @@ type HeadlessSpawn struct {
 	// Profile selects a named CLI configuration profile where supported
 	// (Codex's -p / --profile).
 	Profile string
+	// Ephemeral, when set on a non-seed forked launch whose own session will
+	// not be forked downstream, tells CLIs that support it (Codex's
+	// --ephemeral) not to persist a rollout file for the forked child.
+	// Ignored on fresh launches and Seed launches.
+	Ephemeral bool
 }
 
-// HeadlessFork is how a CLI starts sibling children as copies of one seed
-// session, so that each reads from cache what the seed already sent.
-// HeadlessArgv launches both: the seed (HeadlessSpawn.Seed) and each copy
-// (HeadlessSpawn.ForkOf).
+// HeadlessFork is how a CLI starts sibling children as copies of one seed,
+// bridge, or upstream session, so that each reads from cache what the parent
+// already sent. HeadlessArgv launches seeds/bridges (HeadlessSpawn.Seed) and
+// forked children (HeadlessSpawn.ForkOf).
 type HeadlessFork struct {
+	// ProbeArgs, when non-empty, are arguments passed to the resolved CLI
+	// executable (for example []string{"exec", "fork", "--help"}) to verify
+	// that the installed CLI version supports session forking before starting
+	// a seed or forked child. Exit status 0 confirms support; any other exit
+	// falls back cleanly to non-forked launches.
+	ProbeArgs []string
 	// SeedPrompt is the stdin of the seed launch for the text shared: the
 	// text and whatever of the CLI's own ends the seed's turns with nothing
 	// done, in the form its launch reads. That framing is launch framing of this CLI, not a
@@ -143,6 +154,26 @@ type HeadlessFork struct {
 	// cleanly and called no tool. Anything else is false: a
 	// stream that is missing, cut short or not wholly read among them.
 	SeedOK func(stdout string) bool
+	// BridgePrompt, when non-nil, is the stdin of a 1-turn cross-model
+	// bridge launch (HeadlessSpawn.Seed && HeadlessSpawn.ForkOf != "").
+	BridgePrompt func() string
+	// BridgeOK reads the whole stdout stream a 1-turn bridge launch wrote,
+	// at path stdout: whether it ended cleanly after one turn and called no
+	// tool.
+	BridgeOK func(stdout string) bool
+	// CrossModel reports whether the CLI can fork an existing session under
+	// a different model or reasoning effort.
+	CrossModel bool
+	// WritableFork reports whether the CLI safely supports Writable forked
+	// children without weakening read-mostly workspace isolation.
+	WritableFork bool
+	// CumulativeForkTokens reports whether a forked session's stdout token
+	// counters include tokens accumulated by its parent lineage.
+	CumulativeForkTokens bool
+	// CumulativeForkCost reports whether a forked session's cumulative
+	// reported CostUSD (when HeadlessReading.CumulativeCost is true)
+	// includes cost accumulated by its parent lineage.
+	CumulativeForkCost bool
 }
 
 // Headless is an adapter whose CLI can run one unit as a separate headless
@@ -228,7 +259,16 @@ var headlessProfiles = map[string]HeadlessProfile{
 		Read:       claudeHeadlessRead,
 		ReadTail:   claudeHeadlessReadTail,
 		SystemFile: true,
-		Fork:       &HeadlessFork{SeedPrompt: claudeSeedPrompt, SeedOK: claudeSeedOK},
+		Fork: &HeadlessFork{
+			SeedPrompt:           claudeSeedPrompt,
+			SeedOK:               claudeSeedOK,
+			BridgePrompt:         claudeBridgePrompt,
+			BridgeOK:             claudeBridgeOK,
+			CrossModel:           true,
+			WritableFork:         true,
+			CumulativeForkTokens: false,
+			CumulativeForkCost:   true,
+		},
 	},
 	// codex: adapter-scoped exception (G9) — `codex login status` has no --json
 	// flag and writes its status line to stderr, so codexSubscriptionLogin
@@ -238,6 +278,17 @@ var headlessProfiles = map[string]HeadlessProfile{
 		SubscriptionLogin: codexSubscriptionLogin,
 		Read:              codexHeadlessRead,
 		ReadTail:          codexHeadlessReadTail,
+		Fork: &HeadlessFork{
+			ProbeArgs:            []string{"exec", "fork", "--help"},
+			SeedPrompt:           codexSeedPrompt,
+			SeedOK:               codexSeedOK,
+			BridgePrompt:         codexBridgePrompt,
+			BridgeOK:             codexSeedOK,
+			CrossModel:           true,
+			WritableFork:         false,
+			CumulativeForkTokens: true,
+			CumulativeForkCost:   false,
+		},
 	},
 }
 
@@ -374,6 +425,61 @@ func (codex) HeadlessArgv(s HeadlessSpawn) []string {
 	bin := s.Bin
 	if bin == "" {
 		bin = "codex"
+	}
+	if s.ForkOf != "" {
+		argv := []string{bin, "exec"}
+		if s.Profile != "" {
+			argv = append(argv, "-p", s.Profile)
+		}
+		if !s.Seed && s.Writable && s.Workspace != "" {
+			argv = append(argv, "-C", s.Workspace, "--add-dir", s.StateDir)
+		} else {
+			argv = append(argv, "-C", s.StateDir)
+		}
+		argv = append(argv, "fork", "--skip-git-repo-check")
+		if s.Seed {
+			argv = append(argv, "-c", `sandbox_mode="read-only"`)
+		} else {
+			switch s.Sandbox {
+			case SandboxInherit:
+			case SandboxReadOnly, SandboxWorkspaceWrite, SandboxDangerFullAccess:
+				argv = append(argv, "-c", fmt.Sprintf("sandbox_mode=%q", string(s.Sandbox)))
+			default:
+				argv = append(argv, "-c", fmt.Sprintf("sandbox_mode=%q", string(SandboxWorkspaceWrite)))
+			}
+		}
+		argv = append(argv, "-c", `approval_policy="never"`)
+		if s.NoMCP {
+			argv = append(argv, "-c", "mcp_servers={}")
+		}
+		if s.Model != "" {
+			argv = append(argv, "-m", s.Model)
+		}
+		if s.Effort != "" {
+			argv = append(argv, "-c", "model_reasoning_effort="+s.Effort)
+		}
+		if !s.Seed && s.Ephemeral {
+			argv = append(argv, "--ephemeral")
+		}
+		return append(argv, "--json", s.ForkOf, "-")
+	}
+	if s.Seed {
+		argv := []string{bin, "exec", "--skip-git-repo-check", "-s", string(SandboxReadOnly)}
+		if s.Profile != "" {
+			argv = append(argv, "-p", s.Profile)
+		}
+		argv = append(argv, "-c", `approval_policy="never"`)
+		if s.NoMCP {
+			argv = append(argv, "-c", "mcp_servers={}")
+		}
+		argv = append(argv, "-C", s.StateDir)
+		if s.Model != "" {
+			argv = append(argv, "-m", s.Model)
+		}
+		if s.Effort != "" {
+			argv = append(argv, "-c", "model_reasoning_effort="+s.Effort)
+		}
+		return append(argv, "--json", "-")
 	}
 	argv := []string{bin, "exec", "--skip-git-repo-check"}
 	switch s.Sandbox {

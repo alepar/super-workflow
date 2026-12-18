@@ -580,8 +580,18 @@ so `PromptTemplate`s can branch with `{{#if MODEL_CLASS is compact}}` or
 `{{#match MODEL_CLASS}}`.
 
 Per-role agent capability hints (`wf.Writable()`, `wf.Network()`, `wf.Shell()`,
-`wf.Browser()`) are closed `DispatchOption`s on `Agent.Dispatch(...)`; they
-flow through `Inspect`, `Render`, `Hash`, `Lint`, and `Instruction.Dispatch`.
+`wf.Browser()`) and trajectory forking (`wf.ForkFrom(upstream)`) are closed
+`DispatchOption`s on `Agent.Dispatch(...)` (`wf.ForkFrom` is also accepted on
+`Map.Dispatch(...)` and `SpawnGraph.Dispatch(...)`, where child agent states
+inherit it unless overridden); they flow through `Inspect`, `Render`, `Hash`,
+`Lint`, and `Instruction.Dispatch`. When a single-shot headless child forks an
+exited upstream session on a compatible harness (Claude or Codex; same model
+and effort fork directly, and cross-model fan-outs of at least `DefaultForkMin`
+units run a 1-turn read-only bridge fork first), `wf.Forked()` evaluates to
+`true` in the delivered prompt (`FORKED` `Flag` in `PromptTemplate` for
+`{{#if FORKED}}...{{else}}...{{/if}}`) while `PromptHash` stays pinned to the
+`FORKED=false` full prompt and any incompatible or retried launch falls back
+cleanly to a fresh session with `FORKED=false`.
 
 `wf.HarnessOf(c, state)` reads which harness produced an agent state's
 accepted output, from a route, a check or a compute: the canonical name of

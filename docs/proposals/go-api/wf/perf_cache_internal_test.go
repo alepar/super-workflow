@@ -239,7 +239,7 @@ func TestFetchPromptOmitSharedRendersOnce(t *testing.T) {
 	var omitted PromptFetch
 	if err := e.withRun(run, func(c *cycle) error {
 		var err error
-		omitted, err = c.fetchPrompt(ins[0].Name, ins[0].Claim, harness.Caller{}, false, true)
+		omitted, err = c.fetchPrompt(ins[0].Name, ins[0].Claim, harness.Caller{}, false, true, false)
 		return err
 	}); err != nil {
 		t.Fatalf("fetchPrompt(omitShared=true): %v", err)
@@ -257,7 +257,7 @@ func TestFetchPromptOmitSharedRendersOnce(t *testing.T) {
 	var full PromptFetch
 	if err := e.withRun(run, func(c *cycle) error {
 		var err error
-		full, err = c.fetchPrompt(ins[0].Name, ins[0].Claim, harness.Caller{}, false, false)
+		full, err = c.fetchPrompt(ins[0].Name, ins[0].Claim, harness.Caller{}, false, false, false)
 		return err
 	}); err != nil {
 		t.Fatalf("fetchPrompt(omitShared=false): %v", err)

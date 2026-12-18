@@ -51,17 +51,17 @@ func TestClaudeHeadlessRead(t *testing.T) {
 		want  harness.HeadlessReading
 	}{
 		"a turn that ended normally": {[]string{claudeInit, claudeTool, claudeAllowed, claudeText, claudeSuccess},
-			harness.HeadlessReading{End: harness.HeadlessEndTurn, Detail: "success completed", LastTool: `Bash {"command":"go test ./..."}`, LastMessage: "All done."}},
+			harness.HeadlessReading{End: harness.HeadlessEndTurn, Detail: "success completed", LastTool: `Bash {"command":"go test ./..."}`, LastMessage: "All done.", Session: "s"}},
 		"killed mid-turn: no final event": {[]string{claudeInit, claudeTool, claudeAllowed},
-			harness.HeadlessReading{LastTool: `Bash {"command":"go test ./..."}`, LastMessage: "I will run the tests."}},
+			harness.HeadlessReading{LastTool: `Bash {"command":"go test ./..."}`, LastMessage: "I will run the tests.", Session: "s"}},
 		"a failed turn": {[]string{claudeInit, claudeTool, claudeMaxTurns},
-			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "error_max_turns max_turns", LastTool: `Bash {"command":"go test ./..."}`, LastMessage: "I will run the tests."}},
+			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "error_max_turns max_turns", LastTool: `Bash {"command":"go test ./..."}`, LastMessage: "I will run the tests.", Session: "s"}},
 		"refused by the usage limit": {[]string{claudeInit, claudeRejected, claudeRefused},
-			harness.HeadlessReading{End: harness.HeadlessEndLimit, Detail: "success api_error", ResetsAt: resets}},
+			harness.HeadlessReading{End: harness.HeadlessEndLimit, Detail: "success api_error", ResetsAt: resets, Session: "s"}},
 		"a 429 with no limit event": {[]string{claudeInit, claudeHTTP429},
-			harness.HeadlessReading{End: harness.HeadlessEndLimit, Detail: "error_during_execution api_error"}},
+			harness.HeadlessReading{End: harness.HeadlessEndLimit, Detail: "error_during_execution api_error", Session: "s"}},
 		"another API error under an allowed limit": {[]string{claudeInit, claudeAllowed, claudeHTTPError},
-			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "error_during_execution api_error"}},
+			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "error_during_execution api_error", Session: "s"}},
 		"a limit that was lifted before the end": {[]string{claudeRejected, claudeAllowed, claudeSuccess},
 			harness.HeadlessReading{End: harness.HeadlessEndTurn, Detail: "success completed"}},
 		"lines that are not events": {[]string{"warning: something", `{"type":`, claudeSuccess},
@@ -73,6 +73,7 @@ func TestClaudeHeadlessRead(t *testing.T) {
 				LastTool:    `Bash {"command":"go test ./..."}`,
 				LastMessage: "I will run the tests.",
 				Tokens:      245,
+				Session:     "s",
 				Usage: harness.Usage{
 					InputTokens:      120,
 					OutputTokens:     45,
@@ -90,6 +91,7 @@ func TestClaudeHeadlessRead(t *testing.T) {
 				Detail:      "success completed",
 				LastMessage: "Final summary.",
 				Tokens:      245,
+				Session:     "s",
 				Usage: harness.Usage{
 					InputTokens:      120,
 					OutputTokens:     45,
@@ -102,13 +104,13 @@ func TestClaudeHeadlessRead(t *testing.T) {
 				},
 			}},
 		"server_tool_use and task_progress": {[]string{claudeInit, claudeServerUse, claudeTaskProg},
-			harness.HeadlessReading{LastTool: "Grep searching tests"}},
+			harness.HeadlessReading{LastTool: "Grep searching tests", Session: "s"}},
 		"server_tool_use alone": {[]string{claudeInit, claudeServerUse},
-			harness.HeadlessReading{LastTool: `web_search {"query":"go 1.26"}`}},
+			harness.HeadlessReading{LastTool: `web_search {"query":"go 1.26"}`, Session: "s"}},
 		"top-level error event": {[]string{claudeInit, claudeTopError},
-			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "overloaded_error"}},
+			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "overloaded_error", Session: "s"}},
 		"result errors fallback": {[]string{claudeInit, claudeErrList},
-			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "budget exceeded"}},
+			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "budget exceeded", Session: "s"}},
 	} {
 		p := stream(t, c.lines...)
 		if got := read(p); got != c.want {
@@ -166,6 +168,7 @@ func TestCodexHeadlessRead(t *testing.T) {
 				LastTool:    "bash -lc 'go test ./...'",
 				LastMessage: "Tests pass. Done.",
 				Tokens:      8,
+				Session:     "t",
 				Usage: harness.Usage{
 					InputTokens:     6,
 					OutputTokens:    2,
@@ -181,6 +184,7 @@ func TestCodexHeadlessRead(t *testing.T) {
 				LastTool:    "file_change update wf/engine.go",
 				LastMessage: "Tests pass. Done.",
 				Tokens:      103,
+				Session:     "t",
 				Usage: harness.Usage{
 					InputTokens:     76,
 					OutputTokens:    27,
@@ -192,8 +196,9 @@ func TestCodexHeadlessRead(t *testing.T) {
 			}},
 		"cached exceeding input is clamped to zero": {[]string{started, turn, overCached},
 			harness.HeadlessReading{
-				End:    harness.HeadlessEndTurn,
-				Tokens: 7,
+				End:     harness.HeadlessEndTurn,
+				Tokens:  7,
+				Session: "t",
 				Usage: harness.Usage{
 					InputTokens:     0,
 					OutputTokens:    7,
@@ -204,16 +209,16 @@ func TestCodexHeadlessRead(t *testing.T) {
 				},
 			}},
 		"web_search and reasoning items": {[]string{started, turn, webSearch, reasoning},
-			harness.HeadlessReading{LastTool: "web_search codex jsonl", LastMessage: "Checking edge cases."}},
+			harness.HeadlessReading{LastTool: "web_search codex jsonl", LastMessage: "Checking edge cases.", Session: "t"}},
 		"error item updates last message": {[]string{started, turn, itemErr},
-			harness.HeadlessReading{LastMessage: "tool timed out"}},
+			harness.HeadlessReading{LastMessage: "tool timed out", Session: "t"}},
 		"killed mid-turn": {[]string{started, turn, cmd},
-			harness.HeadlessReading{LastTool: "bash -lc 'go test ./...'"}},
+			harness.HeadlessReading{LastTool: "bash -lc 'go test ./...'", Session: "t"}},
 		"a failed turn": {[]string{started, turn, cmd, failed},
-			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "stream disconnected", LastTool: "bash -lc 'go test ./...'"}},
+			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "stream disconnected", LastTool: "bash -lc 'go test ./...'", Session: "t"}},
 		// Codex types no limit: its message is for people, and stays one.
 		"an error event": {[]string{started, turn, errEvent},
-			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "usage limit reached"}},
+			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "usage limit reached", Session: "t"}},
 	} {
 		p := stream(t, c.lines...)
 		if got := read(p); got != c.want {
@@ -250,6 +255,7 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 			LastTool:    `Bash {"command":"go test ./..."}`,
 			LastMessage: "I will run the tests.",
 			Tokens:      245,
+			Session:     "s",
 			Usage: harness.Usage{
 				InputTokens:      120,
 				OutputTokens:     45,
@@ -304,6 +310,7 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 			LastTool:    "cat big.log",
 			LastMessage: "Before huge output.",
 			Tokens:      45 + 75,
+			Session:     "t",
 			Usage: harness.Usage{
 				InputTokens:     100,
 				OutputTokens:    20,
@@ -358,7 +365,7 @@ func TestClaudeHeadlessUsageAndCostR1R2(t *testing.T) {
 		got := read(p)
 		if got.Tokens != 120 || got.Usage.InputTokens != 70 || got.Usage.CacheWriteTokens != 10 ||
 			got.Usage.CacheReadTokens != 16200 || got.Usage.OutputTokens != 40 || got.Usage.TotalTokens != 120 ||
-			!got.Usage.CostReported || got.Usage.UnpricedTurns != 0 ||
+			!got.Usage.CostReported || got.Usage.UnpricedTurns != 0 || got.CumulativeCost || got.Session != "fork-1" ||
 			got.Usage.Model != "claude-sonnet-4-6" || got.Usage.Harness != "claude" {
 			t.Fatalf("unexpected Usage: %+v", got)
 		}
@@ -391,8 +398,8 @@ func TestClaudeHeadlessUsageAndCostR1R2(t *testing.T) {
 			`{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.12,"usage":{"input_tokens":80,"cache_creation_input_tokens":0,"cache_read_input_tokens":900,"output_tokens":40}}`,
 		)
 		got := read(p)
-		if got.Tokens != 270 || got.Usage.TotalTokens != 270 || !got.Usage.CostReported || got.Usage.UnpricedTurns != 0 || got.Usage.CostUSD != 0.12 {
-			t.Fatalf("got %+v, want TotalTokens=270, CostReported=true, CostUSD=0.12", got)
+		if got.Tokens != 270 || got.Usage.TotalTokens != 270 || !got.Usage.CostReported || got.Usage.UnpricedTurns != 0 || got.Usage.CostUSD != 0.12 || !got.CumulativeCost {
+			t.Fatalf("got %+v, want TotalTokens=270, CostReported=true, CostUSD=0.12, CumulativeCost=true", got)
 		}
 	})
 
@@ -477,8 +484,9 @@ func TestCodexHeadlessUsageAndHugeMidTurnR2(t *testing.T) {
 		)
 		got := read(p)
 		want := harness.HeadlessReading{
-			End:    harness.HeadlessEndTurn,
-			Tokens: 500,
+			End:     harness.HeadlessEndTurn,
+			Tokens:  500,
+			Session: "t1",
 			Usage: harness.Usage{
 				InputTokens:      350,
 				OutputTokens:     150,
@@ -514,6 +522,7 @@ func TestCodexHeadlessUsageAndHugeMidTurnR2(t *testing.T) {
 			LastTool:    "cat huge.log",
 			LastMessage: "Still working on turn 2.",
 			Tokens:      180,
+			Session:     "t2",
 			Usage: harness.Usage{
 				InputTokens:      150,
 				OutputTokens:     30,
@@ -723,5 +732,107 @@ func TestClaudeSeedOKReadsARealStream(t *testing.T) {
 	}
 	if len(kept) != strings.Count(string(raw), "\n") || ok(unguarded) {
 		t.Errorf("a stream without the seed's guard is accepted (%d lines kept)", len(kept))
+	}
+}
+
+func TestClaudeBridgePromptAndBridgeOK(t *testing.T) {
+	fork := harness.HeadlessProfileFor("claude").Fork
+	if fork == nil || fork.BridgePrompt == nil || fork.BridgeOK == nil {
+		t.Fatal("claude profile lacks BridgePrompt or BridgeOK")
+	}
+	lines := strings.Split(strings.TrimSpace(fork.BridgePrompt()), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("claude BridgePrompt line count = %d, want 1", len(lines))
+	}
+	var m struct {
+		Type    string
+		Message struct{ Role, Content string }
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &m); err != nil || m.Type != "user" || m.Message.Role != "user" || !strings.Contains(m.Message.Content, "READY") {
+		t.Fatalf("claude BridgePrompt JSON: %+v (%v)", m, err)
+	}
+
+	const (
+		hookGuard = `{"type":"system","subtype":"hook_response","hook_event":"SessionStart","stderr":"wf-seed-guard\n","exit_code":0}`
+		initLine  = `{"type":"system","subtype":"init","session_id":"b-1","permissionMode":"dontAsk"}`
+		readyMsg  = `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"READY"}]}}`
+		toolMsg   = `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}`
+		resOK     = `{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"READY"}`
+	)
+	if !fork.BridgeOK(stream(t, hookGuard, initLine, readyMsg, resOK)) {
+		t.Error("valid 1-turn guarded claude bridge stream was rejected")
+	}
+	if fork.BridgeOK("testdata/seed/claude-ready.jsonl") {
+		t.Error("2-turn seed stream must be rejected by 1-turn BridgeOK")
+	}
+	if fork.BridgeOK(stream(t, hookGuard, initLine, toolMsg, resOK)) {
+		t.Error("bridge stream with tool_use must be rejected")
+	}
+	if fork.BridgeOK(stream(t, initLine, readyMsg, resOK)) {
+		t.Error("bridge stream without SessionStart guard hook must be rejected")
+	}
+}
+
+func TestCodexSeedAndBridgeVerification(t *testing.T) {
+	fork := harness.HeadlessProfileFor("codex").Fork
+	if fork == nil || fork.SeedPrompt == nil || fork.SeedOK == nil || fork.BridgePrompt == nil || fork.BridgeOK == nil {
+		t.Fatal("codex profile lacks Fork callbacks")
+	}
+	if !strings.HasPrefix(fork.SeedPrompt("SHARED"), "SHARED") || !strings.Contains(fork.SeedPrompt("SHARED"), "READY") {
+		t.Errorf("unexpected codex SeedPrompt: %q", fork.SeedPrompt("SHARED"))
+	}
+	if !strings.Contains(fork.BridgePrompt(), "READY") {
+		t.Errorf("unexpected codex BridgePrompt: %q", fork.BridgePrompt())
+	}
+
+	const (
+		started   = `{"type":"thread.started","thread_id":"019d-seed"}`
+		noID      = `{"type":"thread.started","thread_id":""}`
+		turnStart = `{"type":"turn.started"}`
+		reason    = `{"type":"item.completed","item":{"id":"i0","type":"reasoning","text":"acknowledging"}}`
+		msg       = `{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"READY"}}`
+		cmd       = `{"type":"item.completed","item":{"id":"i2","type":"command_execution","command":"ls"}}`
+		mcp       = `{"type":"item.started","item":{"id":"i3","type":"mcp_tool_call","server":"s","tool":"t"}}`
+		fileChg   = `{"type":"item.completed","item":{"id":"i4","type":"file_change","changes":[{"path":"a","kind":"update"}]}}`
+		webSearch = `{"type":"item.updated","item":{"id":"i5","type":"web_search","query":"q"}}`
+		turnDone  = `{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":5}}`
+		turnFail  = `{"type":"turn.failed","error":{"message":"boom"}}`
+		topErr    = `{"type":"error","message":"boom"}`
+	)
+
+	if !fork.SeedOK(stream(t, started, turnStart, reason, msg, turnDone)) {
+		t.Fatal("valid 1-turn codex seed stream was rejected")
+	}
+	if !fork.BridgeOK(stream(t, started, turnStart, msg, turnDone)) {
+		t.Fatal("valid 1-turn codex bridge stream was rejected")
+	}
+
+	rejects := map[string][]string{
+		"missing thread_id":        {noID, turnStart, msg, turnDone},
+		"missing thread.started":   {turnStart, msg, turnDone},
+		"command_execution item":   {started, turnStart, cmd, turnDone},
+		"mcp_tool_call item":       {started, turnStart, mcp, turnDone},
+		"file_change item":         {started, turnStart, fileChg, turnDone},
+		"web_search item":          {started, turnStart, webSearch, turnDone},
+		"turn.failed":              {started, turnStart, msg, turnFail},
+		"top-level error":          {started, turnStart, msg, topErr},
+		"zero turn.completed":      {started, turnStart, msg},
+		"two turn.completed":       {started, turnStart, msg, turnDone, turnStart, msg, turnDone},
+		"duplicate thread.started": {started, started, turnStart, msg, turnDone},
+	}
+	for name, lines := range rejects {
+		if fork.SeedOK(stream(t, lines...)) {
+			t.Errorf("%s was accepted by codexSeedOK", name)
+		}
+	}
+
+	// Truncated trailing line (no newline) must be rejected.
+	trunc := filepath.Join(t.TempDir(), "trunc.jsonl")
+	raw := strings.Join([]string{started, turnStart, msg, turnDone}, "\n")
+	if err := os.WriteFile(trunc, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if fork.SeedOK(trunc) {
+		t.Error("truncated trailing line without newline was accepted by codexSeedOK")
 	}
 }

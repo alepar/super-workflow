@@ -392,7 +392,7 @@ func (e *Engine) promptFetch(run RunID, name, claim string, who harness.Caller, 
 	var f PromptFetch
 	err := e.withRun(run, func(c *cycle) error {
 		var err error
-		f, err = c.fetchPrompt(name, claim, who, whole, false)
+		f, err = c.fetchPrompt(name, claim, who, whole, false, false)
 		return err
 	})
 	if err != nil {
@@ -405,7 +405,7 @@ func (e *Engine) promptFetch(run RunID, name, claim string, who harness.Caller, 
 // renders the unit's prompt, claims a handed unit for who and journals the
 // fetch. The prompt verb calls it for a child; the spawn verb calls it for
 // the child it is about to start (single-shot delivery).
-func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, omitShared bool) (PromptFetch, error) {
+func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, omitShared, forked bool) (PromptFetch, error) {
 	var text string
 	var f PromptFetch
 	err := func() error {
@@ -447,7 +447,7 @@ func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, omitS
 		modelClass := c.fetchModelClass(in, u, claim)
 		submit := c.verbLine("done", args...)
 		var fullText, deliveredText string
-		if fullText, deliveredText, f.Inputs, err = p.renderPrompt(c, in, n, submit, target, modelClass, omitShared); err != nil {
+		if fullText, deliveredText, f.Inputs, err = p.renderPrompt(c, in, n, submit, target, modelClass, omitShared, forked); err != nil {
 			return refuse(err)
 		}
 		tail := "\n\n" + c.childRules(name, output, claim) + "\n\n" + c.finishLine(name, output, claim) + "\n"
@@ -457,9 +457,9 @@ func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, omitS
 		// renders that same text.
 		f.PromptHash = "sha256:" + hashBytes([]byte(fullText))
 		f.PromptShapeHash = c.promptShapeHash(in, fullText)
-		if omitShared {
-			// The caller delivers the template's #shared part itself: this
-			// child's prompt is the rest.
+		if omitShared || forked {
+			// The caller delivers the template's #shared part or forked
+			// trajectory itself: this child's prompt is the delivered variant.
 			text = deliveredText + tail
 		} else {
 			text = fullText
@@ -597,9 +597,20 @@ func (e *Engine) DoneEscalated(run RunID, name string, s Submission, escalated [
 		if err := c.recordDegraded(name, escalated); err != nil {
 			return err
 		}
-		in, _, err := c.settling("done", name)
+		in, u, err := c.settling("done", name)
 		if err != nil {
 			return err
+		}
+		if e.opts.caller.FromEnv && e.opts.caller.Agent != "" && u != nil && u.State.claimed() && u.Claim != nil && u.Claim.Agent == "" {
+			if err := c.emit(in, JournalMetadataAttached, 0, MetadataAttachedData{
+				Name:     name,
+				Agent:    e.opts.caller.Agent,
+				State:    u.State.String(),
+				Resolved: true,
+				Env:      true,
+			}); err != nil {
+				return err
+			}
 		}
 		if err := c.unitResultPaths(name, s.Output); err != nil {
 			return err

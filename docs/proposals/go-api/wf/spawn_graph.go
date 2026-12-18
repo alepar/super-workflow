@@ -161,6 +161,7 @@ type spawnGraphKind struct {
 	partial       *edgeUse
 	byClass       map[OutcomeClass]edgeUse
 	retry         *retryData
+	dispatch      []DispatchOption
 	ops           kindOps
 }
 
@@ -320,6 +321,14 @@ func (g *SpawnGraph[S]) Labels(labels ...string) *SpawnGraph[S] {
 	return g
 }
 
+// Dispatch sets composite dispatch hints on this SpawnGraph state (such as
+// wf.ForkFrom(upstream)), inherited by agent states in its spawned template
+// child instances unless overridden on the child agent itself.
+func (g *SpawnGraph[S]) Dispatch(opts ...DispatchOption) *SpawnGraph[S] {
+	g.k.dispatch = append(g.k.dispatch, opts...)
+	return g
+}
+
 // ---------------------------------------------------------------- stepKind methods
 
 func (k *spawnGraphKind) syncChildren(d *Def) {
@@ -361,8 +370,12 @@ func (k *spawnGraphKind) observations() []ObservationDesc       { return k.obser
 func (k *spawnGraphKind) outputType() reflect.Type              { return reflect.TypeFor[GraphResult]() }
 func (k *spawnGraphKind) retryPolicy() *retryData               { return k.retry }
 func (k *spawnGraphKind) classRoutes() map[OutcomeClass]edgeUse { return k.byClass }
+func (k *spawnGraphKind) dispatchOptions() []DispatchOption     { return k.dispatch }
 
 func (k *spawnGraphKind) view(n *node, v *StateView) {
+	if len(k.dispatch) > 0 {
+		v.Dispatch = hintsOf(k.dispatch).String()
+	}
 	v.retry(n, k.retry)
 	for _, class := range sortedClasses(k.byClass) {
 		v.useAs(k.byClass[class], failedUse)
@@ -477,6 +490,7 @@ func (k *spawnGraphKind) lint(n *node) []Problem {
 	case k.met == nil || k.met.e == nil || k.partial == nil || k.partial.e == nil || k.partial.e == k.met.e:
 		out = append(out, n.problem(RuleMapPartialFailure, "spawn graph needs distinct met and partial join edges"))
 	}
+	out = append(out, lintCompositeDispatch(n, k.dispatch)...)
 	return out
 }
 

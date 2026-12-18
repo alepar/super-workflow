@@ -316,6 +316,10 @@ these fields.
   (the state's units need shell/command execution).
 - `dispatch.browser`: agent only, true when the definition declares `wf.Browser()`
   (the state's units need browser automation or web UI inspection).
+- `dispatch.forkFrom`: agent only, present when the state (or an enclosing `Map`
+  or `SpawnGraph`) declares `wf.ForkFrom(upstream)`: the upstream agent state's
+  name whose exited headless session trajectory a single-shot child forks when
+  compatible.
 - `spawn`: agent only, with `dispatch.family`: the spawn verb's command line,
   which starts the unit's child as a headless process of that harness. Run it
   as printed in place of your sub-agent tool; it returns at once.
@@ -621,22 +625,22 @@ in a file apart, or whole on stdin. All three are on, and each is turned off by
 itself: `--seed-fork=false`, `--system-file=false`, `--single-shot=false`. A
 child none of them serves is started with the brief that tells it to fetch its
 prompt, as `spawn` without `--single-shot` does. Where the
-children's harness can copy a session (Claude) and at least `--fork-min` units
+children's harness can copy a session (Claude, and Codex when the installed CLI supports `codex exec fork`; an older Codex CLI without `exec fork` falls back to fresh `codex exec` launches) and at least `--fork-min` units
 (default 3, where a seed starts to pay) of one
-hand-out share a part, drive first starts one seed session that is sent the part in its opening user turn (rather than `--append-system-prompt-file`, because Claude's `--resume <seed> --fork-session` copies persisted conversation turns rather than per-invocation CLI flags) and then one short
+hand-out share a part, drive first starts one seed session that is sent the part in its opening user turn (rather than `--append-system-prompt-file`, because Claude's `--resume <seed> --fork-session` and Codex's `codex exec fork` copy persisted conversation turns rather than per-invocation CLI flags) — on Claude followed by one short
 message more, replying one word to each (a copy reads from cache what the
-second request stored, not the first), then starts each such child as a copy of it: the copies read the
-part from cache whenever they start, so there is no wait. Units are counted
+second request stored, not the first), and on Codex in one read-only turn whose `thread_id` is read from stdout — then starts each such child as a copy of it: the copies read the
+part from cache whenever they start, so there is no wait. When a state declares `ForkFrom` of an earlier agent state whose headless child ran in the same workspace, program, and login home, a single-shot first attempt forks that upstream session directly when model and effort match, or runs one 1-turn read-only bridge fork first when model or effort changes across at least `--fork-min` sibling units (falling back to a direct cross-model fork below `--fork-min`, or to a fresh session on harness/context mismatch, unsupported CLI version, or retry). Units are counted
 together only when their children are launched alike: same part, harness,
 model, effort, workspace, program and login home. A unit whose child may
 change the workspace is never counted, and only a unit's first child is a
-copy: one started again gets the part in full. The seed is launched to run
-no tool: its launch allows it none (it names the two search tools a copy's
+copy: one started again gets the part in full. Each seed is launched to run
+no tool, verified from its stdout stream before any child copies it. On Claude, the seed launch allows no tool (it names the two search tools a copy's
 allow list adds, for a path that does not exist, because both must send the
 same tools for the copies to read from cache), and its own hook refuses every
-tool call, including one your own settings would allow. Its stream must show that mode and
+tool call, including one your own settings would allow; its stream must show that mode and
 that hook having run, so on an installation that runs only its
-organization's hooks no seed is ever copied. Such an installation still pays for each seed's two short turns: turn seeds off there with `--seed-fork=false`. A seed is reserved in the
+organization's hooks no Claude seed is ever copied (such an installation still pays for each seed's two short turns: turn seeds off there with `--seed-fork=false`). On Codex, the seed or bridge launch installs no hook; instead it runs in a `read-only` sandbox with `approval_policy="never"`, and its stream must show a completed single turn (`thread.started`, `turn.started`, `turn.completed`) with no tool, command, file-change, MCP, or web-search item. A seed is reserved in the
 journal and started under one hold of the run's lock, so a stopped run
 starts none and a run pays for one seed of a part at most; one that does
 not end cleanly, or whose end was never recorded, is not

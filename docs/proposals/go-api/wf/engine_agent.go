@@ -120,16 +120,29 @@ func bindsModelClass(k *agentKind) bool {
 	return false
 }
 
+func bindsForked(k *agentKind) bool {
+	for _, in := range k.prompt.inputs {
+		if in != nil && in.inputRef().kind == "forked" {
+			return true
+		}
+	}
+	return false
+}
+
 // render builds the full prompt text of the state for in: the resolved and
 // bound prompt, the Inputs block and the Submission block ending in submit. It
 // also returns the input values and the declared observations it read. ok is
 // false when a failure was journaled instead.
 func (o agentOps[S, O]) render(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string) (text string, inputs map[string]string, reads []ObservedData, ok bool, err error) {
+	return o.renderWithForked(c, in, n, submit, target, modelClass, false)
+}
+
+func (o agentOps[S, O]) renderWithForked(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, forked bool) (text string, inputs map[string]string, reads []ObservedData, ok bool, err error) {
 	k := o.a.k
 	if k.prompt.template != nil {
 		return c.renderTypedTemplate(in, n, submit, target, modelClass)
 	}
-	sc := c.scopeWithModelClass(in, modelClass)
+	sc := c.scopeWithPromptContext(in, modelClass, forked)
 	text, ok, err = o.promptText(c, in, n)
 	if err != nil || !ok {
 		return "", nil, nil, false, err
@@ -299,14 +312,14 @@ func (c *cycle) fetched(name string) bool {
 // prompter is implemented by the ops of a kind that renders a prompt at fetch
 // time (wf prompt).
 type prompter interface {
-	renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, omitShared bool) (full, delivered string, inputs map[string]string, err error)
+	renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, omitShared, forked bool) (full, delivered string, inputs map[string]string, err error)
 }
 
 // renderPrompt renders the state's prompt for a subagent that fetches it. A failed
 // render is journaled by render; the caller sees ErrRejected.
-func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, omitShared bool) (string, string, map[string]string, error) {
+func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, omitShared, forked bool) (string, string, map[string]string, error) {
 	if o.a.k.prompt.template != nil {
-		full, delivered, inputs, _, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, modelClass, omitShared)
+		full, delivered, inputs, _, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, modelClass, omitShared, forked)
 		if err != nil {
 			return "", "", nil, err
 		}
@@ -315,14 +328,24 @@ func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit str
 		}
 		return full, delivered, inputs, nil
 	}
-	text, inputs, _, ok, err := o.render(c, in, n, submit, target, modelClass)
+	text, inputs, _, ok, err := o.renderWithForked(c, in, n, submit, target, modelClass, false)
 	if err != nil {
 		return "", "", nil, err
 	}
 	if !ok {
 		return "", "", nil, errPromptNotRendered
 	}
-	return text, text, inputs, nil
+	delivered := text
+	if forked && bindsForked(o.a.k) {
+		delivered, _, _, ok, err = o.renderWithForked(c, in, n, submit, target, modelClass, true)
+		if err != nil {
+			return "", "", nil, err
+		}
+		if !ok {
+			return "", "", nil, errPromptNotRendered
+		}
+	}
+	return text, delivered, inputs, nil
 }
 
 // promptText resolves the prompt template text: inline text, a file, or the

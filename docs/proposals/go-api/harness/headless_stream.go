@@ -51,6 +51,14 @@ type HeadlessReading struct {
 	// Usage is the structured token and reported cost reading extracted from
 	// the CLI's stdout event stream (zero when the stream reports none).
 	Usage Usage
+	// Session is the session or thread identifier reported by the CLI's
+	// byte-0 initialization event ("" when absent or outside a tail read).
+	Session string
+	// CumulativeCost reports whether Usage.CostUSD came from a cumulative
+	// session total (Claude's result.total_cost_usd when
+	// model_usage_since_last_result is absent) that includes parent lineage
+	// cost on forked sessions.
+	CumulativeCost bool
 }
 
 func decodeClaudeSinceLastCost(raw json.RawMessage) (present bool, usd float64, ok bool) {
@@ -220,6 +228,7 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 	parse := func(line []byte) {
 		var e struct {
 			claudeHeadlessTailFields
+			SessionID    string                `json:"session_id"`
 			RawModel     json.RawMessage       `json:"model"`
 			CostUSD      *float64              `json:"costUSD"`
 			Message      json.RawMessage       `json:"message"`
@@ -258,6 +267,9 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 			applyClaudeHeadlessContent(&r, msg.Content)
 		case "system":
 			if e.Subtype == "init" {
+				if e.SessionID != "" {
+					r.Session = e.SessionID
+				}
 				if m := decodeModelName(e.RawModel); isRealClaudeModel(m) {
 					streamModel = m
 				}
@@ -323,6 +335,7 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 			last := results[len(results)-1]
 			if usd, ok := entryCost(last.totalCostUSD, u.HasTokens()); ok {
 				u.CostUSD = usd
+				r.CumulativeCost = true
 			} else if u.UnpricedTurns == 0 {
 				u.UnpricedTurns = 1
 			}
@@ -485,7 +498,8 @@ func codexHeadlessRead(stdout string) HeadlessReading {
 	parse := func(line []byte) {
 		var e struct {
 			codexHeadlessTailEvent
-			Usage *struct {
+			ThreadID string `json:"thread_id"`
+			Usage    *struct {
 				Input      int64 `json:"input_tokens"`
 				Cached     int64 `json:"cached_input_tokens"`
 				CacheWrite int64 `json:"cache_write_input_tokens"`
@@ -495,6 +509,9 @@ func codexHeadlessRead(stdout string) HeadlessReading {
 		}
 		if json.Unmarshal(line, &e) != nil {
 			return
+		}
+		if e.Type == "thread.started" && e.ThreadID != "" {
+			r.Session = e.ThreadID
 		}
 		applyCodexHeadlessTail(&r, &e.codexHeadlessTailEvent)
 		if e.Type == "turn.completed" && e.Usage != nil {
@@ -537,18 +554,11 @@ const claudeSeedClose = "\nThe text above is shared context for a task that foll
 // replayed, shared text included.
 const claudeSeedAgain = "Reply with exactly `READY` once more and nothing else. Call no tools."
 
-// claudeSeedPrompt is the seed's stdin: its two turns as the user messages
-// of the CLI's stream-json input, one a line.
-//
-// #shared is sent in the first user turn rather than via
-// --append-system-prompt-file because Claude's --resume <seed> --fork-session
-// forks the persisted conversation transcript (user/assistant turns), not
-// per-invocation CLI flags. Placing #shared in the first turn ensures every
-// forked copy inherits it from the session transcript and reads the cached
-// prefix through the replayed first turn without passing a system-prompt file.
-func claudeSeedPrompt(shared string) string {
+const claudeBridgeTurn = "Reply with exactly `READY` and nothing else. Call no tools."
+
+func claudeStreamUserTurns(turns ...string) string {
 	var b strings.Builder
-	for _, text := range []string{shared + claudeSeedClose, claudeSeedAgain} {
+	for _, text := range turns {
 		var m struct {
 			Type    string `json:"type"`
 			Message struct {
@@ -562,6 +572,26 @@ func claudeSeedPrompt(shared string) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+// claudeSeedPrompt is the seed's stdin: its two turns as the user messages
+// of the CLI's stream-json input, one a line.
+//
+// #shared is sent in the first user turn rather than via
+// --append-system-prompt-file because Claude's --resume <seed> --fork-session
+// forks the persisted conversation transcript (user/assistant turns), not
+// per-invocation CLI flags. Placing #shared in the first turn ensures every
+// forked copy inherits it from the session transcript and reads the cached
+// prefix through the replayed first turn without passing a system-prompt file.
+func claudeSeedPrompt(shared string) string {
+	return claudeStreamUserTurns(shared+claudeSeedClose, claudeSeedAgain)
+}
+
+// claudeBridgePrompt is the 1-turn cross-model bridge stdin in stream-json
+// input format: it replays and caches the forked parent session under the
+// child model without calling tools.
+func claudeBridgePrompt() string {
+	return claudeStreamUserTurns(claudeBridgeTurn)
 }
 
 // claudeSeedNowhere scopes the seed's allow rules to a path nothing has.
@@ -583,6 +613,16 @@ const claudeSeedSettings = `{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"ty
 // is a tool call or its result; and there are exactly two result events,
 // one for each message it was sent, each a success after one turn.
 func claudeSeedOK(stdout string) bool {
+	return claudeSeedStreamOK(stdout, 2)
+}
+
+// claudeBridgeOK verifies a 1-turn cross-model bridge launch under the same
+// dontAsk and PreToolUse/SessionStart hook guards as claudeSeedOK.
+func claudeBridgeOK(stdout string) bool {
+	return claudeSeedStreamOK(stdout, 1)
+}
+
+func claudeSeedStreamOK(stdout string, wantResults int) bool {
 	file, err := os.Open(stdout)
 	if err != nil {
 		return false
@@ -594,7 +634,7 @@ func claudeSeedOK(stdout string) bool {
 		line, err := r.ReadBytes('\n')
 		if err == io.EOF {
 			// What follows the last newline is an event cut short.
-			return results == 2 && guarded && len(bytes.TrimSpace(line)) == 0
+			return results == wantResults && guarded && len(bytes.TrimSpace(line)) == 0
 		}
 		if err != nil {
 			return false // not wholly read
@@ -641,6 +681,69 @@ func claudeSeedOK(stdout string) bool {
 				return false
 			}
 			results, denies = results+1, false
+		}
+	}
+}
+
+const codexSeedClose = "\nThe text above is shared context for a task that follows in a later message. Do nothing with it yet and do not call any tools or run any commands: reply with exactly `READY` and nothing else.\n"
+
+const codexBridgeTurn = "Reply with exactly `READY` and nothing else. Do not call any tools or run any commands."
+
+func codexSeedPrompt(shared string) string { return shared + codexSeedClose }
+
+func codexBridgePrompt() string { return codexBridgeTurn }
+
+// codexSeedOK verifies a 1-turn Codex seed or bridge JSONL stream: every
+// non-blank line is valid newline-terminated JSON, thread.started carried a
+// non-empty thread_id, no error or turn.failed event appeared, no item
+// outside agent_message or reasoning was emitted, and exactly one
+// turn.completed event closed the stream.
+func codexSeedOK(stdout string) bool {
+	file, err := os.Open(stdout)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	r := bufio.NewReader(file)
+	started, turns := false, 0
+	for {
+		line, err := r.ReadBytes('\n')
+		if err == io.EOF {
+			return started && turns == 1 && len(bytes.TrimSpace(line)) == 0
+		}
+		if err != nil {
+			return false
+		}
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var e struct {
+			Type     string `json:"type"`
+			ThreadID string `json:"thread_id"`
+			Item     struct {
+				Type string `json:"type"`
+			} `json:"item"`
+		}
+		if json.Unmarshal(line, &e) != nil {
+			return false
+		}
+		switch e.Type {
+		case "thread.started":
+			if started || e.ThreadID == "" {
+				return false
+			}
+			started = true
+		case "turn.failed", "error":
+			return false
+		case "item.started", "item.updated", "item.completed":
+			if e.Item.Type != "agent_message" && e.Item.Type != "reasoning" {
+				return false
+			}
+		case "turn.completed":
+			if !started {
+				return false
+			}
+			turns++
 		}
 	}
 }

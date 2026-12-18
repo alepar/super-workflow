@@ -3240,9 +3240,9 @@ func (k *agentKind) submit(c *cycle, in *instance, n *node, s Submission) (Submi
 }
 
 // renderPrompt lets the typed ops of an agent render the prompt at fetch time.
-func (k *agentKind) renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, omitShared bool) (string, string, map[string]string, error) {
+func (k *agentKind) renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, omitShared, forked bool) (string, string, map[string]string, error) {
 	if p, ok := k.ops.(prompter); ok {
-		return p.renderPrompt(c, in, n, submit, target, modelClass, omitShared)
+		return p.renderPrompt(c, in, n, submit, target, modelClass, omitShared, forked)
 	}
 	return "", "", nil, fmt.Errorf("state %s has no prompt", n.name)
 }

@@ -25,6 +25,7 @@ func (b base) observations() []ObservationDesc       { return nil }
 func (b base) outputType() reflect.Type              { return nil }
 func (b base) retryPolicy() *retryData               { return nil }
 func (b base) classRoutes() map[OutcomeClass]edgeUse { return nil }
+func (b base) dispatchOptions() []DispatchOption     { return nil }
 func (b base) triggers(n *node) []trigger            { return nil }
 func (b base) view(n *node, v *StateView)            {}
 
@@ -119,6 +120,7 @@ type mapKind struct {
 	met        *edgeUse
 	partial    *edgeUse
 	byClass    map[OutcomeClass]edgeUse
+	dispatch   []DispatchOption
 	ops        kindOps
 }
 
@@ -994,6 +996,14 @@ func (m *Map[S, I, K, R]) Labels(labels ...string) *Map[S, I, K, R] {
 	return m
 }
 
+// Dispatch sets composite dispatch hints on this Map state (such as
+// wf.ForkFrom(upstream)), inherited by agent states in its spawned item child
+// instances unless overridden on the child agent itself.
+func (m *Map[S, I, K, R]) Dispatch(opts ...DispatchOption) *Map[S, I, K, R] {
+	m.k.dispatch = append(m.k.dispatch, opts...)
+	return m
+}
+
 // ---------------------------------------------------------------- terminal
 
 // Terminal is an end state.
@@ -1164,8 +1174,9 @@ func (k *agentKind) observations() []ObservationDesc {
 	return append(out, k.inputs...)
 }
 
-func (k *agentKind) outputType() reflect.Type   { return k.outT }
-func (k *commandKind) outputType() reflect.Type { return reflect.TypeFor[RunResult]() }
+func (k *agentKind) outputType() reflect.Type          { return k.outT }
+func (k *agentKind) dispatchOptions() []DispatchOption { return k.dispatch }
+func (k *commandKind) outputType() reflect.Type        { return reflect.TypeFor[RunResult]() }
 
 func (k *computeKind) observations() []ObservationDesc { return k.observes }
 func (k *computeKind) outputType() reflect.Type        { return k.outT }
@@ -1227,8 +1238,12 @@ func (k *mapKind) outputType() reflect.Type {
 }
 
 func (k *mapKind) classRoutes() map[OutcomeClass]edgeUse { return k.byClass }
+func (k *mapKind) dispatchOptions() []DispatchOption     { return k.dispatch }
 
 func (k *mapKind) view(n *node, v *StateView) {
+	if len(k.dispatch) > 0 {
+		v.Dispatch = hintsOf(k.dispatch).String()
+	}
 	classes := make([]OutcomeClass, 0, len(k.byClass))
 	for class := range k.byClass {
 		classes = append(classes, class)
@@ -1446,6 +1461,7 @@ func (k *mapKind) lint(n *node) []Problem {
 	if k.parallel != 1 && len(k.writes) > 0 && k.itemWrites == nil {
 		out = append(out, n.problem(RuleMapWriteOverlap, "parallel instances share the static write set %v and declare no per-item write set", k.writes))
 	}
+	out = append(out, lintCompositeDispatch(n, k.dispatch)...)
 	return out
 }
 

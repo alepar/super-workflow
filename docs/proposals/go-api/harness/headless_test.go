@@ -546,4 +546,129 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 			t.Errorf("writable claude argv with empty workspace emitted malformed rule:\n%s", gotNoWS)
 		}
 	})
+
+	t.Run("codex and claude fork and bridge argv", func(t *testing.T) {
+		cx := harness.HeadlessFor("codex")
+		cl := harness.HeadlessFor("claude")
+
+		codexCases := []struct {
+			name string
+			in   harness.HeadlessSpawn
+			want string
+		}{
+			{
+				name: "fresh shared seed forces read-only and never passes ephemeral",
+				in: harness.HeadlessSpawn{
+					Seed:      true,
+					Writable:  true,
+					Ephemeral: true,
+					Sandbox:   harness.SandboxDangerFullAccess,
+					Profile:   "review",
+					NoMCP:     true,
+					Workspace: "/w",
+					StateDir:  "/s",
+					Model:     "gpt-6.2-astra",
+					Effort:    "high",
+				},
+				want: `codex exec --skip-git-repo-check -s read-only -p review -c approval_policy="never" -c mcp_servers={} -C /s -m gpt-6.2-astra -c model_reasoning_effort=high --json -`,
+			},
+			{
+				name: "bridge fork forces read-only sandbox_mode and omits ephemeral",
+				in: harness.HeadlessSpawn{
+					Seed:      true,
+					ForkOf:    "thread-parent",
+					Writable:  true,
+					Ephemeral: true,
+					Profile:   "review",
+					NoMCP:     true,
+					Workspace: "/w",
+					StateDir:  "/s",
+					Model:     "gpt-6.2-mini",
+					Effort:    "low",
+				},
+				want: `codex exec -p review -C /s fork --skip-git-repo-check -c sandbox_mode="read-only" -c approval_policy="never" -c mcp_servers={} -m gpt-6.2-mini -c model_reasoning_effort=low --json thread-parent -`,
+			},
+			{
+				name: "forked leaf child default sandbox with ephemeral",
+				in: harness.HeadlessSpawn{
+					ForkOf:    "thread-parent",
+					Ephemeral: true,
+					Workspace: "/w",
+					StateDir:  "/s",
+					Model:     "gpt-6.2-astra",
+					Effort:    "high",
+				},
+				want: `codex exec -C /s fork --skip-git-repo-check -c sandbox_mode="workspace-write" -c approval_policy="never" -m gpt-6.2-astra -c model_reasoning_effort=high --ephemeral --json thread-parent -`,
+			},
+			{
+				name: "forked non-leaf child omits ephemeral and honors explicit sandbox",
+				in: harness.HeadlessSpawn{
+					ForkOf:    "thread-parent",
+					Ephemeral: false,
+					Sandbox:   harness.SandboxReadOnly,
+					Profile:   "review",
+					NoMCP:     true,
+					StateDir:  "/s",
+				},
+				want: `codex exec -p review -C /s fork --skip-git-repo-check -c sandbox_mode="read-only" -c approval_policy="never" -c mcp_servers={} --json thread-parent -`,
+			},
+			{
+				name: "forked writable child with inherit sandbox omits sandbox_mode",
+				in: harness.HeadlessSpawn{
+					ForkOf:    "thread-parent",
+					Writable:  true,
+					Ephemeral: true,
+					Sandbox:   harness.SandboxInherit,
+					Workspace: "/w",
+					StateDir:  "/s",
+				},
+				want: `codex exec -C /w --add-dir /s fork --skip-git-repo-check -c approval_policy="never" --ephemeral --json thread-parent -`,
+			},
+		}
+		for _, tc := range codexCases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := strings.Join(cx.HeadlessArgv(tc.in), " ")
+				if got != tc.want {
+					t.Errorf("got  %s\nwant %s", got, tc.want)
+				}
+			})
+		}
+
+		// Claude 1-turn cross-model bridge fork retains --resume, --fork-session,
+		// --exclude-dynamic-system-prompt-sections, --settings guard hook, and dontAsk.
+		bridgeArgv := strings.Join(cl.HeadlessArgv(harness.HeadlessSpawn{
+			Seed:       true,
+			ForkOf:     "parent-uuid",
+			Session:    "bridge-uuid",
+			Model:      "claude-haiku-4-5",
+			Effort:     "low",
+			StateDir:   "/s",
+			Workspace:  "/w",
+			Writable:   true,
+			SystemFile: "/s/ignored.system.md",
+		}), " ")
+		for _, want := range []string{
+			"--model claude-haiku-4-5 --effort low",
+			"--resume parent-uuid --fork-session --session-id bridge-uuid",
+			"--exclude-dynamic-system-prompt-sections",
+			"--settings",
+			"--permission-mode dontAsk",
+			"Grep(//wf-seed-none/**) Glob(//wf-seed-none/**)",
+		} {
+			if !strings.Contains(bridgeArgv, want) {
+				t.Errorf("claude bridge argv lacks %q:\n%s", want, bridgeArgv)
+			}
+		}
+		if strings.Contains(bridgeArgv, "--append-system-prompt-file") {
+			t.Errorf("claude bridge argv must not pass --append-system-prompt-file:\n%s", bridgeArgv)
+		}
+		claudeFork := harness.HeadlessProfileFor("claude").Fork
+		if claudeFork == nil || len(claudeFork.ProbeArgs) != 0 {
+			t.Errorf("claude Fork.ProbeArgs = %+v, want empty", claudeFork)
+		}
+		codexFork := harness.HeadlessProfileFor("codex").Fork
+		if codexFork == nil || len(codexFork.ProbeArgs) != 3 || codexFork.ProbeArgs[0] != "exec" || codexFork.ProbeArgs[1] != "fork" || codexFork.ProbeArgs[2] != "--help" {
+			t.Errorf("codex Fork.ProbeArgs = %+v, want [exec fork --help]", codexFork)
+		}
+	})
 }
