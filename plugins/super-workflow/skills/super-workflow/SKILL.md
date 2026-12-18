@@ -1,0 +1,171 @@
+---
+name: super-workflow
+description: Use when writing or changing a Go super-workflow definition, adding a phase, diagnosing a workflow route or binding, reviewing the tests for a definition, or driving or resuming a super-workflow run.
+---
+
+# Author a super-workflow
+
+Design workflows around **10–15 coarse, goal-driven stages** with real agent autonomy
+instead of micro-choreographed handoffs. State the goal and what done looks like in
+prompts; reserve hard rules for machine contracts (typed JSON outputs, printed engine
+verbs), user-reserved decisions, or external side effects.
+
+1. Resolve the engine module using **Build a one-off** below. Read its `README.md`,
+   `examples/tour/def.go`, `examples/spawngraph/def.go`, and `examples/tour/sim_test.go`.
+   Use the same engine revision for the API reference, build, and verification.
+2. Put judgment in agents, execution in commands, decisions from typed values and declared
+   `Observes` in computes, and reserved human choices in gates. Keep live mid-run state in
+   the engine's SQLite `run.db`—never in external trackers (`bd`, GitHub, Jira). External
+   trackers belong only at workflow edges (reading launch context into parameters or
+   optional end-of-run/artifact marking such as `herdr-graph`).
+3. Validate agent submissions inline (`wf.Check`) when the data exists then, and route
+   late rejections (`wf.Reject`, `SendBack`, bounded `MaxVisits`) or unmet preconditions
+   (`failed --class blocked`) to bounded repair or advisory continuation rather than late
+   stop-gates after sunk work.
+4. Derive readiness, status lines, final report, and terminal outcome from **one pure
+   immutable `Compute` assessment** over typed facts (`OutputOf`, `Joined`, `GraphJoined`,
+   `Observes`). Never patch rendered prose on disk or re-parse reports in scripts.
+5. Run `Lint`, `LintExec`, `LintSound`, and `wftest` scripts/checks on realistic fixtures,
+   corroborating agent test claims with execution receipts:
+
+   ```sh
+   go test ./examples/tour ./examples/spawngraph -count=1
+   ```
+
+## Choose the right composition primitive
+
+| Workload | Primitive | Why |
+| --- | --- | --- |
+| Fixed compile-time stages or sub-lifecycle | `NewAgent` / `NewCommand` / `NewCompute` / `NewSub` | Explicit typed inputs, `wf.Yield` exits, and parent `Exits(...)` mapping. |
+| Flat homogeneous fan-out | `wf.Map` (`wf.NewMap`) | Same typed child template N times with independent items and no inter-item edges. |
+| Bounded dynamic sub-DAG | `wf.SpawnGraph` (`wf.NewSpawnGraph`) | Allowlisted `.Template`/`.Templates`, `GraphBounds` (`MaxNodes`, `MaxDepth`, `MaxExpandRounds`), pure `.OnNodeSettled` incremental DAG expansion, upstream-failure drop propagation, and `AllSettled`/`AllOK` joins (`wf.GraphJoined`) without global wave barriers or scratch JSON files. |
+
+## Extend one phase at a time
+
+Use states only for work with its own input or outcome, a recovery boundary, a separately
+checked effect, parallel workers, or a reserved human decision. Keep closely related
+judgments in one state. Use concrete structs, small capability-complete interfaces only at
+real seams, and explicit typed builder structs for reusable subgraphs (never package-global
+maps or adapter/harness name switches).
+
+Use Go structs/enums (`description:"..."`, `Enum.Describe`), `wf.PromptTemplate`, and
+`form.Of[G]`/`sink` typed values as the single source of truth—zero prose-parsing or ad-hoc
+scratch JSON state files. Trace every input to a producer on every reachable path,
+including retries, re-entry, and failed producers.
+
+| Need | Current API |
+| --- | --- |
+| Plain unconditional edge | `step.ThenTo(next, "receipt verified")` |
+| Unconditional edge with a write | `step.Then(step.To(next, "receipt recorded").With(effect))` |
+| Exhaustive enum verdict | `wf.RouteValue` for the whole output; `RouteCases(wf.Cases(...))` with a selector for a field. |
+| Inline or bounded repair | `wf.Checkf` on submission when evidence exists then; `wf.Reject` / `wf.RejectOf` or `SendBack(target, label, reasons, max, fallback)` for late judgments. Separate `wf.Unavailable` faults from completed negative results. |
+| Bounded recovery & preconditions | `wf.Attempts(n, exhausted)` (includes initial attempt), `wf.Retry`, `wf.RetryRoute(max, fn, candidates...)` for dynamic exhaustion routing, `wf.MaxVisits` for re-entry, and `OnFailures(..., wf.Blocked, wf.Unavailable, wf.Uncertain)` so agents can report `failed --class blocked`. Agent class-routed faults (such as `wf.Blocked` or `wf.Unavailable`) offer coordinator recovery by default before taking the failure edge; call `.NoRecovery()` on the retry policy to route immediately without a recovery offer. Transient aborts (`failed --class transient`) are classed `wf.Aborted`, distinct from check/precondition refusals (`wf.Refused`), so `OnClass(wf.Refused, ...)` and `OnClass(wf.Aborted, ...)` / `OnClassBackoff(wf.Aborted, ...)` route independently. |
+| Bounded dynamic sub-DAG | `wf.NewSpawnGraph[S](d, fn)` with `.Templates(...)`, `.Bounds(wf.GraphBounds{...})`, optional `.OnNodeSettled(...)`, `.Join(wf.AllSettled(), met, partial)`, read via `wf.GraphJoined(c, g)` + `wf.DecodeNodeResult`. |
+| Per-role capability hints | Add `wf.Writable()`, `wf.Network()`, `wf.Shell()`, or `wf.Browser()` to the agent state's `Dispatch(...)` (`wf.Writable()` also requests a writable headless launch). Read-only steps omit `wf.Writable()`. |
+| Optional path parameter | `d.Param("spec").OptionalPath(wf.WorkspaceRelative)` (or `wf.RunRelative`): absent or empty stays unset, non-empty validates/normalizes like `Path(base)`, and `PromptTemplate` binds it as an optional `Path`. |
+| Prior command, retry refusal, or child calibration | `wf.CommandOutputOf(c, cmd)` reads a prior `Command`'s `RunResult`; `wf.LastRefusal()` exposes prior attempt refusal reasons to retry prompts; `wf.ExampleChildResult(sub, val)` supplies a `Sub` child result override in calibration checks. |
+| Per-visit `SpawnGraph` concurrency | Set `wf.GraphSpec.Parallel` in the builder's returned spec. It does not change the definition hash; zero or less uses the builder's limit. |
+| Prompt text every unit of a step shares | `{{#shared}}` ... `{{/shared}}` in the step's typed template, so sibling children can read it from the provider's prompt cache. |
+| Zero-copy trajectory forking from an upstream agent | `wf.ForkFrom(upstream)` on `Agent.Dispatch(...)`, `Map.Dispatch(...)`, or `SpawnGraph.Dispatch(...)` so single-shot headless children fork `upstream`'s session trajectory (falling back to a fresh session when unavailable, mismatched, or retried); pair with `wf.Forked()` (`FORKED` flag in `PromptTemplate` for `{{#if FORKED}}...{{else}}...{{/if}}`) to omit redundant context when forked while keeping a complete fallback prompt. |
+| Per-model-class prompt guidance | Pass `wf.ModelClass()` to `PromptTemplate` (binds `MODEL_CLASS` as an Enum: `compact`, `standard`, `frontier`, `unknown`) and branch with `{{#if MODEL_CLASS is compact}}...{{/if}}`. |
+| Delivered result with work outstanding | `PartialWhen` on a success terminal; a child ending `Partial` settles `Accepted`. Read readiness at parent via `wf.ChildOutcome` or yielded fields. |
+| Usage attribution by phase or role | Call `.Labels(labels ...string)` on `Agent`, `Sub`, `Map`, `SpawnGraph`, or `Def` (`[a-z0-9][a-z0-9_-]*`; multiple calls accumulate). Units inherit the sorted deduplicated union of their own, their `Def`'s, and every ancestor spawner/definition's labels; the driving coordinator session is labeled `"coordinator"`. Totals print at run end and via `wf usage`. |
+
+Read [Workflow recovery, contracts, and verification](workflow-checks.md) for `SpawnGraph`
+composition, shared prompt parts, typed contracts, single immutable assessment design, write coordination, and
+verification checks.
+
+## Design for token and KV-cache efficiency
+
+Input re-reads and cache rewrites dominate multi-agent workflow cost, and turn count drives
+most of the variance. Design around **zero-copy tokens**: never ask an agent to re-emit
+content it just read, and offload mechanical work to `Command`/`Compute`.
+
+- **Zero-copy trajectory forking (`wf.ForkFrom` + `wf.Forked()`):** When a `Map` or
+  `SpawnGraph` fan-out needs agentic exploration of the same code or spec before branching,
+  run one terse, read-only explorer agent that opens only the shared files/diff and submits
+  a minimal done output (never summarizing what it read). Attach `wf.ForkFrom(explorer)` on
+  the downstream `Agent`, `Map`, or `SpawnGraph` so headless siblings fork that trajectory
+  (with an automatic 1-turn target-model bridge fork on cross-model fan-outs at
+  `>= DefaultForkMin` on Claude/Codex, and a clean fresh fallback elsewhere). Pair with
+  `wf.Forked()` (`{{#if FORKED}}...{{else}}...{{/if}}`) so forked children skip redundant
+  reads while fresh fallbacks remain self-contained.
+- **Static shared prefixes (`{{#shared}}` and `Command` bundles):** When the shared context
+  is computable ahead of time (diff, file list, spec), gather it in a `Command` and place
+  it in `{{#shared}}...{{/shared}}` ahead of all per-unit fields rather than spending an
+  explorer turn.
+
+| Use this | Avoid this |
+| --- | --- |
+| `{{#shared}}...{{/shared}}` ordered run -> wave -> unit, with unique IDs, timestamps, and lens names **after** it | Putting timestamps, unit IDs, scratch paths, or lens names ahead of shared prompt text |
+| `wf.ForkFrom` + `wf.Forked()` from a terse, read-only explorer scoped to what **every** sibling needs, with a complete fresh fallback | Broad "read everything" explorers (every sibling pays per-turn read rent), forking a writer's state, or requiring a fork hit for correctness |
+| A `Command` file bundle in `{{#shared}}` when the shared read set is computable | Paying an explorer or cross-model bridge to read files you already know, or letting a weak explorer narrate reasoning before strong siblings fork |
+| `Command` and `Compute` for deterministic work (tests, rebases, key dedupe, joins, report tables), routing to an `Agent` only on failure | Using an `Agent` to count rows, transcribe logs, restate inputs, or rebuild tables |
+| Typed minimal outputs (IDs, verdicts, artifact/commit refs) and one shared copy of large inputs | Duplicating goals/diffs across nested fields or asking a model to copy or re-emit content it read |
+| Bounded command output that spills large logs (>20K tokens) to a file with a short preview and path | Unbounded stdout in tool output, silent middle-truncation, or mid-step history edits |
+| Splitting long work at step boundaries with typed artifact handoffs | Single mega-units that trigger mid-session compaction (rewrites prefix and drops detail) |
+| Fixed model, effort, tools, and cwd across a session or forked wave | Changing tools, model, or effort mid-session, or mixing tool sets across siblings in one wave |
+| Low effort/tier first with escalation on a real automated check (tests/`wf.Check`); keep scouts and judges at full effort | Lowering effort on unchecked defect search (scouts/judges) or picking tiers by token price instead of cost per verified success |
+| 2–3 diverse review lenses, follow-up rounds scoped to changed files, and deterministic stop after a dry round | 9–10 default reviewers, re-reviewing unchanged artifacts, or adding an LLM judge just to decide when to stop |
+| Plain tools, free reasoning, and small typed JSON outputs; monitor cache writes and uncached tokens via `wf usage` | Output-compression wrappers, compact JSON substitutes, or trusting a high cache hit rate without checking uncached rewrites |
+
+## Build a one-off
+
+In a framework checkout, the module is `docs/proposals/go-api`. For an installed Claude Code
+plugin, use `${CLAUDE_PLUGIN_ROOT}/skills/super-workflow/verify-release.py`. In Codex, use
+`verify-release.py` beside the installed `SKILL.md` from the skill path reported by the
+harness. Run it with `python3`. It reports the verified release version, payload SHA-256
+digest, and absolute engine module path. Use its `--snapshot <new-absolute-directory>` for
+a retained or asset-backed run outside the installer cache, and point both the build and
+any runtime assets at that snapshot.
+
+Choose a writable run directory outside the user's repository unless they ask to use it,
+and confirm the authoring session, orchestrator, and workers can access it. Put your
+source in a `src` subdirectory and keep the binary, state, and Go cache alongside it. Read
+the engine's **Your own runner** section for a minimal `wf.MainWith` registration. Set
+`engine_module` and `engine_version` to the verified module path and release version (for a
+framework checkout, use the absolute checkout module path and `v0.0.0`):
+
+```sh
+export GOWORK=off GOTOOLCHAIN=local
+export GOCACHE="$(cd .. && pwd)/go-cache"
+mkdir -p "$GOCACHE"
+go version
+go mod init example.com/one-off
+go mod edit -go=1.26
+go mod edit -require="github.com/alepar/super-workflow/docs/proposals/go-api@$engine_version"
+go mod edit -replace="github.com/alepar/super-workflow/docs/proposals/go-api=$engine_module"
+GOFLAGS= go mod tidy
+GOFLAGS=-mod=readonly GOPROXY=off go build -o ../workflow .
+```
+
+Use a Go toolchain that satisfies the bundled `go.mod` (Go 1.26+).
+`go mod tidy` records the engine's dependencies, including SQLite, in the new
+module. It may download modules when the cache is cold. The build then uses
+the cached modules offline.
+
+## Drive the run
+
+Hand the binary, release version and payload digest, and absolute workspace and state paths
+to a separate orchestrating session (a graph with an agent step needs native subagents and
+delegation authorization). Start with `workflow run <definition> --run-id <id> --workspace
+<abs> --state-dir <abs>` for an unkeyed definition, adding any declared parameters. Keep
+stdout's run ID and stderr's bootstrap, including the exact re-entry command.
+
+- Call the printed `next` command unchanged; wait on the same tool invocation if it blocks.
+  On a spawn offer, start one native worker with the provided brief; the worker runs its
+  printed `prompt`, `validate`, `done`, or `failed` commands. Continue `next` as directed.
+- Settle coordinator-owned effects only when the workflow provides authority and evidence.
+  Relay reserved gates and person-owned effects to the person and use their decision.
+- To replace a coordinator session, hand the successor the same run ID, printed `next`
+  command, workspace, and state. An operator stop needs the engine's printed
+  `resume --operator --reason` command and an operator decision before work continues.
+- When the run ends, verify its status, delivered artifacts, and the grouped-by-label usage
+  summary (or inspect live or completed runs anytime with `workflow usage <run> [--json]` /
+  `wf usage [--run-id <id>] [--json]`). Keep the full run by default; only delete a run
+  directory after the user approves cleanup and delivered outputs are copied and verified
+  outside it.
+
+For the driving protocol and recovery commands, read `COORDINATOR.md` beside the engine
+module's `README.md`. For a rebuild, reuse the original verified snapshot or restore the
+exact release identity and point the Go replacement at its new absolute location first.
