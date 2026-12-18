@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.13.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.13.0`. GitHub installs use `plugin-v0.13.0`.
+
+### What changed
+
+- Antigravity CLI (`agy`) can run headless workflow children with `wf drive`. The adapter supports canonical headless model IDs, reasoning effort, stream token reports, and subscription-login checks.
+- The built-in launch uses Default mode for read-mostly children and Auto for writable children. It honors the headless sandbox option and passes tool rules through AGY settings. The driver treats a turn reporting denied actions as an error.
+- The engine checks the CLI version before login and again before spawning a child.
+
+### Upgrading
+
+- Install Antigravity CLI 1.6.0 or later to use the built-in headless adapter. Earlier releases had a concurrent conversation recovery defect.
+- Headless AGY model overrides use canonical CLI model IDs or `inherit`. Interactive subagent aliases remain available for interactive dispatch.
+
 ## v0.12.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
