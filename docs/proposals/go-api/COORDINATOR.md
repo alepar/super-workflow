@@ -84,9 +84,11 @@ harness's defaults apply, and a degraded `tiers` record says so. The bootstrap
 and `status` print the segment's resolution after the harness line, e.g.
 `models: strong=gpt-6.1-terra top=gpt-6.1-terra (--model-map all=gpt-6.1-terra)`
 or `models: light=haiku standard=sonnet (claude defaults)`.
-A harness that takes only some model values refuses any other: agy takes
-`inherit`, `flash_lite`, `flash` and `pro` (every agy tier defaults to
-`inherit`, the coordinator's own model), and a real model id is refused.
+A harness that takes only some model values refuses any other: interactive agy
+takes `inherit`, `flash_lite`, `flash` and `pro` (every agy tier defaults to
+`inherit`, the coordinator's own model), and a real model id is refused there
+(headless agy children take canonical model ids from `agy models` or `inherit`,
+and refuse those subagent aliases; section 4a).
 opencode takes none: its `task` tool has no model parameter, so every opencode
 unit runs on the coordinator's model, no tier resolves, and a `--model-map`
 (given or carried over) is not applied; one degraded `tiers` record per run or
@@ -522,7 +524,7 @@ coordinator, claude for a codex one; `run --family coord=harness`, or
 `--family other=harness` for every coordinator, changes it). With a tier
 (`wf.ModelTier`), the unit runs at that harness's model for the tier: "a top
 class subagent on codex" is `OnFamily(FamilyNamed("codex"))` plus
-`ModelTier(TierTop)`. Harnesses with a headless launch: claude and codex.
+`ModelTier(TierTop)`. Harnesses with a headless launch: claude, codex and agy.
 
 Such a unit's offer is one command, alone on its line:
 
@@ -536,22 +538,44 @@ other arguments. A harness rule that lets it run outside your sandbox
 matches that one command. Spawn needs no `cd`: it starts the child in the
 run's recorded workspace from any directory.
 
-`workflow spawn` starts the child harness's CLI (`codex exec`, `claude -p`)
+`workflow spawn` starts the child harness's CLI (`codex exec`, `claude -p`, `agy`)
 with the unit's brief on stdin, in its own process session, and prints
 `started <name> on <harness>: pid <n> ...`. The child is confined by its own
 CLI's protections only: a codex child runs in Codex's workspace-write sandbox
 rooted at the state dir, with approvals never; a claude child runs with
 `--permission-mode dontAsk` and an allow list of the engine's own binary, reads,
-and writes under the state dir (your own settings still apply). A unit of a
+and writes under the state dir (your own settings still apply); an agy child
+(requiring `agy` 1.6.0 or newer, checked via `agy --version` before login or
+launch) runs with `--no-server --new-project --sandbox --output-format stream-json`
+and `--settings` setting `"agentMode":""` so it runs in Default
+(`request-review`) mode rather than agy 1.5.7+'s Auto startup default
+(unallowed tool actions and commands are auto-denied without prompting, and any
+`denied_actions` turn is recorded as an error so `drive` does not restart it),
+allowing the engine's binary, reads, and `write_file`/`edit_file` under the
+state dir while denying workspace writes when the state dir is outside the
+workspace (`permissions.deny` overrides `permissions.allow` in agy, so when
+`--state-dir` sits inside `--workspace` those workspace-wide deny rules are
+omitted and `"agentMode":""` plus the state-dir allow rules confine writes to
+the state dir). A unit of a
 state its definition declares writable (`wf.Writable()`) changes the workspace:
 its codex child's sandbox is rooted at the workspace with the state dir as a
-second writable root, and its claude child runs with `--permission-mode auto`,
-where Claude's own classifier decides each tool call. The engine adds
+second writable root, its claude child runs with `--permission-mode auto`,
+where Claude's own classifier decides each tool call, and its agy child runs
+with `--mode auto` (omitting `"agentMode"` unless `--headless-sandbox read-only`
+forces read-mostly confinement, while still passing any `--headless-allow-tool`
+and `--headless-disallow-tool` rules via `--settings`). Headless agy children
+take canonical model ids from `agy models` (e.g. `gemini-4-hydrogen-low`,
+`gemini-4-neon-medium`, `gemini-4-carbon-high`) or `inherit` (which omits
+`--model`) via `--model-map agy.<tier>=<model>`, pass `--effort <effort>` when
+an effort is set (e.g. `--model-map agy.<tier>.effort=high`), and refuse
+interactive-only subagent aliases (`flash_lite`, `flash`, `pro`). The engine adds
 no containment. `run --headless-cmd harness=JSON-argv` replaces a harness's
 launch (placeholders `{workspace} {state} {run} {unit} {model} {effort}
 {session} {wf} {system}`; a launch that names `{system}` gets there the file
 of a prompt's shared part, and one that does not gets the whole prompt on
-stdin); `run --family-home harness=dir` gives it another login home;
+stdin); `run --family-home harness=dir` gives a harness with a login-home
+variable (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`) another login home (agy has none,
+so `--family-home agy=...` is refused);
 `run --child-env-drop NAME` (a trailing `*` matches a prefix) scrubs more of
 the environment; `run --child-handle-env NAME` starts each child with that
 variable set to a handle of its own, new at every start and shown as
@@ -561,10 +585,12 @@ drop the coordinator's own pane identity with `--child-env-drop` when you
 use it); `run --subscription-only` scrubs the variables that switch a
 child's CLI to metered billing (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
 `ANTHROPIC_PROFILE`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
-`CODEX_API_KEY`, `OPENAI_API_KEY`) and offers a child only when its harness's
+`CODEX_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+`AGY_ADC_AUTH`) and offers a child only when its harness's
 own login check proves a subscription: a claude child when `claude auth status`
-reports a claude.ai login, and a codex child when `codex login status` reports
-`Logged in using ChatGPT`. It fails closed for the rest: any harness whose login
+reports a claude.ai login, a codex child when `codex login status` reports
+`Logged in using ChatGPT`, and an agy child when `agy login --status` reports
+`Signed in as <account> (Google OAuth).`. It fails closed for the rest: any harness whose login
 check does not prove the login kind, and any harness started with your own `--headless-cmd`.
 `spawn` proves the login again in the child's own environment and starts the
 very program it checked, so a login that changed since the hand-out is refused

@@ -349,3 +349,31 @@ func TestHeadlessCodexSandboxAndProfileFlowToSpawn(t *testing.T) {
 		}
 	}
 }
+
+func TestHeadlessAgyInternalGuards(t *testing.T) {
+	hl := harness.HeadlessFor("agy")
+	if hl == nil || hl.HeadlessHome() != "" {
+		t.Fatalf("agy headless = %v, home = %q", hl, hl.HeadlessHome())
+	}
+	cfg := &HeadlessConfig{Homes: map[string]string{"agy": "/ignored"}}
+	if err := cfg.problem(); !errors.Is(err, ErrRejected) {
+		t.Errorf("HeadlessConfig{Homes[agy]}.problem() = %v, want ErrRejected", err)
+	}
+	env := childEnv([]string{"PATH=/bin", "ANTIGRAVITY_CONVERSATION_ID=c1", "ANTIGRAVITY_APP_DATA_DIR=/d"}, cfg, "agy", hl, "")
+	if !slices.Equal(env, []string{"PATH=/bin"}) {
+		t.Errorf("childEnv for agy = %v, want [PATH=/bin]", env)
+	}
+
+	// Headless vs interactive model resolution for agy.
+	mHeadless, _, err := resolveTiersFor("agy", []Tier{TierStrong}, map[string]string{"strong": "gemini-4-carbon-high"}, true)
+	if err != nil || mHeadless["strong"].Model != "gemini-4-carbon-high" {
+		t.Errorf("resolveTiersFor(agy, headless=true, canonical) = (%v, %v)", mHeadless, err)
+	}
+	if _, _, err := resolveTiersFor("agy", []Tier{TierStrong}, map[string]string{"strong": "flash"}, true); !errors.Is(err, errBadModelMap) {
+		t.Errorf("resolveTiersFor(agy, headless=true, flash) = %v, want errBadModelMap", err)
+	}
+	mInteractive, _, err := resolveTiers("agy", []Tier{TierStrong}, map[string]string{"strong": "flash"})
+	if err != nil || mInteractive["strong"].Model != "flash" {
+		t.Errorf("resolveTiers(agy, interactive, flash) = (%v, %v)", mInteractive, err)
+	}
+}

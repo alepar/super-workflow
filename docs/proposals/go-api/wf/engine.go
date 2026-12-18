@@ -351,6 +351,7 @@ type cycle struct {
 	// offers: even the first offer with it would cross the coordinator's
 	// output limit (unitsThatFit).
 	briefBare          bool
+	commandHarness     string
 	promptPresentation func(string, string) (string, error)
 	e                  *Engine
 	run                RunID

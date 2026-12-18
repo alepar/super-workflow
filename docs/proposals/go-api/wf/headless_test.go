@@ -72,6 +72,8 @@ func familyDefs() []wf.Registration {
 		{Def: drGateDef()},
 		{Def: clFamilyDef("family-codex-writable", wf.FamilyNamed("codex"), wf.TierTop, wf.Writable())},
 		{Def: clFamilyDef("family-claude-writable", wf.FamilyNamed("claude"), wf.TierTop, wf.Writable())},
+		{Def: clFamilyDef("family-agy", wf.FamilyNamed("agy"), wf.TierTop)},
+		{Def: clFamilyDef("family-agy-writable", wf.FamilyNamed("agy"), wf.TierTop, wf.Writable())},
 	}
 }
 
@@ -91,6 +93,13 @@ func fakeHeadlessMain() int {
 	name, args, dir := os.Getenv("WF_TEST_FAKE_NAME"), os.Args[1:], os.Getenv("WF_TEST_FAKE_DIR")
 	switch strings.Join(args, " ") {
 	case "--version":
+		if v := os.Getenv("WF_TEST_FAKE_VERSION"); v != "" {
+			if v == "fail" {
+				return 1
+			}
+			fmt.Println(v)
+			return 0
+		}
 		fmt.Println(name + " 9.9.9 (fake)")
 		return 0
 	case "login status":
@@ -119,6 +128,23 @@ func fakeHeadlessMain() int {
 		}
 		fmt.Printf("{\"loggedIn\": %v, \"authMethod\": %q}\n", os.Getenv("WF_TEST_FAKE_LOGIN") != "no", method)
 		return 0
+	case "login --status":
+		if dir != "" {
+			_ = os.WriteFile(filepath.Join(dir, "agy-login-checked"), []byte("1"), 0o600)
+		}
+		if os.Getenv("WF_TEST_FAKE_LOGIN") == "no" {
+			fmt.Fprintln(os.Stderr, "Not signed in.")
+			return 1
+		}
+		line := "Signed in as test@example.com (Google OAuth)."
+		if os.Getenv("WF_TEST_FAKE_LOGIN") == "api-key" {
+			line = "Signed in as test@example.com (ADC)."
+		}
+		if d := os.Getenv("WF_TEST_FAKE_LOGIN_DIR"); d != "" && must2(os.Getwd()) == d && os.Getenv("PWD") == d {
+			line = "Signed in as test@example.com (ADC)."
+		}
+		fmt.Println(line)
+		return 0
 	}
 	if len(args) > 2 && args[0] == "execpolicy" && args[1] == "check" {
 		return fakeExecpolicyCheck(args[2:], dir)
@@ -135,6 +161,9 @@ func fakeHeadlessMain() int {
 		if i := slices.Index(args, "--session-id"); i >= 0 && i+1 < len(args) {
 			os.Setenv("CLAUDE_CODE_SESSION_ID", args[i+1])
 		}
+	case "agy":
+		os.Setenv("ANTIGRAVITY_CONVERSATION_ID", fmt.Sprintf("agy-%d", os.Getpid()))
+		os.Setenv("ANTIGRAVITY_APP_DATA_DIR", filepath.Join(dir, "agy-data"))
 	}
 	if os.Getenv("WF_TEST_FAKE_MODE") == "exit-before" {
 		fmt.Print(os.Getenv("WF_TEST_FAKE_STREAM"))
@@ -149,7 +178,10 @@ func fakeHeadlessMain() int {
 		return fakeSingleShot(name, dir)
 	}
 	brief, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-	_, cmdline, _ := strings.Cut(strings.TrimSpace(brief), "&& ")
+	_, cmdline, hasChain := strings.Cut(strings.TrimSpace(brief), "&& ")
+	if !hasChain {
+		cmdline = strings.TrimPrefix(strings.TrimSpace(brief), "run: ")
+	}
 	words := strings.Fields(cmdline) // the brief's words carry no quoting in these fixtures
 	if len(words) < 2 {
 		fmt.Fprintln(os.Stderr, "fake: no command in the brief:", brief)
@@ -207,6 +239,9 @@ func fakeSingleShot(name, dir string) int {
 	b, _ := io.ReadAll(os.Stdin)
 	text := string(b)
 	_ = os.WriteFile(filepath.Join(dir, name+".stdin"), b, 0o600)
+	if s := os.Getenv("WF_TEST_FAKE_STREAM"); s != "" {
+		fmt.Print(s)
+	}
 	out := strings.Trim(regexp.MustCompile(`\S+/out/\S+`).FindString(text), "`'\".,")
 	m := regexp.MustCompile(`(?m)(\S+) (done r1 --claim [0-9a-f]+ --state-dir \S+)`).FindStringSubmatch(text)
 	if out == "" || m == nil {
@@ -279,7 +314,7 @@ func newHeadlessE2E(t *testing.T, coordinator string) *headlessE2E {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"codex", "claude"} {
+	for _, name := range []string{"codex", "claude", "agy"} {
 		script := fmt.Sprintf("#!/bin/sh\nWF_TEST_FAKE_HEADLESS=1 WF_TEST_FAKE_NAME=%s exec %q \"$@\"\n", name, bin)
 		if err := os.WriteFile(filepath.Join(e.fakes, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
@@ -1081,6 +1116,9 @@ func TestFamilyLint(t *testing.T) {
 	if ps := clFamilyDef("ok", wf.FamilyNamed("Claude-Code"), wf.TierTop).Lint(); len(ps) != 0 {
 		t.Errorf("an alias names its canonical harness: %v", ps)
 	}
+	if ps := clFamilyDef("ok-agy", wf.FamilyNamed("agy"), wf.TierTop).Lint(); len(ps) != 0 {
+		t.Errorf("FamilyNamed(agy) should pass Lint: %v", ps)
+	}
 }
 
 // A family naming the coordinator's own harness is an ordinary subagent at
@@ -1210,4 +1248,159 @@ func TestHeadlessFetchBoundAndNoReofferWhileStarting(t *testing.T) {
 	if err != nil || len(again) != 1 || again[0].Spawn == "" || !again[0].NotStarted {
 		t.Fatalf("once the child is gone, want the unit offered again as not started: %v %+v", err, again)
 	}
+}
+
+func TestHeadlessAgyEndToEndAndControls(t *testing.T) {
+	t.Run("family-home agy rejected at CLI and Engine.Run and never emits empty env key", func(t *testing.T) {
+		e := newHeadlessE2E(t, "claude")
+		code, _, er := e.call("run", "family-agy", "--run-id", "r-home", "--workspace", e.ws, "--family-home", "agy="+t.TempDir())
+		if code == 0 || !strings.Contains(er, "--family-home is not supported") {
+			t.Fatalf("want --family-home agy=... rejected, got code=%d stderr=%q", code, er)
+		}
+
+		d := clFamilyDef("agy-home-cfg", wf.FamilyNamed("agy"), wf.TierTop)
+		eng := wf.NewEngine(wf.MemJournal(), wf.NewAdapters(), wf.EngineOptions{
+			Defs:      []*wf.Def{d},
+			RunID:     "r1",
+			StateRoot: t.TempDir(),
+			Harness:   "claude",
+			Headless:  &wf.HeadlessConfig{Homes: map[string]string{"agy": t.TempDir()}},
+		}).(*wf.Engine)
+		if _, err := eng.Run(d, nil, nil); err == nil || !strings.Contains(err.Error(), "--family-home is not supported") {
+			t.Fatalf("Engine.Run with HeadlessConfig.Homes[agy] = %v, want rejection", err)
+		}
+	})
+
+	t.Run("model-map agy accepts canonical ids and rejects subagent aliases while interactive stays intact", func(t *testing.T) {
+		e := newHeadlessE2E(t, "claude")
+		code, _, er := e.call("run", "family-agy", "--run-id", "r-bad-alias", "--workspace", e.ws, "--model-map", "agy.top=flash_lite")
+		if code == 0 || !strings.Contains(er, "bad --model-map") || !strings.Contains(er, "flash_lite") {
+			t.Fatalf("want agy.top=flash_lite rejected, got code=%d stderr=%q", code, er)
+		}
+
+		t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "coord-leak-id")
+		t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "/leak/dir")
+		t.Setenv("GEMINI_API_KEY", "metered-key")
+		t.Setenv("GOOGLE_API_KEY", "metered-google-key")
+		t.Setenv("AGY_ADC_AUTH", "1")
+		// Reset CLAUDE markers to remain coordinator after setting ANTIGRAVITY_* (agy precedes claude in Detect).
+		e2 := newHeadlessE2E(t, "claude")
+		t.Setenv("GEMINI_API_KEY", "metered-key")
+		t.Setenv("GOOGLE_API_KEY", "metered-google-key")
+		t.Setenv("AGY_ADC_AUTH", "1")
+
+		e2.must("run", "family-other", "--run-id", "r1", "--workspace", e2.ws,
+			"--family", "claude=agy",
+			"--model-map", "agy.strong=gemini-4-carbon-high,agy.strong.effort=high",
+			"--subscription-only")
+		claim, _ := e2.offer("agy")
+		e2.must("spawn", "r1", "--claim", claim)
+		if j := e2.waitJournal(`"run_ended"`); !strings.Contains(j, `"Outcome":"success"`) {
+			t.Fatalf("agy cross-harness run did not succeed:\n%s", j)
+		}
+		argv, env := e2.fake("agy")
+		gotArgv := strings.Join(argv, " ")
+		for _, want := range []string{"--no-server --new-project", "--model gemini-4-carbon-high --effort high", "--sandbox", `"agentMode":""`, "--output-format stream-json"} {
+			if !strings.Contains(gotArgv, want) {
+				t.Errorf("agy argv lacks %q:\n%s", want, gotArgv)
+			}
+		}
+		for _, scrubbed := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID"} {
+			if envNamed(env, scrubbed) {
+				t.Errorf("agy child env leaked %s: %v", scrubbed, env)
+			}
+		}
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "=") {
+				t.Errorf("agy child env contains malformed empty-key entry %q", kv)
+			}
+		}
+	})
+
+	t.Run("version below 1.6.0 or unparseable is refused before login and launch", func(t *testing.T) {
+		for _, badVer := range []string{"1.5.31", "unparseable-dev"} {
+			e := newHeadlessE2E(t, "claude")
+			t.Setenv("WF_TEST_FAKE_VERSION", badVer)
+			e.must("run", "family-agy", "--run-id", "r1", "--workspace", e.ws)
+			if out := e.must("next", "r1", "--timeout", "2s"); strings.Contains(out, "spawn r1") {
+				t.Fatalf("agy %q should not be offered:\n%s", badVer, out)
+			}
+			if _, err := os.Stat(filepath.Join(e.fakes, "agy-login-checked")); err == nil {
+				t.Errorf("agy %q ran login --status despite failing CheckVersion", badVer)
+			}
+			j := e.journal()
+			if !strings.Contains(j, "agy 1.6.0 or newer is required") || !strings.Contains(j, `"Available":false`) {
+				t.Errorf("agy %q preflight journal lacks version refusal:\n%s", badVer, j)
+			}
+		}
+
+		// Spawn-time binding check: if preflight passed on 1.6.0 but PATH
+		// resolves to 1.5.31 at spawn time, spawn refuses before login/launch.
+		eSpawn := newHeadlessE2E(t, "claude")
+		t.Setenv("WF_TEST_FAKE_VERSION", "1.6.0")
+		eSpawn.must("run", "family-agy", "--run-id", "r1", "--workspace", eSpawn.ws, "--subscription-only")
+		claim, _ := eSpawn.offer("agy")
+		_ = os.Remove(filepath.Join(eSpawn.fakes, "agy-login-checked"))
+		t.Setenv("WF_TEST_FAKE_VERSION", "1.5.31")
+		code, _, er := eSpawn.call("spawn", "r1", "--claim", claim)
+		if code == 0 || !strings.Contains(er, "agy 1.6.0 or newer is required") {
+			t.Fatalf("spawn on downgraded agy 1.5.31: code=%d stderr=%q", code, er)
+		}
+		if _, err := os.Stat(filepath.Join(eSpawn.fakes, "agy-login-checked")); err == nil {
+			t.Errorf("spawn on downgraded agy 1.5.31 ran login --status despite failing CheckVersion")
+		}
+	})
+
+	t.Run("subscription-only refuses non-OAuth agy login", func(t *testing.T) {
+		t.Setenv("WF_TEST_FAKE_LOGIN", "api-key")
+		j := subscriptionOnlyRefusal(t, "claude", "family-agy")
+		if !strings.Contains(j, "not with a subscription") || strings.Contains(j, "--family-home agy=") {
+			t.Errorf("unexpected agy subscription refusal journal:\n%s", j)
+		}
+	})
+
+	t.Run("headless agy drive harvests stream usage and does not restart denied_actions", func(t *testing.T) {
+		e := newHeadlessE2E(t, "")
+		t.Setenv("WF_TEST_FAKE_MODE", "single")
+		t.Setenv("WF_TEST_FAKE_STREAM",
+			`{"event":"init","init":{"model":"gemini-4-neon-medium","permission_mode":"request-review"}}`+"\n"+
+				`{"event":"result","result":{"status":"SUCCESS","response":"Done.","num_turns":2,"usage":{"input_tokens":400,"output_tokens":120,"thinking_tokens":30,"cache_read_tokens":1000,"total_tokens":520}}}`+"\n")
+		e.must("run", "family-none", "--run-id", "r1", "--workspace", e.ws, "--headless", "agy", "--model-map", "agy.top=gemini-4-neon-medium")
+		e.must("drive", "r1", "--poll", "20ms")
+		stdinBytes, err := os.ReadFile(filepath.Join(e.fakes, "agy.stdin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(stdinBytes), "cd "+e.ws+" && ") {
+			t.Errorf("agy single-shot prompt must use unchained workflow commands, got:\n%s", stdinBytes)
+		}
+		usageJSON := e.must("usage", "r1", "--json")
+		var rep wf.UsageReport
+		if err := json.Unmarshal([]byte(usageJSON), &rep); err != nil {
+			t.Fatalf("unmarshal wf usage --json: %v\n%s", err, usageJSON)
+		}
+		if rep.Total.InputTokens != 400 || rep.Total.OutputTokens != 120 || rep.Total.CacheReadTokens != 1000 || rep.Total.ReasoningTokens != 30 || rep.Total.TotalTokens != 520 || rep.Total.CostReported {
+			t.Errorf("wf usage total = %+v", rep.Total)
+		}
+		if len(rep.Units) != 1 || rep.Units[0].Harness != "agy" || rep.Units[0].Model != "gemini-4-neon-medium" {
+			t.Errorf("wf usage units = %+v", rep.Units)
+		}
+
+		// A turn ending with status SUCCESS + denied_actions maps to
+		// HeadlessEndError, so `wf drive` stops for a person (exit 10) instead
+		// of auto-restarting into a permission-denial loop.
+		eDenied := newHeadlessE2E(t, "")
+		t.Setenv("WF_TEST_FAKE_MODE", "exit-before")
+		t.Setenv("WF_TEST_FAKE_STREAM",
+			`{"event":"init","init":{"model":"gemini-4-neon-medium"}}`+"\n"+
+				`{"event":"result","result":{"status":"SUCCESS","denied_actions":[{"action":"write_file","display_name":"write_file(/w/x.go)"}]}}`+"\n")
+		eDenied.must("run", "family-none", "--run-id", "r1", "--workspace", eDenied.ws, "--headless", "agy")
+		code, out, er := eDenied.call("drive", "r1", "--poll", "20ms")
+		if code != 10 {
+			t.Fatalf("drive on denied_actions exited %d (want 10 waiting on recovery):\nout=%s\nerr=%s", code, out, er)
+		}
+		if !strings.Contains(out+er, "denied: write_file(/w/x.go)") {
+			t.Errorf("drive output lacks denied_actions detail:\nout=%s\nerr=%s", out, er)
+		}
+	})
 }

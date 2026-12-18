@@ -200,10 +200,25 @@ type HeadlessProfile struct {
 	// Fork is set when HeadlessArgv can start children as copies of a seed
 	// session. nil: every child of this harness starts a session of its own.
 	Fork *HeadlessFork
+	// CheckModel, when set, checks a --model-map value for headless children
+	// of this harness in place of ModelChecker (used when headless CLI model
+	// names differ from interactive subagent tier aliases).
+	CheckModel func(model string) error
+	// CheckVersion, when set, validates `<bin> --version` stdout and exit
+	// status before login checks or headless child launches.
+	CheckVersion func(out []byte, exit int) error
 }
 
 // headlessProfiles are the registered profiles by canonical harness name.
 var headlessProfiles = map[string]HeadlessProfile{
+	"agy": {
+		Billing:           []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH"},
+		SubscriptionLogin: agySubscriptionLogin,
+		Read:              agyHeadlessRead,
+		ReadTail:          agyHeadlessReadTail,
+		CheckModel:        agyHeadlessCheckModel,
+		CheckVersion:      agyCheckVersion,
+	},
 	"claude": {
 		Billing: []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"},
 		SubscriptionLogin: func(out []byte, exit int) bool {
@@ -331,7 +346,9 @@ func HeadlessReserved() []string {
 	out := append(HeadlessScrub(), HeadlessBilling()...)
 	for _, a := range registry {
 		if h, ok := a.(Headless); ok {
-			out = append(out, h.HeadlessHome())
+			if home := h.HeadlessHome(); home != "" {
+				out = append(out, home)
+			}
 		}
 	}
 	return out
@@ -573,7 +590,7 @@ func (claude) HeadlessLogin() ([]string, func([]byte, int) bool) {
 	}
 }
 
-var _ = []Headless{claude{}, codex{}}
+var _ = []Headless{claude{}, codex{}, agy{}}
 
 // ScrubbedEnv is environ without the entries whose name matches one of
 // names (a trailing * matches a prefix).

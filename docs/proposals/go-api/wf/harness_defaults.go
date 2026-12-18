@@ -141,11 +141,15 @@ func collectTiers(def *Def) []Tier {
 // gives one. A "<tier>.effort" value outside dispatchEfforts and
 // EffortHarnessDefault is an error, returned before anything is resolved.
 func resolveTiers(harness string, tiers []Tier, modelMap map[string]string) (models map[string]TierModel, unresolved []Tier, err error) {
+	return resolveTiersFor(harness, tiers, modelMap, false)
+}
+
+func resolveTiersFor(harness string, tiers []Tier, modelMap map[string]string, headless bool) (models map[string]TierModel, unresolved []Tier, err error) {
 	modelMap = ownKeys(modelMap) // keys qualified with a harness are its children's (keysFor)
 	if err := checkEfforts(modelMap); err != nil {
 		return nil, nil, err
 	}
-	if err := checkModelValues(harness, modelMap); err != nil {
+	if err := checkModelValues(harness, modelMap, headless); err != nil {
 		return nil, nil, err
 	}
 	models = map[string]TierModel{}
@@ -215,13 +219,21 @@ func checkEfforts(modelMap map[string]string) error {
 // that starts or binds the segment: no verb entry guesses a harness for it.
 // ".effort" values are efforts (checkEfforts). A harness without a checker,
 // or none named, takes any value.
-func checkModelValues(h string, modelMap map[string]string) error {
+func checkModelValues(h string, modelMap map[string]string, headless ...bool) error {
 	if h == "" {
 		return nil
 	}
-	mc, ok := harness.For(normalizeHarness(h)).(harness.ModelChecker)
-	if !ok {
-		return nil
+	norm := normalizeHarness(h)
+	var check func(string) error
+	if len(headless) > 0 && headless[0] {
+		check = harness.HeadlessProfileFor(norm).CheckModel
+	}
+	if check == nil {
+		mc, ok := harness.For(norm).(harness.ModelChecker)
+		if !ok {
+			return nil
+		}
+		check = mc.CheckModel
 	}
 	keys := make([]string, 0, len(modelMap))
 	for k := range modelMap {
@@ -232,7 +244,7 @@ func checkModelValues(h string, modelMap map[string]string) error {
 		if strings.HasSuffix(k, effortKeySuffix) {
 			continue
 		}
-		if err := mc.CheckModel(modelMap[k]); err != nil {
+		if err := check(modelMap[k]); err != nil {
 			return fmt.Errorf("%w: %s=%s: %v", errBadModelMap, k, modelMap[k], err)
 		}
 	}

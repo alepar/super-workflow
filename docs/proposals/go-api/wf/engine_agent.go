@@ -742,7 +742,7 @@ func (c *cycle) resolveDynamicNodeTier(in *instance, d DispatchHints, coord stri
 	if target == "" {
 		return d
 	}
-	if resolved, _, err := resolveTiers(target, []Tier{d.Tier}, modelMap); err == nil {
+	if resolved, _, err := resolveTiersFor(target, []Tier{d.Tier}, modelMap, d.Family != ""); err == nil {
 		if tm, ok := resolved[string(d.Tier)]; ok {
 			d.Model = tm.Model
 			if d.Effort == "" && tm.Effort != "" {

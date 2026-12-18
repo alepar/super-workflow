@@ -36,6 +36,9 @@ func (c *cycle) verbLine(verb string, args ...string) string {
 }
 
 func (c *cycle) commandLine(command string) string {
+	if c.commandHarness != "" {
+		return workspaceCommand(c.commandHarness, c.workspace(), command)
+	}
 	return c.e.workspaceCommand(c.workspace(), command)
 }
 

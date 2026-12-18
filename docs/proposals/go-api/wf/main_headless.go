@@ -41,8 +41,12 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 	fs.Func("family-home", "harness=dir: the login home a child harness runs with (CODEX_HOME, CLAUDE_CONFIG_DIR); unset, it inherits yours; repeatable", func(v string) error {
 		h, dir, ok := cutKV(v)
 		h = normalizeHarness(h)
-		if !ok || harness.HeadlessFor(h) == nil || !filepath.IsAbs(dir) {
+		hl := harness.HeadlessFor(h)
+		if !ok || hl == nil || !filepath.IsAbs(dir) {
 			return fmt.Errorf("want harness=absolute-dir for a harness with a headless launch, got %q", v)
+		}
+		if hl.HeadlessHome() == "" {
+			return fmt.Errorf("harness %s has no login home environment variable (--family-home is not supported)", h)
 		}
 		if f.headless.Homes == nil {
 			f.headless.Homes = map[string]string{}
@@ -239,14 +243,27 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 		d.Available, d.Version = true, "custom launch "+argv[0]
 		return d
 	}
-	if out, code := runCheck([]string{bin, "--version"}, env); code == 0 {
-		d.Version, _, _ = strings.Cut(strings.TrimSpace(string(out)), "\n")
+	verOut, verCode := runCheck([]string{bin, "--version"}, env)
+	if verCode == 0 {
+		d.Version, _, _ = strings.Cut(strings.TrimSpace(string(verOut)), "\n")
+	}
+	if checkVer := harness.HeadlessProfileFor(child).CheckVersion; checkVer != nil {
+		if err := checkVer(verOut, verCode); err != nil {
+			d.Why = err.Error()
+			d.Fix = fmt.Sprintf("upgrade the %s CLI, or pass run --family-bin %s=<path> to a supported binary", child, child)
+			return d
+		}
 	}
 	login, ok := harness.HeadlessLoginArgv(hl, bin)
 	ran := strings.Join(login, " ")
 	out, code := runCheckCombinedIn(login, env, "")
 	if !ok(out, code) {
-		d.Why, d.Fix = fmt.Sprintf("%s is not logged in (%s exited %d)", child, ran, code), fmt.Sprintf("log in to %s yourself (its own login command), or pass run --family-home %s=<its login home>", child, child)
+		d.Why = fmt.Sprintf("%s is not logged in (%s exited %d)", child, ran, code)
+		if hl.HeadlessHome() != "" {
+			d.Fix = fmt.Sprintf("log in to %s yourself (its own login command), or pass run --family-home %s=<its login home>", child, child)
+		} else {
+			d.Fix = fmt.Sprintf("log in to %s yourself (its own login command)", child)
+		}
 		return d
 	}
 	if subscriptionOnly {
@@ -259,7 +276,11 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 			return d
 		case !proves(out, code):
 			d.Why = fmt.Sprintf("%s is logged in, but not with a subscription (%s), and the run asked for --subscription-only", child, ran)
-			d.Fix = fmt.Sprintf("log in to %s with your subscription, pass run --family-home %s=<a login home that is>, or start the run with --subscription-only=false", child, child)
+			if hl.HeadlessHome() != "" {
+				d.Fix = fmt.Sprintf("log in to %s with your subscription, pass run --family-home %s=<a login home that is>, or start the run with --subscription-only=false", child, child)
+			} else {
+				d.Fix = fmt.Sprintf("log in to %s with your subscription, or start the run with --subscription-only=false", child)
+			}
 			return d
 		}
 	}

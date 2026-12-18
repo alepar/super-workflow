@@ -63,6 +63,7 @@ docs/proposals/go-api/git/writable.go
 docs/proposals/go-api/go.mod
 docs/proposals/go-api/go.sum
 docs/proposals/go-api/harness/agy.go
+docs/proposals/go-api/harness/agy_headless.go
 docs/proposals/go-api/harness/agy_identity.go
 docs/proposals/go-api/harness/agy_transcript.go
 docs/proposals/go-api/harness/agytest/agytest.go

@@ -207,7 +207,14 @@ func agyCaller(env Env) Caller {
 	c := Caller{Harness: "agy", FromEnv: true}
 	own := env("ANTIGRAVITY_CONVERSATION_ID")
 	root := agyRoot(env)
-	if !agyValidID(own) || root == "" {
+	if !agyValidID(own) {
+		return c
+	}
+	if kid, ok := headlessChild(c, own, env); ok {
+		kid.Root = root
+		return kid
+	}
+	if root == "" {
 		return c
 	}
 	first, ok := agyFirstStep(agyTranscript(root, own))

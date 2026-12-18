@@ -306,9 +306,16 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if dir == "" {
 			dir = c.e.opts.StateRoot
 		}
+		verifiedVer, err := versionLaunch(c.headless(), target, hl, env, dir, c.e.opts.HeadlessProcess != nil)
+		if err != nil {
+			return fmt.Errorf("%w: spawn: %v", ErrRejected, err)
+		}
 		verified, err := subscriptionLaunch(c.headless(), target, hl, env, dir)
 		if err != nil {
 			return fmt.Errorf("%w: spawn: %v", ErrRejected, err)
+		}
+		if verified == "" {
+			verified = verifiedVer
 		}
 		d := c.dispatchForOffer(in, u, claim)
 		errLog := u.errLogOf(claim)
@@ -324,6 +331,8 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			return fmt.Errorf("spawn: create the child log directory: %w", err)
 		}
 		started := HeadlessStartedData{Handle: handle, Name: u.Name, Claim: claim, Harness: target, Session: session, ErrLog: errLog, Out: outFile, Status: statusFile}
+		c.commandHarness = target
+		defer func() { c.commandHarness = "" }()
 		brief := c.brief(claim)
 		systemFile, forkOf := "", ""
 		// The part of the prompt the definition declared common to the
@@ -551,6 +560,47 @@ func subscriptionLaunch(cfg *HeadlessConfig, target string, hl harness.Headless,
 // loginCheck runs a login check (a var: a test seam).
 var loginCheck = runCheckCombinedIn
 
+// versionCheck runs `<bin> --version` capturing stdout (a var: a test seam).
+var versionCheck = runCheckIn
+
+// versionLaunch enforces HeadlessProfile.CheckVersion at spawn time before
+// login checks or process start, returning the resolved executable path whose
+// version passed so argv[0] is pinned to that binary. Custom --headless-cmd
+// launches take no harness --version check; in-memory HeadlessProcess test
+// doubles with no binary on PATH skip only when --subscription-only is false.
+func versionLaunch(cfg *HeadlessConfig, target string, hl harness.Headless, env []string, dir string, customProc bool) (string, error) {
+	if cfg.customCmd(target) != nil {
+		return "", nil
+	}
+	checkVer := harness.HeadlessProfileFor(target).CheckVersion
+	if checkVer == nil {
+		return "", nil
+	}
+	launch := hl.HeadlessArgv(cfg.applySpawn(target, harness.HeadlessSpawn{}))
+	if len(launch) == 0 {
+		return "", nil
+	}
+	prog := launch[0]
+	if b := cfg.bin(target); b != "" {
+		prog = b
+	}
+	bin := executableOn(envValue(env, "PATH"), prog)
+	if bin == "" {
+		if customProc && (cfg == nil || !cfg.SubscriptionOnly) {
+			return "", nil
+		}
+		if filepath.IsAbs(prog) {
+			return "", fmt.Errorf("%s is not an executable file, so its version cannot be checked", prog)
+		}
+		return "", fmt.Errorf("%s is not on the child's PATH, so its version cannot be checked", prog)
+	}
+	out, code := versionCheck([]string{bin, "--version"}, env, dir)
+	if err := checkVer(out, code); err != nil {
+		return "", err
+	}
+	return bin, nil
+}
+
 // executableOn is the absolute path of name when name is an absolute path to
 // an executable file, or of the first executable file named name in the
 // absolute directories of the PATH value path when name is a bare name; ""
@@ -597,7 +647,9 @@ func childEnv(environ []string, cfg *HeadlessConfig, target string, hl harness.H
 	}
 	env := harness.ScrubbedEnv(environ, drop)
 	if cfg != nil && cfg.Homes[target] != "" {
-		env = append(harness.ScrubbedEnv(env, []string{hl.HeadlessHome()}), hl.HeadlessHome()+"="+cfg.Homes[target])
+		if home := hl.HeadlessHome(); home != "" {
+			env = append(harness.ScrubbedEnv(env, []string{home}), home+"="+cfg.Homes[target])
+		}
 	}
 	if cfg != nil && cfg.HandleEnv != "" && handle != "" {
 		env = append(env, cfg.HandleEnv+"="+handle)

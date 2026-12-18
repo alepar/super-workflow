@@ -99,6 +99,15 @@ func (cfg *HeadlessConfig) problem() error {
 			return fmt.Errorf("%w: %v", ErrRejected, err)
 		}
 	}
+	for _, h := range slices.Sorted(maps.Keys(cfg.Homes)) {
+		if cfg.Homes[h] == "" {
+			continue
+		}
+		norm := normalizeHarness(h)
+		if hl := harness.HeadlessFor(norm); hl != nil && hl.HeadlessHome() == "" {
+			return fmt.Errorf("%w: harness %s has no login home environment variable (--family-home is not supported)", ErrRejected, norm)
+		}
+	}
 	if cfg.HandleEnv == "" {
 		return nil
 	}
@@ -363,7 +372,7 @@ func childTables(def *Def, coord string, modelMap map[string]string, cfg *Headle
 	out := map[string]SegmentModels{}
 	for t, tiers := range targets {
 		own := keysFor(modelMap, t)
-		resolved, _, err := resolveTiers(t, tiers, own)
+		resolved, _, err := resolveTiersFor(t, tiers, own, true)
 		if err != nil {
 			return nil, fmt.Errorf("%s children: %w", t, err)
 		}
