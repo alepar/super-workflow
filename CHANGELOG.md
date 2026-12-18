@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.14.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.14.0`. GitHub installs use `plugin-v0.14.0`.
+
+### What changed
+
+- Codex headless launches can copy a shared-prompt seed using `codex exec fork`. The engine checks for CLI support and starts fresh children when the command is unavailable.
+- `wf.ForkFrom(upstream)` lets agents, maps, and spawn graphs reuse an exited upstream agent's conversation on a compatible headless harness. For cross-model fan-outs, a one-turn bridge can warm the target model's prompt cache before siblings fork from it.
+- `wf.Forked()` exposes a prompt flag for children with inherited upstream context. Prompt authors can omit repeated context while retaining a complete prompt for fresh sessions.
+- Usage accounting subtracts inherited cumulative tokens or costs from forked launches and preserves the baseline across an interrupted spawn.
+
+### Upgrading
+
+- Use v0.14.0 or later to drive and replay runs recording trajectory forks. The SQLite fold cache is rebuilt using the new schema. Adding `ForkFrom` or `Forked` can change the workflow definition hash, so verify adoption before switching a held run to a changed workflow.
+
 ## v0.13.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
