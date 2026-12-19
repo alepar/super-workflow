@@ -1062,7 +1062,7 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 		}
 	})
 
-	t.Run("claude_writable_forks_with_shared_inline_and_cost_delta_while_codex_writable_falls_back_fresh", func(t *testing.T) {
+	t.Run("claude_and_codex_writable_fork_with_shared_inline_and_cost_delta", func(t *testing.T) {
 		assets := t.TempDir()
 		const tmpl = "{{#shared}}\nSHARED-IMPLEMENTER-SPEC\n\n{{@contract}}\n{{/shared}}\n\n{{#if FORKED}}\nFORKED-FIX\n{{else}}\nFRESH-IMPL\n{{/if}}\n\n{{@submission}}\n"
 		if err := os.WriteFile(filepath.Join(assets, "impl.tmpl.md"), []byte(tmpl), 0o600); err != nil {
@@ -1157,13 +1157,13 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 			t.Fatalf("claude forked retry CostUSD = %v (reported=%v), want 0.30", clUsage.Total.CostUSD, clUsage.Total.CostReported)
 		}
 
-		// Codex WritableFork == false: attempt 2 falls back cleanly to a fresh session while still escalating effort low -> medium!
+		// Codex WritableFork == true: attempt 2 forks attempt 1 at medium effort with -C ws --add-dir state and FORKED=true!
 		cxProc, _, _ := runWritable("codex", "claude")
-		if slices.Contains(cxProc.argvs[1], "fork") || !slices.Contains(cxProc.argvs[1], "model_reasoning_effort=medium") {
-			t.Fatalf("codex writable attempt 2 argv = %q, want fresh launch at medium effort", cxProc.argvs[1])
+		if !slices.Contains(cxProc.argvs[1], "fork") || !slices.Contains(cxProc.argvs[1], "cx-w-1") || !slices.Contains(cxProc.argvs[1], "--add-dir") || !slices.Contains(cxProc.argvs[1], "model_reasoning_effort=medium") {
+			t.Fatalf("codex writable attempt 2 argv = %q, want writable fork of cx-w-1 at medium effort", cxProc.argvs[1])
 		}
-		if !strings.Contains(cxProc.stdins[1], "FRESH-IMPL") || strings.Contains(cxProc.stdins[1], "resumes a forked copy") {
-			t.Fatalf("codex writable fresh fallback stdin rendered FORKED=true:\n%s", cxProc.stdins[1])
+		if !strings.Contains(cxProc.stdins[1], "SHARED-IMPLEMENTER-SPEC") || !strings.Contains(cxProc.stdins[1], "FORKED-FIX") || !strings.Contains(cxProc.stdins[1], "resumes a forked copy") {
+			t.Fatalf("codex writable forked retry stdin missing #shared or FORKED=true:\n%s", cxProc.stdins[1])
 		}
 	})
 

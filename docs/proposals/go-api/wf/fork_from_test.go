@@ -988,7 +988,7 @@ func TestForkFromGracefulFallbacks(t *testing.T) {
 			}
 		}
 
-		// 2. Codex Writable child (WritableFork=false) vs Home mismatch -> both launch fresh with FORKED=false.
+		// 2. Codex Writable child (WritableFork=true) forks with -C ws --add-dir state; Home mismatch falls back to fresh.
 		for _, writable := range []bool{true, false} {
 			d := wf.New("ff-cx-fb")
 			scout := wf.NewAgent[ffScout, ffOut](d)
@@ -1034,8 +1034,12 @@ func TestForkFromGracefulFallbacks(t *testing.T) {
 			_, _ = e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"s"}`)})
 			ins, _ = e.HandOutAs(run, 1, co)
 			res, err := e.SpawnWith(run, ins[0].Claim, co, env2, wf.SpawnOptions{SingleShot: true})
-			if err != nil || res.ForkOf != "" || slices.Contains(proc.argvs[1], "fork") || !strings.Contains(proc.stdins[1], "FRESH") {
-				t.Fatalf("writable=%v fallback failed: res=%+v err=%v argv=%q stdin=%s", writable, res, err, proc.argvs[1], proc.stdins[1])
+			if writable {
+				if err != nil || res.ForkOf != "cx-s1" || !slices.Contains(proc.argvs[1], "fork") || !slices.Contains(proc.argvs[1], ws) || !slices.Contains(proc.argvs[1], "--add-dir") || !strings.Contains(proc.stdins[1], "FORKED") {
+					t.Fatalf("codex writable fork failed: res=%+v err=%v argv=%q stdin=%s", res, err, proc.argvs[1], proc.stdins[1])
+				}
+			} else if err != nil || res.ForkOf != "" || slices.Contains(proc.argvs[1], "fork") || !strings.Contains(proc.stdins[1], "FRESH") {
+				t.Fatalf("home mismatch fallback failed: res=%+v err=%v argv=%q stdin=%s", res, err, proc.argvs[1], proc.stdins[1])
 			}
 		}
 

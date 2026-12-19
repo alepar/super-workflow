@@ -289,7 +289,7 @@ var headlessProfiles = map[string]HeadlessProfile{
 			BridgePrompt:         codexBridgePrompt,
 			BridgeOK:             codexSeedOK,
 			CrossModel:           true,
-			WritableFork:         false,
+			WritableFork:         true,
 			CumulativeForkTokens: true,
 			CumulativeForkCost:   false,
 		},
