@@ -718,7 +718,9 @@ func (r runtime) Restore(req wf.RestoreRequest, raw json.RawMessage) error {
 		defer cleanup()
 		source = repo
 	}
-	if _, err := r.must(req.Workspace, "fetch", "--no-tags", source, "+refs/*:refs/*"); err != nil {
+	// git init leaves an unborn HEAD on init.defaultBranch (master when unset);
+	// allow fetching that ref before HEAD is set from the checkpoint below.
+	if _, err := r.must(req.Workspace, "fetch", "--no-tags", "--update-head-ok", source, "+refs/*:refs/*"); err != nil {
 		return err
 	}
 	if meta.Version == 3 {

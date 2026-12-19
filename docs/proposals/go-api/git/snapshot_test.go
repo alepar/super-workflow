@@ -1,6 +1,7 @@
 package git_test
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -839,5 +840,133 @@ func TestSnapshotObjectsRefuseARacingRepack(t *testing.T) {
 	}}})
 	if err == nil || !strings.Contains(err.Error(), "objects changed during capture") {
 		t.Fatalf("a racing repack = %v", err)
+	}
+}
+
+// copyStore is a SnapshotStore that copies non-skipped files into Directory/rel,
+// matching how a version-3 checkpoint materializes its object directory for Restore.
+type copyStore struct{ dir string }
+
+func (s copyStore) PutDir(rel, src string, skip func(string) bool) error {
+	dst := filepath.Join(s.dir, rel)
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p != src && skip != nil && skip(d.Name()) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		sub, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		out := filepath.Join(dst, sub)
+		if d.IsDir() {
+			return os.MkdirAll(out, 0o700)
+		}
+		body, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(out), 0o700); err != nil {
+			return err
+		}
+		return os.WriteFile(out, body, 0o600)
+	})
+}
+
+// Restore initializes a fresh workspace with git init before fetching all refs
+// from the checkpoint. When the captured repository has a branch matching git
+// init's default branch (master by default, or init.defaultBranch such as main),
+// fetching +refs/*:refs/* must still succeed and leave HEAD and the branch intact.
+func TestSnapshotRestoreMatchesInitDefaultBranch(t *testing.T) {
+	for _, branch := range []string{"master", "main"} {
+		for _, mode := range []string{"bundle", "store"} {
+			t.Run(branch+"/"+mode, func(t *testing.T) {
+				_ = newRepo(t)
+				// Restore strips GIT_CONFIG_* variables via IsolatedGit, so write
+				// init.defaultBranch to $HOME/.gitconfig where both the fixture's
+				// git init and Restore's git init read it.
+				gitconfig := filepath.Join(os.Getenv("HOME"), ".gitconfig")
+				t.Setenv("GIT_CONFIG_GLOBAL", gitconfig)
+				repo, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				sh(t, repo, "config", "--file", gitconfig, "init.defaultBranch", branch)
+				sh(t, repo, "init", "-q")
+				if got := sh(t, repo, "branch", "--show-current"); got != branch {
+					t.Fatalf("source init branch = %q, want %q", got, branch)
+				}
+				writeFile(t, repo, "a.txt", "committed\n")
+				sh(t, repo, "add", "a.txt")
+				sh(t, repo, "commit", "-q", "-m", "first")
+				head := sh(t, repo, "rev-parse", "HEAD")
+				writeFile(t, repo, "a.txt", "staged\n")
+				sh(t, repo, "add", "a.txt")
+				writeFile(t, repo, "a.txt", "dirty\n")
+				before := sh(t, repo, "status", "--porcelain")
+
+				s := rt().(wf.WorldSnapshotter)
+				cp := t.TempDir()
+				req := wf.SnapshotRequest{Workspace: repo, Directory: cp}
+				if mode == "store" {
+					req.Store = copyStore{cp}
+				}
+				raw, err := s.Snapshot(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				restored := filepath.Join(t.TempDir(), "restored")
+				if err := s.Restore(wf.RestoreRequest{Workspace: restored, Directory: cp}, raw); err != nil {
+					t.Fatal(err)
+				}
+				if got := sh(t, restored, "branch", "--show-current"); got != branch {
+					t.Fatalf("restored branch = %q, want %q", got, branch)
+				}
+				if got := sh(t, restored, "rev-parse", "HEAD"); got != head {
+					t.Fatalf("restored HEAD = %q, want %q", got, head)
+				}
+				if got := sh(t, restored, "status", "--porcelain"); got != before {
+					t.Fatalf("restored status = %q, want %q", got, before)
+				}
+				if got := sh(t, restored, "show", ":a.txt"); got != "staged" {
+					t.Fatalf("restored staged a.txt = %q, want staged", got)
+				}
+				if body, err := os.ReadFile(filepath.Join(restored, "a.txt")); err != nil || string(body) != "dirty\n" {
+					t.Fatalf("restored worktree a.txt = %q, %v; want dirty", body, err)
+				}
+
+				// Also verify detached HEAD when init.defaultBranch exists at a newer tip.
+				sh(t, repo, "commit", "-q", "-a", "-m", "second")
+				tip := sh(t, repo, "rev-parse", "HEAD")
+				sh(t, repo, "checkout", "-q", "--detach", head)
+				cpDetached := t.TempDir()
+				reqDetached := wf.SnapshotRequest{Workspace: repo, Directory: cpDetached}
+				if mode == "store" {
+					reqDetached.Store = copyStore{cpDetached}
+				}
+				rawDetached, err := s.Snapshot(reqDetached)
+				if err != nil {
+					t.Fatal(err)
+				}
+				restoredDetached := filepath.Join(t.TempDir(), "restored-detached")
+				if err := s.Restore(wf.RestoreRequest{Workspace: restoredDetached, Directory: cpDetached}, rawDetached); err != nil {
+					t.Fatal(err)
+				}
+				if got := sh(t, restoredDetached, "branch", "--show-current"); got != "" {
+					t.Fatalf("detached HEAD became branch %q", got)
+				}
+				if got := sh(t, restoredDetached, "rev-parse", "HEAD"); got != head {
+					t.Fatalf("restored detached HEAD = %q, want %q", got, head)
+				}
+				if got := sh(t, restoredDetached, "rev-parse", "refs/heads/"+branch); got != tip {
+					t.Fatalf("restored refs/heads/%s = %q, want %q", branch, got, tip)
+				}
+			})
+		}
 	}
 }
