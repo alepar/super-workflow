@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.28.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.28.0`. GitHub installs use `plugin-v0.28.0`.
+
+### What changed
+
+- Fixable `done --stdin` validation refusals are journaled while the attempt remains open. An unfixed refusal carried through an actual loss spends a retry and provides feedback to the next attempt. Refetch and replay preserve predecessor feedback.
+- Claude and Codex headless forks check that the parent or bridge session exists in the child session store before delivering inherited-context prompts. Missing sessions fall back to an available upstream fork or a fresh launch.
+- SQLite fold caches upgrade automatically to version 7 for the separate open-refusal state.
+
 ## v0.27.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
