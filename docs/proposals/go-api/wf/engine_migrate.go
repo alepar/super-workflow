@@ -9,6 +9,17 @@ import (
 	"strings"
 )
 
+type assetRootMismatchError struct {
+	recorded  string
+	requested string
+}
+
+func (e *assetRootMismatchError) Error() string {
+	return fmt.Sprintf("%s: changing the asset root from %q to %q requires resume --adopt --assets <root>", ErrDefChanged, e.recorded, e.requested)
+}
+
+func (e *assetRootMismatchError) Unwrap() error { return ErrDefChanged }
+
 // migrate reconciles the run's current definition hash (the last migrated
 // ToHash, else the one run_started journaled) with def. A difference is covered
 // by a declared Migration with the matching FromHash and ToHash, journaled once
@@ -18,14 +29,14 @@ func (c *cycle) migrate(def *Def) error {
 	if c.e.opts.Adopt {
 		return c.migrateAdopting(def)
 	}
-	have, want := c.st.hash, definitionHashAssets(def, c.selectedAssetRoots(def))
-	if c.e.opts.Assets != "" && c.e.opts.Assets != c.st.started.Assets {
+	if c.e.opts.Assets != "" && (c.st.started.Assets == "" || !sameRealPath(c.e.opts.Assets, c.st.started.Assets)) {
 		recorded := c.st.started.Assets
 		if recorded == "" {
 			recorded = c.st.started.AssetRoots[def.name]
 		}
-		return fmt.Errorf("%w: changing the asset root from %q to %q requires resume --adopt --assets <root>", ErrDefChanged, recorded, c.e.opts.Assets)
+		return &assetRootMismatchError{recorded: recorded, requested: c.e.opts.Assets}
 	}
+	have, want := c.st.hash, definitionHashAssets(def, c.selectedAssetRoots(def))
 	if have == want {
 		return nil
 	}

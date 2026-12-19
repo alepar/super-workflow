@@ -85,7 +85,8 @@ import (
 // effect); 5 refused (output malformed or refused: done spends the
 // attempt, and a fresh one is issued while retry remains, else the state
 // takes its failure route; validate records nothing; the first done of an
-// attempt with no output file keeps the attempt open); 6 infrastructure
+// attempt with no output file, or a child verb passed a mismatched --assets,
+// keeps the attempt open); 6 infrastructure
 // (journal or definition-hash error, or a call that became busy after it had
 // recorded something: it names what and the command to run next);
 // 7 ended (`next` found the run ended and printed its

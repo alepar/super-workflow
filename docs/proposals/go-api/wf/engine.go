@@ -217,15 +217,15 @@ type Engine struct {
 	reg  *Adapters
 	opts EngineOptions
 
-	mu             sync.Mutex
-	defs           map[string]*Def
-	depthCache     map[*Def]*defDepths       // handOutOrder's critical depths, computed once per Def
-	searchedAt     map[string]time.Time      // resolveChildren: when each transcript root and session was last searched
-	stores         map[string]*snapshotStore // checkStoreSnapshot: each store's validated checkpoints
-	verbChecked    map[string]bool           // ChildVerbCheck: the checks that passed in this process
-	endChecked     map[string]time.Time      // loseEndedChildren: each transcript's mtime when last read for its end marker
-	endPending     map[string]endPend        // loseEndedChildren: the transcripts that read EndIfSettled, by path
-	recordedAssets map[RunID]string          // recorded top-level asset root per run (latest fold/migration)
+	mu               sync.Mutex
+	defs             map[string]*Def
+	depthCache       map[*Def]*defDepths       // handOutOrder's critical depths, computed once per Def
+	searchedAt       map[string]time.Time      // resolveChildren: when each transcript root and session was last searched
+	stores           map[string]*snapshotStore // checkStoreSnapshot: each store's validated checkpoints
+	verbChecked      map[string]bool           // ChildVerbCheck: the checks that passed in this process
+	endChecked       map[string]time.Time      // loseEndedChildren: each transcript's mtime when last read for its end marker
+	endPending       map[string]endPend        // loseEndedChildren: the transcripts that read EndIfSettled, by path
+	originWorkspaces map[RunID]string          // on-disk origin workspace per loaded run
 
 	// afterAppend, when set by a test, sees every record the cycle appends.
 	afterAppend func(c *cycle, rec JournalRecord)
@@ -870,7 +870,7 @@ func (e *Engine) withRunModeBy(run RunID, by time.Time, dry bool, check func([]J
 			return err
 		}
 	}
-	e.setRecordedAssetRoot(c.run, c.recordedAssetRoot())
+	e.setOriginWorkspace(c.run, c.firstRec)
 	if !dry && c.firstRec.Roots != nil {
 		from, to := c.firstRec.Roots.Workspace, e.opts.Workspace
 		if from != "" && to != "" && !sameRealPath(from, to) {
@@ -944,7 +944,7 @@ func (e *Engine) readOnly(run RunID, strict bool, f func(c *cycle) error) error 
 			return err
 		}
 	}
-	e.setRecordedAssetRoot(c.run, c.recordedAssetRoot())
+	e.setOriginWorkspace(c.run, c.firstRec)
 	return f(c)
 }
 
@@ -1220,7 +1220,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 			_ = c.flushCache(err)
 			return "", nil, err
 		}
-		e.setRecordedAssetRoot(id, c.recordedAssetRoot())
+		e.setOriginWorkspace(id, c.firstRec)
 		if err := c.flushCache(nil); err != nil {
 			return "", nil, err
 		}
@@ -1369,7 +1369,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 	if err != nil {
 		return "", nil, err
 	}
-	e.setRecordedAssetRoot(id, c.recordedAssetRoot())
+	e.setOriginWorkspace(id, c.firstRec)
 	if dg := preflightDegraded(d.name, c.st.started.Detach); dg != nil {
 		if err := c.emitAs("", "", 0, JournalDegraded, 0, *dg); err != nil {
 			return "", nil, err
@@ -2529,55 +2529,62 @@ func (c *cycle) reloadWith(pre *prefolded, recs []JournalRecord) error {
 	c.docs = nil
 	c.docsMu.Unlock()
 	if st.ended {
+		c.e.setOriginWorkspace(c.run, c.firstRec)
 		return nil
 	}
 	if err := c.migrate(def); err != nil {
 		return err
 	}
-	c.e.setRecordedAssetRoot(c.run, c.recordedAssetRoot())
+	c.e.setOriginWorkspace(c.run, c.firstRec)
 	if err := c.loseForkOrphans(); err != nil {
 		return err
 	}
 	return c.bindSegment(c.caller)
 }
 
-func (e *Engine) setRecordedAssetRoot(run RunID, root string) {
+func (e *Engine) setOriginWorkspace(run RunID, first JournalRecord) {
 	if e == nil || run == "" {
 		return
 	}
+	ws := ""
+	if first.Roots != nil {
+		ws = first.Roots.Workspace
+	} else if first.Kind == JournalRunStarted && len(first.Data) > 0 {
+		var started RunStartedData
+		if json.Unmarshal(first.Data, &started) == nil {
+			ws = started.Workspace
+		}
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.recordedAssets == nil {
-		e.recordedAssets = map[RunID]string{}
+	if ws == "" {
+		delete(e.originWorkspaces, run)
+		return
 	}
-	e.recordedAssets[run] = root
+	if e.originWorkspaces == nil {
+		e.originWorkspaces = map[RunID]string{}
+	}
+	e.originWorkspaces[run] = ws
 }
 
-func (e *Engine) recordedAssetRoot(run RunID) string {
+func (e *Engine) originWorkspace(run RunID) string {
 	if e == nil || run == "" {
 		return ""
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.recordedAssets[run]
+	return e.originWorkspaces[run]
 }
 
-// recordedAssetRoot returns the run's recorded top-level asset root when
-// non-empty and consistent across every recorded per-definition root.
-func (c *cycle) recordedAssetRoot() string {
-	if c == nil || c.st == nil || c.st.started == nil {
-		return ""
+func (e *Engine) workspaceRelocated(run RunID, ws string) bool {
+	if ws == "" {
+		return false
 	}
-	root := c.st.started.Assets
-	if root == "" {
-		return ""
+	origin := e.originWorkspace(run)
+	if origin != "" && sameRealPath(origin, ws) {
+		return false
 	}
-	for _, r := range c.st.started.AssetRoots {
-		if r != "" && r != root {
-			return ""
-		}
-	}
-	return root
+	return true
 }
 
 // transit performs the chosen edge: external effects in order, then scope

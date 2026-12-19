@@ -262,7 +262,7 @@ var ExitCodes = []ExitCode{
 	{exitUsage, "usage", "bad flags, unknown subcommand, unknown definition, missing required param, malformed --model-map, lint failure, or a host preflight refusal (stderr `refused: <check>: <cause>` then `fix: <remedy>`)"},
 	{exitUnknown, "unknown-run", "no journal for the run id"},
 	{exitRejected, "rejected", "stale or superseded token, an answer outside the Enum, or no such open gate or effect"},
-	{exitRefused, "refused", "output malformed or refused: done spends the attempt (a fresh one is issued while retry remains, else the state takes its failure route); validate records nothing, and the child fixes its output and validates again. No file at the allocated output: the first such done keeps the attempt open, and the child writes the file and runs done again; a second on the same attempt spends it"},
+	{exitRefused, "refused", "output malformed or refused: done spends the attempt (a fresh one is issued while retry remains, else the state takes its failure route); validate records nothing, and the child fixes its output and validates again. No file at the allocated output: the first such done keeps the attempt open, and the child writes the file and runs done again; a second on the same attempt spends it. A child verb (`prompt`, `validate`, `done`, `failed`) passed a mismatched `--assets` also exits 5 with the attempt open; omit `--assets`, since the journal already pins the run's asset roots"},
 	{exitInfra, "infrastructure", "journal or definition-hash error, or a call that became busy after it had already recorded something (it names what, and the command to run next)"},
 	{exitEnded, "ended", "wf next found the run ended (its single ended instruction names the terminal, outcome and cause) or stopped (its single stopped instruction): the loop ends"},
 	{exitCheckFailed, "check-failed", "check found structural lint, calibration, simulation or coverage problems"},
@@ -1195,11 +1195,13 @@ func childBlocked(verb string, spent, held bool) string {
 	return childFailedInstruction
 }
 
+const fixableRefusalPrefix = "This refusal is yours to fix: fix what it names and run the same command again. If the same refusal comes back twice, "
+
 // FixableRefusalTail ends a refusal the child can fix in the same attempt
 // : its result was refused and the attempt is still open, so it
 // fixes and runs the command again, and fails the unit with what it needs
 // only if the refusal repeats.
-const FixableRefusalTail = "This refusal is yours to fix: fix what it names and run the same command again. If the same refusal comes back twice, " + childFailedInstruction
+const FixableRefusalTail = fixableRefusalPrefix + childFailedInstruction
 
 // attemptStillOpen begins the line of a refusal that keeps the attempt open.
 const attemptStillOpen = "your attempt is still open:"
@@ -1313,8 +1315,17 @@ func CLIWithEnv(cfg MainConfig, args []string, stdout, stderr io.Writer, env har
 		if env == nil || len(harness.Markers(env)) == 0 || code == exitOK || code == exitEnded {
 			return
 		}
+		verb := cmd
+		if cfg.named() && cmd == "wf" && len(args) > 1 {
+			verb = args[1]
+		}
 		if code == exitRefused && disposition.fixable && !disposition.spent {
-			fmt.Fprintln(stderr, FixableRefusalTail)
+			isFailed := verb == "failed" || (verb == "dev" && ((cfg.named() && len(args) > 2 && args[2] == "failed") || (!cfg.named() && len(args) > 1 && args[1] == "failed")))
+			if isFailed {
+				fmt.Fprintln(stderr, fixableRefusalPrefix+childExitInstruction)
+			} else {
+				fmt.Fprintln(stderr, FixableRefusalTail)
+			}
 			return
 		}
 		if code == exitBusy && disposition.busy {
@@ -1324,10 +1335,6 @@ func CLIWithEnv(cfg MainConfig, args []string, stdout, stderr io.Writer, env har
 		if code == exitInfra && disposition.partial {
 			fmt.Fprintln(stderr, PartialCallTail)
 			return
-		}
-		verb := cmd
-		if cfg.named() && cmd == "wf" && len(args) > 1 {
-			verb = args[1]
 		}
 		// Some harnesses cannot distinguish a child from its coordinator.
 		// Use the child verb as a fallback only when the caller's role is unknown.
@@ -2147,6 +2154,7 @@ func (c *cli) fromError(cmd string, err error) int {
 	var accepted *alreadyAccepted
 	var failed *alreadyFailed
 	var unbuilt *PromptRefusedError
+	var assetMismatch *assetRootMismatchError
 	switch {
 	case errors.As(err, &unbuilt):
 		fmt.Fprintf(c.stderr, "%s: refused: %v\n", cmd, unbuilt)
@@ -2159,6 +2167,24 @@ func (c *cli) fromError(cmd string, err error) int {
 	case errors.As(err, &failed):
 		fmt.Fprintln(c.stdout, failed.Error())
 		return exitOK
+	case childUnitVerbs[cmd] && errors.As(err, &assetMismatch):
+		if assetMismatch.recorded == "" {
+			fmt.Fprintf(c.stderr, "%s: refused: --assets %q does not match this run (this run has no recorded asset root; omit --assets)\n", cmd, assetMismatch.requested)
+			if cmd == "failed" {
+				fmt.Fprintf(c.stderr, "%s: %s omit --assets and run %s again\n", cmd, attemptStillOpen, cmd)
+			} else {
+				fmt.Fprintf(c.stderr, "%s: %s omit --assets and run %s again; do not run failed\n", cmd, attemptStillOpen, cmd)
+			}
+		} else {
+			fmt.Fprintf(c.stderr, "%s: refused: --assets %q does not match this run's recorded asset root %q (this run already remembers its asset root; omit --assets)\n", cmd, assetMismatch.requested, assetMismatch.recorded)
+			if cmd == "failed" {
+				fmt.Fprintf(c.stderr, "%s: %s omit --assets (or pass --assets %s) and run %s again\n", cmd, attemptStillOpen, sink.Quote(assetMismatch.recorded), cmd)
+			} else {
+				fmt.Fprintf(c.stderr, "%s: %s omit --assets (or pass --assets %s) and run %s again; do not run failed\n", cmd, attemptStillOpen, sink.Quote(assetMismatch.recorded), cmd)
+			}
+		}
+		c.refusalFixable()
+		return exitRefused
 	case errors.Is(err, errResultRunPaths), errors.Is(err, errResultWorkspacePath), errors.Is(err, errResultAmbiguous):
 		fmt.Fprintf(c.stderr, "%s: refused: %s\n", cmd, strings.TrimPrefix(err.Error(), ErrRejected.Error()+": "))
 		fmt.Fprintf(c.stderr, "%s: %s fix the result, then run %s again\n", cmd, attemptStillOpen, cmd)
@@ -2364,14 +2390,10 @@ func (c *cli) engine(stateDir string, opts EngineOptions) (Executor, error) {
 	if c.cfg.named() {
 		var eng *Engine
 		line := func(run RunID, verb string, args ...string) string {
-			assets := c.assets
-			if assets == "" && run != "" && eng != nil && isChildAssetVerb(verb) {
-				assets = eng.recordedAssetRoot(run)
+			if !childUnitVerbs[verb] && c.assets != "" {
+				args = append(args, "--assets", c.assets)
 			}
-			if assets != "" {
-				args = append(args, "--assets", assets)
-			}
-			if c.workspace != "" {
+			if c.workspace != "" && (!childUnitVerbs[verb] || eng == nil || eng.workspaceRelocated(run, c.workspace)) {
 				args = append(args, "--workspace", c.workspace)
 			}
 			return wfLine(bin, stateDir, run, verb, args...)
@@ -2493,12 +2515,6 @@ func lineArg(s string) string {
 		return s
 	}
 	return sink.Quote(s)
-}
-
-// isChildAssetVerb reports whether verb is an emitted child command that must
-// carry the run's resolved asset root so sandboxed children hash the same tree.
-func isChildAssetVerb(verb string) bool {
-	return verb == "prompt" || verb == "done" || verb == "validate" || verb == "failed"
 }
 
 // isSlot is a <lowercase> placeholder the reader fills in.

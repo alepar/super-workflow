@@ -991,7 +991,7 @@ func (c *cycle) childPage(name, output, workspace, body, claim string) string {
 		fmt.Fprintf(&b, "- Write your result as JSON to a file outside any git worktree (schema in the file), then run:\n  %s\n%s", l("done", name, "--output", "<file>"), check)
 	}
 	b.WriteString("- Cannot do it: use failed in place of done with --reason <text>. If only your coordinator can prompt for approval, add --class approval and quote the exact command or tool call. Use --class blocked for other refusals. Never work around a refusal (escalate a sandbox block and pass it to --escalated).\n")
-	b.WriteString("- Exit 9 (busy): rerun. Attempt spent: tell your coordinator. Else use failed, saying what you need.\n")
+	b.WriteString("- Exit 5 (attempt still open): fix and rerun. Exit 9 (busy): rerun. Attempt spent: tell your coordinator. Else use failed, saying what you need.\n")
 	b.WriteString("- Run long commands with your background-task tool, not a wait loop.\n")
 	return b.String()
 }

@@ -371,7 +371,7 @@ func TestBusyRunExitsNineAndChildRulesSayRunItAgain(t *testing.T) {
 	if body == "" {
 		t.Fatalf("prompt names no body file: %s", page)
 	}
-	if want := "- Exit 9 (busy): rerun. Attempt spent: tell your coordinator. Else use failed, saying what you need."; !strings.Contains(page, want) {
+	if want := "- Exit 5 (attempt still open): fix and rerun. Exit 9 (busy): rerun. Attempt spent: tell your coordinator. Else use failed, saying what you need."; !strings.Contains(page, want) {
 		t.Errorf("the child page lacks the busy exception %q:\n%s", want, page)
 	}
 	if want := "validates without spending an attempt on error"; !strings.Contains(page, want) {
