@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.26.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.26.0`. GitHub installs use `plugin-v0.26.0`.
+
+### What changed
+
+- Settled headless children can flush final usage before run-end draining stops remaining processes. Forced mid-turn stops preserve available usage as partial.
+- Usage reports distinguish unknown and partial usage from known zero usage. SQLite usage tables upgrade automatically to schema v6.
+- `wf stop` requests termination of live headless children and requeues stopped attempts without spending retries or the loss cap. Existing approval holds and crash-recovery offers are preserved, and native children can finish.
+
 ## v0.25.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
