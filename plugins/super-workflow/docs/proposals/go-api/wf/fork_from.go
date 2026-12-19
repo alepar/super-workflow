@@ -1,0 +1,380 @@
+package wf
+
+import (
+	"cmp"
+	"os"
+	"slices"
+	"sync"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+)
+
+func forkFromOption(opts []DispatchOption) *node {
+	var target *node
+	for _, o := range opts {
+		if o.field == dispatchForkFrom {
+			target = o.forkFrom
+		}
+	}
+	return target
+}
+
+// ruleForkFrom checks every state declaring wf.ForkFrom: the upstream state
+// must be a distinct Agent state in the same definition (reaching n) or in an
+// ancestor definition (reaching every spawner node along the ancestor chain
+// into c.d).
+func ruleForkFrom(c *lintCtx) []Problem {
+	var out []Problem
+	for _, n := range c.d.nodes {
+		for _, o := range n.kind.dispatchOptions() {
+			if o.field != dispatchForkFrom || o.forkFrom == nil {
+				continue
+			}
+			up := o.forkFrom
+			switch {
+			case up == n:
+				out = append(out, n.problem(RuleDispatchHint, "ForkFrom(%s) cannot target the state itself", up.name))
+			case up.kind.kindName() != "agent":
+				out = append(out, n.problem(RuleDispatchHint, "ForkFrom(%s) targets a %s state; upstream must be an agent state", up.name, up.kind.kindName()))
+			case up.def == c.d:
+				if !reach(up)[n] {
+					out = append(out, n.problem(RuleDispatchHint, "ForkFrom(%s) is not upstream of %s", up.name, n.name))
+				}
+			default:
+				idx := slices.Index(c.ancestors, up.def)
+				if idx < 0 {
+					defName := "?"
+					if up.def != nil {
+						defName = up.def.name
+					}
+					out = append(out, n.problem(RuleDispatchHint, "ForkFrom(%s/%s) belongs to another definition", defName, up.name))
+					continue
+				}
+				nextDef := c.d
+				if idx+1 < len(c.ancestors) {
+					nextDef = c.ancestors[idx+1]
+				}
+				reached := reach(up)
+				spawners := 0
+				allUpstream := true
+				for _, spawner := range up.def.nodes {
+					if slices.Contains(spawner.kind.childDefs(), nextDef) {
+						spawners++
+						if !reached[spawner] {
+							allUpstream = false
+							break
+						}
+					}
+				}
+				if spawners == 0 || !allUpstream {
+					out = append(out, n.problem(RuleDispatchHint, "ForkFrom(%s) in ancestor %s is not upstream of %s", up.name, up.def.name, c.d.name))
+				}
+			}
+		}
+	}
+	return out
+}
+
+// defsHaveForkFrom reports whether any state in defs or their child definitions
+// declares wf.ForkFrom.
+func defsHaveForkFrom(defs []*Def) bool {
+	seen := map[*Def]bool{}
+	var walk func(d *Def) bool
+	walk = func(d *Def) bool {
+		if d == nil || seen[d] {
+			return false
+		}
+		seen[d] = true
+		for _, n := range d.nodes {
+			if forkFromOption(n.kind.dispatchOptions()) != nil {
+				return true
+			}
+			for _, ch := range n.kind.childDefs() {
+				if walk(ch) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, d := range defs {
+		if walk(d) {
+			return true
+		}
+	}
+	return false
+}
+
+// isForkTarget reports whether any state in root or its child definitions
+// declares wf.ForkFrom(target).
+func isForkTarget(root *Def, target *node) bool {
+	if root == nil || target == nil {
+		return false
+	}
+	seen := map[*Def]bool{}
+	var walk func(d *Def) bool
+	walk = func(d *Def) bool {
+		if d == nil || seen[d] {
+			return false
+		}
+		seen[d] = true
+		for _, n := range d.nodes {
+			for _, o := range n.kind.dispatchOptions() {
+				if o.field == dispatchForkFrom && o.forkFrom == target {
+					return true
+				}
+			}
+			for _, ch := range n.kind.childDefs() {
+				if walk(ch) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(root)
+}
+
+// effectiveForkFromNode returns the upstream target node declared on in's own
+// state or inherited from the nearest enclosing Map or SpawnGraph spawner.
+func effectiveForkFromNode(st *runState, in *instance) *node {
+	if in == nil || in.def == nil {
+		return nil
+	}
+	if n := in.node(); n != nil {
+		if up := forkFromOption(n.kind.dispatchOptions()); up != nil {
+			return up
+		}
+	}
+	if st == nil {
+		return nil
+	}
+	for cur := in; cur != nil && cur.ID != ""; cur = st.insts[cur.Parent] {
+		parent := st.insts[cur.Parent]
+		if parent == nil || parent.def == nil || cur.Spawner == "" {
+			continue
+		}
+		if spawner := parent.def.find(cur.Spawner); spawner != nil {
+			if up := forkFromOption(spawner.kind.dispatchOptions()); up != nil {
+				return up
+			}
+		}
+	}
+	return nil
+}
+
+func forkUpstreamUnitName(st *runState, in *instance) (string, bool) {
+	targetNode := effectiveForkFromNode(st, in)
+	if targetNode == nil || targetNode.def == nil || st == nil {
+		return "", false
+	}
+	var upInst *instance
+	for cur := in; cur != nil; {
+		if cur.def == targetNode.def {
+			upInst = cur
+			break
+		}
+		if cur.ID == "" {
+			break
+		}
+		cur = st.insts[cur.Parent]
+	}
+	if upInst == nil {
+		return "", false
+	}
+	unitName := upInst.AcceptedUnits[targetNode.name]
+	return unitName, unitName != ""
+}
+
+type forkUpstream struct {
+	Unit            string
+	Session         string
+	Harness         string
+	Model           string
+	Effort          string
+	Workspace       string
+	Program         string
+	Home            string
+	CumulativeUsage *harness.Usage
+}
+
+func (u forkUpstream) matchesContext(targetHarness, workspace, program, home string) bool {
+	return u.Harness == normalizeHarness(targetHarness) &&
+		u.Workspace == workspace &&
+		u.Program == program &&
+		u.Home == home
+}
+
+// pendingForkUpstreamUnit returns the retired headless upstream unit name for
+// in when in declares ForkFrom and that upstream unit's headless child has not
+// yet reached HeadlessExited; "" otherwise.
+func (c *cycle) pendingForkUpstreamUnit(in *instance) string {
+	if c == nil || c.e == nil || c.e.recordedReplay {
+		return ""
+	}
+	unitName, ok := forkUpstreamUnitName(c.st, in)
+	if !ok {
+		return ""
+	}
+	p := c.e.headlessProcess()
+	if hs, ok := c.st.retiredHeadless[unitName]; ok {
+		if p.State(hs) != HeadlessExited {
+			return unitName
+		}
+	}
+	if end, ok := c.st.endedUnits[unitName]; ok && end.Headless != nil {
+		if p.State(*end.Headless) != HeadlessExited {
+			return unitName
+		}
+	}
+	return ""
+}
+
+// resolveForkUpstream resolves in's effective ForkFrom upstream session and
+// raw cumulative usage baseline once the upstream headless child has exited.
+func (c *cycle) resolveForkUpstream(in *instance) (forkUpstream, bool) {
+	if c == nil || c.headlessInert() {
+		return forkUpstream{}, false
+	}
+	return c.resolveForkUpstreamWith(in, true)
+}
+
+// resolveForkUpstreamPreview resolves in's effective ForkFrom upstream session
+// inside a read-only preview cycle without signalling any process.
+func (c *cycle) resolveForkUpstreamPreview(in *instance) (forkUpstream, bool) {
+	if c == nil || c.e == nil || c.e.recordedReplay {
+		return forkUpstream{}, false
+	}
+	return c.resolveForkUpstreamWith(in, false)
+}
+
+func (c *cycle) resolveForkUpstreamWith(in *instance, allowStop bool) (forkUpstream, bool) {
+	unitName, ok := forkUpstreamUnitName(c.st, in)
+	if !ok {
+		return forkUpstream{}, false
+	}
+	end, ok := c.st.endedUnits[unitName]
+	if !ok || end.Headless == nil {
+		return forkUpstream{}, false
+	}
+	hs := *end.Headless
+	var state HeadlessState
+	if allowStop {
+		state = pollRetiredHeadlessState(c.e.headlessProcess(), hs)
+	} else {
+		state = c.e.headlessProcess().State(hs)
+	}
+	if state != HeadlessExited {
+		return forkUpstream{}, false
+	}
+	var reading harness.HeadlessReading
+	var readOnce bool
+	readStream := func() harness.HeadlessReading {
+		if !readOnce && !c.e.recordedReplay && c.st.hasReadableHeadlessStream(hs) {
+			reading = readHeadlessStream(hs.Harness, hs.Out)
+			readOnce = true
+		}
+		return reading
+	}
+	session := cmp.Or(hs.Session, end.Claim.Agent)
+	if session == "" {
+		session = readStream().Session
+	}
+	if session == "" {
+		return forkUpstream{}, false
+	}
+	var baseline *harness.Usage
+	fu, hasFU := c.st.usageUnits[unitName]
+	switch {
+	case hasFU && fu.HeadlessFinal && fu.CumulativeUsage != nil:
+		u := *fu.CumulativeUsage
+		baseline = &u
+	case hasFU && fu.HeadlessFinal && fu.HasUsage && hs.ForkOf == "":
+		u := fu.Usage
+		baseline = &u
+	case !c.e.recordedReplay && c.st.hasReadableHeadlessStream(hs):
+		r := readStream()
+		if _, raw, ok := normalizeForkedHeadlessUsage(r, hs.Harness, hs.Model, hs.ForkOf, hs.ForkBaseline); ok {
+			rawCopy := raw
+			baseline = &rawCopy
+		}
+	case hasFU && fu.CumulativeUsage != nil:
+		u := *fu.CumulativeUsage
+		baseline = &u
+	case hasFU && fu.HasUsage && hs.ForkOf == "":
+		u := fu.Usage
+		baseline = &u
+	}
+	return forkUpstream{
+		Unit:            unitName,
+		Session:         session,
+		Harness:         normalizeHarness(hs.Harness),
+		Model:           hs.Model,
+		Effort:          hs.Effort,
+		Workspace:       hs.Workspace,
+		Program:         hs.Program,
+		Home:            hs.Home,
+		CumulativeUsage: baseline,
+	}, true
+}
+
+func (c *cycle) resolveHeadlessProgram(target string, hl harness.Headless, env []string, verified string) string {
+	if verified != "" {
+		return verified
+	}
+	prog := hl.HeadlessArgv(c.headless().applySpawn(target, harness.HeadlessSpawn{}))[0]
+	if b := c.headless().bin(target); b != "" {
+		prog = b
+	}
+	return executableOn(envValue(env, "PATH"), prog)
+}
+
+type forkProbeCacheKey struct {
+	target      string
+	program     string
+	modUnixNano int64
+	size        int64
+}
+
+var forkProbeCache sync.Map // forkProbeCacheKey -> bool
+
+// forkCheck runs a fork capability probe (a var: a test seam).
+var forkCheck = runCheckCombinedIn
+
+// forkSupportedForProgram reports whether target's fork capability is
+// supported by the resolved CLI executable program (running fork.ProbeArgs
+// once per binary version when ProbeArgs is non-empty).
+func (c *cycle) forkSupportedForProgram(target string, fork *harness.HeadlessFork, program string, env []string, dir string) bool {
+	if fork == nil {
+		return false
+	}
+	if len(fork.ProbeArgs) == 0 {
+		return true
+	}
+	if program == "" {
+		return false
+	}
+	var key forkProbeCacheKey
+	var cacheable bool
+	if st, err := os.Stat(program); err == nil {
+		key = forkProbeCacheKey{
+			target:      normalizeHarness(target),
+			program:     program,
+			modUnixNano: st.ModTime().UnixNano(),
+			size:        st.Size(),
+		}
+		cacheable = true
+		if v, ok := forkProbeCache.Load(key); ok {
+			return v.(bool)
+		}
+	}
+	argv := make([]string, 1+len(fork.ProbeArgs))
+	argv[0] = program
+	copy(argv[1:], fork.ProbeArgs)
+	_, code := forkCheck(argv, env, dir)
+	supported := code == 0
+	if cacheable {
+		forkProbeCache.Store(key, supported)
+	}
+	return supported
+}
