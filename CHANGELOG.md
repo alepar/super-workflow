@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.15.1
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.15.1`. GitHub installs use `plugin-v0.15.1`.
+
+### What changed
+
+- Git snapshot restore succeeds when the captured branch matches the new repository's default branch. The fix covers bundle and object-store checkpoints, checked-out branches, detached HEAD, and preservation of staged and unstaged changes.
+
 ## v0.15.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
