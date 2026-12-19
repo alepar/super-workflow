@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.27.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.27.0`. GitHub installs use `plugin-v0.27.0`.
+
+### What changed
+
+- Recovery give-up halts on unrouted faults and rejects invalid class overrides before journaling. Declared recovery routes and retry exhaustion remain distinct.
+- Model classification uses a reconciled concrete model catalog and harness-specific aliases. Bare `--model-map` entries apply to the default headless harness with qualified override precedence.
+- Bridge seed verification tolerates ordinary wrapper output while rejecting malformed structured events and tool calls. Failed verification reports a diagnostic.
+
 ## v0.26.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
