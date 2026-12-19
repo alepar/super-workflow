@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.19.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.19.0`. GitHub installs use `plugin-v0.19.0`.
+
+### What changed
+
+- Verifier-driven retry and SendBack/Reject returns can escalate reasoning effort while retaining the declared dispatch on the initial attempt. Authors can choose a lower starting effort or explicit tier and effort ladder.
+- Compatible headless retry launches can fork their prior settled session, with fresh-session fallback and cumulative usage accounting.
+- The workflow authoring skill covers retry escalation, shared-context cache costs, cross-model prefill, writable-fork limits and efficient evidence gathering.
+
+### Upgrading
+
+- Use `run --escalate-retries=false` or `run --fork-retries=false` to disable either default retry behavior. States can opt out independently.
+- The SQLite fold cache is rebuilt automatically for the new retry accounting fields.
+
 ## v0.18.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
