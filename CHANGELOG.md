@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.17.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.17.0`. GitHub installs use `plugin-v0.17.0`.
+
+### What changed
+
+- `wf drive` warms shared-prompt and direct trajectory-fork groups by starting a first child and releasing its matching siblings on the first streamed response, child exit, or the configured time cap.
+- Claude headless children emit partial response events. Codex and Antigravity streams also provide response-start signals.
+- Completed seeds and bridges skip the warm-up hold. The driver tracks the warm child across interrupted steps.
+
+### Upgrading
+
+- `--stagger` now sets a maximum warm-up wait, defaults to five seconds, and accepts zero to disable waiting.
+
 ## v0.16.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
