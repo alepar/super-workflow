@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.21.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.21.0`. GitHub installs use `plugin-v0.21.0`.
+
+### What changed
+
+- Removed static shared-prompt splitting and seeding. Prompt templates now use ordinary inline content and `wf.ForkFrom` with `wf.Forked()` for inherited context.
+- Direct trajectory forks, cross-model and cross-effort bridges, fork wave warm-up and retry-forking remain supported.
+- Updated the authoring skill and coordinator documentation for the simplified prompt delivery path.
+
+### Upgrading
+
+- Remove `{{#shared}}` and `{{/shared}}` markers from templates, keeping their content. Remove `--system-file`, `--split`, the `{system}` custom-launch placeholder, and references to the removed shared-prompt Go APIs. The `--seed-fork` and `--fork-min` options now control bridge sessions.
+- Continue active runs or replay old definitions that use shared-prompt syntax with v0.20.0 or the engine version that created them. Migrate templates before upgrading those definitions to v0.21.0.
+
 ## v0.20.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
