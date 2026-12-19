@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.24.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.24.0`. GitHub installs use `plugin-v0.24.0`.
+
+### What changed
+
+- Added the packaged `super-workflow-optimize` skill for auditing completed run spend and transcripts, identifying structural efficiency opportunities, and ranking hypotheses for matched-fork A/B verification.
+- The audit uses deduplicated usage totals, consistent rewind slices, per-unit transcript lineage, and explicit missing-telemetry reporting.
+- The README lists all three shipped skills, and the authoring and eval skills link to the optimization workflow.
+
 ## v0.23.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
