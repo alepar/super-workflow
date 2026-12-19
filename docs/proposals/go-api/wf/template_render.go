@@ -17,6 +17,7 @@ import (
 // means the state has no artifact paths to display.
 type templateRenderContext struct {
 	workspace, output, submit string
+	fileSubmit                bool
 	artifacts                 *string
 	returned                  json.RawMessage
 	target                    prompttmpl.Target
@@ -151,6 +152,10 @@ func templateInputsBlock(entry string, schema prompttmpl.Schema, source prompttm
 
 func templateSubmissionBlock(ctx templateRenderContext) string {
 	if ctx.output != "" {
+		if ctx.fileSubmit {
+			return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nWrite your result as JSON to this allocated output file: %s\n\nThen run this exact command:\n\n%s",
+				ctx.workspace, ctx.output, ctx.submit)
+		}
 		return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nSubmit your JSON result in one command via stdin (writes %s, validates without spending an attempt on error, and settles):\n\n%s <<'EOF'\n<JSON>\nEOF",
 			ctx.workspace, ctx.output, ctx.submit)
 	}
@@ -181,7 +186,7 @@ func templateArtifactBlock(artifacts []templateArtifact) string {
 }
 
 func (c *cycle) renderTypedTemplate(in *instance, n *node, submit string, target prompttmpl.Target, modelClass string) (string, map[string]string, []ObservedData, bool, error) {
-	full, _, originals, reads, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, modelClass, false)
+	full, _, originals, reads, ok, err := c.renderTypedTemplateBoth(in, n, promptSubmit{canonical: submit, delivered: submit}, target, modelClass, false)
 	return full, originals, reads, ok, err
 }
 
@@ -201,7 +206,7 @@ func forkedInputNames(k *agentKind) map[string]bool {
 	return out
 }
 
-func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, forked bool) (string, string, map[string]string, []ObservedData, bool, error) {
+func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit promptSubmit, target prompttmpl.Target, modelClass string, forked bool) (string, string, map[string]string, []ObservedData, bool, error) {
 	k := n.kind.(*agentKind)
 	t, err := c.checkedTemplate(in, n)
 	if errors.Is(err, ErrDefChanged) {
@@ -224,7 +229,7 @@ func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit string, ta
 		// in their working directory.
 		workspace = "."
 	}
-	ctx := templateRenderContext{workspace: workspace, submit: submit, artifacts: &artifacts, target: target}
+	ctx := templateRenderContext{workspace: workspace, submit: submit.canonical, artifacts: &artifacts, target: target}
 	if in.Unit != nil && (in.Unit.State == UnitHanded || in.Unit.State.claimed()) {
 		ctx.output, err = c.outputPath(in.Unit.Name)
 		if err != nil {
@@ -307,14 +312,19 @@ func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit string, ta
 	deliveredText := fullText
 	forkedNames := forkedInputNames(k)
 	needForked := forked && len(forkedNames) > 0
-	if needForked {
+	if needForked || submit.file {
 		deliveredCtx := ctx
-		scDelivered := c.scopeWithPromptContext(in, modelClass, true)
-		deliveredSource := func(name string) (json.RawMessage, bool, error) {
-			if forkedNames[name] {
-				return scDelivered.templateInput(n, name)
+		deliveredCtx.submit = submit.delivered
+		deliveredCtx.fileSubmit = submit.file
+		deliveredSource := source
+		if needForked {
+			scDelivered := c.scopeWithPromptContext(in, modelClass, true)
+			deliveredSource = func(name string) (json.RawMessage, bool, error) {
+				if forkedNames[name] {
+					return scDelivered.templateInput(n, name)
+				}
+				return source(name)
 			}
-			return source(name)
 		}
 		delivered, err := assembleTemplate(n, t, section, deliveredSource, deliveredCtx)
 		if errors.Is(err, ErrUnavailable) {

@@ -300,10 +300,22 @@ func (c *cycle) buildPromptPacket(in *instance, u *unit, claim string, who harne
 		return nil, err
 	}
 	framing = env.Bytes - room.Bytes
+	fileSubmit := output != "" && c.useFileSubmission(in, u, claim)
+	canonicalArgs := append([]string{}, args...)
 	if output == "" {
-		args = append(args, "--output", "<file>")
+		canonicalArgs = append(canonicalArgs, "--output", "<file>")
 	} else {
-		args = append(args, "--stdin")
+		canonicalArgs = append(canonicalArgs, "--stdin")
+	}
+	canonicalSubmit := c.verbLine("done", canonicalArgs...)
+	deliveredSubmit := canonicalSubmit
+	if fileSubmit {
+		deliveredSubmit = c.verbLine("done", args...)
+	}
+	submit := promptSubmit{
+		canonical: canonicalSubmit,
+		delivered: deliveredSubmit,
+		file:      fileSubmit,
 	}
 
 	commandPrefix := c.e.pagedCommandPrefix()
@@ -337,16 +349,16 @@ func (c *cycle) buildPromptPacket(in *instance, u *unit, claim string, who harne
 		}
 		split.contractFences = fences
 	}
-	text, _, inputs, err := p.renderPrompt(c, in, n, c.verbLine("done", args...), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim), false)
+	fullText, deliveredText, inputs, err := p.renderPrompt(c, in, n, submit, fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim), false)
 	if err != nil {
 		return nil, err
 	}
 	packet.Originals = inputs
 	// What the engine writes after the rendered prompt is read apart from
 	// it, so nothing a value holds can take it into a block.
-	rules, finish := c.childRules(u.Name, output, claim), c.finishLine(u.Name, output, claim)+"\n"
+	canonicalRules, canonicalFinish := c.childRules(u.Name, output, claim, true), c.finishLine(u.Name, output, claim, true)+"\n"
 	// The hashes cover the document, not how it was cut into pages.
-	whole := text + "\n\n" + rules + "\n\n" + finish
+	whole := fullText + "\n\n" + canonicalRules + "\n\n" + canonicalFinish
 	semantic, _ := json.Marshal(struct {
 		Text   string
 		Inputs map[string]string
@@ -354,7 +366,11 @@ func (c *cycle) buildPromptPacket(in *instance, u *unit, claim string, who harne
 	packet.PromptHash = "sha256:" + hashBytes(semantic)
 	inputBytes, _ := json.Marshal(inputs)
 	packet.PromptShapeHash = "sha256:" + hashBytes([]byte(c.promptShapeHash(in, whole)+c.promptShapeHash(in, string(inputBytes))))
-	bodies, err := splitFeed([]string{text, rules}, room, split)
+	rules, finish := canonicalRules, canonicalFinish
+	if fileSubmit {
+		rules, finish = c.childRules(u.Name, output, claim, false), c.finishLine(u.Name, output, claim, false)+"\n"
+	}
+	bodies, err := splitFeed([]string{deliveredText, rules}, room, split)
 	if err != nil {
 		return nil, err
 	}

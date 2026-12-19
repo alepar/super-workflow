@@ -248,3 +248,44 @@ func TestMakeChildLogDirRefusesALink(t *testing.T) {
 		t.Error("a dir outside the state dir was accepted")
 	}
 }
+
+func TestMakeChildTmpDir(t *testing.T) {
+	base := t.TempDir()
+	t.Chdir(base)
+
+	// Relative state path resolves to an absolute <state>/tmp and is idempotent.
+	dir, err := makeChildTmpDir("rel-state")
+	if err != nil {
+		t.Fatalf("makeChildTmpDir(rel-state): %v", err)
+	}
+	want := filepath.Join(base, "rel-state", "tmp")
+	if !filepath.IsAbs(dir) || dir != want {
+		t.Fatalf("makeChildTmpDir(rel-state) = %q, want %q", dir, want)
+	}
+	st, err := os.Lstat(dir)
+	if err != nil || !st.IsDir() {
+		t.Fatalf("Lstat(%q) = %v, %v; want real directory", dir, st, err)
+	}
+	if again, err := makeChildTmpDir("rel-state"); err != nil || again != dir {
+		t.Fatalf("second makeChildTmpDir = (%q, %v), want (%q, nil)", again, err, dir)
+	}
+
+	// A symlinked <state>/tmp is refused with errNotRealDir.
+	linkedState := t.TempDir()
+	elsewhere := t.TempDir()
+	if err := os.Symlink(elsewhere, filepath.Join(linkedState, "tmp")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := makeChildTmpDir(linkedState); !errors.Is(err, errNotRealDir) {
+		t.Errorf("symlinked tmp: got %v, want errNotRealDir", err)
+	}
+
+	// A regular file at <state>/tmp is refused with errNotRealDir.
+	fileState := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fileState, "tmp"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := makeChildTmpDir(fileState); !errors.Is(err, errNotRealDir) {
+		t.Errorf("regular file tmp: got %v, want errNotRealDir", err)
+	}
+}

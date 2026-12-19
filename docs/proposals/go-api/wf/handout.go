@@ -898,9 +898,22 @@ func (c *cycle) brief(claim string) string {
 	return briefText(c.verbLine("prompt", "--claim", claim)) + "\n" + unit + toolWorkdirAdvice(c.workspace()) + RulesForSpawnBrief + "\n"
 }
 
+// useFileSubmission reports whether this unit's child must write its result to
+// the allocated output file and run single-line validate/done commands instead
+// of piping JSON via `done --stdin <<'EOF'`.
+func (c *cycle) useFileSubmission(in *instance, u *unit, claim string) bool {
+	if u == nil || u.ChildHarness == "" {
+		return false
+	}
+	if !harness.HeadlessProfileFor(u.ChildHarness).NoReadOnlyHeredoc {
+		return false
+	}
+	return !c.dispatchForOffer(in, u, claim).Writable
+}
+
 // childRules closes every fetched prompt: how the child finishes, and the
 // refused-versus-failed and escalation rules it is the one to meet (C2).
-func (c *cycle) childRules(name, output, claim string) string {
+func (c *cycle) childRules(name, output, claim string, stdinSubmit bool) string {
 	l := func(verb string, args ...string) string {
 		if claim != "" {
 			args = append([]string{"--claim", claim}, args[1:]...)
@@ -909,8 +922,9 @@ func (c *cycle) childRules(name, output, claim string) string {
 	}
 	done, validate := l("done", name, "--output", "<file>"), l("validate", name, "--output", "<file>")
 	if output != "" {
-		doneStdin := l("done", name, "--stdin")
-		return fmt.Sprintf(`## Finishing
+		if stdinSubmit {
+			doneStdin := l("done", name, "--stdin")
+			return fmt.Sprintf(`## Finishing
 
 You are subagent %[1]s. Each command below is one line; by default run it as printed.
 - Submit your JSON result in one command (writes the allocated output file, validates without spending an attempt on error, and settles; never re-run a command that was accepted):
@@ -927,7 +941,9 @@ You are subagent %[1]s. Each command below is one line; by default run it as pri
 - A command that ran and failed (EROFS on a default cache path, a failing test) is ordinary work: fix it inside your own workspace, for example with a workspace-local cache, and go on.
 - When the sandbox blocks a command the task needs, request escalation, and pass --escalated '<command>: <reason>: <outcome>' to done or failed for each one, the outcome a short phrase without ": " (ran, refused by reviewer). If escalation is refused, that is still blocked unless your coordinator can present the approval prompt you could not access.
 - Run any command expected to take more than a few minutes with your harness's own background-task tool and check on it with that tool, so your transcript keeps moving, rather than a polling or wait loop.`,
-			name, doneStdin, l("failed", name, "--reason", "<text>"), l("failed", name, "--class", "blocked", "--reason", "<cause>"))
+				name, doneStdin, l("failed", name, "--reason", "<text>"), l("failed", name, "--class", "blocked", "--reason", "<cause>"))
+		}
+		done, validate = l("done", name), l("validate", name)
 	}
 	return fmt.Sprintf(`## Finishing
 
@@ -951,17 +967,20 @@ You are subagent %[1]s. Each command below is one line; by default run it as pri
 
 // finishLine is the last line of every prompt body (E1): the finishing
 // commands again, where a child that read the whole file ends.
-func (c *cycle) finishLine(name, output, claim string) string {
+func (c *cycle) finishLine(name, output, claim string, stdinSubmit bool) string {
 	l := func(verb string, args ...string) string {
 		if claim != "" {
 			args = append([]string{"--claim", claim}, args[1:]...)
 		}
 		return c.verbLine(verb, args...)
 	}
-	if output != "" {
+	if output != "" && stdinSubmit {
 		return fmt.Sprintf("Finish: submit your JSON result in one command:\n  %s <<'EOF'\n  <JSON>\n  EOF\nIf you cannot do the work, run:\n  %s", l("done", name, "--stdin"), l("failed", name, "--reason", "<text>"))
 	}
-	done, validate := l("done", name, "--output", "<file>"), l("validate", name, "--output", "<file>")
+	done, validate := l("done", name), l("validate", name)
+	if output == "" {
+		done, validate = l("done", name, "--output", "<file>"), l("validate", name, "--output", "<file>")
+	}
 	return fmt.Sprintf("Finish: when your result is written, check it until it says ok:\n  %s\nthen run:\n  %s\nIf you cannot do the work, run:\n  %s", validate, done, l("failed", name, "--reason", "<text>"))
 }
 
@@ -969,7 +988,7 @@ func (c *cycle) finishLine(name, output, claim string) string {
 // the finishing rules, which hold whatever the body says, and the body's path
 // to read with the harness's own file reader, which pages a large file
 // itself. No rule a child must obey is only in the body.
-func (c *cycle) childPage(name, output, workspace, body, claim string) string {
+func (c *cycle) childPage(name, output, workspace, body, claim string, stdinSubmit bool) string {
 	l := func(verb string, args ...string) string {
 		if claim != "" {
 			args = append([]string{"--claim", claim}, args[1:]...)
@@ -986,7 +1005,11 @@ func (c *cycle) childPage(name, output, workspace, body, claim string) string {
 	}
 	const check = "  First run it with validate in place of done; fix your result until it says ok (a refused done spends your attempt).\n"
 	if output != "" {
-		fmt.Fprintf(&b, "- Submit your JSON result (schema in the file) in one command via stdin (writes %s, validates without spending an attempt on error, and settles):\n  %s <<'EOF'\n  <JSON>\n  EOF\n", output, l("done", name, "--stdin"))
+		if stdinSubmit {
+			fmt.Fprintf(&b, "- Submit your JSON result (schema in the file) in one command via stdin (writes %s, validates without spending an attempt on error, and settles):\n  %s <<'EOF'\n  <JSON>\n  EOF\n", output, l("done", name, "--stdin"))
+		} else {
+			fmt.Fprintf(&b, "- Write your result as JSON to %s (schema in the file), then run:\n  %s\n%s", output, l("done", name), check)
+		}
 	} else {
 		fmt.Fprintf(&b, "- Write your result as JSON to a file outside any git worktree (schema in the file), then run:\n  %s\n%s", l("done", name, "--output", "<file>"), check)
 	}

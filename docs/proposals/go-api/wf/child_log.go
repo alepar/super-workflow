@@ -79,6 +79,22 @@ func makeChildLogDir(state, dir string) error {
 	return nil
 }
 
+// makeChildTmpDir creates <state>/tmp below state (refusing a symlinked tmp
+// component via makeChildLogDir) and returns its absolute path for a headless
+// child's TMPDIR. StateDir is writable in every headless sandbox (read-only
+// and writable), so shell heredocs (<<'EOF') and child tools never depend on /tmp.
+func makeChildTmpDir(state string) (string, error) {
+	absState, err := filepath.Abs(state)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(absState, "tmp")
+	if err := makeChildLogDir(absState, dir); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
 // Limits of the stderr excerpt a not-started offer quotes: its lines, the
 // bytes of each, and the bytes read from the end of the file.
 const (

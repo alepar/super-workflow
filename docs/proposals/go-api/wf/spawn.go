@@ -319,8 +319,8 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			handle = newHandle()
 		}
 		// Everything the child will have, its bindings and handle included:
-		// the check below sees what the child gets, and nothing is added
-		// after it.
+		// the checks below see what the child gets, and only TMPDIR is set
+		// after them once the child's state directories are created.
 		env := append(childEnv(environ, c.headless(), target, hl, handle), harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent, harness.ClaimVar+"="+claim)
 		dir := c.workspace()
 		if dir == "" {
@@ -350,6 +350,11 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if err := makeChildLogDir(c.e.opts.StateRoot, filepath.Dir(errLog)); err != nil {
 			return fmt.Errorf("spawn: create the child log directory: %w", err)
 		}
+		tmpDir, err := makeChildTmpDir(c.e.opts.StateRoot)
+		if err != nil {
+			return fmt.Errorf("spawn: create the child temp directory: %w", err)
+		}
+		env = append(harness.ScrubbedEnv(env, []string{"TMPDIR"}), "TMPDIR="+tmpDir)
 		program := c.resolveHeadlessProgram(target, hl, env, verified)
 		retryCand := c.retryForkCandidateUnit(in)
 		var fork *harness.HeadlessFork

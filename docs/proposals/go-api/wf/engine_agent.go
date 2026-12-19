@@ -134,35 +134,39 @@ func bindsForked(k *agentKind) bool {
 // also returns the input values and the declared observations it read. ok is
 // false when a failure was journaled instead.
 func (o agentOps[S, O]) render(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string) (text string, inputs map[string]string, reads []ObservedData, ok bool, err error) {
-	return o.renderWithForked(c, in, n, submit, target, modelClass, false)
-}
-
-func (o agentOps[S, O]) renderWithForked(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, forked bool) (text string, inputs map[string]string, reads []ObservedData, ok bool, err error) {
-	k := o.a.k
-	if k.prompt.template != nil {
+	if o.a.k.prompt.template != nil {
 		return c.renderTypedTemplate(in, n, submit, target, modelClass)
 	}
-	sc := c.scopeWithPromptContext(in, modelClass, forked)
-	text, ok, err = o.promptText(c, in, n)
+	prefix, output, inputs, reads, ok, err := o.renderBodyWithForked(c, in, n, modelClass, false)
 	if err != nil || !ok {
 		return "", nil, nil, false, err
 	}
+	return prefix + "\n\n" + submissionBlockWithMode(reflect.TypeFor[O](), in.def.enums, c.workdir(in), submit, output, true), inputs, reads, true, nil
+}
+
+func (o agentOps[S, O]) renderBodyWithForked(c *cycle, in *instance, n *node, modelClass string, forked bool) (prefix, output string, inputs map[string]string, reads []ObservedData, ok bool, err error) {
+	k := o.a.k
+	sc := c.scopeWithPromptContext(in, modelClass, forked)
+	text, ok, err := o.promptText(c, in, n)
+	if err != nil || !ok {
+		return "", "", nil, nil, false, err
+	}
 	ins, err := sc.inputValues(k.prompt.inputs)
 	if errors.Is(err, ErrUnavailable) {
-		return "", nil, nil, false, c.fail(in, n, Unavailable, []string{err.Error()}, "")
+		return "", "", nil, nil, false, c.fail(in, n, Unavailable, []string{err.Error()}, "")
 	}
 	if err != nil {
-		return "", nil, nil, false, c.failErr(in, n, err)
+		return "", "", nil, nil, false, c.failErr(in, n, err)
 	}
 	if err := c.adoptBaseline(in, n, k); err != nil {
-		return "", nil, nil, false, err
+		return "", "", nil, nil, false, err
 	}
 	// A returned visit carries its return to a prompt that does not bind
 	// wf.Returned(): as an input of its own, delivered like any input.
 	if in.ReturnedTo[n.name] != nil && !bindsReturned(k) {
 		doc, err := sc.returnedDocument(n)
 		if err != nil {
-			return "", nil, nil, false, c.failErr(in, n, err)
+			return "", "", nil, nil, false, c.failErr(in, n, err)
 		}
 		ins = append(ins, promptInput{name: "returned", value: doc})
 	}
@@ -175,23 +179,23 @@ func (o agentOps[S, O]) renderWithForked(c *cycle, in *instance, n *node, submit
 			// an escape would change the command it completes.
 			ins[i].value, err = c.promptPresentation(pi.name, pi.value)
 			if err != nil {
-				return "", nil, nil, false, err
+				return "", "", nil, nil, false, err
 			}
 		}
 	}
 	var used []bool
 	if text, used, err = sc.bindPrompt(text, ins); err != nil {
-		return "", nil, nil, false, c.failErr(in, n, err)
+		return "", "", nil, nil, false, c.failErr(in, n, err)
 	}
 	descs, err := c.bindDescs(in, k.observes)
 	if err != nil {
-		return "", nil, nil, false, c.failErr(in, n, err)
+		return "", "", nil, nil, false, c.failErr(in, n, err)
 	}
 	reads = make([]ObservedData, 0, len(descs))
 	for _, d := range descs {
 		od, err := c.readObs(in, d, "issue", false)
 		if err != nil {
-			return "", nil, nil, false, err
+			return "", "", nil, nil, false, err
 		}
 		reads = append(reads, od)
 	}
@@ -201,29 +205,27 @@ func (o agentOps[S, O]) renderWithForked(c *cycle, in *instance, n *node, submit
 	if blk := inputsBlock(ins, used); blk != "" {
 		b.WriteString("\n\n" + blk)
 	}
-	output := ""
 	if in.Unit != nil && (in.Unit.State == UnitHanded || in.Unit.State.claimed()) {
 		output, err = c.outputPath(in.Unit.Name)
 		if err != nil {
-			return "", nil, nil, false, err
+			return "", "", nil, nil, false, err
 		}
 	}
 	if err := c.copyReturnedArtifacts(in, n); err != nil {
-		return "", nil, nil, false, c.failErr(in, n, err)
+		return "", "", nil, nil, false, c.failErr(in, n, err)
 	}
 	if blk, err := c.artifactsBlock(in, n); err != nil {
-		return "", nil, nil, false, c.failErr(in, n, err)
+		return "", "", nil, nil, false, c.failErr(in, n, err)
 	} else if blk != "" {
 		b.WriteString("\n\n" + blk)
 	}
-	b.WriteString("\n\n" + submissionBlock(reflect.TypeFor[O](), in.def.enums, c.workdir(in), submit, output))
 	for _, pi := range ins {
 		if inputs == nil {
 			inputs = map[string]string{}
 		}
 		inputs[pi.name] = originals[pi.name]
 	}
-	return b.String(), inputs, reads, true, nil
+	return b.String(), output, inputs, reads, true, nil
 }
 
 func isRetryOrReturn(in *instance, n *node) bool {
@@ -320,15 +322,24 @@ func (c *cycle) fetched(name string) bool {
 	return false
 }
 
+// promptSubmit carries both the canonical submit command (used for prompt
+// hashing and replay invariance) and the delivered submit command (which omits
+// --stdin when file is true).
+type promptSubmit struct {
+	canonical string
+	delivered string
+	file      bool
+}
+
 // prompter is implemented by the ops of a kind that renders a prompt at fetch
 // time (wf prompt).
 type prompter interface {
-	renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, forked bool) (full, delivered string, inputs map[string]string, err error)
+	renderPrompt(c *cycle, in *instance, n *node, submit promptSubmit, target prompttmpl.Target, modelClass string, forked bool) (full, delivered string, inputs map[string]string, err error)
 }
 
 // renderPrompt renders the state's prompt for a subagent that fetches it. A failed
 // render is journaled by render; the caller sees ErrRejected.
-func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, forked bool) (string, string, map[string]string, error) {
+func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit promptSubmit, target prompttmpl.Target, modelClass string, forked bool) (string, string, map[string]string, error) {
 	if o.a.k.prompt.template != nil {
 		full, delivered, inputs, _, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, modelClass, forked)
 		if err != nil {
@@ -339,16 +350,17 @@ func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit str
 		}
 		return full, delivered, inputs, nil
 	}
-	text, inputs, _, ok, err := o.renderWithForked(c, in, n, submit, target, modelClass, false)
+	prefix, output, inputs, _, ok, err := o.renderBodyWithForked(c, in, n, modelClass, false)
 	if err != nil {
 		return "", "", nil, err
 	}
 	if !ok {
 		return "", "", nil, errPromptNotRendered
 	}
-	delivered := text
+	full := prefix + "\n\n" + submissionBlockWithMode(reflect.TypeFor[O](), in.def.enums, c.workdir(in), submit.canonical, output, true)
+	deliveredPrefix := prefix
 	if forked && (bindsForked(o.a.k) || isRetryOrReturn(in, n)) {
-		delivered, _, _, ok, err = o.renderWithForked(c, in, n, submit, target, modelClass, true)
+		deliveredPrefix, _, _, _, ok, err = o.renderBodyWithForked(c, in, n, modelClass, true)
 		if err != nil {
 			return "", "", nil, err
 		}
@@ -356,7 +368,11 @@ func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit str
 			return "", "", nil, errPromptNotRendered
 		}
 	}
-	return text, delivered, inputs, nil
+	delivered := full
+	if deliveredPrefix != prefix || submit.file {
+		delivered = deliveredPrefix + "\n\n" + submissionBlockWithMode(reflect.TypeFor[O](), in.def.enums, c.workdir(in), submit.delivered, output, !submit.file)
+	}
+	return full, delivered, inputs, nil
 }
 
 // promptText resolves the prompt template text: inline text, a file, or the

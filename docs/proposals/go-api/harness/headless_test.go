@@ -710,3 +710,24 @@ func TestEffortLadder(t *testing.T) {
 		t.Fatalf("EffortLadder returned aliased profile slice: %v", got)
 	}
 }
+
+func TestHeadlessProfileNoReadOnlyHeredoc(t *testing.T) {
+	cases := []struct {
+		name string
+		want bool
+	}{
+		{"claude", true},
+		{"claude-code", true},
+		{"codex", false},
+		{"codex-cli", false},
+		{"agy", false},
+		{"pi", false},
+		{"generic", false},
+		{"unknown-harness", false},
+	}
+	for _, tc := range cases {
+		if got := harness.HeadlessProfileFor(tc.name).NoReadOnlyHeredoc; got != tc.want {
+			t.Errorf("HeadlessProfileFor(%q).NoReadOnlyHeredoc = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

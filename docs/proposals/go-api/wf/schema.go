@@ -42,8 +42,19 @@ Then run this exact command, with <file> replaced by that file's absolute path:
 // definition's registered Enums; submit is the exact command line, with its
 // <file> placeholder.
 func submissionBlock(t reflect.Type, enums []*enumData, workspace, submit string, output ...string) string {
-	if len(output) != 0 && output[0] != "" {
-		return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nSubmit your JSON result matching this schema:\n\n%s\n\nPipe JSON directly in one command (writes %s, validates without spending an attempt on error, and settles):\n\n%s <<'EOF'\n<JSON>\nEOF\n", workspace, outputSchema(t, enums), output[0], submit)
+	out := ""
+	if len(output) != 0 {
+		out = output[0]
+	}
+	return submissionBlockWithMode(t, enums, workspace, submit, out, true)
+}
+
+func submissionBlockWithMode(t reflect.Type, enums []*enumData, workspace, submit, output string, stdinSubmit bool) string {
+	if output != "" {
+		if stdinSubmit {
+			return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nSubmit your JSON result matching this schema:\n\n%s\n\nPipe JSON directly in one command (writes %s, validates without spending an attempt on error, and settles):\n\n%s <<'EOF'\n<JSON>\nEOF\n", workspace, outputSchema(t, enums), output, submit)
+		}
+		return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nWrite your result as JSON to this allocated output file: %s\nIt must match this JSON schema:\n\n%s\n\nThen run this exact command:\n\n%s\n", workspace, output, outputSchema(t, enums), submit)
 	}
 	return fmt.Sprintf(submissionFormat, workspace, outputSchema(t, enums), submit)
 }

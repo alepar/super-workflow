@@ -224,6 +224,14 @@ type HeadlessProfile struct {
 	// EffortLadder, when non-nil, overrides the ordered reasoning-effort
 	// levels supported by HeadlessArgv when they differ from Adapter.Tiers().
 	EffortLadder []string
+	// NoReadOnlyHeredoc reports whether non-writable headless children of this
+	// harness cannot run multiline stdin heredocs (<<'EOF') under their
+	// read-only permission rules (for example Claude Code's --permission-mode
+	// dontAsk with single-line Bash(<wf> *) allow rules). When true, the
+	// engine instructs non-writable headless children to write JSON to the
+	// allocated output file and submit via plain single-line validate/done
+	// commands instead of `done --stdin <<'EOF'`.
+	NoReadOnlyHeredoc bool
 }
 
 // headlessProfiles are the registered profiles by canonical harness name.
@@ -253,6 +261,7 @@ var headlessProfiles = map[string]HeadlessProfile{
 			CumulativeForkTokens: false,
 			CumulativeForkCost:   true,
 		},
+		NoReadOnlyHeredoc: true,
 	},
 	// codex: adapter-scoped exception (G9) — `codex login status` has no --json
 	// flag and writes its status line to stderr, so codexSubscriptionLogin

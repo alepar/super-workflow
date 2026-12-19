@@ -484,7 +484,10 @@ directory, writes stdin to the allocated output file, validates it (exiting 5
 with the attempt still open on any schema, artifact, or check refusal so the
 child can fix and re-run), and settles the unit if valid. `wf validate <run> <name>`
 and file-based `wf done` remain available when writing the allocated output file
-separately: `validate` checks the result without recording anything, whereas a
+separately (and the prompt uses that file-based flow automatically for
+non-writable headless children of harnesses whose read-only permission rules
+reject multiline Bash heredocs, such as Claude under `--permission-mode dontAsk`):
+`validate` checks the result without recording anything, whereas a
 refused file-based `done` spends the attempt. A refusal that
 says the attempt is still open (the first `done` of an attempt with no file at
 the allocated output, or a result path error) tells the child what to
@@ -607,9 +610,12 @@ reports a claude.ai login, a codex child when `codex login status` reports
 check does not prove the login kind, and any harness started with your own `--headless-cmd`.
 `spawn` proves the login again in the child's own environment and starts the
 very program it checked, so a login that changed since the hand-out is refused
-there, before the unit is claimed. The spawn verb always scrubs every harness's session identity
-and sets `SUPER_WF_PARENT=<your harness>:<your session>`, which tells the
-child's own CLI it is your child. Children never start children: `spawn` from a
+there, before the unit is claimed. The spawn verb always scrubs every harness's session identity,
+sets `SUPER_WF_PARENT=<your harness>:<your session>` (which tells the
+child's own CLI it is your child), and sets `TMPDIR=<state-dir>/tmp`
+(created as a real directory under the state dir so shell heredocs and
+temp files stay inside every headless sandbox without depending on `/tmp`).
+Children never start children: `spawn` from a
 child is refused, and so is a second `spawn` of a child still running.
 
 `run --headless <harness>` makes every agent unit of the run a headless child,

@@ -432,34 +432,53 @@ func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, forke
 			}
 			return err
 		}
-		args := []string{name, "--output", "<file>"}
 		output, err := c.outputPath(name)
 		if err != nil {
 			return refuse(err)
 		}
-		if output != "" {
-			args = []string{name, "--stdin"}
-		}
-		if claim != "" {
-			args = append([]string{"--claim", claim}, args[1:]...)
+		fileSubmit := output != "" && c.useFileSubmission(in, u, claim)
+		doneArgs := func(withStdin bool) []string {
+			a := []string{name, "--output", "<file>"}
+			if output != "" {
+				if withStdin {
+					a = []string{name, "--stdin"}
+				} else {
+					a = []string{name}
+				}
+			}
+			if claim != "" {
+				a = append([]string{"--claim", claim}, a[1:]...)
+			}
+			return a
 		}
 		target := fetchTemplateTarget(in, u, claim)
 		modelClass := c.fetchModelClass(in, u, claim)
-		submit := c.verbLine("done", args...)
+		canonicalSubmit := c.verbLine("done", doneArgs(true)...)
+		deliveredSubmit := canonicalSubmit
+		if fileSubmit {
+			deliveredSubmit = c.verbLine("done", doneArgs(false)...)
+		}
+		submit := promptSubmit{
+			canonical: canonicalSubmit,
+			delivered: deliveredSubmit,
+			file:      fileSubmit,
+		}
 		var fullText, deliveredText string
 		if fullText, deliveredText, f.Inputs, err = p.renderPrompt(c, in, n, submit, target, modelClass, forked); err != nil {
 			return refuse(err)
 		}
-		tail := "\n\n" + c.childRules(name, output, claim) + "\n\n" + c.finishLine(name, output, claim) + "\n"
-		fullText += tail
+		canonicalTail := "\n\n" + c.childRules(name, output, claim, true) + "\n\n" + c.finishLine(name, output, claim, true) + "\n"
+		fullText += canonicalTail
 		// The hashes are of the unit's whole prompt, however it is delivered:
 		// a replay, and any other fetch, renders that same text.
 		f.PromptHash = "sha256:" + hashBytes([]byte(fullText))
 		f.PromptShapeHash = c.promptShapeHash(in, fullText)
-		if forked {
-			// The caller delivers the forked trajectory itself: this child's
-			// prompt is the delivered variant.
-			text = deliveredText + tail
+		if forked || fileSubmit {
+			deliveredTail := canonicalTail
+			if fileSubmit {
+				deliveredTail = "\n\n" + c.childRules(name, output, claim, false) + "\n\n" + c.finishLine(name, output, claim, false) + "\n"
+			}
+			text = deliveredText + deliveredTail
 		} else {
 			text = fullText
 		}
@@ -471,7 +490,7 @@ func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, forke
 		promptDir := ""
 		workspace := c.workdir(in)
 		if text, promptDir, err = deliverPrompt(text, runDir, name, func(body string) string {
-			return c.childPage(name, output, workspace, body, claim)
+			return c.childPage(name, output, workspace, body, claim, !fileSubmit)
 		}); err != nil {
 			return refuse(err)
 		}
