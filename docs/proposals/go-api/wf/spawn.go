@@ -359,7 +359,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		program := c.resolveHeadlessProgram(target, hl, env, verified)
 		var fork *harness.HeadlessFork
 		if o.SingleShot {
-			if fk := c.forks(target); fk != nil && (effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0) && c.forkSupportedForProgram(target, fk, program, env, dir) {
+			if fk := c.forks(target); fk != nil && (effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0) && !c.st.isForkDisabled(target, program, d.Model) && c.forkSupportedForProgram(target, fk, program, env, dir) {
 				fork = fk
 			}
 		}
@@ -411,6 +411,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 						} else {
 							forkOf = up.Session
 							forkBaseline = up.CumulativeUsage
+							started.ForkCrossModel = true
 							forkedFromUpstream = true
 						}
 					}
@@ -670,6 +671,9 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 					continue
 				}
 				fork, program, home = tc.fork, tc.program, tc.home
+				if c.st.isForkDisabled(target, program, d.Model) {
+					fork = nil
+				}
 			}
 
 			c.commandHarness = target

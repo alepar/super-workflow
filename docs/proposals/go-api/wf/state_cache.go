@@ -25,7 +25,7 @@ const (
 
 	// sqliteCacheVersion versions the JSON layout of run_meta and instances
 	// rows. A mismatch is never an error: the cache is rebuilt from events.
-	sqliteCacheVersion = 3
+	sqliteCacheVersion = 4
 )
 
 type cachedSegment struct {
@@ -107,6 +107,7 @@ type cachedRunMeta struct {
 	CoordSpans           []coordUsageSpan
 	ActiveCoordSpan      int
 	EndedAt              time.Time
+	ForkDisabled         []ForkDisabled `json:",omitempty"`
 }
 
 type cachedInstance struct {
@@ -168,6 +169,7 @@ func encodeRunMeta(st *runState) ([]byte, error) {
 		CoordSpans:           st.coordSpans,
 		ActiveCoordSpan:      st.activeCoordSpan,
 		EndedAt:              st.endedAt,
+		ForkDisabled:         st.forkDisabled,
 	}
 	if st.turn != nil {
 		m.Turn = &cachedTurnState{
@@ -259,6 +261,7 @@ func decodeRunMeta(raw []byte, def *Def) (*runState, error) {
 		coordSpans:           m.CoordSpans,
 		activeCoordSpan:      m.ActiveCoordSpan,
 		endedAt:              m.EndedAt,
+		forkDisabled:         m.ForkDisabled,
 	}
 	st.initIndex()
 	if m.Turn != nil {

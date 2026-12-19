@@ -145,12 +145,29 @@ opens):
 - `usage_units` (`PRIMARY KEY (run_id, unit_name)`): per-attempt, prompt-cache
   seed, and `"coordinator"` rows with `instance_id`, `state`, `harness`, `model`,
   `labels_json`, `input_tokens`, `output_tokens`, `cache_read_tokens`,
-  `cache_write_tokens`, `reasoning_tokens`, `total_tokens`, `cost_usd`,
-  `cost_reported`, `partial`, and `ended_at`.
+  `cache_write_tokens`, `reasoning_tokens`, `total_tokens`,
+  `first_turn_input_tokens`, `first_turn_cache_read_tokens`,
+  `first_turn_cache_write_tokens`, `cache_drop_count`,
+  `cache_drop_lost_tokens`, `fork_cache_status`, `fork_parent_context`,
+  `cost_usd`, `cost_reported`, `partial`, and `ended_at`.
 - `usage_by_label` (`PRIMARY KEY (run_id, label)`): inclusive per-label totals
   (`is_total = 0`) plus one deduped `TOTAL` row (`is_total = 1`) with
-  `unit_count`, `unreported_cost_units`, token totals, `cost_usd`, and
-  `cost_reported`.
+  `unit_count`, `unreported_cost_units`, token totals, `cache_drop_count`,
+  `cache_drop_lost_tokens`, `cost_usd`, and `cost_reported`.
+
+Headless stream readers (`claude`, `codex`, `agy`) also capture turn-1 prompt-cache
+tokens (`FirstTurn*`), final turn context size (`LastTurnContextTokens`), and
+mid-session cache drops (`> 5,000` cached tokens lost between consecutive
+comparable per-call turns; multi-call per-turn aggregates such as Codex tool turns
+are skipped for drop detection). On same-model forked launches whose parent
+context is at least `4,096` tokens and where neither parent context nor child
+turn-1 telemetry is a multi-call aggregate or rolled-back cumulative sample,
+harvesting checks turn-1 cache-read parity (`>= 50%` of parent context): hits
+record `ForkCacheHit` (`"hit"`), while a confirmed miss records `ForkCacheMiss`
+(`"miss"`), populates `ForkDisabled` on `UsageReport` and `RunStatus` (warning in
+`RenderUsage` and `RenderStatus`), and automatically disables further seeding,
+bridging, and session forking for that `(harness, program, model)` tuple for the
+remainder of the run (falling back to system-prompt files or fresh launches).
 
 Terminal `wf next` and `wf drive` print the `Usage by label:` table when a run
 ends with recorded usage, and `workflow usage <run> [--since-seq N | --since-rewind] [--json]`

@@ -120,7 +120,42 @@ func RenderUsage(rep UsageReport) string {
 	if rep.CoordinatorPartial {
 		b.WriteString("Note: coordinator usage is partial (baseline unavailable, or transcript rotated/compacted)\n")
 	}
+	if rep.Total.CacheDropCount > 0 {
+		dropUnits := 0
+		for _, u := range rep.Units {
+			if u.CacheDropCount > 0 {
+				dropUnits++
+			}
+		}
+		fmt.Fprintf(&b, "Warning: %d mid-session cache drop(s) across %d unit(s) (%s cached tokens lost)\n",
+			rep.Total.CacheDropCount, max(1, dropUnits), formatGroupedInt(rep.Total.CacheDropLostTokens))
+	}
+	forkEval, forkHit := 0, 0
+	for _, u := range rep.Units {
+		if u.ForkCacheStatus != ForkCacheUnchecked {
+			forkEval++
+			if u.ForkCacheStatus == ForkCacheHit {
+				forkHit++
+			}
+		}
+	}
+	if forkEval > 0 {
+		fmt.Fprintf(&b, "Fork cache parity: %d/%d hit on turn 1\n", forkHit, forkEval)
+	}
+	writeForkDisabledWarnings(&b, rep.ForkDisabled)
 	return b.String()
+}
+
+func writeForkDisabledWarnings(b *strings.Builder, list []ForkDisabled) {
+	for _, fd := range list {
+		who := cmp.Or(fd.Unit, fd.Harness)
+		target := fd.Harness
+		if fd.Model != "" {
+			target = fd.Harness + ", " + fd.Model
+		}
+		fmt.Fprintf(b, "Warning: fork cache miss on %s (%s): turn-1 cache_read %s < parent_context/2 (%s); disabled further forking in this run\n",
+			who, target, formatGroupedInt(fd.FirstTurnCacheRead), formatGroupedInt(fd.ParentContext/2))
+	}
 }
 
 func formatUsageCost(row LabelUsage) string {

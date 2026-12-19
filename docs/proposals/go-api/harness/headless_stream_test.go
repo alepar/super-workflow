@@ -76,14 +76,18 @@ func TestClaudeHeadlessRead(t *testing.T) {
 				Session:         "s",
 				ResponseStarted: true,
 				Usage: harness.Usage{
-					InputTokens:      120,
-					OutputTokens:     45,
-					CacheReadTokens:  5000,
-					CacheWriteTokens: 80,
-					TotalTokens:      245,
-					UnpricedTurns:    1,
-					Model:            "m",
-					Harness:          "claude",
+					InputTokens:               120,
+					OutputTokens:              45,
+					CacheReadTokens:           5000,
+					CacheWriteTokens:          80,
+					TotalTokens:               245,
+					FirstTurnInputTokens:      120,
+					FirstTurnCacheReadTokens:  5000,
+					FirstTurnCacheWriteTokens: 80,
+					LastTurnContextTokens:     5200,
+					UnpricedTurns:             1,
+					Model:                     "m",
+					Harness:                   "claude",
 				},
 			}},
 		"result text fills empty last message": {[]string{claudeInit, claudeWithUsage},
@@ -95,14 +99,18 @@ func TestClaudeHeadlessRead(t *testing.T) {
 				Session:         "s",
 				ResponseStarted: true,
 				Usage: harness.Usage{
-					InputTokens:      120,
-					OutputTokens:     45,
-					CacheReadTokens:  5000,
-					CacheWriteTokens: 80,
-					TotalTokens:      245,
-					UnpricedTurns:    1,
-					Model:            "m",
-					Harness:          "claude",
+					InputTokens:               120,
+					OutputTokens:              45,
+					CacheReadTokens:           5000,
+					CacheWriteTokens:          80,
+					TotalTokens:               245,
+					FirstTurnInputTokens:      120,
+					FirstTurnCacheReadTokens:  5000,
+					FirstTurnCacheWriteTokens: 80,
+					LastTurnContextTokens:     5200,
+					UnpricedTurns:             1,
+					Model:                     "m",
+					Harness:                   "claude",
 				},
 			}},
 		"server_tool_use and task_progress": {[]string{claudeInit, claudeServerUse, claudeTaskProg},
@@ -167,36 +175,48 @@ func TestCodexHeadlessRead(t *testing.T) {
 	}{
 		"a turn that ended normally": {[]string{started, turn, cmd, msg, completed},
 			harness.HeadlessReading{
-				End:             harness.HeadlessEndTurn,
-				LastTool:        "bash -lc 'go test ./...'",
-				LastMessage:     "Tests pass. Done.",
-				Tokens:          8,
-				Session:         "t",
-				ResponseStarted: true,
+				End:                harness.HeadlessEndTurn,
+				LastTool:           "bash -lc 'go test ./...'",
+				LastMessage:        "Tests pass. Done.",
+				Tokens:             8,
+				Session:            "t",
+				ResponseStarted:    true,
+				LastTurnAggregated: true,
 				Usage: harness.Usage{
-					InputTokens:     6,
-					OutputTokens:    2,
-					CacheReadTokens: 4,
-					TotalTokens:     8,
-					UnpricedTurns:   1,
-					Harness:         "codex",
+					InputTokens:              6,
+					OutputTokens:             2,
+					CacheReadTokens:          4,
+					TotalTokens:              8,
+					FirstTurnInputTokens:     6,
+					FirstTurnCacheReadTokens: 4,
+					FirstTurnAggregated:      true,
+					LastTurnContextTokens:    6,
+					LastTurnAggregated:       true,
+					UnpricedTurns:            1,
+					Harness:                  "codex",
 				},
 			}},
 		"multiple turns accumulate usage": {[]string{started, turn, cmd, completed, turn, fileChg, msg, completed2},
 			harness.HeadlessReading{
-				End:             harness.HeadlessEndTurn,
-				LastTool:        "file_change update wf/engine.go",
-				LastMessage:     "Tests pass. Done.",
-				Tokens:          103,
-				Session:         "t",
-				ResponseStarted: true,
+				End:                harness.HeadlessEndTurn,
+				LastTool:           "file_change update wf/engine.go",
+				LastMessage:        "Tests pass. Done.",
+				Tokens:             103,
+				Session:            "t",
+				ResponseStarted:    true,
+				LastTurnAggregated: true,
 				Usage: harness.Usage{
-					InputTokens:     76,
-					OutputTokens:    27,
-					CacheReadTokens: 34,
-					TotalTokens:     103,
-					UnpricedTurns:   2,
-					Harness:         "codex",
+					InputTokens:              76,
+					OutputTokens:             27,
+					CacheReadTokens:          34,
+					TotalTokens:              103,
+					FirstTurnInputTokens:     6,
+					FirstTurnCacheReadTokens: 4,
+					FirstTurnAggregated:      true,
+					LastTurnContextTokens:    70,
+					LastTurnAggregated:       true,
+					UnpricedTurns:            2,
+					Harness:                  "codex",
 				},
 			}},
 		"cached exceeding input is clamped to zero": {[]string{started, turn, overCached},
@@ -206,12 +226,14 @@ func TestCodexHeadlessRead(t *testing.T) {
 				Session:         "t",
 				ResponseStarted: true,
 				Usage: harness.Usage{
-					InputTokens:     0,
-					OutputTokens:    7,
-					CacheReadTokens: 20,
-					TotalTokens:     7,
-					UnpricedTurns:   1,
-					Harness:         "codex",
+					InputTokens:              0,
+					OutputTokens:             7,
+					CacheReadTokens:          20,
+					TotalTokens:              7,
+					FirstTurnCacheReadTokens: 20,
+					LastTurnContextTokens:    20,
+					UnpricedTurns:            1,
+					Harness:                  "codex",
 				},
 			}},
 		"web_search and reasoning items": {[]string{started, turn, webSearch, reasoning},
@@ -265,14 +287,18 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 			Session:         "s",
 			ResponseStarted: true,
 			Usage: harness.Usage{
-				InputTokens:      120,
-				OutputTokens:     45,
-				CacheReadTokens:  5000,
-				CacheWriteTokens: 80,
-				TotalTokens:      245,
-				UnpricedTurns:    1,
-				Model:            "m",
-				Harness:          "claude",
+				InputTokens:               120,
+				OutputTokens:              45,
+				CacheReadTokens:           5000,
+				CacheWriteTokens:          80,
+				TotalTokens:               245,
+				FirstTurnInputTokens:      120,
+				FirstTurnCacheReadTokens:  5000,
+				FirstTurnCacheWriteTokens: 80,
+				LastTurnContextTokens:     5200,
+				UnpricedTurns:             1,
+				Model:                     "m",
+				Harness:                   "claude",
 			},
 		}
 		if got != want {
@@ -316,19 +342,24 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 		)
 		got := harness.HeadlessProfileFor("codex").ReadStream(p)
 		want := harness.HeadlessReading{
-			End:             harness.HeadlessEndTurn,
-			LastTool:        "cat big.log",
-			LastMessage:     "Before huge output.",
-			Tokens:          45 + 75,
-			Session:         "t",
-			ResponseStarted: true,
+			End:                harness.HeadlessEndTurn,
+			LastTool:           "cat big.log",
+			LastMessage:        "Before huge output.",
+			Tokens:             45 + 75,
+			Session:            "t",
+			ResponseStarted:    true,
+			LastTurnAggregated: true,
 			Usage: harness.Usage{
-				InputTokens:     100,
-				OutputTokens:    20,
-				CacheReadTokens: 30,
-				TotalTokens:     120,
-				UnpricedTurns:   2,
-				Harness:         "codex",
+				InputTokens:              100,
+				OutputTokens:             20,
+				CacheReadTokens:          30,
+				TotalTokens:              120,
+				FirstTurnInputTokens:     40,
+				FirstTurnCacheReadTokens: 10,
+				LastTurnContextTokens:    60,
+				LastTurnAggregated:       true,
+				UnpricedTurns:            2,
+				Harness:                  "codex",
 			},
 		}
 		if got != want {
@@ -445,16 +476,20 @@ func TestClaudeHeadlessUsageAndCostR1R2(t *testing.T) {
 			Tokens:          250,
 			ResponseStarted: true,
 			Usage: harness.Usage{
-				InputTokens:      160,
-				OutputTokens:     40,
-				CacheReadTokens:  2200,
-				CacheWriteTokens: 50,
-				TotalTokens:      250,
-				CostUSD:          0,
-				CostReported:     false,
-				UnpricedTurns:    2,
-				Model:            "claude-sonnet-4-6",
-				Harness:          "claude",
+				InputTokens:               160,
+				OutputTokens:              40,
+				CacheReadTokens:           2200,
+				CacheWriteTokens:          50,
+				TotalTokens:               250,
+				FirstTurnInputTokens:      100,
+				FirstTurnCacheReadTokens:  1000,
+				FirstTurnCacheWriteTokens: 50,
+				LastTurnContextTokens:     1260,
+				CostUSD:                   0,
+				CostReported:              false,
+				UnpricedTurns:             2,
+				Model:                     "claude-sonnet-4-6",
+				Harness:                   "claude",
 			},
 		}
 		if got != want {
@@ -503,17 +538,21 @@ func TestCodexHeadlessUsageAndHugeMidTurnR2(t *testing.T) {
 			Session:         "t1",
 			ResponseStarted: true,
 			Usage: harness.Usage{
-				InputTokens:      350,
-				OutputTokens:     150,
-				CacheReadTokens:  750,
-				CacheWriteTokens: 50,
-				ReasoningTokens:  40,
-				TotalTokens:      500,
-				CostUSD:          0,
-				CostReported:     false,
-				UnpricedTurns:    2,
-				Model:            "",
-				Harness:          "codex",
+				InputTokens:               350,
+				OutputTokens:              150,
+				CacheReadTokens:           750,
+				CacheWriteTokens:          50,
+				ReasoningTokens:           40,
+				TotalTokens:               500,
+				FirstTurnInputTokens:      200,
+				FirstTurnCacheReadTokens:  300,
+				FirstTurnCacheWriteTokens: 40,
+				LastTurnContextTokens:     610,
+				CostUSD:                   0,
+				CostReported:              false,
+				UnpricedTurns:             2,
+				Model:                     "",
+				Harness:                   "codex",
 			},
 		}
 		if got != want {
@@ -540,14 +579,18 @@ func TestCodexHeadlessUsageAndHugeMidTurnR2(t *testing.T) {
 			Session:         "t2",
 			ResponseStarted: true,
 			Usage: harness.Usage{
-				InputTokens:      150,
-				OutputTokens:     30,
-				CacheReadTokens:  50,
-				CacheWriteTokens: 20,
-				ReasoningTokens:  10,
-				TotalTokens:      180,
-				UnpricedTurns:    1,
-				Harness:          "codex",
+				InputTokens:               150,
+				OutputTokens:              30,
+				CacheReadTokens:           50,
+				CacheWriteTokens:          20,
+				ReasoningTokens:           10,
+				TotalTokens:               180,
+				FirstTurnInputTokens:      150,
+				FirstTurnCacheReadTokens:  50,
+				FirstTurnCacheWriteTokens: 20,
+				LastTurnContextTokens:     220,
+				UnpricedTurns:             1,
+				Harness:                   "codex",
 			},
 		}
 		if got != want {
@@ -945,15 +988,19 @@ func TestHeadlessReadingResponseStartedAndHasResponse(t *testing.T) {
 			Session:         "s-part",
 			ResponseStarted: true,
 			Usage: harness.Usage{
-				InputTokens:      40,
-				OutputTokens:     25,
-				CacheReadTokens:  8000,
-				CacheWriteTokens: 10,
-				TotalTokens:      75,
-				CostUSD:          0.05,
-				CostReported:     true,
-				Model:            "claude-sonnet-4-6",
-				Harness:          "claude",
+				InputTokens:               40,
+				OutputTokens:              25,
+				CacheReadTokens:           8000,
+				CacheWriteTokens:          10,
+				TotalTokens:               75,
+				FirstTurnInputTokens:      40,
+				FirstTurnCacheReadTokens:  8000,
+				FirstTurnCacheWriteTokens: 10,
+				LastTurnContextTokens:     8050,
+				CostUSD:                   0.05,
+				CostReported:              true,
+				Model:                     "claude-sonnet-4-6",
+				Harness:                   "claude",
 			},
 		}
 		if gotCompleted != wantCompleted {
@@ -1011,6 +1058,122 @@ func TestHeadlessReadingResponseStartedAndHasResponse(t *testing.T) {
 			if tail.ResponseStarted != tc.want || tail.HasResponse() != tc.want {
 				t.Errorf("%s (ReadTailStream): ResponseStarted=%v HasResponse=%v, want %v", tc.name, tail.ResponseStarted, tail.HasResponse(), tc.want)
 			}
+		}
+	})
+}
+
+func TestHeadlessTurnCacheTelemetryAndDropFlagging(t *testing.T) {
+	t.Parallel()
+	claudeRead := harness.HeadlessProfileFor("claude").ReadStream
+	codexRead := harness.HeadlessProfileFor("codex").ReadStream
+
+	t.Run("claude multi-turn cache drops, arrival order, synthetic skips, and result-only multi-turn guard", func(t *testing.T) {
+		// 1. Turn-1 cacheWrite -> turn-2 cacheRead bust (>5000), exact 5000 threshold (no drop),
+		// 5001 threshold (drop), non-overlapping drop to 0 across two turns, <synthetic> 0-token
+		// message skipped, and interleaved anonymous + deduplicated ID arrival order.
+		p := stream(t,
+			`{"type":"system","subtype":"init","session_id":"c-drop","model":"claude-sonnet-4-6"}`,
+			// Turn 1 (anonymous arrival first): cacheWrite=9000, cacheRead=0 -> prevCached=9000.
+			`{"type":"assistant","message":{"usage":{"input_tokens":50,"cache_creation_input_tokens":9000,"cache_read_input_tokens":0,"output_tokens":10},"content":[{"type":"text","text":"t1"}]}}`,
+			// Turn 2 (id m2, streaming chunk 1 then final chunk 2): cacheRead=4000 -> drop = 9000 - 4000 = 5000 (NOT > 5000, no drop!).
+			`{"type":"assistant","message":{"id":"m2","usage":{"input_tokens":40,"cache_creation_input_tokens":0,"cache_read_input_tokens":100,"output_tokens":2},"content":[{"type":"text","text":"partial"}]}}`,
+			// Zero-token <synthetic> message between chunks must be skipped without false drop.
+			`{"type":"assistant","message":{"id":"syn","model":"<synthetic>","usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0},"content":[{"type":"text","text":"note"}]}}`,
+			`{"type":"assistant","message":{"id":"m2","usage":{"input_tokens":40,"cache_creation_input_tokens":1001,"cache_read_input_tokens":4000,"output_tokens":20},"content":[{"type":"text","text":"t2"}]}}`,
+			// Turn 3 (id m3): prevCached = 4000 + 1001 = 5001, cacheRead = 0 -> drop = 5001 (> 5000 -> drop #1!).
+			`{"type":"assistant","message":{"id":"m3","usage":{"input_tokens":6000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":15},"content":[{"type":"text","text":"t3"}]}}`,
+			// Turn 4 (id m4): prevCached = 0, cacheRead = 0 -> non-overlapping (NOT double-counted!).
+			`{"type":"assistant","message":{"id":"m4","usage":{"input_tokens":6200,"cache_creation_input_tokens":50,"cache_read_input_tokens":0,"output_tokens":25},"content":[{"type":"text","text":"t4"}]}}`,
+			`{"type":"result","subtype":"success","is_error":false,"num_turns":4,"usage":{"input_tokens":12290,"cache_creation_input_tokens":10051,"cache_read_input_tokens":4000,"output_tokens":70},"model_usage_since_last_result":{"claude-sonnet-4-6":{"costUSD":0.25}}}`,
+		)
+		got := claudeRead(p)
+		if got.Usage.FirstTurnInputTokens != 50 || got.Usage.FirstTurnCacheWriteTokens != 9000 || got.Usage.FirstTurnCacheReadTokens != 0 {
+			t.Fatalf("FirstTurn* = (%d, %d, %d), want (50, 0, 9000)",
+				got.Usage.FirstTurnInputTokens, got.Usage.FirstTurnCacheReadTokens, got.Usage.FirstTurnCacheWriteTokens)
+		}
+		if got.Usage.LastTurnContextTokens != 6250 {
+			t.Fatalf("LastTurnContextTokens = %d, want 6250", got.Usage.LastTurnContextTokens)
+		}
+		if got.Usage.CacheDropCount != 1 || got.Usage.CacheDropLostTokens != 5001 {
+			t.Fatalf("CacheDrop = (%d, %d), want (1, 5001)", got.Usage.CacheDropCount, got.Usage.CacheDropLostTokens)
+		}
+
+		// 2. Result-only stream with num_turns > 1 leaves FirstTurn* and LastTurnContextTokens zero
+		// rather than misreporting a multi-turn aggregate as turn 1.
+		pMultiResOnly := stream(t,
+			`{"type":"system","subtype":"init","model":"claude-sonnet-4-6"}`,
+			`{"type":"result","subtype":"success","is_error":false,"num_turns":3,"usage":{"input_tokens":300,"cache_creation_input_tokens":100,"cache_read_input_tokens":9000,"output_tokens":80}}`,
+		)
+		gotMulti := claudeRead(pMultiResOnly)
+		if gotMulti.Usage.FirstTurnInputTokens != 0 || gotMulti.Usage.FirstTurnCacheReadTokens != 0 ||
+			gotMulti.Usage.FirstTurnCacheWriteTokens != 0 || gotMulti.Usage.LastTurnContextTokens != 0 {
+			t.Fatalf("multi-turn result-only stream must leave per-turn fields zero: %+v", gotMulti.Usage)
+		}
+	})
+
+	t.Run("codex multi-turn cache drops skip aggregate boundaries and track LastTurnAggregated", func(t *testing.T) {
+		// 1. Comparable single-call turns (no tool items):
+		// Turn 1: cached=12000 -> Turn 2: cached=4000 (drop=8000 > 5000) -> Turn 3: cached=0 (drop=4000 <= 5000, not flagged).
+		p := stream(t,
+			`{"type":"thread.started","thread_id":"cx-drop"}`,
+			`{"type":"turn.started"}`,
+			`{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Turn 1 no tools."}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":13000,"cached_input_tokens":12000,"output_tokens":50}}`,
+			`{"type":"turn.started"}`,
+			`{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"Turn 2 no tools."}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":13500,"cached_input_tokens":4000,"output_tokens":40}}`,
+			`{"type":"turn.started"}`,
+			`{"type":"item.completed","item":{"id":"i3","type":"reasoning","text":"Turn 3 reasoning only."}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":14000,"cached_input_tokens":0,"output_tokens":30}}`,
+		)
+		got := codexRead(p)
+		if got.LastTurnAggregated || got.Usage.FirstTurnAggregated || got.Usage.LastTurnAggregated {
+			t.Fatalf("unexpected aggregation flags on single-call turns: %+v", got)
+		}
+		if got.Usage.FirstTurnInputTokens != 1000 || got.Usage.FirstTurnCacheReadTokens != 12000 {
+			t.Fatalf("FirstTurn = (%d, %d), want (1000, 12000)", got.Usage.FirstTurnInputTokens, got.Usage.FirstTurnCacheReadTokens)
+		}
+		if got.Usage.LastTurnContextTokens != 14000 {
+			t.Fatalf("LastTurnContextTokens = %d, want 14000", got.Usage.LastTurnContextTokens)
+		}
+		if got.Usage.CacheDropCount != 1 || got.Usage.CacheDropLostTokens != 8000 {
+			t.Fatalf("CacheDrop = (%d, %d), want (1, 8000)", got.Usage.CacheDropCount, got.Usage.CacheDropLostTokens)
+		}
+
+		// 2. Multi-call turn (with tool items) -> single-call turn is an API-call-count
+		// change (e.g. 2 calls x 10k = 20k vs 1 call x 10k = 10k), NOT a cache drop, and
+		// single-call turn -> multi-call turn is likewise non-comparable.
+		pAggBoundaries := stream(t,
+			`{"type":"thread.started","thread_id":"cx-no-drop"}`,
+			`{"type":"turn.started"}`,
+			`{"type":"item.completed","item":{"id":"tool1","type":"command_execution","command":"ls"}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":22000,"cached_input_tokens":20000,"output_tokens":100}}`,
+			`{"type":"turn.started"}`,
+			`{"type":"item.completed","item":{"id":"msg2","type":"agent_message","text":"Done"}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":11000,"cached_input_tokens":10000,"output_tokens":50}}`,
+			`{"type":"turn.started"}`,
+			`{"type":"item.completed","item":{"id":"tool3","type":"mcp_tool_call","server":"srv","tool":"lookup"}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":4000,"cached_input_tokens":2000,"output_tokens":40}}`,
+		)
+		gotNoDrop := codexRead(pAggBoundaries)
+		if gotNoDrop.Usage.CacheDropCount != 0 || gotNoDrop.Usage.CacheDropLostTokens != 0 {
+			t.Fatalf("aggregate call-count boundaries flagged as cache drop: %+v", gotNoDrop.Usage)
+		}
+		if !gotNoDrop.Usage.FirstTurnAggregated || !gotNoDrop.Usage.LastTurnAggregated || !gotNoDrop.LastTurnAggregated {
+			t.Fatalf("expected FirstTurnAggregated and LastTurnAggregated true: %+v", gotNoDrop)
+		}
+
+		// 3. Final turn with web_search sets LastTurnAggregated=true and uses in + cacheWrite for LastTurnContextTokens.
+		pAgg := stream(t,
+			`{"type":"thread.started","thread_id":"cx-agg"}`,
+			`{"type":"turn.started"}`,
+			`{"type":"item.updated","item":{"id":"w1","type":"web_search","query":"q"}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":31000,"cached_input_tokens":30000,"cache_write_input_tokens":200,"output_tokens":60}}`,
+		)
+		gotAgg := codexRead(pAgg)
+		if !gotAgg.LastTurnAggregated || !gotAgg.Usage.LastTurnAggregated || !gotAgg.Usage.FirstTurnAggregated || gotAgg.Usage.LastTurnContextTokens != 1200 {
+			t.Fatalf("gotAgg = (LastTurnAggregated=%v, Usage=%+v), want (true, LastTurnContextTokens=1200)",
+				gotAgg.LastTurnAggregated, gotAgg.Usage)
 		}
 	})
 }

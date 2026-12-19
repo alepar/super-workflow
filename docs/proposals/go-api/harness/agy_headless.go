@@ -498,9 +498,8 @@ func agyHeadlessRead(stdout string) HeadlessReading {
 		turns int
 	}
 	var results []resultEntry
-	stepByIdx := map[int]agyStreamUsage{}
-	var stepOrder []int
-	var stepAnon []agyStreamUsage
+	var stepSlots []agyStreamUsage
+	stepIdxByIndex := map[int]int{}
 
 	parse := func(line []byte) {
 		var e agyStreamEvent
@@ -518,12 +517,14 @@ func agyHeadlessRead(stdout string) HeadlessReading {
 			if su := e.StepUpdate; su != nil && su.Usage != nil {
 				if su.StepIndex != nil {
 					idx := *su.StepIndex
-					if _, seen := stepByIdx[idx]; !seen {
-						stepOrder = append(stepOrder, idx)
+					if pos, seen := stepIdxByIndex[idx]; seen {
+						stepSlots[pos] = *su.Usage
+					} else {
+						stepIdxByIndex[idx] = len(stepSlots)
+						stepSlots = append(stepSlots, *su.Usage)
 					}
-					stepByIdx[idx] = *su.Usage
 				} else {
-					stepAnon = append(stepAnon, *su.Usage)
+					stepSlots = append(stepSlots, *su.Usage)
 				}
 			}
 		case "result":
@@ -544,7 +545,27 @@ func agyHeadlessRead(stdout string) HeadlessReading {
 			break
 		}
 	}
-	hasSteps := len(stepOrder) > 0 || len(stepAnon) > 0
+	hasSteps := len(stepSlots) > 0
+
+	buildStepSamples := func() []turnCacheSample {
+		if len(stepSlots) == 0 {
+			if len(results) == 1 && results[0].turns <= 1 && results[0].usage.hasTokens() {
+				return []turnCacheSample{{
+					input:     results[0].usage.InputTokens,
+					cacheRead: results[0].usage.CacheReadTokens,
+				}}
+			}
+			return nil
+		}
+		samples := make([]turnCacheSample, len(stepSlots))
+		for i, su := range stepSlots {
+			samples[i] = turnCacheSample{
+				input:     su.InputTokens,
+				cacheRead: su.CacheReadTokens,
+			}
+		}
+		return samples
+	}
 
 	switch {
 	case len(results) > 0 && (anyResultTokens || !hasSteps):
@@ -561,6 +582,7 @@ func agyHeadlessRead(stdout string) HeadlessReading {
 				u.UnpricedTurns += int64(max(1, res.turns))
 			}
 		}
+		applyTurnCacheTelemetry(&u, buildStepSamples())
 		u.TotalTokens = u.InputTokens + u.OutputTokens
 		u.Model = streamModel
 		u.Harness = "agy"
@@ -571,7 +593,7 @@ func agyHeadlessRead(stdout string) HeadlessReading {
 	case hasSteps:
 		var u Usage
 		anyStepTokens := false
-		foldStep := func(su agyStreamUsage) {
+		for _, su := range stepSlots {
 			u.InputTokens += su.InputTokens
 			u.OutputTokens += su.OutputTokens
 			u.ReasoningTokens += su.ThinkingTokens
@@ -581,13 +603,8 @@ func agyHeadlessRead(stdout string) HeadlessReading {
 				u.UnpricedTurns++
 			}
 		}
-		for _, idx := range stepOrder {
-			foldStep(stepByIdx[idx])
-		}
-		for _, su := range stepAnon {
-			foldStep(su)
-		}
 		if anyStepTokens {
+			applyTurnCacheTelemetry(&u, buildStepSamples())
 			u.TotalTokens = u.InputTokens + u.OutputTokens
 			u.Model = streamModel
 			u.Harness = "agy"

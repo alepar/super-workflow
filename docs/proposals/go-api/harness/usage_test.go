@@ -65,6 +65,35 @@ func TestUsageIsZeroAndHasTokens(t *testing.T) {
 	if err != nil || string(b) != `{"u":{"cacheReadTokens":42}}` {
 		t.Fatalf("Marshal(non-zero holder) = %s, %v", b, err)
 	}
+
+	// New per-turn cache telemetry fields satisfy IsZero() == false, HasTokens() == false,
+	// and round-trip cleanly with omitempty.
+	turnScalars := []Usage{
+		{FirstTurnInputTokens: 10},
+		{FirstTurnCacheReadTokens: 20},
+		{FirstTurnCacheWriteTokens: 30},
+		{FirstTurnAggregated: true},
+		{LastTurnContextTokens: 60},
+		{LastTurnAggregated: true},
+		{CacheDropCount: 1},
+		{CacheDropLostTokens: 6000},
+	}
+	for i, u := range turnScalars {
+		if u.IsZero() {
+			t.Errorf("turnScalars[%d] (%+v) reported IsZero() == true", i, u)
+		}
+		if u.HasTokens() {
+			t.Errorf("turnScalars[%d] (%+v) reported HasTokens() == true", i, u)
+		}
+		raw, err := json.Marshal(u)
+		if err != nil {
+			t.Fatalf("Marshal(turnScalars[%d]): %v", i, err)
+		}
+		var roundTrip Usage
+		if err := json.Unmarshal(raw, &roundTrip); err != nil || roundTrip != u {
+			t.Fatalf("round-trip turnScalars[%d]: got %+v (%v), want %+v", i, roundTrip, err, u)
+		}
+	}
 }
 
 func TestEntryCost(t *testing.T) {
@@ -183,6 +212,51 @@ func TestUsageAdd(t *testing.T) {
 	inconsistent := Usage{TotalTokens: 10, CostUSD: 0.01, CostReported: true, UnpricedTurns: 1}
 	if got := pricedA.Add(inconsistent); got.CostReported || got.UnpricedTurns != 1 {
 		t.Fatalf("pricedA.Add(inconsistent) = %+v, want CostReported=false, UnpricedTurns=1", got)
+	}
+
+	// Per-turn telemetry combination rules: keep left FirstTurn* triple when non-zero
+	// (falling back to right when left's triple is all zero), take right LastTurnContextTokens
+	// when non-zero (else left), and sum CacheDropCount / CacheDropLostTokens.
+	turnA := Usage{
+		InputTokens:               100,
+		TotalTokens:               100,
+		FirstTurnInputTokens:      80,
+		FirstTurnCacheReadTokens:  1000,
+		FirstTurnCacheWriteTokens: 20,
+		FirstTurnAggregated:       true,
+		LastTurnContextTokens:     1500,
+		LastTurnAggregated:        true,
+		CacheDropCount:            1,
+		CacheDropLostTokens:       7000,
+	}
+	turnB := Usage{
+		InputTokens:               200,
+		TotalTokens:               200,
+		FirstTurnInputTokens:      50,
+		FirstTurnCacheReadTokens:  2000,
+		FirstTurnCacheWriteTokens: 10,
+		FirstTurnAggregated:       false,
+		LastTurnContextTokens:     3200,
+		LastTurnAggregated:        false,
+		CacheDropCount:            2,
+		CacheDropLostTokens:       11000,
+	}
+	sumTurn := turnA.Add(turnB)
+	if sumTurn.FirstTurnInputTokens != 80 || sumTurn.FirstTurnCacheReadTokens != 1000 || sumTurn.FirstTurnCacheWriteTokens != 20 ||
+		!sumTurn.FirstTurnAggregated || sumTurn.LastTurnContextTokens != 3200 || sumTurn.LastTurnAggregated ||
+		sumTurn.CacheDropCount != 3 || sumTurn.CacheDropLostTokens != 18000 {
+		t.Fatalf("turnA.Add(turnB) = %+v", sumTurn)
+	}
+	noFirst := Usage{InputTokens: 50, TotalTokens: 50, LastTurnContextTokens: 900, LastTurnAggregated: true}
+	withSecond := noFirst.Add(Usage{
+		InputTokens:              30,
+		TotalTokens:              30,
+		FirstTurnCacheReadTokens: 4000,
+		FirstTurnAggregated:      true,
+	})
+	if withSecond.FirstTurnCacheReadTokens != 4000 || !withSecond.FirstTurnAggregated ||
+		withSecond.LastTurnContextTokens != 900 || !withSecond.LastTurnAggregated {
+		t.Fatalf("noFirst.Add(withSecond) = %+v", withSecond)
 	}
 }
 
@@ -338,6 +412,35 @@ func TestUsageDiff(t *testing.T) {
 		dCost, cCost := costDropped.Diff(before)
 		if !cCost || dCost.CostUSD != 0 || dCost.CostReported {
 			t.Fatalf("cost-drop diff = (%+v, %v)", dCost, cCost)
+		}
+
+		// Per-turn cache fields in Diff: FirstTurn* stay zero, CacheDrop* diff
+		// (and clamp on decrease), LastTurnContextTokens comes from after.
+		bTurn := Usage{
+			InputTokens:              500,
+			TotalTokens:              500,
+			FirstTurnInputTokens:     500,
+			FirstTurnCacheReadTokens: 2000,
+			LastTurnContextTokens:    2500,
+			CacheDropCount:           1,
+			CacheDropLostTokens:      6000,
+		}
+		aTurn := Usage{
+			InputTokens:              900,
+			TotalTokens:              900,
+			FirstTurnInputTokens:     500,
+			FirstTurnCacheReadTokens: 2000,
+			FirstTurnAggregated:      true,
+			LastTurnContextTokens:    4100,
+			LastTurnAggregated:       true,
+			CacheDropCount:           3,
+			CacheDropLostTokens:      19000,
+		}
+		dTurn, cTurn := aTurn.Diff(bTurn)
+		if cTurn || dTurn.FirstTurnInputTokens != 0 || dTurn.FirstTurnCacheReadTokens != 0 || dTurn.FirstTurnCacheWriteTokens != 0 ||
+			dTurn.FirstTurnAggregated || dTurn.LastTurnContextTokens != 4100 || !dTurn.LastTurnAggregated ||
+			dTurn.CacheDropCount != 2 || dTurn.CacheDropLostTokens != 13000 {
+			t.Fatalf("aTurn.Diff(bTurn) = (%+v, %v)", dTurn, cTurn)
 		}
 	})
 }

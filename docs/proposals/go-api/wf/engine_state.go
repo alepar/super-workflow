@@ -136,6 +136,7 @@ type runState struct {
 	coordSpans      []coordUsageSpan
 	activeCoordSpan int
 	endedAt         time.Time
+	forkDisabled    []ForkDisabled
 }
 
 // instance is one running copy of a definition: the run itself ("") or a Sub

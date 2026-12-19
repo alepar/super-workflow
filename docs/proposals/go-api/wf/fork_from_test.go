@@ -1230,7 +1230,7 @@ func TestForkFromCumulativeUsageSubtractionBudgetAndSQLiteCache(t *testing.T) {
 			t.Fatalf("Status.Tokens = %d, want 1660 (exact per-unit deltas)", st.Tokens)
 		}
 
-		// Open a fresh FileJournal over the same SQLite run.db to exercise state_cache decode/foldcheck with sqliteCacheVersion=3.
+		// Open a fresh FileJournal over the same SQLite run.db to exercise state_cache decode/foldcheck with sqliteCacheVersion=4.
 		j2 := wf.FileJournal(state)
 		e2 := mkEngine(j2)
 		rep, err := e2.Usage(run)
@@ -1575,6 +1575,732 @@ func TestOlderCodexWithoutForkSubcommandFallsBackToFreshExec(t *testing.T) {
 		}
 		if slices.Contains(proc.argvs[1], "fork") || !strings.Contains(proc.stdins[1], "FRESH-FALLBACK") || strings.Contains(proc.stdins[1], "FORKED-ONLY") {
 			t.Fatalf("older Codex ForkFrom did not fall back cleanly: argv=%q stdin=%s", proc.argvs[1], proc.stdins[1])
+		}
+	})
+}
+
+type (
+	ffWave1 struct{}
+	ffWave2 struct{}
+	ffWave3 struct{}
+)
+
+func claudeTwoTurnSeedStream(session, model string, t1Write, t2Read int64) string {
+	return `{"type":"system","subtype":"hook_response","hook_event":"SessionStart","stderr":"wf-seed-guard\n","exit_code":0}` + "\n" +
+		`{"type":"system","subtype":"init","session_id":"` + session + `","permissionMode":"dontAsk","model":"` + model + `"}` + "\n" +
+		`{"type":"assistant","message":{"id":"s1","model":"` + model + `","usage":{"input_tokens":50,"cache_creation_input_tokens":` + jsonNumber(t1Write) + `,"cache_read_input_tokens":0,"output_tokens":5},"content":[{"type":"text","text":"READY"}]}}` + "\n" +
+		`{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"READY","usage":{"input_tokens":50,"cache_creation_input_tokens":` + jsonNumber(t1Write) + `,"cache_read_input_tokens":0,"output_tokens":5},"model_usage_since_last_result":{"` + model + `":{"costUSD":0.02}}}` + "\n" +
+		`{"type":"system","subtype":"init","session_id":"` + session + `","permissionMode":"dontAsk","model":"` + model + `"}` + "\n" +
+		`{"type":"assistant","message":{"id":"s2","model":"` + model + `","usage":{"input_tokens":50,"cache_creation_input_tokens":0,"cache_read_input_tokens":` + jsonNumber(t2Read) + `,"output_tokens":5},"content":[{"type":"text","text":"READY"}]}}` + "\n" +
+		`{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"READY","usage":{"input_tokens":50,"cache_creation_input_tokens":0,"cache_read_input_tokens":` + jsonNumber(t2Read) + `,"output_tokens":5},"model_usage_since_last_result":{"` + model + `":{"costUSD":0.01}}}` + "\n"
+}
+
+func claudeOneTurnBridgeStream(session, model string, inTok, cacheWrite, cacheRead int64) string {
+	return `{"type":"system","subtype":"hook_response","hook_event":"SessionStart","stderr":"wf-seed-guard\n","exit_code":0}` + "\n" +
+		`{"type":"system","subtype":"init","session_id":"` + session + `","permissionMode":"dontAsk","model":"` + model + `"}` + "\n" +
+		`{"type":"assistant","message":{"id":"b1","model":"` + model + `","usage":{"input_tokens":` + jsonNumber(inTok) + `,"cache_creation_input_tokens":` + jsonNumber(cacheWrite) + `,"cache_read_input_tokens":` + jsonNumber(cacheRead) + `,"output_tokens":5},"content":[{"type":"text","text":"READY"}]}}` + "\n" +
+		`{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"READY","usage":{"input_tokens":` + jsonNumber(inTok) + `,"cache_creation_input_tokens":` + jsonNumber(cacheWrite) + `,"cache_read_input_tokens":` + jsonNumber(cacheRead) + `,"output_tokens":5},"model_usage_since_last_result":{"` + model + `":{"costUSD":0.02}}}` + "\n"
+}
+
+func claudeAgentTurnStream(session, model string, inTok, cacheWrite, cacheRead, outTok int64) string {
+	return `{"type":"system","subtype":"init","session_id":"` + session + `","model":"` + model + `"}` + "\n" +
+		`{"type":"assistant","message":{"id":"a1","model":"` + model + `","usage":{"input_tokens":` + jsonNumber(inTok) + `,"cache_creation_input_tokens":` + jsonNumber(cacheWrite) + `,"cache_read_input_tokens":` + jsonNumber(cacheRead) + `,"output_tokens":` + jsonNumber(outTok) + `},"content":[{"type":"text","text":"done"}]}}` + "\n" +
+		`{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"done","usage":{"input_tokens":` + jsonNumber(inTok) + `,"cache_creation_input_tokens":` + jsonNumber(cacheWrite) + `,"cache_read_input_tokens":` + jsonNumber(cacheRead) + `,"output_tokens":` + jsonNumber(outTok) + `},"model_usage_since_last_result":{"` + model + `":{"costUSD":0.03}}}` + "\n"
+}
+
+func TestForkCacheParityAndAutoFallback(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+
+	t.Run("same_model_fork_hit_keeps_forking_enabled_in_wave_2", func(t *testing.T) {
+		assets := t.TempDir()
+		if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED-DELTA{{else}}FRESH-FULL{{/if}}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		d := wf.New("parity-hit")
+		scout := wf.NewAgent[ffScout, ffOut](d)
+		w1 := wf.NewAgent[ffWave1, ffOut](d)
+		w2 := wf.NewAgent[ffWave2, ffOut](d)
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+		scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+		scout.Then(scout.To(w1, "w1"))
+		w1.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffWave1](wf.Const(1), w1.To(stop, "x")))
+		w1.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
+		w1.Then(w1.To(w2, "w2"))
+		w2.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffWave2](wf.Const(1), w2.To(stop, "x")))
+		w2.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
+		w2.Then(w2.To(done, "done"))
+		d.Assets(assets)
+
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		proc := newFFProc()
+		proc.onStart = func(idx, _ int, _ []string, out string) {
+			switch idx {
+			case 1:
+				// Scout: 8000 context (input=8000, cached=0).
+				_ = os.WriteFile(out, []byte(codexTurnStream("t-scout", 8000, 0, 100)), 0o600)
+			case 2, 3:
+				// Children fork Scout with turn-1 delta cacheRead = 4500 >= 4000 (8000/2) -> hit!
+				_ = os.WriteFile(out, []byte(codexTurnStream("t-w"+jsonNumber(int64(idx)), 13000, 4500, 200)), 0o600)
+			}
+		}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{d},
+			RunID:           "r-hit",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         "claude",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drv := &wf.RunDriver{
+			Run:         run,
+			Coordinator: wf.Coordinator{Harness: "claude", Session: "c1"},
+			Environ:     []string{"PATH=" + bin},
+			SingleShot:  true,
+			ForkMin:     3,
+			Out:         &bytes.Buffer{},
+		}
+		for _, unitName := range []string{"ffScout#1", "ffWave1#1", "ffWave2#1"} {
+			if _, err := drv.Step(e); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.Done(run, unitName, wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.DrainEndedHeadless(run, time.Second)
+		if !slices.Contains(proc.argvs[1], "fork") || !slices.Contains(proc.argvs[2], "fork") ||
+			!strings.Contains(proc.stdins[2], "FORKED-DELTA") {
+			t.Fatalf("wave 2 should remain forked after wave 1 parity hit: argv2=%q stdin2=%s", proc.argvs[2], proc.stdins[2])
+		}
+		rep, err := e.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.ForkDisabled) != 0 {
+			t.Fatalf("ForkDisabled = %+v, want empty", rep.ForkDisabled)
+		}
+		rendered := wf.RenderUsage(rep)
+		if !strings.Contains(rendered, "Fork cache parity: 2/2 hit on turn 1\n") || strings.Contains(rendered, "Warning:") {
+			t.Fatalf("unexpected RenderUsage output:\n%s", rendered)
+		}
+	})
+
+	t.Run("claude_shared_seed_miss_falls_back_to_system_file_for_same_model_while_keeping_other_model_enabled", func(t *testing.T) {
+		assets := t.TempDir()
+		if err := os.WriteFile(filepath.Join(assets, "w1.tmpl.md"), []byte("{{#shared}}\nSHARED-WAVE-1\n{{/shared}}\nItem {{item}}.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(assets, "w2.tmpl.md"), []byte("{{#shared}}\nSHARED-WAVE-2\n{{/shared}}\nItem {{item}}.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(assets, "w3.tmpl.md"), []byte("{{#shared}}\nSHARED-WAVE-3\n{{/shared}}\nItem {{item}}.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mkItemDef := func(name, tmpl string, tier wf.Tier) *wf.Def {
+			cd := wf.New(name)
+			rev := wf.NewAgent[ffReview, ffOut](cd)
+			cok := wf.NewTerminal[ffDone](cd, wf.Success)
+			cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
+			cd.OnFailure(wf.Blocked, cstop)
+			cd.OnFailure(wf.Unavailable, cstop)
+			rev.Spec(wf.PromptTemplate("{assets}/"+tmpl, wf.Label("item", wf.ChildInput())), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
+			rev.Dispatch(wf.ModelTier(tier), wf.OnFamily(wf.FamilyNamed("claude")))
+			rev.Then(rev.To(cok, "ok"))
+			wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
+			wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
+			cd.Assets(assets)
+			return cd
+		}
+		cd1 := mkItemDef("cl-w1-item", "w1.tmpl.md", wf.TierLight)
+		// Reuse w1.tmpl.md in Wave 2 so Wave 1's seed is still in drv.seeds when Wave 2 runs:
+		// verifies both SpawnWith and previewWarmKeys ignore the existing seed once disabled.
+		cd2 := mkItemDef("cl-w2-item", "w1.tmpl.md", wf.TierLight)
+		cd3 := mkItemDef("cl-w3-item", "w3.tmpl.md", wf.TierTop)
+
+		d := wf.New("cl-shared-fallback")
+		m1 := wf.NewMap[ffWave1](d, wf.FromValues("a", "b", "c"), func(s string) string { return s }, wf.Typed[string, ffOut](cd1))
+		m2 := wf.NewMap[ffWave2](d, wf.FromValues("d", "e", "f"), func(s string) string { return s }, wf.Typed[string, ffOut](cd2))
+		m3 := wf.NewMap[ffWave3](d, wf.FromValues("g", "h", "i"), func(s string) string { return s }, wf.Typed[string, ffOut](cd3))
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+		m1.Join(wf.AllSettled(), m1.To(m2, "to-w2"), m1.To(stop, "stop"))
+		m2.Join(wf.AllSettled(), m2.To(m3, "to-w3"), m2.To(stop, "stop"))
+		m3.Join(wf.AllSettled(), m3.To(done, "done"), m3.To(stop, "stop"))
+		d.Assets(assets)
+
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		proc := newFFProc()
+		var w2FirstOut string
+		var w2FirstPid int
+		proc.onStart = func(idx, pid int, argv []string, out string) {
+			isSeed := slices.Contains(argv, "--settings")
+			model := "claude-haiku-4-5"
+			if idx >= 8 {
+				model = "claude-opus-4-6"
+			}
+			if isSeed {
+				// Seed turn 2 has cacheRead=8000, input=50 -> LastTurnContextTokens = 8050 >= 4096.
+				_ = os.WriteFile(out, []byte(claudeTwoTurnSeedStream("seed-"+jsonNumber(int64(idx)), model, 8000, 8000)), 0o600)
+				return
+			}
+			// Wave 2's first system-file fallback child (idx == 5) stays HeadlessRunning with
+			// init-only at start and flushes its response on the first warm-up Sleep poll.
+			if idx == 5 {
+				w2FirstOut, w2FirstPid = out, pid
+				proc.mu.Lock()
+				proc.states[pid] = wf.HeadlessRunning
+				proc.mu.Unlock()
+				_ = os.WriteFile(out, []byte(`{"type":"system","subtype":"init","session_id":"ch-5","model":"claude-haiku-4-5"}`+"\n"), 0o600)
+				return
+			}
+			// Wave 1 forked children (starts 2..4) suffer a prefix rewrite: turn-1 cacheRead = 500 < 4025!
+			// Wave 3 Opus forked children (starts 9..11) hit cache: turn-1 cacheRead = 7900 >= 4025!
+			var cr int64 = 500
+			if idx >= 8 {
+				cr = 7900
+			}
+			_ = os.WriteFile(out, []byte(claudeAgentTurnStream("ch-"+jsonNumber(int64(idx)), model, 8000, 0, cr, 40)), 0o600)
+		}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{d},
+			RunID:           "r-cl-fb",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         "codex",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		warmPolls := 0
+		drv := &wf.RunDriver{
+			Run:         run,
+			Coordinator: wf.Coordinator{Harness: "codex", Session: "coord-cx"},
+			Environ:     []string{"PATH=" + bin},
+			SingleShot:  true,
+			ForkMin:     3,
+			Stagger:     200 * time.Millisecond,
+			Sleep: func(time.Duration) {
+				warmPolls++
+				if w2FirstOut != "" {
+					_ = os.WriteFile(w2FirstOut, []byte(claudeAgentTurnStream("ch-5", "claude-haiku-4-5", 8000, 0, 500, 40)), 0o600)
+					proc.mu.Lock()
+					proc.states[w2FirstPid] = wf.HeadlessExited
+					proc.mu.Unlock()
+				}
+			},
+			Out: &bytes.Buffer{},
+		}
+
+		// Wave 1 (Sonnet): 1 seed + 3 forked children = 4 starts.
+		if _, err := drv.Step(e); err != nil {
+			t.Fatal(err)
+		}
+		if proc.starts != 4 {
+			t.Fatalf("wave 1 starts = %d, want 4 (1 seed + 3 children)", proc.starts)
+		}
+		for i := 1; i <= 3; i++ {
+			if !slices.Contains(proc.argvs[i], "--fork-session") {
+				t.Fatalf("wave 1 child %d expected --fork-session: %q", i, proc.argvs[i])
+			}
+		}
+		for _, k := range []string{"a", "b", "c"} {
+			if _, err := e.Done(run, "ffWave1/"+k+"/ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Wave 2 (same model Sonnet): harvestHeadlessUsage inside drive detects Wave 1's ForkCacheMiss
+		// and disables Sonnet seeding/forking -> 0 new seeds, 3 children with --append-system-prompt-file!
+		if _, err := drv.Step(e); err != nil {
+			t.Fatal(err)
+		}
+		if proc.starts != 7 {
+			t.Fatalf("after wave 2 starts = %d, want 7 (0 new seeds + 3 system-file children)", proc.starts)
+		}
+		if warmPolls != 1 {
+			t.Fatalf("wave 2 system-file fallback should stagger siblings via previewWarmKeys (warmPolls=%d, want 1)", warmPolls)
+		}
+		for i := 4; i < 7; i++ {
+			if slices.Contains(proc.argvs[i], "--fork-session") || !slices.Contains(proc.argvs[i], "--append-system-prompt-file") {
+				t.Fatalf("wave 2 child %d expected --append-system-prompt-file without --fork-session: %q", i, proc.argvs[i])
+			}
+		}
+		for _, k := range []string{"d", "e", "f"} {
+			if _, err := e.Done(run, "ffWave2/"+k+"/ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Wave 3 (different model Opus): NOT disabled! Starts 1 Opus seed + 3 forked Opus children = 4 starts.
+		if _, err := drv.Step(e); err != nil {
+			t.Fatal(err)
+		}
+		if proc.starts != 11 {
+			t.Fatalf("after wave 3 starts = %d, want 11 (1 Opus seed + 3 forked Opus children)", proc.starts)
+		}
+		if warmPolls != 1 {
+			t.Fatalf("wave 3 seeded Opus children must not stagger (warmPolls=%d, want 1)", warmPolls)
+		}
+		for i := 8; i < 11; i++ {
+			if !slices.Contains(proc.argvs[i], "--fork-session") {
+				t.Fatalf("wave 3 Opus child %d expected --fork-session: %q", i, proc.argvs[i])
+			}
+		}
+		for _, k := range []string{"g", "h", "i"} {
+			if _, err := e.Done(run, "ffWave3/"+k+"/ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.DrainEndedHeadless(run, time.Second)
+
+		st, err := e.Status(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.ForkDisabled) != 1 || st.ForkDisabled[0].Harness != "claude" {
+			t.Fatalf("Status.ForkDisabled = %+v, want 1 claude entry", st.ForkDisabled)
+		}
+		statusText := wf.RenderStatus(st)
+		if !strings.Contains(statusText, "Warning: fork cache miss on ffWave1/a/ffReview#1 (claude") ||
+			!strings.Contains(statusText, "disabled further forking in this run\n") {
+			t.Fatalf("RenderStatus missing fork cache miss warning:\n%s", statusText)
+		}
+
+		rep, err := e.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.ForkDisabled) != 1 {
+			t.Fatalf("UsageReport.ForkDisabled = %+v, want 1 entry", rep.ForkDisabled)
+		}
+		usageText := wf.RenderUsage(rep)
+		if !strings.Contains(usageText, "Fork cache parity: 3/6 hit on turn 1\n") ||
+			!strings.Contains(usageText, "Warning: fork cache miss on ffWave1/a/ffReview#1 (claude") {
+			t.Fatalf("RenderUsage missing parity summary or miss warning:\n%s", usageText)
+		}
+	})
+
+	t.Run("codex_post_subtraction_miss_rollover_guard_fresh_fallback_usage_since_and_rewind", func(t *testing.T) {
+		assets := t.TempDir()
+		if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED-ONLY{{else}}FRESH-FALLBACK{{/if}}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cd := wf.New("cx-fb-item")
+		rev := wf.NewAgent[ffReview, ffOut](cd)
+		cok := wf.NewTerminal[ffDone](cd, wf.Success)
+		cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
+		cd.OnFailure(wf.Blocked, cstop)
+		cd.OnFailure(wf.Unavailable, cstop)
+		rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
+		rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+		rev.Then(rev.To(cok, "ok"))
+		wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
+		wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
+		cd.Assets(assets)
+
+		d := wf.New("cx-forkfrom-fallback")
+		scout := wf.NewAgent[ffScout, ffOut](d)
+		w1 := wf.NewMap[ffWave1](d, wf.FromValues("a", "b", "c"), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
+		w2 := wf.NewAgent[ffWave2, ffOut](d)
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+		scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+		scout.Then(scout.To(w1, "w1"))
+		w1.Dispatch(wf.ForkFrom(scout))
+		w1.Join(wf.AllSettled(), w1.To(w2, "w2"), w1.To(stop, "stop"))
+		w2.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffWave2](wf.Const(1), w2.To(stop, "x")))
+		w2.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
+		w2.Then(w2.To(done, "done"))
+		d.Assets(assets)
+
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		proc := newFFProc()
+		proc.onStart = func(idx, _ int, _ []string, out string) {
+			switch idx {
+			case 1:
+				// Single-call Scout turn (no tool items, LastTurnAggregated=false):
+				// input_tokens=9000, cached=4000 -> uncached in=5000, cached=4000 -> LastTurnContextTokens=9000!
+				_ = os.WriteFile(out, []byte(codexTurnStream("cx-scout", 9000, 4000, 100)), 0o600)
+			case 2:
+				// Wave 1 item "a": partially rolled-back cumulative sample (uncached in=10000 > baseline 5000,
+				// but cached=100 < baseline 4000) -> clamped totals preserved, ForkCacheUnchecked!
+				_ = os.WriteFile(out, []byte(codexTurnStream("cx-w1-a", 10100, 100, 50)), 0o600)
+			case 3:
+				// Wave 1 item "b" (single-call): cumulative input=18200, cached=4200 -> post-subtraction turn-1 in=9000, cacheRead=200 (< 4500) -> confirmed ForkCacheMiss!
+				_ = os.WriteFile(out, []byte(codexTurnStream("cx-w1-b", 18200, 4200, 200)), 0o600)
+			case 4:
+				// Wave 1 item "c" (multi-call turn with command_execution): aggregate turn-1 usage cannot confirm hit/miss -> ForkCacheUnchecked!
+				stream := `{"type":"thread.started","thread_id":"cx-w1-c"}` + "\n" +
+					`{"type":"turn.started"}` + "\n" +
+					`{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"ls"}}` + "\n" +
+					`{"type":"turn.completed","usage":{"input_tokens":35000,"cached_input_tokens":28000,"output_tokens":90}}` + "\n"
+				_ = os.WriteFile(out, []byte(stream), 0o600)
+			case 5:
+				// Wave 2 fresh fallback launch.
+				_ = os.WriteFile(out, []byte(codexTurnStream("cx-w2", 6000, 0, 80)), 0o600)
+			}
+		}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{d},
+			RunID:           "r-cx-fb",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         "claude",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drv := &wf.RunDriver{
+			Run:         run,
+			Coordinator: wf.Coordinator{Harness: "claude", Session: "c1"},
+			Environ:     []string{"PATH=" + bin},
+			SingleShot:  true,
+			ForkMin:     4,
+			Out:         &bytes.Buffer{},
+		}
+		if _, err := drv.Step(e); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Wave 1 forks Scout.
+		if _, err := drv.Step(e); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(proc.argvs[1], "fork") || !slices.Contains(proc.argvs[2], "fork") || !slices.Contains(proc.argvs[3], "fork") {
+			t.Fatalf("wave 1 expected codex exec fork: %q / %q / %q", proc.argvs[1], proc.argvs[2], proc.argvs[3])
+		}
+		if _, err := e.Done(run, "ffWave1/a/ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Done(run, "ffWave1/c/ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		// After partial-rollover child "a" and multi-call aggregate child "c", forking is NOT disabled.
+		e.DrainEndedHeadless(run, time.Second)
+		stAfterAC, err := e.Status(run)
+		if err != nil || len(stAfterAC.ForkDisabled) != 0 {
+			t.Fatalf("partial-rollover or multi-call aggregate child must not disable forking: %+v (%v)", stAfterAC.ForkDisabled, err)
+		}
+
+		// Finish single-call child "b" (confirmed miss).
+		if _, err := e.Done(run, "ffWave1/b/ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Wave 2: harvestHeadlessUsage disables forking -> fresh launch with FORKED=false!
+		if _, err := drv.Step(e); err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(proc.argvs[4], "fork") || !strings.Contains(proc.stdins[4], "FRESH-FALLBACK") || strings.Contains(proc.stdins[4], "FORKED-ONLY") {
+			t.Fatalf("wave 2 did not fall back to fresh FORKED=false launch: argv=%q stdin=%s", proc.argvs[4], proc.stdins[4])
+		}
+		recsBeforeW2Done, err := wf.ReadJournal(state, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seqBeforeW2Done := recsBeforeW2Done[len(recsBeforeW2Done)-1].Seq
+
+		if _, err := e.Done(run, "ffWave2#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		e.DrainEndedHeadless(run, time.Second)
+
+		repFull, err := e.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(repFull.ForkDisabled) != 1 || repFull.ForkDisabled[0].Unit != "ffWave1/b/ffReview#1" || repFull.ForkDisabled[0].ParentContext != 9000 {
+			t.Fatalf("repFull.ForkDisabled = %+v", repFull.ForkDisabled)
+		}
+		var statusA, statusB, statusC wf.ForkCacheStatus
+		for _, u := range repFull.Units {
+			switch u.UnitName {
+			case "ffWave1/a/ffReview#1":
+				statusA = u.ForkCacheStatus
+			case "ffWave1/b/ffReview#1":
+				statusB = u.ForkCacheStatus
+			case "ffWave1/c/ffReview#1":
+				statusC = u.ForkCacheStatus
+			}
+		}
+		if statusA != wf.ForkCacheUnchecked || statusB != wf.ForkCacheMiss || statusC != wf.ForkCacheUnchecked {
+			t.Fatalf("unit fork statuses = (a=%q, b=%q, c=%q), want (\"\", \"miss\", \"\")", statusA, statusB, statusC)
+		}
+
+		// UsageSince after Wave 1 settled excludes Wave 1's ForkDisabled entry.
+		repSince, err := e.UsageSince(run, seqBeforeW2Done)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(repSince.ForkDisabled) != 0 {
+			t.Fatalf("UsageSince(seqBeforeW2Done).ForkDisabled = %+v, want empty", repSince.ForkDisabled)
+		}
+	})
+
+	t.Run("codex_aggregated_parent_leaves_parity_unchecked_and_recovers_exact_single_call_child_baseline", func(t *testing.T) {
+		d := wf.New("cx-agg-parent")
+		scout := wf.NewAgent[ffScout, ffOut](d)
+		w1 := wf.NewAgent[ffWave1, ffOut](d)
+		w2 := wf.NewAgent[ffWave2, ffOut](d)
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+		scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+		scout.Then(scout.To(w1, "w1"))
+		w1.Spec(wf.PromptText("w1"), wf.Retry[ffWave1](wf.Const(1), w1.To(stop, "x")))
+		w1.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
+		w1.Then(w1.To(w2, "w2"))
+		w2.Spec(wf.PromptText("w2"), wf.Retry[ffWave2](wf.Const(1), w2.To(stop, "x")))
+		w2.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(w1))
+		w2.Then(w2.To(done, "done"))
+
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		proc := newFFProc()
+		proc.onStart = func(idx, _ int, _ []string, out string) {
+			switch idx {
+			case 1:
+				// Multi-call Scout with command_execution: input=39000, cached=30000 -> uncached in=9000 (LastTurnAggregated=true).
+				stream := `{"type":"thread.started","thread_id":"cx-agg-s"}` + "\n" +
+					`{"type":"turn.started"}` + "\n" +
+					`{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"ls"}}` + "\n" +
+					`{"type":"turn.completed","usage":{"input_tokens":39000,"cached_input_tokens":30000,"output_tokens":100}}` + "\n"
+				_ = os.WriteFile(out, []byte(stream), 0o600)
+			case 2:
+				// Single-call Wave 1 forked from aggregated Scout: even with 0 new cached tokens
+				// (input=45000, cached=30000 -> single-call context = 45000 - 39000 = 6000),
+				// parity stays unchecked because Scout's context was an aggregate estimate.
+				_ = os.WriteFile(out, []byte(codexTurnStream("cx-agg-w1", 45000, 30000, 180)), 0o600)
+			case 3:
+				// Single-call Wave 2 forked from single-call Wave 1 (exact context=6000):
+				// cumulative input=51000, cached=35800 -> post-subtraction cacheRead=5800 (>= 3000) -> confirmed ForkCacheHit!
+				_ = os.WriteFile(out, []byte(codexTurnStream("cx-agg-w2", 51000, 35800, 240)), 0o600)
+			}
+		}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{d},
+			RunID:           "r-cx-agg-par",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         "claude",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drv := &wf.RunDriver{
+			Run:         run,
+			Coordinator: wf.Coordinator{Harness: "claude", Session: "c1"},
+			Environ:     []string{"PATH=" + bin},
+			SingleShot:  true,
+			ForkMin:     3,
+			Out:         &bytes.Buffer{},
+		}
+		for _, unitName := range []string{"ffScout#1", "ffWave1#1", "ffWave2#1"} {
+			if _, err := drv.Step(e); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.Done(run, unitName, wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.DrainEndedHeadless(run, time.Second)
+		if !slices.Contains(proc.argvs[2], "fork") {
+			t.Fatalf("wave 2 expected codex exec fork (aggregated Scout must not disable forking): %q", proc.argvs[2])
+		}
+		rep, err := e.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.ForkDisabled) != 0 {
+			t.Fatalf("ForkDisabled = %+v, want empty", rep.ForkDisabled)
+		}
+		var stW1, stW2 wf.ForkCacheStatus
+		var ctxW2 int64
+		for _, u := range rep.Units {
+			switch u.UnitName {
+			case "ffWave1#1":
+				stW1 = u.ForkCacheStatus
+			case "ffWave2#1":
+				stW2, ctxW2 = u.ForkCacheStatus, u.ForkParentContext
+			}
+		}
+		if stW1 != wf.ForkCacheUnchecked || stW2 != wf.ForkCacheHit || ctxW2 != 6000 {
+			t.Fatalf("statuses = (w1=%q, w2=%q ctx=%d), want (\"\", \"hit\", 6000)", stW1, stW2, ctxW2)
+		}
+	})
+
+	t.Run("cross_model_bridge_and_direct_cross_model_unchecked_while_bridge_child_miss_disables_child_model", func(t *testing.T) {
+		mkChild := func(name string) *wf.Def {
+			cd := wf.New(name)
+			rev := wf.NewAgent[ffReview, ffOut](cd)
+			cok := wf.NewTerminal[ffDone](cd, wf.Success)
+			cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
+			cd.OnFailure(wf.Blocked, cstop)
+			cd.OnFailure(wf.Unavailable, cstop)
+			rev.Spec(wf.PromptText("rev"), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
+			rev.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed("claude")))
+			rev.Then(rev.To(cok, "ok"))
+			wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
+			wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
+			return cd
+		}
+		cdDirect := mkChild("xm-direct-item")
+		cdBridged := mkChild("xm-bridged-item")
+
+		d := wf.New("xm-parity")
+		scout := wf.NewAgent[ffScout, ffOut](d)
+		// Wave 1: 2 items (< ForkMin=3) -> direct cross-model fork (ForkCrossModel=true -> unchecked!).
+		w1 := wf.NewMap[ffWave1](d, wf.FromValues("x", "y"), func(s string) string { return s }, wf.Typed[string, ffOut](cdDirect))
+		// Wave 2: 3 items (>= ForkMin=3) -> 1-turn Sonnet bridge (unchecked!), then 3 Sonnet children fork bridge (evaluated -> miss!).
+		w2 := wf.NewMap[ffWave2](d, wf.FromValues("a", "b", "c"), func(s string) string { return s }, wf.Typed[string, ffOut](cdBridged))
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+		scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("claude")))
+		scout.Then(scout.To(w1, "w1"))
+		w1.Dispatch(wf.ForkFrom(scout))
+		w1.Join(wf.AllSettled(), w1.To(w2, "w2"), w1.To(stop, "stop"))
+		w2.Dispatch(wf.ForkFrom(scout))
+		w2.Join(wf.AllSettled(), w2.To(done, "done"), w2.To(stop, "stop"))
+
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		proc := newFFProc()
+		proc.onStart = func(idx, _ int, argv []string, out string) {
+			if idx == 1 {
+				// Opus Scout: 8000 context.
+				_ = os.WriteFile(out, []byte(claudeAgentTurnStream("s-opus", "claude-opus-4-6", 200, 7800, 0, 50)), 0o600)
+				return
+			}
+			if slices.Contains(argv, "--settings") {
+				// 1-turn Sonnet bridge forking Opus Scout: 0 cacheRead, 8100 cacheWrite -> bridge context = 8150!
+				_ = os.WriteFile(out, []byte(claudeOneTurnBridgeStream("s-bridge", "claude-sonnet-4-6", 50, 8100, 0)), 0o600)
+				return
+			}
+			// Sonnet children (both direct cross-model in Wave 1 and bridge-forked in Wave 2) report 0 cacheRead!
+			_ = os.WriteFile(out, []byte(claudeAgentTurnStream("s-ch-"+jsonNumber(int64(idx)), "claude-sonnet-4-6", 8200, 0, 0, 40)), 0o600)
+		}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{d},
+			RunID:           "r-xm-par",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         "codex",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drv := &wf.RunDriver{
+			Run:         run,
+			Coordinator: wf.Coordinator{Harness: "codex", Session: "c-xm"},
+			Environ:     []string{"PATH=" + bin},
+			SingleShot:  true,
+			ForkMin:     3,
+			Out:         &bytes.Buffer{},
+		}
+		if _, err := drv.Step(e); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Wave 1: direct cross-model forks (0 cacheRead) must NOT disable Sonnet forking!
+		if _, err := drv.Step(e); err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range []string{"x", "y"} {
+			if _, err := e.Done(run, "ffWave1/"+k+"/ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.DrainEndedHeadless(run, time.Second)
+		stW1, err := e.Status(run)
+		if err != nil || len(stW1.ForkDisabled) != 0 {
+			t.Fatalf("direct cross-model fork must not disable Sonnet forking: %+v (%v)", stW1.ForkDisabled, err)
+		}
+
+		// Wave 2: runs 1-turn Sonnet bridge (0 cacheRead -> unchecked!) and 3 Sonnet children forking bridge (0 cacheRead -> miss!).
+		if _, err := drv.Step(e); err != nil {
+			t.Fatal(err)
+		}
+		// Total starts: 1 (Scout) + 2 (Wave 1) + 1 (Sonnet bridge) + 3 (Wave 2 children) = 7!
+		if proc.starts != 7 {
+			t.Fatalf("starts = %d, want 7 (bridge + 3 forked children)", proc.starts)
+		}
+		for _, k := range []string{"a", "b", "c"} {
+			if _, err := e.Done(run, "ffWave2/"+k+"/ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.DrainEndedHeadless(run, time.Second)
+
+		rep, err := e.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.ForkDisabled) != 1 || rep.ForkDisabled[0].ParentContext != 8150 {
+			t.Fatalf("rep.ForkDisabled = %+v, want 1 Sonnet miss against bridge ParentContext=8150", rep.ForkDisabled)
+		}
+		for _, u := range rep.Units {
+			switch {
+			case strings.HasPrefix(u.UnitName, "ffWave1/") || strings.HasPrefix(u.UnitName, "seed:"):
+				if u.ForkCacheStatus != wf.ForkCacheUnchecked {
+					t.Fatalf("%s ForkCacheStatus = %q, want empty (unchecked)", u.UnitName, u.ForkCacheStatus)
+				}
+			case strings.HasPrefix(u.UnitName, "ffWave2/"):
+				if u.ForkCacheStatus != wf.ForkCacheMiss || u.ForkParentContext != 8150 {
+					t.Fatalf("%s = (%q, %d), want (\"miss\", 8150)", u.UnitName, u.ForkCacheStatus, u.ForkParentContext)
+				}
+			}
 		}
 	})
 }

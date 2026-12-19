@@ -430,6 +430,10 @@ type RunStatus struct {
 	Tokens int `json:",omitempty"`
 	// Degraded is every degraded record the run journaled, in journal order.
 	Degraded []DegradedData `json:",omitempty"`
+	// ForkDisabled lists (harness, program, model) tuples for which further
+	// session seeding and forking were disabled in this run after a confirmed
+	// turn-1 fork prompt-cache parity miss.
+	ForkDisabled []ForkDisabled `json:"forkDisabled,omitempty"`
 	// Segments are the run's harness segments in journal order.
 	Segments []SegmentView `json:",omitempty"`
 	// Models is what the current segment spawns with: its bound
@@ -1721,6 +1725,10 @@ type HeadlessStartedData struct {
 	// ForkBaseline is the raw cumulative lineage usage of ForkOf at fork
 	// time, subtracted for harnesses with cumulative fork counters/costs.
 	ForkBaseline *harness.Usage `json:",omitempty"`
+	// ForkCrossModel marks a direct cross-model or cross-effort ForkFrom
+	// launch (without a same-model bridge), whose turn-1 prompt cache cannot
+	// hit the parent model's prefix and is excluded from fork-parity checks.
+	ForkCrossModel bool `json:",omitempty"`
 }
 
 // HeadlessSeedData is one seed session: a headless session that was sent a

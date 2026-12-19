@@ -10,17 +10,25 @@ import (
 // Usage holds normalized token and reported cost metrics for an agent session
 // or headless stream.
 type Usage struct {
-	InputTokens      int64   `json:"inputTokens,omitempty"`
-	OutputTokens     int64   `json:"outputTokens,omitempty"`
-	CacheReadTokens  int64   `json:"cacheReadTokens,omitempty"`
-	CacheWriteTokens int64   `json:"cacheWriteTokens,omitempty"`
-	ReasoningTokens  int64   `json:"reasoningTokens,omitempty"`
-	TotalTokens      int64   `json:"totalTokens,omitempty"`
-	CostUSD          float64 `json:"costUSD,omitempty"`
-	CostReported     bool    `json:"costReported,omitempty"`
-	UnpricedTurns    int64   `json:"unpricedTurns,omitempty"`
-	Model            string  `json:"model,omitempty"`
-	Harness          string  `json:"harness,omitempty"`
+	InputTokens               int64   `json:"inputTokens,omitempty"`
+	OutputTokens              int64   `json:"outputTokens,omitempty"`
+	CacheReadTokens           int64   `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens          int64   `json:"cacheWriteTokens,omitempty"`
+	ReasoningTokens           int64   `json:"reasoningTokens,omitempty"`
+	TotalTokens               int64   `json:"totalTokens,omitempty"`
+	FirstTurnInputTokens      int64   `json:"firstTurnInputTokens,omitempty"`
+	FirstTurnCacheReadTokens  int64   `json:"firstTurnCacheReadTokens,omitempty"`
+	FirstTurnCacheWriteTokens int64   `json:"firstTurnCacheWriteTokens,omitempty"`
+	FirstTurnAggregated       bool    `json:"firstTurnAggregated,omitempty"`
+	LastTurnContextTokens     int64   `json:"lastTurnContextTokens,omitempty"`
+	LastTurnAggregated        bool    `json:"lastTurnAggregated,omitempty"`
+	CacheDropCount            int     `json:"cacheDropCount,omitempty"`
+	CacheDropLostTokens       int64   `json:"cacheDropLostTokens,omitempty"`
+	CostUSD                   float64 `json:"costUSD,omitempty"`
+	CostReported              bool    `json:"costReported,omitempty"`
+	UnpricedTurns             int64   `json:"unpricedTurns,omitempty"`
+	Model                     string  `json:"model,omitempty"`
+	Harness                   string  `json:"harness,omitempty"`
 }
 
 // UsageDetailer is an optional capability on Adapter that extracts structured
@@ -74,18 +82,34 @@ func (u Usage) Add(other Usage) Usage {
 		model = other.Model
 	}
 	unpriced := u.UnpricedTurns + other.UnpricedTurns
+	ftIn, ftRead, ftWrite, ftAgg := u.FirstTurnInputTokens, u.FirstTurnCacheReadTokens, u.FirstTurnCacheWriteTokens, u.FirstTurnAggregated
+	if ftIn == 0 && ftRead == 0 && ftWrite == 0 {
+		ftIn, ftRead, ftWrite, ftAgg = other.FirstTurnInputTokens, other.FirstTurnCacheReadTokens, other.FirstTurnCacheWriteTokens, other.FirstTurnAggregated
+	}
+	lastCtx, lastAgg := u.LastTurnContextTokens, u.LastTurnAggregated
+	if other.LastTurnContextTokens != 0 {
+		lastCtx, lastAgg = other.LastTurnContextTokens, other.LastTurnAggregated
+	}
 	return Usage{
-		InputTokens:      u.InputTokens + other.InputTokens,
-		OutputTokens:     u.OutputTokens + other.OutputTokens,
-		CacheReadTokens:  u.CacheReadTokens + other.CacheReadTokens,
-		CacheWriteTokens: u.CacheWriteTokens + other.CacheWriteTokens,
-		ReasoningTokens:  u.ReasoningTokens + other.ReasoningTokens,
-		TotalTokens:      u.TotalTokens + other.TotalTokens,
-		CostUSD:          u.CostUSD + other.CostUSD,
-		CostReported:     u.CostReported && other.CostReported && unpriced == 0,
-		UnpricedTurns:    unpriced,
-		Model:            model,
-		Harness:          cmp.Or(u.Harness, other.Harness),
+		InputTokens:               u.InputTokens + other.InputTokens,
+		OutputTokens:              u.OutputTokens + other.OutputTokens,
+		CacheReadTokens:           u.CacheReadTokens + other.CacheReadTokens,
+		CacheWriteTokens:          u.CacheWriteTokens + other.CacheWriteTokens,
+		ReasoningTokens:           u.ReasoningTokens + other.ReasoningTokens,
+		TotalTokens:               u.TotalTokens + other.TotalTokens,
+		FirstTurnInputTokens:      ftIn,
+		FirstTurnCacheReadTokens:  ftRead,
+		FirstTurnCacheWriteTokens: ftWrite,
+		FirstTurnAggregated:       ftAgg,
+		LastTurnContextTokens:     lastCtx,
+		LastTurnAggregated:        lastAgg,
+		CacheDropCount:            u.CacheDropCount + other.CacheDropCount,
+		CacheDropLostTokens:       u.CacheDropLostTokens + other.CacheDropLostTokens,
+		CostUSD:                   u.CostUSD + other.CostUSD,
+		CostReported:              u.CostReported && other.CostReported && unpriced == 0,
+		UnpricedTurns:             unpriced,
+		Model:                     model,
+		Harness:                   cmp.Or(u.Harness, other.Harness),
 	}
 }
 
@@ -106,6 +130,10 @@ func (after Usage) Diff(before Usage) (delta Usage, clamped bool) {
 	delta.CacheWriteTokens = diffCounter(after.CacheWriteTokens, before.CacheWriteTokens)
 	delta.ReasoningTokens = diffCounter(after.ReasoningTokens, before.ReasoningTokens)
 	delta.TotalTokens = diffCounter(after.TotalTokens, before.TotalTokens)
+	delta.CacheDropCount = int(diffCounter(int64(after.CacheDropCount), int64(before.CacheDropCount)))
+	delta.CacheDropLostTokens = diffCounter(after.CacheDropLostTokens, before.CacheDropLostTokens)
+	delta.LastTurnContextTokens = after.LastTurnContextTokens
+	delta.LastTurnAggregated = after.LastTurnAggregated
 	delta.UnpricedTurns = diffCounter(after.UnpricedTurns, before.UnpricedTurns)
 
 	if after.CostUSD < before.CostUSD {

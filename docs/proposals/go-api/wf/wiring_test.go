@@ -997,6 +997,73 @@ func TestStatusSchemaRoundTrips(t *testing.T) {
 		t.Fatal(err)
 	}
 	statuses = append(statuses, string(rawTurnStatus))
+
+	// A run where a same-model fork suffered a turn-1 cache miss (populates RunStatus.ForkDisabled).
+	{
+		fkDef := wf.New("status-fork-miss")
+		fkScout := wf.NewAgent[ffScout, ffOut](fkDef)
+		fkRev := wf.NewAgent[ffReview, ffOut](fkDef)
+		fkDone := wf.NewTerminal[ffDone](fkDef, wf.Success)
+		fkStop := wf.NewTerminal[ffStop](fkDef, wf.Stopped)
+		fkDef.OnFailure(wf.Blocked, fkStop)
+		fkDef.OnFailure(wf.Unavailable, fkStop)
+		fkScout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), fkScout.To(fkStop, "x")))
+		fkScout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("claude")))
+		fkScout.Then(fkScout.To(fkRev, "next"))
+		fkRev.Spec(wf.PromptText("review"), wf.Retry[ffReview](wf.Const(1), fkRev.To(fkStop, "x")))
+		fkRev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("claude")), wf.ForkFrom(fkScout))
+		fkRev.Then(fkRev.To(fkDone, "done"))
+
+		fkState, fkWS, fkBin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		fkProc := newFFProc()
+		fkProc.onStart = func(idx, _ int, _ []string, out string) {
+			if idx == 1 {
+				_ = os.WriteFile(out, []byte(claudeAgentTurnStream("fk-s1", "claude-opus-4-6", 200, 7800, 0, 40)), 0o600)
+			} else {
+				_ = os.WriteFile(out, []byte(claudeAgentTurnStream("fk-r1", "claude-opus-4-6", 7600, 0, 500, 40)), 0o600)
+			}
+		}
+		fkEng := wf.NewEngine(wf.FileJournal(fkState), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{fkDef},
+			RunID:           "r-fk-status",
+			StateRoot:       fkState,
+			Workspace:       fkWS,
+			Harness:         "codex",
+			HeadlessProcess: fkProc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(fkState, "runs", string(r)) },
+		}).(*wf.Engine)
+		fkRun, err := fkEng.Run(fkDef, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fkCo := wf.Coordinator{Harness: "codex", Session: "c-fk"}
+		fkEnv := []string{"PATH=" + fkBin}
+		for _, unitName := range []string{"ffScout#1", "ffReview#1"} {
+			ins, err := fkEng.HandOutAs(fkRun, 1, fkCo)
+			if err != nil || len(ins) != 1 {
+				t.Fatalf("fkEng.HandOutAs = %v, %v", ins, err)
+			}
+			if _, err := fkEng.SpawnWith(fkRun, ins[0].Claim, fkCo, fkEnv, wf.SpawnOptions{SingleShot: true}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fkEng.Done(fkRun, unitName, wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fkEng.DrainEndedHeadless(fkRun, time.Second)
+		fkStatus, err := fkEng.Status(fkRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawFkStatus, err := json.Marshal(fkStatus)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statuses = append(statuses, string(rawFkStatus))
+	}
 	set := map[string]bool{}
 	for i, raw := range statuses {
 		var st wf.RunStatus

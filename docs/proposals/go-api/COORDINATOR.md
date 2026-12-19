@@ -646,6 +646,14 @@ copied, and its units get the part as they would without one. Seeding
 takes 40s at most, or half the hand-out window if that is less, lock waits
 included; then the children start either way. Only the drive that started a seed copies
 it: another drive, a fork of the run and a `spawn` by hand do not.
+On same-model forked launches whose parent context is at least 4,096 tokens,
+harvesting verifies turn-1 cache-read parity (at least half the parent context)
+when both the parent's final turn and the child's first turn report comparable
+per-call token telemetry (skipping multi-call turn aggregates and rolled-back
+cumulative counters); a confirmed miss warns in the status and usage views and
+disables further seeding, bridging, and session forking for that harness,
+executable, and model for the rest of the run, falling back to system-prompt
+files or fresh single-shot launches.
 A run lock held by another verb is not a
 pause: drive tries the same action again at its next poll, and gives up with
 the lock's error after 5 polls in a row. It ends when the run ends
@@ -1726,8 +1734,10 @@ or `./super wf usage [--run-id <run>] [--json]`) prints token and reported USD
 cost totals grouped by label, with an inclusive row per label, a deduped
 `TOTAL` row, and a note when any transcript lacked a reported cost or when a
 coordinator usage is partial (baseline unavailable, or transcript rotated or
-compacted) (`--json` prints the `UsageReport`
-with `byLabel`, `total` and per-attempt `units`). Pass `--since-seq N` or
+compacted), plus warnings for mid-session prompt-cache drops (>5,000 cached
+tokens lost between consecutive comparable per-call headless turns) and confirmed
+same-model turn-1 fork cache-parity summaries and misses (`--json` prints the `UsageReport`
+with `byLabel`, `total`, per-attempt `units` and any `forkDisabled` entries). Pass `--since-seq N` or
 `--since-rewind` (mutually exclusive) to scope the report to work strictly after
 that journal sequence number or the latest `rewound` record. Like `status`, it
 works on live and ended runs and is open to operators, coordinators and children.

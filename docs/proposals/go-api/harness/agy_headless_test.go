@@ -371,14 +371,17 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 				Tokens:          200,
 				ResponseStarted: true,
 				Usage: harness.Usage{
-					InputTokens:     150,
-					OutputTokens:    50,
-					CacheReadTokens: 900,
-					ReasoningTokens: 15,
-					TotalTokens:     200,
-					UnpricedTurns:   2,
-					Model:           "gemini-4-neon-medium",
-					Harness:         "agy",
+					InputTokens:              150,
+					OutputTokens:             50,
+					CacheReadTokens:          900,
+					ReasoningTokens:          15,
+					TotalTokens:              200,
+					FirstTurnInputTokens:     100,
+					FirstTurnCacheReadTokens: 400,
+					LastTurnContextTokens:    550,
+					UnpricedTurns:            2,
+					Model:                    "gemini-4-neon-medium",
+					Harness:                  "agy",
 				},
 			},
 		},
@@ -392,13 +395,15 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 				Tokens:          105,
 				ResponseStarted: true,
 				Usage: harness.Usage{
-					InputTokens:     80,
-					OutputTokens:    25,
-					ReasoningTokens: 5,
-					TotalTokens:     105,
-					UnpricedTurns:   1,
-					Model:           "gemini-4-carbon-high",
-					Harness:         "agy",
+					InputTokens:           80,
+					OutputTokens:          25,
+					ReasoningTokens:       5,
+					TotalTokens:           105,
+					FirstTurnInputTokens:  80,
+					LastTurnContextTokens: 80,
+					UnpricedTurns:         1,
+					Model:                 "gemini-4-carbon-high",
+					Harness:               "agy",
 				},
 			},
 		},
@@ -419,14 +424,17 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 				Tokens:          70,
 				ResponseStarted: true,
 				Usage: harness.Usage{
-					InputTokens:     50,
-					OutputTokens:    20,
-					CacheReadTokens: 500,
-					ReasoningTokens: 5,
-					TotalTokens:     70,
-					UnpricedTurns:   1,
-					Model:           "gemini-4-neon-medium",
-					Harness:         "agy",
+					InputTokens:              50,
+					OutputTokens:             20,
+					CacheReadTokens:          500,
+					ReasoningTokens:          5,
+					TotalTokens:              70,
+					FirstTurnInputTokens:     50,
+					FirstTurnCacheReadTokens: 500,
+					LastTurnContextTokens:    550,
+					UnpricedTurns:            1,
+					Model:                    "gemini-4-neon-medium",
+					Harness:                  "agy",
 				},
 			},
 		},
@@ -463,14 +471,17 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 				Tokens:          200,
 				ResponseStarted: true,
 				Usage: harness.Usage{
-					InputTokens:     150,
-					OutputTokens:    50,
-					CacheReadTokens: 900,
-					ReasoningTokens: 15,
-					TotalTokens:     200,
-					UnpricedTurns:   2,
-					Model:           "gemini-4-neon-medium",
-					Harness:         "agy",
+					InputTokens:              150,
+					OutputTokens:             50,
+					CacheReadTokens:          900,
+					ReasoningTokens:          15,
+					TotalTokens:              200,
+					FirstTurnInputTokens:     100,
+					FirstTurnCacheReadTokens: 400,
+					LastTurnContextTokens:    550,
+					UnpricedTurns:            2,
+					Model:                    "gemini-4-neon-medium",
+					Harness:                  "agy",
 				},
 			},
 		},
@@ -585,6 +596,30 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 			if tail.ResponseStarted != tc.want || tail.HasResponse() != tc.want {
 				t.Errorf("%s (ReadTailStream): ResponseStarted=%v HasResponse=%v, want %v", tc.name, tail.ResponseStarted, tail.HasResponse(), tc.want)
 			}
+		}
+	})
+
+	t.Run("mid-session cache drop flagging and multi-turn result-only guard", func(t *testing.T) {
+		pDrop := stream(t,
+			agyInit,
+			`{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"tool","tool_name":"run_command","usage":{"input_tokens":200,"output_tokens":20,"cache_read_tokens":10000,"total_tokens":220}}}`,
+			`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","usage":{"input_tokens":6200,"output_tokens":30,"cache_read_tokens":3000,"total_tokens":6230}}}`,
+			`{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","text_delta":"done","usage":{"input_tokens":6500,"output_tokens":40,"cache_read_tokens":3100,"total_tokens":6540}}}`,
+			`{"event":"result","result":{"status":"SUCCESS","response":"done","num_turns":3,"usage":{"input_tokens":12900,"output_tokens":90,"cache_read_tokens":16100,"total_tokens":12990}}}`,
+		)
+		got := read(pDrop)
+		if got.Usage.FirstTurnInputTokens != 200 || got.Usage.FirstTurnCacheReadTokens != 10000 ||
+			got.Usage.LastTurnContextTokens != 9600 || got.Usage.CacheDropCount != 1 || got.Usage.CacheDropLostTokens != 7000 {
+			t.Fatalf("agy drop telemetry = %+v", got.Usage)
+		}
+
+		pMultiResOnly := stream(t,
+			agyInit,
+			`{"event":"result","result":{"status":"SUCCESS","response":"ok","num_turns":3,"usage":{"input_tokens":900,"output_tokens":60,"cache_read_tokens":5000,"total_tokens":960}}}`,
+		)
+		gotMulti := read(pMultiResOnly)
+		if gotMulti.Usage.FirstTurnInputTokens != 0 || gotMulti.Usage.FirstTurnCacheReadTokens != 0 || gotMulti.Usage.LastTurnContextTokens != 0 {
+			t.Fatalf("agy multi-turn result-only must leave per-turn fields zero: %+v", gotMulti.Usage)
 		}
 	})
 }

@@ -5331,3 +5331,306 @@ func TestCoordinatorBaselineFreshUnavailableAndKnownSubtraction(t *testing.T) {
 		}
 	})
 }
+
+func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
+	type (
+		s1          struct{}
+		s2          struct{}
+		s3          struct{}
+		doneStep    struct{}
+		stoppedStep struct{}
+		ans         struct {
+			OK bool `json:"OK"`
+		}
+	)
+	d := New("sq-drop-fork-v4")
+	d.labels = []string{"pipeline"}
+	a1 := NewAgent[s1, ans](d)
+	a1.n.labels = []string{"scout"}
+	a2 := NewAgent[s2, ans](d)
+	a2.n.labels = []string{"review"}
+	a3 := NewAgent[s3, ans](d)
+	a3.n.labels = []string{"finish"}
+	done := NewTerminal[doneStep](d, Success)
+	stopped := NewTerminal[stoppedStep](d, Stopped)
+	d.OnFailure(Blocked, stopped)
+	d.OnFailure(Unavailable, stopped)
+	a1.Spec(PromptText("scout"), Retry[s1](Const(1), a1.To(stopped, "x")))
+	toA2 := a1.To(a2, "next")
+	a1.Route(func(ans, Ctx) Edge[s1] { return toA2 }, toA2)
+	a1.Dispatch(ModelTier(TierTop), OnFamily(FamilyNamed("claude")))
+	a2.Spec(PromptText("review"), Retry[s2](Const(1), a2.To(stopped, "x")))
+	toA3 := a2.To(a3, "finish")
+	a2.Route(func(ans, Ctx) Edge[s2] { return toA3 }, toA3)
+	a2.Dispatch(ModelTier(TierTop), OnFamily(FamilyNamed("claude")), ForkFrom(a1))
+	a3.Spec(PromptText("finish"), Retry[s3](Const(1), a3.To(stopped, "x")))
+	toDone := a3.To(done, "ok")
+	a3.Route(func(ans, Ctx) Edge[s3] { return toDone }, toDone)
+
+	stateDir := t.TempDir()
+	ws := t.TempDir()
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := newUsageTestHeadlessProc()
+	reg := NewAdapters()
+	if err := reg.Register(usageSnapshotWorld{}); err != nil {
+		t.Fatal(err)
+	}
+	mkEngine := func() *Engine {
+		return NewEngine(FileJournal(stateDir), reg, EngineOptions{
+			Defs:            []*Def{d},
+			RunID:           "sq-v4",
+			StateRoot:       stateDir,
+			Workspace:       ws,
+			Harness:         "codex",
+			Snapshots:       true,
+			HeadlessProcess: p,
+			HeadlessCheck: func(_, _ string, _ *HeadlessConfig, _ string) HarnessCheckedData {
+				return HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r RunID) string { return filepath.Join(stateDir, "runs", string(r)) },
+		}).(*Engine)
+	}
+	e := mkEngine()
+	run, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := Coordinator{Harness: "codex", Session: "coord-v4"}
+	env := []string{"PATH=" + binDir}
+
+	// Unit 1 (scout): 2 turns with a mid-session cache drop (10000 -> 3000 = 7000 lost), final context = 9200.
+	ins1, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(ins1) != 1 {
+		t.Fatalf("HandOutAs 1 = %v, %v", ins1, err)
+	}
+	sp1, err := e.SpawnWith(run, ins1[0].Claim, co, env, SpawnOptions{SingleShot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream1 := `{"type":"system","subtype":"init","session_id":"s-parent","model":"claude-opus-4-6"}` + "\n" +
+		`{"type":"assistant","message":{"id":"t1","model":"claude-opus-4-6","usage":{"input_tokens":200,"cache_creation_input_tokens":10000,"cache_read_input_tokens":0,"output_tokens":30},"content":[{"type":"text","text":"turn1"}]}}` + "\n" +
+		`{"type":"assistant","message":{"id":"t2","model":"claude-opus-4-6","usage":{"input_tokens":6200,"cache_creation_input_tokens":0,"cache_read_input_tokens":3000,"output_tokens":40},"content":[{"type":"text","text":"turn2"}]}}` + "\n" +
+		`{"type":"result","subtype":"success","is_error":false,"num_turns":2,"usage":{"input_tokens":6400,"cache_creation_input_tokens":10000,"cache_read_input_tokens":3000,"output_tokens":70},"model_usage_since_last_result":{"claude-opus-4-6":{"costUSD":0.15}}}` + "\n"
+	if err := os.WriteFile(p.outPath(sp1.Pid), []byte(stream1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.setExited(sp1.Pid)
+	if _, err := e.Done(run, ins1[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unit 2 (review, ForkFrom scout): turn-1 cacheRead = 1000 (< 9200/2 = 4600) -> ForkCacheMiss!
+	ins2, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(ins2) != 1 {
+		t.Fatalf("HandOutAs 2 = %v, %v", ins2, err)
+	}
+	sp2, err := e.SpawnWith(run, ins2[0].Claim, co, env, SpawnOptions{SingleShot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sp2.ForkOf == "" {
+		t.Fatalf("expected SpawnWith to fork upstream scout, got %+v", sp2)
+	}
+	stream2 := `{"type":"system","subtype":"init","session_id":"s-child","model":"claude-opus-4-6"}` + "\n" +
+		`{"type":"assistant","message":{"id":"c1","model":"claude-opus-4-6","usage":{"input_tokens":8500,"cache_creation_input_tokens":0,"cache_read_input_tokens":1000,"output_tokens":50},"content":[{"type":"text","text":"done"}]}}` + "\n" +
+		`{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"input_tokens":8500,"cache_creation_input_tokens":0,"cache_read_input_tokens":1000,"output_tokens":50},"model_usage_since_last_result":{"claude-opus-4-6":{"costUSD":0.09}}}` + "\n"
+	if err := os.WriteFile(p.outPath(sp2.Pid), []byte(stream2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Done(run, ins2[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+		t.Fatal(err)
+	}
+	// Child exits AFTER Done (before DrainEndedHeadless): pre-drain Usage() must match post-drain Usage()!
+	p.setExited(sp2.Pid)
+	repPreDrain, err := e.Usage(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.DrainEndedHeadless(run, time.Second)
+	repPostDrain, err := e.Usage(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repPreDrain.ForkDisabled) != 1 || len(repPostDrain.ForkDisabled) != 1 ||
+		repPreDrain.ForkDisabled[0] != repPostDrain.ForkDisabled[0] ||
+		RenderUsage(repPreDrain) != RenderUsage(repPostDrain) {
+		t.Fatalf("pre-drain vs post-drain Usage mismatch:\npre:  %+v\npost: %+v", repPreDrain, repPostDrain)
+	}
+	rendered := RenderUsage(repPostDrain)
+	if !strings.Contains(rendered, "Warning: 1 mid-session cache drop(s) across 1 unit(s) (7,000 cached tokens lost)\n") ||
+		!strings.Contains(rendered, "Fork cache parity: 0/1 hit on turn 1\n") ||
+		!strings.Contains(rendered, "Warning: fork cache miss on s2#1 (claude") {
+		t.Fatalf("unexpected RenderUsage output:\n%s", rendered)
+	}
+
+	dbPath := filepath.Join(stateDir, "runs", string(run), "run.db")
+	checkSQLiteV4Cols := func() {
+		t.Helper()
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		var ftIn, ftCW, dropLost int64
+		var dropCnt int
+		if err := db.QueryRow(`SELECT first_turn_input_tokens, first_turn_cache_write_tokens, cache_drop_count, cache_drop_lost_tokens FROM usage_units WHERE run_id = ? AND unit_name = 's1#1'`, string(run)).
+			Scan(&ftIn, &ftCW, &dropCnt, &dropLost); err != nil {
+			t.Fatal(err)
+		}
+		if ftIn != 200 || ftCW != 10000 || dropCnt != 1 || dropLost != 7000 {
+			t.Fatalf("s1#1 usage_units = (%d, %d, %d, %d)", ftIn, ftCW, dropCnt, dropLost)
+		}
+
+		var ftCR, fkCtx int64
+		var fkStatus string
+		if err := db.QueryRow(`SELECT first_turn_cache_read_tokens, fork_cache_status, fork_parent_context FROM usage_units WHERE run_id = ? AND unit_name = 's2#1'`, string(run)).
+			Scan(&ftCR, &fkStatus, &fkCtx); err != nil {
+			t.Fatal(err)
+		}
+		if ftCR != 1000 || fkStatus != "miss" || fkCtx != 9200 {
+			t.Fatalf("s2#1 usage_units = (%d, %q, %d)", ftCR, fkStatus, fkCtx)
+		}
+
+		var totDrops int
+		var totLost int64
+		if err := db.QueryRow(`SELECT cache_drop_count, cache_drop_lost_tokens FROM usage_by_label WHERE run_id = ? AND is_total = 1`, string(run)).
+			Scan(&totDrops, &totLost); err != nil {
+			t.Fatal(err)
+		}
+		if totDrops != 1 || totLost != 7000 {
+			t.Fatalf("TOTAL usage_by_label drops = (%d, %d), want (1, 7000)", totDrops, totLost)
+		}
+	}
+	checkSQLiteV4Cols()
+
+	// Also hand out s3 before downgrading run.db so a post-upgrade Done() exercises
+	// state_cache save/reload at sqliteCacheVersion = 4 under foldcheck.
+	ins3, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(ins3) != 1 {
+		t.Fatalf("HandOutAs 3 = %v, %v", ins3, err)
+	}
+	if _, err := e.PromptClaim(run, ins3[0].Name, ins3[0].Claim); err != nil {
+		t.Fatal(err)
+	}
+
+	// Downgrade run.db in place to pre-upgrade v3 schema (old usage_units and usage_by_label
+	// without the 7+2 new columns, cache_schema_version = 3, usage_seq = cached_seq, usage_complete = 1).
+	{
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`
+			DROP TABLE usage_units;
+			DROP TABLE usage_by_label;
+			CREATE TABLE usage_units (
+				run_id TEXT NOT NULL,
+				unit_name TEXT NOT NULL,
+				ord INTEGER NOT NULL,
+				instance_id TEXT NOT NULL,
+				state TEXT NOT NULL,
+				harness TEXT NOT NULL,
+				model TEXT NOT NULL,
+				labels_json TEXT NOT NULL,
+				input_tokens INTEGER NOT NULL,
+				output_tokens INTEGER NOT NULL,
+				cache_read_tokens INTEGER NOT NULL,
+				cache_write_tokens INTEGER NOT NULL,
+				reasoning_tokens INTEGER NOT NULL,
+				total_tokens INTEGER NOT NULL,
+				cost_usd REAL NOT NULL,
+				cost_reported INTEGER NOT NULL,
+				partial INTEGER NOT NULL DEFAULT 0,
+				ended_at TEXT NOT NULL,
+				PRIMARY KEY (run_id, unit_name)
+			);
+			CREATE TABLE usage_by_label (
+				run_id TEXT NOT NULL,
+				label TEXT NOT NULL,
+				is_total INTEGER NOT NULL DEFAULT 0,
+				ord INTEGER NOT NULL,
+				unit_count INTEGER NOT NULL,
+				unreported_cost_units INTEGER NOT NULL,
+				input_tokens INTEGER NOT NULL,
+				output_tokens INTEGER NOT NULL,
+				cache_read_tokens INTEGER NOT NULL,
+				cache_write_tokens INTEGER NOT NULL,
+				reasoning_tokens INTEGER NOT NULL,
+				total_tokens INTEGER NOT NULL,
+				cost_usd REAL NOT NULL,
+				cost_reported INTEGER NOT NULL,
+				PRIMARY KEY (run_id, label)
+			);
+			UPDATE store_meta SET cache_schema_version = 3, usage_seq = cached_seq, usage_complete = 1 WHERE id = 1;
+			PRAGMA wal_checkpoint(TRUNCATE);
+		`); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		db.Close()
+	}
+
+	// Fresh Engine open: Usage() detects missing columns via sqliteUsageTablesHaveCurrentCols,
+	// recreates and repopulates usage_units and usage_by_label cleanly, and Done() rebuilds
+	// state_cache to sqliteCacheVersion = 4 cleanly under foldcheck.
+	eUpgraded := mkEngine()
+	repUpgraded, err := eUpgraded.Usage(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repUpgraded.ForkDisabled) != 1 || repUpgraded.Total.CacheDropCount != 1 {
+		t.Fatalf("repUpgraded = %+v", repUpgraded)
+	}
+	checkSQLiteV4Cols()
+
+	// Finish s3 to trigger a locked write cycle and full state_cache rebuild to version 4.
+	if _, err := eUpgraded.Done(run, ins3[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+		t.Fatal(err)
+	}
+	stUpgraded, err := eUpgraded.Status(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stUpgraded.ForkDisabled) != 1 || stUpgraded.ForkDisabled[0].Unit != "s2#1" {
+		t.Fatalf("stUpgraded.ForkDisabled = %+v", stUpgraded.ForkDisabled)
+	}
+	dbCheck, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbCheck.Close()
+	var gotCacheVer int
+	if err := dbCheck.QueryRow(`SELECT cache_schema_version FROM store_meta WHERE id = 1`).Scan(&gotCacheVer); err != nil {
+		t.Fatal(err)
+	}
+	if gotCacheVer != sqliteCacheVersion {
+		t.Fatalf("cache_schema_version = %d, want %d", gotCacheVer, sqliteCacheVersion)
+	}
+
+	// RewindInto("before:sq-drop-fork-v4/s3") keeps s2#1's miss in the prefix before RewoundData,
+	// and folding RewoundData must clear forkDisabled on the rewound fork.
+	rewound, err := eUpgraded.RewindInto(run, "before:sq-drop-fork-v4/s3", filepath.Join(t.TempDir(), "rewind"))
+	if err != nil {
+		t.Fatalf("RewindInto: %v", err)
+	}
+	eRew := NewEngine(FileJournal(rewound.StateDir), reg, EngineOptions{
+		Defs:            []*Def{d},
+		StateRoot:       rewound.StateDir,
+		Workspace:       rewound.Workspace,
+		Harness:         "codex",
+		Snapshots:       true,
+		HeadlessProcess: newUsageTestHeadlessProc(),
+		RunDir:          func(r RunID) string { return filepath.Join(rewound.StateDir, "runs", string(r)) },
+	}).(*Engine)
+	stRew, err := eRew.Status(rewound.Run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stRew.ForkDisabled) != 0 {
+		t.Fatalf("rewound run ForkDisabled = %+v, want empty", stRew.ForkDisabled)
+	}
+}

@@ -64,6 +64,11 @@ type HeadlessReading struct {
 	// message, thinking/tool step, or terminal result/error), indicating that
 	// any prompt cache write for the turn has been committed.
 	ResponseStarted bool
+	// LastTurnAggregated is true when Usage.LastTurnContextTokens was derived
+	// from a multi-call turn summary (Codex turn.completed with tool items),
+	// where cumulative fork subtraction adds delta uncached input onto parent
+	// LastTurnContextTokens rather than subtracting parent cached tokens.
+	LastTurnAggregated bool
 }
 
 // HasResponse reports whether the stream shows the model has begun responding
@@ -71,6 +76,48 @@ type HeadlessReading struct {
 // HeadlessProfile readers that do not set ResponseStarted explicitly.
 func (r HeadlessReading) HasResponse() bool {
 	return r.ResponseStarted || r.LastTool != "" || r.LastMessage != "" || r.End != HeadlessEndNone
+}
+
+const cacheDropThreshold int64 = 5000
+
+type turnCacheSample struct {
+	input      int64 // uncached input tokens
+	cacheRead  int64
+	cacheWrite int64
+	aggregated bool // multi-call turn summary (e.g. Codex turn with tool items)
+}
+
+func applyTurnCacheTelemetry(u *Usage, turns []turnCacheSample) {
+	var valid []turnCacheSample
+	for _, t := range turns {
+		if t.input+t.cacheRead+t.cacheWrite > 0 {
+			valid = append(valid, t)
+		}
+	}
+	if len(valid) == 0 {
+		return
+	}
+	u.FirstTurnInputTokens = valid[0].input
+	u.FirstTurnCacheReadTokens = valid[0].cacheRead
+	u.FirstTurnCacheWriteTokens = valid[0].cacheWrite
+	u.FirstTurnAggregated = valid[0].aggregated
+	last := valid[len(valid)-1]
+	u.LastTurnAggregated = last.aggregated
+	if last.aggregated {
+		u.LastTurnContextTokens = last.input + last.cacheWrite
+	} else {
+		u.LastTurnContextTokens = last.input + last.cacheRead + last.cacheWrite
+	}
+	for i := 1; i < len(valid); i++ {
+		if valid[i-1].aggregated || valid[i].aggregated {
+			continue
+		}
+		prevCached := valid[i-1].cacheRead + valid[i-1].cacheWrite
+		if drop := prevCached - valid[i].cacheRead; drop > cacheDropThreshold {
+			u.CacheDropCount++
+			u.CacheDropLostTokens += drop
+		}
+	}
 }
 
 func decodeClaudeSinceLastCost(raw json.RawMessage) (present bool, usd float64, ok bool) {
@@ -221,12 +268,13 @@ func claudeHeadlessReadTail(stdout string) HeadlessReading {
 // account's limit status; the result event ends the turn with its subtype,
 // is_error, usage, reported cost, and, for a failed API call, the HTTP status.
 func claudeHeadlessRead(stdout string) HeadlessReading {
-	type assistantEntry struct {
+	type claudeTurnSlot struct {
 		usage   claudeAssistantUsage
 		costUSD *float64
 	}
 	type resultEntry struct {
 		usage        claudeAssistantUsage
+		numTurns     int
 		totalCostUSD *float64
 		hasSinceLast bool
 		sinceLastUSD float64
@@ -237,9 +285,8 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 	var limited bool
 	var resets time.Time
 	var streamModel string
-	assistantByID := map[string]assistantEntry{}
-	var assistantOrder []string
-	var assistantAnon []assistantEntry
+	var turns []claudeTurnSlot
+	turnIdxByID := map[string]int{}
 	var results []resultEntry
 
 	parse := func(line []byte) {
@@ -249,6 +296,7 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 			RawModel     json.RawMessage       `json:"model"`
 			CostUSD      *float64              `json:"costUSD"`
 			Message      json.RawMessage       `json:"message"`
+			NumTurns     int                   `json:"num_turns"`
 			Usage        *claudeAssistantUsage `json:"usage"`
 			TotalCostUSD *float64              `json:"total_cost_usd"`
 			SinceLastRaw json.RawMessage       `json:"model_usage_since_last_result"`
@@ -272,14 +320,16 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 				streamModel = m
 			}
 			if msg.Usage != nil {
-				entry := assistantEntry{usage: *msg.Usage, costUSD: e.CostUSD}
+				entry := claudeTurnSlot{usage: *msg.Usage, costUSD: e.CostUSD}
 				if msg.ID != "" {
-					if _, seen := assistantByID[msg.ID]; !seen {
-						assistantOrder = append(assistantOrder, msg.ID)
+					if idx, seen := turnIdxByID[msg.ID]; seen {
+						turns[idx] = entry
+					} else {
+						turnIdxByID[msg.ID] = len(turns)
+						turns = append(turns, entry)
 					}
-					assistantByID[msg.ID] = entry
 				} else {
-					assistantAnon = append(assistantAnon, entry)
+					turns = append(turns, entry)
 				}
 			}
 			applyClaudeHeadlessContent(&r, msg.Content)
@@ -299,6 +349,7 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 				hasSL, slUSD, slOK := decodeClaudeSinceLastCost(e.SinceLastRaw)
 				results = append(results, resultEntry{
 					usage:        *e.Usage,
+					numTurns:     e.NumTurns,
 					totalCostUSD: e.TotalCostUSD,
 					hasSinceLast: hasSL,
 					sinceLastUSD: slUSD,
@@ -311,6 +362,28 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 	}
 	if !eachLine(stdout, parse) {
 		return HeadlessReading{}
+	}
+
+	buildTurnSamples := func() []turnCacheSample {
+		if len(turns) == 0 {
+			if len(results) == 1 && results[0].numTurns <= 1 {
+				return []turnCacheSample{{
+					input:      results[0].usage.Input,
+					cacheRead:  results[0].usage.CacheRead,
+					cacheWrite: results[0].usage.CacheWrite,
+				}}
+			}
+			return nil
+		}
+		samples := make([]turnCacheSample, len(turns))
+		for i, m := range turns {
+			samples[i] = turnCacheSample{
+				input:      m.usage.Input,
+				cacheRead:  m.usage.CacheRead,
+				cacheWrite: m.usage.CacheWrite,
+			}
+		}
+		return samples
 	}
 
 	switch {
@@ -358,6 +431,7 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 				u.UnpricedTurns = 1
 			}
 		}
+		applyTurnCacheTelemetry(&u, buildTurnSamples())
 		u.CostReported = u.UnpricedTurns == 0
 		u.Model = streamModel
 		u.Harness = "claude"
@@ -365,9 +439,9 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 		if u.TotalTokens > 0 {
 			r.Tokens = int(u.TotalTokens)
 		}
-	case len(assistantOrder) > 0 || len(assistantAnon) > 0:
+	case len(turns) > 0:
 		var u Usage
-		foldAssistant := func(m assistantEntry) {
+		for _, m := range turns {
 			u.InputTokens += m.usage.Input
 			u.CacheWriteTokens += m.usage.CacheWrite
 			u.CacheReadTokens += m.usage.CacheRead
@@ -379,12 +453,7 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 				u.UnpricedTurns++
 			}
 		}
-		for _, id := range assistantOrder {
-			foldAssistant(assistantByID[id])
-		}
-		for _, m := range assistantAnon {
-			foldAssistant(m)
-		}
+		applyTurnCacheTelemetry(&u, buildTurnSamples())
 		u.TotalTokens = u.InputTokens + u.CacheWriteTokens + u.OutputTokens
 		u.CostReported = u.UnpricedTurns == 0
 		u.Model = streamModel
@@ -517,6 +586,8 @@ func codexHeadlessRead(stdout string) HeadlessReading {
 	var r HeadlessReading
 	var u Usage
 	hasUsage := false
+	var turns []turnCacheSample
+	var sawToolInTurn bool
 	parse := func(line []byte) {
 		var e struct {
 			codexHeadlessTailEvent
@@ -535,6 +606,16 @@ func codexHeadlessRead(stdout string) HeadlessReading {
 		if e.Type == "thread.started" && e.ThreadID != "" {
 			r.Session = e.ThreadID
 		}
+		switch e.Type {
+		case "turn.started":
+			sawToolInTurn = false
+		case "item.started", "item.updated", "item.completed":
+			switch e.Item.Type {
+			case "", "agent_message", "reasoning", "error":
+			default:
+				sawToolInTurn = true
+			}
+		}
 		applyCodexHeadlessTail(&r, &e.codexHeadlessTailEvent)
 		if e.Type == "turn.completed" && e.Usage != nil {
 			hasUsage = true
@@ -547,12 +628,21 @@ func codexHeadlessRead(stdout string) HeadlessReading {
 			if in != 0 || e.Usage.Cached != 0 || e.Usage.CacheWrite != 0 || e.Usage.Output != 0 || e.Usage.Reasoning != 0 {
 				u.UnpricedTurns++
 			}
+			turns = append(turns, turnCacheSample{
+				input:      in,
+				cacheRead:  e.Usage.Cached,
+				cacheWrite: e.Usage.CacheWrite,
+				aggregated: sawToolInTurn,
+			})
+			sawToolInTurn = false
 		}
 	}
 	if !eachLine(stdout, parse) {
 		return HeadlessReading{}
 	}
 	if hasUsage {
+		applyTurnCacheTelemetry(&u, turns)
+		r.LastTurnAggregated = u.LastTurnAggregated
 		u.TotalTokens = u.InputTokens + u.OutputTokens
 		u.CostReported = false
 		u.CostUSD = 0

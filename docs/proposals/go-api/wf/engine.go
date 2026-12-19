@@ -1785,6 +1785,7 @@ func (e *Engine) status(run RunID, strict bool) (RunStatus, error) {
 		}
 		rs.Tokens = c.st.tokens
 		rs.Degraded = slices.Clone(c.st.degraded)
+		rs.ForkDisabled = slices.Clone(c.st.forkDisabled)
 		for i, s := range c.st.segments {
 			v := SegmentView{Start: s.Start, Cause: s.Cause, Harness: s.Harness, Units: len(s.units)}
 			if i+1 < len(c.st.segments) {

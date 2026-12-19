@@ -9,14 +9,18 @@ import (
 // UnitUsageSnapshot records harvested transcript/stream usage and resolved
 // labels for a settled or held agent unit.
 type UnitUsageSnapshot struct {
-	Unit            string         `json:"unit"`
-	Instance        string         `json:"instance,omitempty"`
-	State           string         `json:"state"`
-	Labels          []string       `json:"labels,omitempty"`
-	Usage           harness.Usage  `json:"usage,omitzero"`
-	CumulativeUsage *harness.Usage `json:"cumulativeUsage,omitempty"`
-	HasUsage        bool           `json:"hasUsage,omitempty"`
-	HeadlessFinal   bool           `json:"headlessFinal,omitempty"`
+	Unit              string          `json:"unit"`
+	Instance          string          `json:"instance,omitempty"`
+	State             string          `json:"state"`
+	Labels            []string        `json:"labels,omitempty"`
+	Usage             harness.Usage   `json:"usage,omitzero"`
+	CumulativeUsage   *harness.Usage  `json:"cumulativeUsage,omitempty"`
+	HasUsage          bool            `json:"hasUsage,omitempty"`
+	HeadlessFinal     bool            `json:"headlessFinal,omitempty"`
+	ForkCacheStatus   ForkCacheStatus `json:"forkCacheStatus,omitempty"`
+	ForkParentContext int64           `json:"forkParentContext,omitempty"`
+	ForkProgram       string          `json:"forkProgram,omitempty"`
+	ForkModel         string          `json:"forkModel,omitempty"`
 }
 
 // CoordinatorUsageSnapshot records a baseline or final transcript reading for
@@ -32,23 +36,30 @@ type CoordinatorUsageSnapshot struct {
 // UnitUsageRow is one materialized per-unit, prompt-cache seed, or coordinator
 // usage row.
 type UnitUsageRow struct {
-	RunID            RunID    `json:"runId"`
-	UnitName         string   `json:"unitName"`
-	InstanceID       string   `json:"instanceId,omitempty"`
-	State            string   `json:"state"`
-	Harness          string   `json:"harness,omitempty"`
-	Model            string   `json:"model,omitempty"`
-	Labels           []string `json:"labels"`
-	InputTokens      int64    `json:"inputTokens"`
-	OutputTokens     int64    `json:"outputTokens"`
-	CacheReadTokens  int64    `json:"cacheReadTokens"`
-	CacheWriteTokens int64    `json:"cacheWriteTokens"`
-	ReasoningTokens  int64    `json:"reasoningTokens,omitempty"`
-	TotalTokens      int64    `json:"totalTokens"`
-	CostUSD          float64  `json:"costUSD"`
-	CostReported     bool     `json:"costReported"`
-	Partial          bool     `json:"partial,omitempty"`
-	EndedAt          string   `json:"endedAt,omitempty"`
+	RunID                     RunID           `json:"runId"`
+	UnitName                  string          `json:"unitName"`
+	InstanceID                string          `json:"instanceId,omitempty"`
+	State                     string          `json:"state"`
+	Harness                   string          `json:"harness,omitempty"`
+	Model                     string          `json:"model,omitempty"`
+	Labels                    []string        `json:"labels"`
+	InputTokens               int64           `json:"inputTokens"`
+	OutputTokens              int64           `json:"outputTokens"`
+	CacheReadTokens           int64           `json:"cacheReadTokens"`
+	CacheWriteTokens          int64           `json:"cacheWriteTokens"`
+	ReasoningTokens           int64           `json:"reasoningTokens,omitempty"`
+	TotalTokens               int64           `json:"totalTokens"`
+	FirstTurnInputTokens      int64           `json:"firstTurnInputTokens,omitempty"`
+	FirstTurnCacheReadTokens  int64           `json:"firstTurnCacheReadTokens,omitempty"`
+	FirstTurnCacheWriteTokens int64           `json:"firstTurnCacheWriteTokens,omitempty"`
+	CacheDropCount            int             `json:"cacheDropCount,omitempty"`
+	CacheDropLostTokens       int64           `json:"cacheDropLostTokens,omitempty"`
+	ForkCacheStatus           ForkCacheStatus `json:"forkCacheStatus,omitempty"`
+	ForkParentContext         int64           `json:"forkParentContext,omitempty"`
+	CostUSD                   float64         `json:"costUSD"`
+	CostReported              bool            `json:"costReported"`
+	Partial                   bool            `json:"partial,omitempty"`
+	EndedAt                   string          `json:"endedAt,omitempty"`
 }
 
 // LabelUsage holds inclusive token and reported cost totals for one usage label
@@ -65,6 +76,8 @@ type LabelUsage struct {
 	CacheWriteTokens    int64   `json:"cacheWriteTokens"`
 	ReasoningTokens     int64   `json:"reasoningTokens,omitempty"`
 	TotalTokens         int64   `json:"totalTokens"`
+	CacheDropCount      int     `json:"cacheDropCount,omitempty"`
+	CacheDropLostTokens int64   `json:"cacheDropLostTokens,omitempty"`
 	CostUSD             float64 `json:"costUSD"`
 	CostReported        bool    `json:"costReported"`
 }
@@ -77,6 +90,7 @@ type UsageReport struct {
 	Total              LabelUsage     `json:"total"`
 	Units              []UnitUsageRow `json:"units"`
 	CoordinatorPartial bool           `json:"coordinatorPartial,omitempty"`
+	ForkDisabled       []ForkDisabled `json:"forkDisabled,omitempty"`
 }
 
 // canonicalLabels returns a sorted, deduplicated copy of labels, or nil when

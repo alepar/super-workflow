@@ -232,7 +232,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				verified = verifiedVer
 			}
 			program := c.resolveHeadlessProgram(target, hl, env, verified)
-			if program == "" || !c.forkSupportedForProgram(target, fork, program, env, dir) {
+			if program == "" || c.st.isForkDisabled(target, program, d.Model) || !c.forkSupportedForProgram(target, fork, program, env, dir) {
 				continue
 			}
 			home := envValue(env, hl.HeadlessHome())

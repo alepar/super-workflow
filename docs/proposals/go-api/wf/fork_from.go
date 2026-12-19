@@ -378,3 +378,79 @@ func (c *cycle) forkSupportedForProgram(target string, fork *harness.HeadlessFor
 	}
 	return supported
 }
+
+const forkParityMinParentContext int64 = 4096
+
+// ForkCacheStatus classifies a same-model forked headless launch's turn-1
+// prompt-cache hit parity against its parent session's final context size.
+type ForkCacheStatus string
+
+const (
+	ForkCacheUnchecked ForkCacheStatus = ""
+	ForkCacheHit       ForkCacheStatus = "hit"
+	ForkCacheMiss      ForkCacheStatus = "miss"
+)
+
+// ForkDisabled records a (harness, program, model) tuple for which further
+// session seeding and forking were disabled in the current run after a
+// confirmed turn-1 fork prompt-cache parity miss.
+type ForkDisabled struct {
+	Harness            string `json:"harness"`
+	Program            string `json:"program"`
+	Model              string `json:"model,omitempty"`
+	Unit               string `json:"unit,omitempty"`
+	FirstTurnCacheRead int64  `json:"firstTurnCacheRead"`
+	ParentContext      int64  `json:"parentContext"`
+}
+
+func evalForkCacheParity(forkOf string, crossModel bool, baseline *harness.Usage, delta harness.Usage) (ForkCacheStatus, int64) {
+	if forkOf == "" || crossModel || baseline == nil {
+		return ForkCacheUnchecked, 0
+	}
+	if baseline.LastTurnAggregated || delta.FirstTurnAggregated {
+		return ForkCacheUnchecked, 0
+	}
+	parentCtx := baseline.LastTurnContextTokens
+	if parentCtx < forkParityMinParentContext {
+		return ForkCacheUnchecked, 0
+	}
+	if delta.Model != "" && baseline.Model != "" && delta.Model != baseline.Model {
+		return ForkCacheUnchecked, 0
+	}
+	if delta.FirstTurnInputTokens == 0 && delta.FirstTurnCacheReadTokens == 0 && delta.FirstTurnCacheWriteTokens == 0 {
+		return ForkCacheUnchecked, 0
+	}
+	if delta.FirstTurnCacheReadTokens*2 < parentCtx {
+		return ForkCacheMiss, parentCtx
+	}
+	return ForkCacheHit, parentCtx
+}
+
+func (st *runState) disableFork(fd ForkDisabled) {
+	if st == nil {
+		return
+	}
+	fd.Harness = normalizeHarness(fd.Harness)
+	if fd.Harness == "" {
+		return
+	}
+	for _, cur := range st.forkDisabled {
+		if cur.Harness == fd.Harness && cur.Program == fd.Program && cur.Model == fd.Model {
+			return
+		}
+	}
+	st.forkDisabled = append(st.forkDisabled, fd)
+}
+
+func (st *runState) isForkDisabled(target, program, model string) bool {
+	if st == nil || len(st.forkDisabled) == 0 {
+		return false
+	}
+	h := normalizeHarness(target)
+	for _, cur := range st.forkDisabled {
+		if cur.Harness == h && cur.Program == program && cur.Model == model {
+			return true
+		}
+	}
+	return false
+}
