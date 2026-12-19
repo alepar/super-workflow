@@ -38,7 +38,7 @@ var allRules = []wf.RuleID{
 	wf.RuleSubResultType, wf.RuleSubRecursive, wf.RuleChildNameDuplicate, wf.RuleChildNotExported,
 	wf.RuleHoldEffectOutside, wf.RuleComputeUnavailable, wf.RuleRouteNoCandidates,
 	wf.RuleCounterScope, wf.RuleCounterScopeDef, wf.RulePromptCandidates, wf.RulePromptTemplate, wf.RuleMapParallelReview, wf.RuleArtifactName, wf.RuleArtifactTemplated, wf.RuleCommandKey, wf.RuleLiteralModel, wf.RuleAgentSelfEdge, wf.RuleSendBackTarget, wf.RuleSendBackFallback,
-	wf.RuleAgentBlockedRoute, wf.RuleAgentOutputPath, wf.RuleMaxlenTag, wf.RuleFetchCoverage, wf.RuleResultDescription, wf.RuleAuthorFence, wf.RuleLateRefusal,
+	wf.RuleAgentBlockedRoute, wf.RuleAgentRecovery, wf.RuleAgentOutputPath, wf.RuleMaxlenTag, wf.RuleFetchCoverage, wf.RuleResultDescription, wf.RuleAuthorFence, wf.RuleLateRefusal,
 	wf.RuleLabel,
 }
 
@@ -115,6 +115,16 @@ var ruleCases = []struct {
 		done := a.To(end, "done")
 		a.Spec(wf.PromptText("p"), wf.Retry(wf.Const(1), done))
 		a.Route(func(string, wf.Ctx) wf.Edge[rA] { return done }, done)
+		return d
+	}},
+	{wf.RuleAgentRecovery, func() *wf.Def {
+		d := wf.New("no-agent-recovery")
+		a := wf.NewAgent[rA, string](d)
+		end := wf.NewTerminal[rEnd](d, wf.Success)
+		stop := wf.NewTerminal[rStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		a.Spec(wf.PromptText("p"), wf.Retry(wf.Const(1), a.To(stop, "gave up")).GraphRecovery())
+		a.Then(a.To(end, "done"))
 		return d
 	}},
 	{wf.RuleLateRefusal, func() *wf.Def { return lateRefusalDef("stop", false, -1) }},

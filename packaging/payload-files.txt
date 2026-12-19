@@ -204,6 +204,7 @@ docs/proposals/go-api/wf/journal_roots.go
 docs/proposals/go-api/wf/journal_sqlite.go
 docs/proposals/go-api/wf/json_fields.go
 docs/proposals/go-api/wf/lint.go
+docs/proposals/go-api/wf/lint_agent_recovery.go
 docs/proposals/go-api/wf/lint_checks.go
 docs/proposals/go-api/wf/lint_exec.go
 docs/proposals/go-api/wf/lint_late_refusal.go

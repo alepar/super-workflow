@@ -161,6 +161,24 @@ The engine guide's prompt template section has the full rules. Check the split w
   carrying an optional `*wf.Budget` for `MaxVisits`), never package-global `sync.Map`s or
   large bags of closures.
 
+## Agent recovery contract
+
+Every agent state offers coordinator recovery (`wf.InstructionRecovery`: `restart` up to
+`wf.RecoveryRestarts`, or `give-up`) by default before taking an exhausted, stalled,
+lost-cap, or class-routed (`OnClass`, `Def.OnFailure`, `Def.OnFailureAs`) failure edge.
+
+Call `.GraphRecovery()` on `wf.RetryPolicy[S]` only when the workflow graph itself owns
+recovery and must take failure edges immediately without a coordinator offer. `Def.Lint()`
+enforces `wf.RuleAgentRecovery` (`"agent-recovery"`) on `.GraphRecovery()` (and deprecated
+`.NoRecovery()`): every reachable failure edge of that agent state (including unoverridden
+`Def.OnFailure` / `Def.OnFailureAs` defaults) must target a distinct non-terminal
+recovery/fallback state that can still reach a delivered terminal (`wf.Success` or
+`wf.Partial`), or a child stop whose hosting parent `Sub`, `Map`, or `SpawnGraph` handles
+it without dooming the run (such as a `Sub` `OnExit` into parent recovery, a `Map`
+`AllSettled` or `AllOK` `partial` route into a collector, or a `SpawnGraph` `AllSettled` +
+`ContinueSiblings` `met` route). Jumping directly to `wf.Success`/`wf.Partial`, targeting
+the agent itself, or routing into a stop-only subgraph fails `Def.Lint()`.
+
 ## Test failure, repair, and verification
 
 Prefer immediate inline repair over late stop-gates: put `wf.Check`/`wf.Checkf` on an
@@ -181,7 +199,7 @@ before adopting a live journal.
 
 | Check | What to inspect |
 | --- | --- |
-| Lint and graph render | Run `d.Lint()` (including `RuleLabel` / `"label-format"` validating `[a-z0-9][a-z0-9_-]*` on `.Labels(...)` across root and child definitions), `d.LintExec()` for executable arguments, and `d.LintSound()` for stops, refusal loops, and cycle bounds. `examples/tour/def_test.go` and `examples/spawngraph/def_test.go` also run `LintChecks` and `LintReachability`. Inspect with `go run ./cmd/workflow graph <def>` (which renders `labels=[...]` on labeled states). |
+| Lint and graph render | Run `d.Lint()` (including `RuleAgentRecovery` / `"agent-recovery"` on `.GraphRecovery()` states and `RuleLabel` / `"label-format"` validating `[a-z0-9][a-z0-9_-]*` on `.Labels(...)` across root and child definitions), `d.LintExec()` for executable arguments, and `d.LintSound()` for stops, refusal loops, and cycle bounds. `examples/tour/def_test.go` and `examples/spawngraph/def_test.go` also run `LintChecks` and `LintReachability`. Inspect with `go run ./cmd/workflow graph <def>` (which renders `labels=[...]` on labeled states). |
 | Journal relocation | `wftest.Check` runs `wf.CheckJournalRelocation`. Supply realistic roots and bound paths, fix any reported journal field, and re-run the consumer. |
 | Structure and hash | Compare baseline and candidate renders and hashes before adopting a live journal. |
 | Scripted paths and `SpawnGraph` | Drive representative results, adapter faults, and node outcomes (`wftest.SubmitAt`, `wftest.SubmitNode`, `wftest.FailNode`) into the real graph; assert route, terminal, dropped nodes, required evidence, and side effects. |

@@ -49,6 +49,7 @@ var rules = []rule{
 	ruleExplicitPromptOutputs,
 	ruleFreeRouteEnum,
 	ruleAgentBlockedRoute,
+	ruleAgentRecovery,
 	ruleAgentOutputPath,
 	ruleMaxlenTag,
 	ruleSendBack,

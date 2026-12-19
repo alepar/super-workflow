@@ -16,11 +16,23 @@ import (
 // base gives every kind its name and the defaults a kind need not override.
 type base struct{ name string }
 
-func (b base) kindName() string                      { return b.name }
-func (b base) renderHead(n *node) string             { return n.name + " " + b.name }
-func (b base) hashInto(n *node, w io.Writer)         { io.WriteString(w, b.name) }
-func (b base) terminal() bool                        { return false }
-func (b base) childDefs() []*Def                     { return nil }
+func (b base) kindName() string              { return b.name }
+func (b base) renderHead(n *node) string     { return n.name + " " + b.name }
+func (b base) hashInto(n *node, w io.Writer) { io.WriteString(w, b.name) }
+func (b base) terminal() bool                { return false }
+func (b base) childDefs() []*Def             { return nil }
+func (b base) childFailureEdges(*Def, string) ([]*edgeData, bool, bool) {
+	return nil, false, false
+}
+func (b base) continuationEdges(n *node, _ map[*Def]bool) []*edgeData {
+	var out []*edgeData
+	for _, e := range n.edges {
+		if e != nil && !e.unreachable {
+			out = append(out, e)
+		}
+	}
+	return out
+}
 func (b base) observations() []ObservationDesc       { return nil }
 func (b base) outputType() reflect.Type              { return nil }
 func (b base) retryPolicy() *retryData               { return nil }
@@ -1190,7 +1202,74 @@ func (k *subKind) childDefs() []*Def {
 	return []*Def{k.child}
 }
 
+func (k *subKind) childFailureEdges(ch *Def, termName string) ([]*edgeData, bool, bool) {
+	if k.child != ch {
+		return nil, false, false
+	}
+	var edges []*edgeData
+	for _, x := range k.exits {
+		if x.terminal == termName {
+			if x.e.e == nil {
+				return nil, true, true
+			}
+			edges = append(edges, x.e.e)
+		}
+	}
+	if len(edges) == 0 {
+		return nil, true, true
+	}
+	return edges, true, false
+}
+
 func (k *subKind) observations() []ObservationDesc { return k.observes }
+
+func (k *subKind) continuationEdges(n *node, seen map[*Def]bool) []*edgeData {
+	isExit := make(map[*edgeData]bool, len(k.exits))
+	eligible := make(map[*edgeData]bool, len(n.edges))
+	delivered, stopped := reachableTerminals(k.child, seen)
+	for _, x := range k.exits {
+		if x.e.e == nil {
+			continue
+		}
+		isExit[x.e.e] = true
+		if delivered[x.terminal] || stopped[x.terminal] {
+			eligible[x.e.e] = true
+		}
+	}
+	if n.maxVisits != nil && n.maxVisits.over.e != nil {
+		eligible[n.maxVisits.over.e] = true
+	}
+	if k.retry != nil {
+		for _, u := range k.retry.exhaustedUses() {
+			if u.e != nil {
+				eligible[u.e] = true
+			}
+		}
+		if k.retry.stalled != nil && k.retry.stalled.e != nil {
+			eligible[k.retry.stalled.e] = true
+		}
+		for _, u := range k.retry.byClass {
+			if u.e != nil {
+				eligible[u.e] = true
+			}
+		}
+	}
+	for _, u := range n.defaults {
+		if u.e != nil {
+			eligible[u.e] = true
+		}
+	}
+	var out []*edgeData
+	for _, e := range n.edges {
+		if e == nil || e.unreachable {
+			continue
+		}
+		if e.when != nil || !isExit[e] || eligible[e] {
+			out = append(out, e)
+		}
+	}
+	return out
+}
 
 func (k *subKind) outputType() reflect.Type {
 	if typed, ok := k.ops.(outputTyper); ok {
@@ -1221,6 +1300,124 @@ func (k *mapKind) childDefs() []*Def {
 		return nil
 	}
 	return []*Def{k.child}
+}
+
+func (k *mapKind) childFailureEdges(ch *Def, _ string) ([]*edgeData, bool, bool) {
+	if k.child != ch {
+		return nil, false, false
+	}
+	if k.join == nil || k.partial == nil || k.partial.e == nil || k.met == nil || k.met.e == nil {
+		return nil, true, true
+	}
+	canSucceed := childCanReachDelivered(ch)
+	switch k.join.kind {
+	case "all_settled", "all_ok":
+		// mapOps.decide routes failed > 0 to partial for both all_settled and
+		// all_ok; met is only reachable after a child failure if a dynamic
+		// Requery source drops and re-admits the key and a new child succeeds.
+		if k.requery && !k.src.static && canSucceed {
+			return []*edgeData{k.partial.e, k.met.e}, true, false
+		}
+		return []*edgeData{k.partial.e}, true, false
+	case "quorum":
+		if k.join.k <= 0 {
+			return []*edgeData{k.met.e}, true, false
+		}
+		if canSucceed && (!k.src.static || len(k.src.values)-1 >= k.join.k) {
+			return []*edgeData{k.partial.e, k.met.e}, true, false
+		}
+		return []*edgeData{k.partial.e}, true, false
+	case "predicate":
+		return []*edgeData{k.partial.e, k.met.e}, true, false
+	default:
+		return nil, true, true
+	}
+}
+
+func (k *mapKind) joinEligibility(seen map[*Def]bool) (metOk, partialOk bool) {
+	if k.join == nil {
+		return false, false
+	}
+	delivered, stopped := reachableTerminals(k.child, seen)
+	canSucceed := len(delivered) > 0
+	canStop := len(stopped) > 0
+	if k.src.static {
+		if k.src.err != nil {
+			return false, false
+		}
+		n := len(k.src.values)
+		if n == 0 {
+			return true, false
+		}
+		switch k.join.kind {
+		case "all_settled", "all_ok":
+			return canSucceed, canStop
+		case "quorum":
+			if k.join.k <= 0 {
+				return true, false
+			}
+			return canSucceed && n >= k.join.k, canStop || k.join.k > 1
+		case "predicate":
+			any := canSucceed || canStop
+			return any, any
+		default:
+			return false, false
+		}
+	}
+	switch k.join.kind {
+	case "all_settled", "all_ok":
+		return true, canStop || k.src.obs != nil
+	case "quorum":
+		if k.join.k <= 0 {
+			return true, k.src.obs != nil
+		}
+		return true, canStop || k.src.obs != nil || k.join.k > 1
+	case "predicate":
+		return true, canSucceed || canStop || k.src.obs != nil
+	default:
+		return false, false
+	}
+}
+
+func (k *mapKind) continuationEdges(n *node, seen map[*Def]bool) []*edgeData {
+	isJoin := map[*edgeData]bool{}
+	if k.met != nil && k.met.e != nil {
+		isJoin[k.met.e] = true
+	}
+	if k.partial != nil && k.partial.e != nil {
+		isJoin[k.partial.e] = true
+	}
+	metOk, partialOk := k.joinEligibility(seen)
+	eligible := make(map[*edgeData]bool, len(n.edges))
+	if metOk && k.met != nil && k.met.e != nil {
+		eligible[k.met.e] = true
+	}
+	if partialOk && k.partial != nil && k.partial.e != nil {
+		eligible[k.partial.e] = true
+	}
+	if n.maxVisits != nil && n.maxVisits.over.e != nil {
+		eligible[n.maxVisits.over.e] = true
+	}
+	for _, u := range k.byClass {
+		if u.e != nil {
+			eligible[u.e] = true
+		}
+	}
+	for _, u := range n.defaults {
+		if u.e != nil {
+			eligible[u.e] = true
+		}
+	}
+	var out []*edgeData
+	for _, e := range n.edges {
+		if e == nil || e.unreachable {
+			continue
+		}
+		if e.when != nil || !isJoin[e] || eligible[e] {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func (k *mapKind) observations() []ObservationDesc {

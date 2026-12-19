@@ -67,7 +67,7 @@ type retryData struct {
 	stalled           *edgeUse
 	byClass           map[OutcomeClass]edgeUse
 	backoff           map[OutcomeClass][]time.Duration
-	noRecovery        bool // agent states only: exhaustion takes the edge with no recovery offer
+	graphRecovery     bool // agent states only: graph handles recovery without offering coordinator recovery first
 }
 
 func (r *retryData) exhaustedUses() []edgeUse {
@@ -164,19 +164,29 @@ func (r RetryPolicy[S]) OnClassBackoff(c OutcomeClass, then Edge[S], delays ...t
 	return RetryPolicy[S]{&d}
 }
 
-// NoRecovery opts an agent state out of the recovery offer (loud-failures
-// B2): by default, when an agent state hits a class-routed fault (such as
-// Blocked or Unavailable), spends its budget, stalls, hits the lost cap, or
-// fails with no route, the coordinator is offered the unit (restart for a
-// fresh attempt, or give up to take the class route, fallback edge, or halt),
-// up to RecoveryRestarts restarts per unit in a run. With NoRecovery, class
-// routes and exhausted/stalled edges are taken immediately without offering
-// coordinator recovery, and a failure with no route halts the instance for a
-// person. It shows in the state view, so it is part of the hash.
-func (r RetryPolicy[S]) NoRecovery() RetryPolicy[S] {
+// GraphRecovery declares that the graph itself handles recovery for this
+// agent state (via a dedicated non-doomed recovery/fallback state, or a
+// parent Sub/Map/SpawnGraph handler), so the engine routes failure edges
+// directly without offering coordinator recovery first.
+//
+// Def.Lint() (RuleAgentRecovery) verifies that every reachable failure edge
+// (exhausted, stalled, OnClass, and Def.OnFailure/OnFailureAs defaults) routes
+// to a distinct non-terminal recovery/fallback state that can still reach a
+// delivered outcome (Success/Partial), or to a parent-handled child stop.
+// Applies to agent states only; shown in RetryView.Recovery and included in
+// Def.Hash().
+func (r RetryPolicy[S]) GraphRecovery() RetryPolicy[S] {
 	d := *r.d
-	d.noRecovery = true
+	d.graphRecovery = true
 	return RetryPolicy[S]{&d}
+}
+
+// NoRecovery opts an agent state out of coordinator recovery by declaring
+// graph-handled recovery.
+//
+// Deprecated: use GraphRecovery.
+func (r RetryPolicy[S]) NoRecovery() RetryPolicy[S] {
+	return r.GraphRecovery()
 }
 
 // RecoveryRestarts bounds the restarts a coordinator may answer the recovery

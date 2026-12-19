@@ -415,6 +415,14 @@ type stepKind interface {
 	// leaf states, one for Sub/Map, or all allowlisted templates for a
 	// multi-template composite state).
 	childDefs() []*Def
+	// childFailureEdges reports whether this state hosts child definition ch,
+	// and returns the parent edges reachable when ch ends at non-delivered
+	// terminal termName (plus unmapped=true if a Sub omits an exit for termName).
+	childFailureEdges(ch *Def, termName string) (edges []*edgeData, hosted, unmapped bool)
+	// continuationEdges returns the outgoing edges of n that are eligible to fire
+	// over non-unreachable graph paths (filtering composite exits or static Map
+	// join branches that the hosted child cannot reach).
+	continuationEdges(n *node, seen map[*Def]bool) []*edgeData
 	// observations lists the static observations this kind declares (before
 	// node-level DoneWhen).
 	observations() []ObservationDesc
@@ -479,6 +487,7 @@ const (
 	RuleInputUnresolved     RuleID = "input-unresolved"
 	RuleAgentRetry          RuleID = "agent-retry"
 	RuleAgentBlockedRoute   RuleID = "agent-blocked-route" // an agent state resolves no Blocked route (own or Def.OnFailure)
+	RuleAgentRecovery       RuleID = "agent-recovery"      // an agent state with GraphRecovery() routes every reachable failure edge to recovery
 	RuleComputeUnavailable  RuleID = "compute-unavailable"
 	RuleGateAnswers         RuleID = "gate-answers"
 	RuleCaseUncovered       RuleID = "case-uncovered"

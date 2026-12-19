@@ -1170,7 +1170,7 @@ const (
 	// DegradedJoin: a Map join was met with seats missing: Cause names them.
 	DegradedJoin DegradedKind = "join short"
 	// DegradedExhausted: a state took its exhausted (or stalled) edge with no
-	// recovery offer (NoRecovery, a non-agent state, or the visit's offer and
+	// recovery offer (GraphRecovery, a non-agent state, or the visit's offer and
 	// the unit's restarts already spent): an unrecovered failure.
 	DegradedExhausted DegradedKind = "exhausted"
 )

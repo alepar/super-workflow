@@ -487,27 +487,47 @@ func TestSpawnGraphChildBlockedRecovery(t *testing.T) {
 	})
 }
 
-// TestNoRecoveryOptsOutOfClassRouteRecovery verifies that RetryPolicy.NoRecovery()
-// routes class faults immediately without offering coordinator recovery.
+// TestNoRecoveryOptsOutOfClassRouteRecovery verifies that RetryPolicy.GraphRecovery()
+// routes class faults immediately to a graph recovery step without offering coordinator recovery.
 func TestNoRecoveryOptsOutOfClassRouteRecovery(t *testing.T) {
-	d := wf.New("fc-norecovery-class")
+	type fbRecover struct{}
+
+	d := wf.New("fc-graphrecovery-class")
 	a := wf.NewAgent[fbAsk, clAnswer](d)
+	rec := wf.NewAgent[fbRecover, clAnswer](d)
 	doneTerm := wf.NewTerminal[fbDone](d, wf.Success)
 	held := wf.NewTerminal[fbHeld](d, wf.Stopped)
-	a.Spec(wf.PromptText("Go."), wf.Retry[fbAsk](wf.Const(2), a.To(held, "gave up")).OnClass(wf.Blocked, a.To(held, "blocked")).NoRecovery())
+	a.Spec(wf.PromptText("Go."), wf.Retry[fbAsk](wf.Const(2), a.To(rec, "gave up")).OnClass(wf.Blocked, a.To(rec, "blocked")).GraphRecovery())
 	next := a.To(doneTerm, "ok")
 	a.Route(func(clAnswer, wf.Ctx) wf.Edge[fbAsk] { return next }, next)
+	rec.Spec(wf.PromptText("Recover."), wf.Retry[fbRecover](wf.Const(1), rec.To(held, "recover gave up")).OnClass(wf.Blocked, rec.To(held, "recover blocked")))
+	recOK, recHeld := rec.To(doneTerm, "recovered"), rec.To(held, "unrecoverable")
+	rec.Route(func(o clAnswer, _ wf.Ctx) wf.Edge[fbRecover] {
+		if o.OK {
+			return recOK
+		}
+		return recHeld
+	}, recOK, recHeld)
+
+	if ps := d.Lint(); len(ps) != 0 {
+		t.Fatalf("Lint = %v, want none", ps)
+	}
 
 	h := newHarness(t, d, nil)
 	h.manualRecovery = true
 	run := h.run(d, nil)
 	_, _, res := failBlocked(t, h, run)
 	if f := res.Failure; f == nil || f.Disposition != wf.DispositionRouted {
-		t.Fatalf("Failure = %+v, want immediate DispositionRouted with NoRecovery()", f)
+		t.Fatalf("Failure = %+v, want immediate DispositionRouted with GraphRecovery()", f)
 	}
+	ins := h.next(run)
+	if len(ins) != 1 || ins[0].Kind != wf.InstructionAgent || ins[0].State != "fbRecover" {
+		t.Fatalf("next = %+v, want immediate route to fbRecover without coordinator recovery offer", ins)
+	}
+	h.submit(run, ins[0], `{"OK":false}`)
 	st := h.status(run)
 	if st.Phase != wf.RunEnded || st.Terminal != "fbHeld" || len(st.Recoveries) != 0 {
-		t.Fatalf("status = %s terminal %s recoveries %+v, want ended immediately at fbHeld", st.Phase, st.Terminal, st.Recoveries)
+		t.Fatalf("status = %s terminal %s recoveries %+v, want ended at fbHeld with zero coordinator recoveries", st.Phase, st.Terminal, st.Recoveries)
 	}
 }
 

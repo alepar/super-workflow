@@ -140,7 +140,7 @@ func TestLastRefusalInputInTemplateAndText(t *testing.T) {
 
 			a.Spec(
 				prompt,
-				wf.Retry[e6RefAgent](wf.Const(2), a.To(bad, "exhausted")).NoRecovery(),
+				wf.Retry[e6RefAgent](wf.Const(2), a.To(bad, "exhausted")),
 				wf.Checkf("must-be-good", func(out string, _ wf.Ctx) error {
 					if out != "good" {
 						return fmt.Errorf("expected good, got %s", out)
@@ -203,17 +203,22 @@ func TestRetryRouteDynamicExhaustionEdge(t *testing.T) {
 		toBad := a.To(bad, "stop")
 		undeclared := a.To(done, "undeclared")
 
+		retry := wf.RetryRoute[e6RetryA](wf.Const(1), func(c wf.Ctx) wf.Edge[e6RetryA] {
+			if offCandidate {
+				return undeclared
+			}
+			if c.Param(mode) == "fallback" {
+				return toFallback
+			}
+			return toBad
+		}, toFallback, toBad)
+		if offCandidate {
+			retry = retry.GraphRecovery()
+		}
+
 		a.Spec(
 			wf.PromptText("work"),
-			wf.RetryRoute[e6RetryA](wf.Const(1), func(c wf.Ctx) wf.Edge[e6RetryA] {
-				if offCandidate {
-					return undeclared
-				}
-				if c.Param(mode) == "fallback" {
-					return toFallback
-				}
-				return toBad
-			}, toFallback, toBad).NoRecovery(),
+			retry,
 			wf.Checkf("always-refuse", func(string, wf.Ctx) error {
 				return fmt.Errorf("not ready")
 			}),
@@ -247,10 +252,7 @@ func TestRetryRouteDynamicExhaustionEdge(t *testing.T) {
 			run := h.run(d, map[string]string{"mode": tc.mode})
 			in := h.next(run)[0]
 			h.submit(run, in, `"bad"`)
-			st, err := h.e.Status(run)
-			if err != nil {
-				t.Fatal(err)
-			}
+			st := h.status(run)
 			if st.Outcome != tc.want {
 				t.Fatalf("mode=%s outcome=%v, want %v", tc.mode, st.Outcome, tc.want)
 			}
@@ -263,10 +265,7 @@ func TestRetryRouteDynamicExhaustionEdge(t *testing.T) {
 	run := h.run(badDef, map[string]string{"mode": "fallback"})
 	in := h.next(run)[0]
 	h.submit(run, in, `"bad"`)
-	st, err := h.e.Status(run)
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := h.status(run)
 	if st.Phase != wf.RunBlocked || len(st.Instances) == 0 || !strings.Contains(st.Instances[0].Reason, "outside its declared candidates") {
 		t.Fatalf("off-candidate exhaustion status = %+v", st)
 	}

@@ -116,7 +116,7 @@ func TestModelClassInputInPromptTemplate(t *testing.T) {
 			d.OnFailure(wf.Blocked, bad)
 			a.Spec(
 				wf.PromptTemplate("{assets}/work.tmpl.md", wf.ModelClass()),
-				wf.Retry[modelClassAgent](wf.Const(1), a.To(bad, "exhausted")).NoRecovery(),
+				wf.Retry[modelClassAgent](wf.Const(1), a.To(bad, "exhausted")),
 			)
 			a.Dispatch(wf.ModelTier(tc.tier))
 			a.Then(a.To(done, "ok"))
@@ -154,7 +154,7 @@ func TestModelClassInputInPromptTextAndLintRejection(t *testing.T) {
 		d.OnFailure(wf.Blocked, bad)
 		a.Spec(
 			wf.PromptText("Class={{MODEL_CLASS}}", wf.ModelClass()),
-			wf.Retry[modelClassAgent](wf.Const(1), a.To(bad, "exhausted")).NoRecovery(),
+			wf.Retry[modelClassAgent](wf.Const(1), a.To(bad, "exhausted")),
 		)
 		a.Dispatch(wf.ModelTier(wf.TierLight))
 		a.Then(a.To(done, "ok"))
@@ -183,7 +183,7 @@ func TestModelClassInputInPromptTextAndLintRejection(t *testing.T) {
 		d.OnFailure(wf.Blocked, bad)
 		a.Spec(
 			wf.PromptTemplate("{assets}/bad.tmpl.md", wf.ModelClass()),
-			wf.Retry[modelClassAgent](wf.Const(1), a.To(bad, "exhausted")).NoRecovery(),
+			wf.Retry[modelClassAgent](wf.Const(1), a.To(bad, "exhausted")),
 		)
 		a.Then(a.To(done, "ok"))
 

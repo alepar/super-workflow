@@ -441,6 +441,18 @@ state's `Blocked` route takes it. Lint rule `agent-blocked-route` already
 fails a definition whose agent state has no such route, its own `OnClass`,
 the `OnFailure` default or an `OnFailureAs` alias.
 
+By default, every agent state offers coordinator recovery (`InstructionRecovery`,
+up to `wf.RecoveryRestarts` restarts per unit in a run) before taking an
+exhausted, stalled, lost-cap or class-routed failure edge. When a workflow
+handles recovery in its own graph instead, call `.GraphRecovery()` on the
+agent's `wf.RetryPolicy` (`.NoRecovery()` is deprecated as an alias): failure
+edges then run immediately without a coordinator recovery offer, and lint rule
+`agent-recovery` (`wf.RuleAgentRecovery`) verifies in `Def.Lint()` that every
+reachable failure edge of that agent (exhausted, stalled, `OnClass`, and
+`Def.OnFailure` / `Def.OnFailureAs` defaults) targets a distinct non-terminal
+state that can still reach a delivered outcome (`wf.Success` or `wf.Partial`),
+or a child stop handled by every hosting parent `Sub`, `Map` or `SpawnGraph`.
+
 `NewMap[State, Item, Key, Result]` takes the key type third (it must be
 comparable), and the child's yielded result type fourth. Read joined results
 in a Compute with `wf.Joined(c, build)`, then feed that compute's output to a

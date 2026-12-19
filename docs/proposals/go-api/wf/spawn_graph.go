@@ -366,6 +366,26 @@ func (k *spawnGraphKind) childDefs() []*Def {
 	return out
 }
 
+func (k *spawnGraphKind) childFailureEdges(ch *Def, _ string) ([]*edgeData, bool, bool) {
+	if !slices.Contains(k.childDefs(), ch) {
+		return nil, false, false
+	}
+	if k.join == nil || k.met == nil || k.met.e == nil || k.partial == nil || k.partial.e == nil {
+		return nil, true, true
+	}
+	switch k.join.kind {
+	case "all_settled":
+		if k.sibling == CancelSiblings {
+			return []*edgeData{k.partial.e}, true, false
+		}
+		return []*edgeData{k.met.e}, true, false
+	case "all_ok":
+		return []*edgeData{k.partial.e}, true, false
+	default:
+		return nil, true, true
+	}
+}
+
 func (k *spawnGraphKind) observations() []ObservationDesc       { return k.observes }
 func (k *spawnGraphKind) outputType() reflect.Type              { return reflect.TypeFor[GraphResult]() }
 func (k *spawnGraphKind) retryPolicy() *retryData               { return k.retry }

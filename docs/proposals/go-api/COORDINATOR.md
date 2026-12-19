@@ -1243,7 +1243,7 @@ agent state routed. An agent state that still has no route does not halt for a
 human: its unit is offered to you as a recovery, with the cause as its child
 stated it (section 7a). It halts, and `workflow retry <run>` resumes it, only
 when you give up at a state with no fallback edge, when the unit's two restarts
-in the run are spent, or when its retry policy opts out (`NoRecovery`).
+in the run are spent, or when its retry policy declares graph-handled recovery (`GraphRecovery`, or deprecated `NoRecovery`).
 
 When a child can bring a denied action to its coordinator's approval prompt,
 it runs `workflow failed --class approval` with the exact command or tool call

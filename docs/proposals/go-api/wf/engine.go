@@ -2944,24 +2944,24 @@ func (c *cycle) noteExhausted(in *instance, from string, rd RefusedData) error {
 }
 
 // offersRecovery reports whether n's exhaustion is offered to the coordinator
-// first: an agent state whose retry policy does not opt out (NoRecovery).
+// first: an agent state whose retry policy does not opt out (GraphRecovery).
 func offersRecovery(n *node) bool {
 	_, agent := n.kind.(*agentKind)
 	r := retryOf(n)
-	return agent && r != nil && !r.noRecovery
+	return agent && r != nil && !r.graphRecovery
 }
 
 // haltOffered reports whether a failure of in at n that has no route (a
 // Blocked failure with no Blocked route, a failure of a state with no retry
 // policy) is offered to the coordinator as a recovery, with its cause,
 // instead of halting for a person: an agent state whose retry policy does
-// not opt out (NoRecovery), while the unit has restarts left in the run.
+// not opt out (GraphRecovery), while the unit has restarts left in the run.
 // With none left it halts as before, so restart after restart still ends.
 // The offer is the halt with Recovery set and no Exhausted kind.
 func (c *cycle) haltOffered(in *instance, n *node) bool {
 	_, agent := n.kind.(*agentKind)
 	r := retryOf(n)
-	return agent && (r == nil || !r.noRecovery) && in.Restarts[n.name] < RecoveryRestarts
+	return agent && (r == nil || !r.graphRecovery) && in.Restarts[n.name] < RecoveryRestarts
 }
 
 // recoveryDue reports whether the exhaustion of in at n is offered: the state

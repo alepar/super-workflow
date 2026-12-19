@@ -19,13 +19,14 @@ import (
 // never halts for a human on exhaustion and reads no Autonomous option.
 
 type (
-	exPrep   struct{}
-	exWork   struct{}
-	exDone   struct{}
-	exGaveUp struct{}
-	exStuck  struct{}
-	exOut    struct{ OK, Off bool }
-	exOpts   struct{ Autonomous bool }
+	exPrep    struct{}
+	exWork    struct{}
+	exRecover struct{}
+	exDone    struct{}
+	exGaveUp  struct{}
+	exStuck   struct{}
+	exOut     struct{ OK, Off bool }
+	exOpts    struct{ Autonomous bool }
 )
 
 // exDef is Prep (an agent) then Work (an agent with Retry Const(2) to GaveUp,
@@ -198,16 +199,25 @@ func routeBackDef() *wf.Def {
 	d := wf.New("ex-routeback")
 	prep := wf.NewAgent[exPrep, exOut](d)
 	work := wf.NewAgent[exWork, exOut](d)
+	recoverStep := wf.NewAgent[exRecover, exOut](d)
 	done := wf.NewTerminal[exDone](d, wf.Success)
 	gaveUp := wf.NewTerminal[exGaveUp](d, wf.Stopped)
 	d.OnFailure(wf.Blocked, gaveUp)
-	prep.Spec(wf.PromptText("prep"), wf.Retry[exPrep](wf.Const(1), prep.To(gaveUp, "prep gave up")).NoRecovery())
+	prep.Spec(wf.PromptText("prep"), wf.Retry[exPrep](wf.Const(1), prep.To(recoverStep, "prep recover")).OnClass(wf.Blocked, prep.To(recoverStep, "prep blocked")).GraphRecovery())
 	toWork := prep.To(work, "prepared")
 	prep.Route(func(exOut, wf.Ctx) wf.Edge[exPrep] { return toWork }, toWork)
 	work.Spec(wf.PromptText("work"), wf.Retry[exWork](wf.Const(1), work.To(prep, "back to prep")))
 	ok := work.To(done, "ok")
 	work.Route(func(exOut, wf.Ctx) wf.Edge[exWork] { return ok }, ok)
 	wf.MaxVisits(wf.Const(4), work.To(gaveUp, "too many visits"))
+	recoverStep.Spec(wf.PromptText("recover"), wf.Retry[exRecover](wf.Const(1), recoverStep.To(gaveUp, "recover gave up")))
+	recOK, recStop := recoverStep.To(done, "recovered"), recoverStep.To(gaveUp, "unrecoverable")
+	recoverStep.Route(func(o exOut, _ wf.Ctx) wf.Edge[exRecover] {
+		if o.OK {
+			return recOK
+		}
+		return recStop
+	}, recOK, recStop)
 	return d
 }
 
@@ -246,10 +256,14 @@ func TestRecoveryRestartsCappedAcrossVisits(t *testing.T) {
 	statusOf(t, h.status(run), wf.RunEnded, "exGaveUp")
 }
 
-// NoRecovery opts out: the exhausted edge at once, and the flag is in the
+// GraphRecovery opts out of coordinator recovery: the exhausted edge routes to
+// the graph recovery step at once, Def.Lint() passes, and the flag is in the
 // view and the hash.
 func TestNoRecoveryTakesTheEdge(t *testing.T) {
 	d := routeBackDef()
+	if ps := d.Lint(); len(ps) != 0 {
+		t.Fatalf("Lint = %v, want none", ps)
+	}
 	var prep *wf.RetryView
 	for _, sv := range wf.Inspect(d).States {
 		if sv.Name == "exPrep" {
@@ -260,7 +274,7 @@ func TestNoRecoveryTakesTheEdge(t *testing.T) {
 		}
 	}
 	if prep == nil || prep.Recovery {
-		t.Fatalf("exPrep retry view = %+v, want no Recovery (NoRecovery)", prep)
+		t.Fatalf("exPrep retry view = %+v, want no Recovery (GraphRecovery)", prep)
 	}
 	h := newHarness(t, d, nil)
 	h.manualRecovery = true
@@ -268,6 +282,11 @@ func TestNoRecoveryTakesTheEdge(t *testing.T) {
 	if _, err := h.e.Fail(run, h.next(run)[0].Token, "no"); err != nil {
 		t.Fatal(err)
 	}
+	ins := h.next(run)
+	if len(ins) != 1 || ins[0].Kind != wf.InstructionAgent || ins[0].State != "exRecover" {
+		t.Fatalf("next = %+v, want immediate route to exRecover without coordinator recovery offer", ins)
+	}
+	h.submit(run, ins[0], `{"OK":false}`)
 	statusOf(t, h.status(run), wf.RunEnded, "exGaveUp")
 }
 
