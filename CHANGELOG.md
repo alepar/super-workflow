@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.23.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.23.0`. GitHub installs use `plugin-v0.23.0`.
+
+### What changed
+
+- Child unit commands resolve asset roots from the run journal and omit redundant `--assets` and `--workspace` flags. Commands for relocated runs retain the required workspace flag.
+- A mismatched explicit `--assets` on `prompt`, `validate`, `done` or `failed` returns a fixable exit 5, leaving the attempt open. Coordinator calls retain the adoption requirement.
+
 ## v0.22.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
