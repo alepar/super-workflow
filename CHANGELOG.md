@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.22.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.22.0`. GitHub installs use `plugin-v0.22.0`.
+
+### What changed
+
+- `wf done --stdin` accepts a claimed agent's JSON result, writes its allocated output, validates it and settles it in one command. Fixable validation refusals leave the attempt open.
+- Validation, observation records and settlement use one run lock. Late quorum votes retain the existing settlement and usage behavior.
+- Agent submission instructions now prefer stdin delivery, reducing separate result-writing and validation turns. File-based `done` and `validate` remain available.
+
 ## v0.21.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
