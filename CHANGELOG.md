@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.25.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.25.0`. GitHub installs use `plugin-v0.25.0`.
+
+### What changed
+
+- Non-writable Claude headless children receive file-based output submission with single-line `validate` and `done` commands, compatible with their read-only permission mode. Other children retain stdin submission.
+- Headless children receive a temporary directory under the run state root, allowing shell heredocs in restricted sandboxes. Symlinked temporary directories are refused.
+- Canonical prompt hashes preserve replay and delivery compatibility across submission modes.
+
 ## v0.24.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
