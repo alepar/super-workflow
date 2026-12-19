@@ -638,15 +638,14 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 		// Claude 1-turn cross-model bridge fork retains --resume, --fork-session,
 		// --exclude-dynamic-system-prompt-sections, --settings guard hook, and dontAsk.
 		bridgeArgv := strings.Join(cl.HeadlessArgv(harness.HeadlessSpawn{
-			Seed:       true,
-			ForkOf:     "parent-uuid",
-			Session:    "bridge-uuid",
-			Model:      "claude-haiku-4-5",
-			Effort:     "low",
-			StateDir:   "/s",
-			Workspace:  "/w",
-			Writable:   true,
-			SystemFile: "/s/ignored.system.md",
+			Seed:      true,
+			ForkOf:    "parent-uuid",
+			Session:   "bridge-uuid",
+			Model:     "claude-haiku-4-5",
+			Effort:    "low",
+			StateDir:  "/s",
+			Workspace: "/w",
+			Writable:  true,
 		}), " ")
 		for _, want := range []string{
 			"--model claude-haiku-4-5 --effort low",

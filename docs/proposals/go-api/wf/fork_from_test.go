@@ -1453,7 +1453,7 @@ func TestOlderCodexWithoutForkSubcommandFallsBackToFreshExec(t *testing.T) {
 
 	t.Run("shared_template_falls_back_to_fresh_inline_without_seeding_or_pausing", func(t *testing.T) {
 		assets := t.TempDir()
-		const tmpl = "{{#shared}}\nSHARED-RULES-BLOCK\n{{/shared}}\nWorker item {{item}}.\n"
+		const tmpl = "SHARED-RULES-BLOCK\nWorker item {{item}}.\n"
 		if err := os.WriteFile(filepath.Join(assets, "work.tmpl.md"), []byte(tmpl), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -1516,7 +1516,7 @@ func TestOlderCodexWithoutForkSubcommandFallsBackToFreshExec(t *testing.T) {
 				t.Fatalf("child %d must not use codex exec fork on older CLI: %q", i, proc.argvs[i])
 			}
 			if !strings.Contains(proc.stdins[i], "SHARED-RULES-BLOCK") || !strings.Contains(proc.stdins[i], "Worker item ") {
-				t.Fatalf("child %d must receive whole #shared prompt inline:\n%s", i, proc.stdins[i])
+				t.Fatalf("child %d must receive whole prompt inline:\n%s", i, proc.stdins[i])
 			}
 		}
 	})
@@ -1702,209 +1702,6 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 		rendered := wf.RenderUsage(rep)
 		if !strings.Contains(rendered, "Fork cache parity: 2/2 hit on turn 1\n") || strings.Contains(rendered, "Warning:") {
 			t.Fatalf("unexpected RenderUsage output:\n%s", rendered)
-		}
-	})
-
-	t.Run("claude_shared_seed_miss_falls_back_to_system_file_for_same_model_while_keeping_other_model_enabled", func(t *testing.T) {
-		assets := t.TempDir()
-		if err := os.WriteFile(filepath.Join(assets, "w1.tmpl.md"), []byte("{{#shared}}\nSHARED-WAVE-1\n{{/shared}}\nItem {{item}}.\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(assets, "w2.tmpl.md"), []byte("{{#shared}}\nSHARED-WAVE-2\n{{/shared}}\nItem {{item}}.\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(assets, "w3.tmpl.md"), []byte("{{#shared}}\nSHARED-WAVE-3\n{{/shared}}\nItem {{item}}.\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		mkItemDef := func(name, tmpl string, tier wf.Tier) *wf.Def {
-			cd := wf.New(name)
-			rev := wf.NewAgent[ffReview, ffOut](cd)
-			cok := wf.NewTerminal[ffDone](cd, wf.Success)
-			cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
-			cd.OnFailure(wf.Blocked, cstop)
-			cd.OnFailure(wf.Unavailable, cstop)
-			rev.Spec(wf.PromptTemplate("{assets}/"+tmpl, wf.Label("item", wf.ChildInput())), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
-			rev.Dispatch(wf.ModelTier(tier), wf.OnFamily(wf.FamilyNamed("claude")))
-			rev.Then(rev.To(cok, "ok"))
-			wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
-			wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
-			cd.Assets(assets)
-			return cd
-		}
-		cd1 := mkItemDef("cl-w1-item", "w1.tmpl.md", wf.TierLight)
-		// Reuse w1.tmpl.md in Wave 2 so Wave 1's seed is still in drv.seeds when Wave 2 runs:
-		// verifies both SpawnWith and previewWarmKeys ignore the existing seed once disabled.
-		cd2 := mkItemDef("cl-w2-item", "w1.tmpl.md", wf.TierLight)
-		cd3 := mkItemDef("cl-w3-item", "w3.tmpl.md", wf.TierTop)
-
-		d := wf.New("cl-shared-fallback")
-		m1 := wf.NewMap[ffWave1](d, wf.FromValues("a", "b", "c"), func(s string) string { return s }, wf.Typed[string, ffOut](cd1))
-		m2 := wf.NewMap[ffWave2](d, wf.FromValues("d", "e", "f"), func(s string) string { return s }, wf.Typed[string, ffOut](cd2))
-		m3 := wf.NewMap[ffWave3](d, wf.FromValues("g", "h", "i"), func(s string) string { return s }, wf.Typed[string, ffOut](cd3))
-		done := wf.NewTerminal[ffDone](d, wf.Success)
-		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
-		d.OnFailure(wf.Blocked, stop)
-		d.OnFailure(wf.Unavailable, stop)
-		m1.Join(wf.AllSettled(), m1.To(m2, "to-w2"), m1.To(stop, "stop"))
-		m2.Join(wf.AllSettled(), m2.To(m3, "to-w3"), m2.To(stop, "stop"))
-		m3.Join(wf.AllSettled(), m3.To(done, "done"), m3.To(stop, "stop"))
-		d.Assets(assets)
-
-		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
-		proc := newFFProc()
-		var w2FirstOut string
-		var w2FirstPid int
-		proc.onStart = func(idx, pid int, argv []string, out string) {
-			isSeed := slices.Contains(argv, "--settings")
-			model := "claude-haiku-4-5"
-			if idx >= 8 {
-				model = "claude-opus-4-6"
-			}
-			if isSeed {
-				// Seed turn 2 has cacheRead=8000, input=50 -> LastTurnContextTokens = 8050 >= 4096.
-				_ = os.WriteFile(out, []byte(claudeTwoTurnSeedStream("seed-"+jsonNumber(int64(idx)), model, 8000, 8000)), 0o600)
-				return
-			}
-			// Wave 2's first system-file fallback child (idx == 5) stays HeadlessRunning with
-			// init-only at start and flushes its response on the first warm-up Sleep poll.
-			if idx == 5 {
-				w2FirstOut, w2FirstPid = out, pid
-				proc.mu.Lock()
-				proc.states[pid] = wf.HeadlessRunning
-				proc.mu.Unlock()
-				_ = os.WriteFile(out, []byte(`{"type":"system","subtype":"init","session_id":"ch-5","model":"claude-haiku-4-5"}`+"\n"), 0o600)
-				return
-			}
-			// Wave 1 forked children (starts 2..4) suffer a prefix rewrite: turn-1 cacheRead = 500 < 4025!
-			// Wave 3 Opus forked children (starts 9..11) hit cache: turn-1 cacheRead = 7900 >= 4025!
-			var cr int64 = 500
-			if idx >= 8 {
-				cr = 7900
-			}
-			_ = os.WriteFile(out, []byte(claudeAgentTurnStream("ch-"+jsonNumber(int64(idx)), model, 8000, 0, cr, 40)), 0o600)
-		}
-		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
-			Defs:            []*wf.Def{d},
-			RunID:           "r-cl-fb",
-			StateRoot:       state,
-			Workspace:       ws,
-			Harness:         "codex",
-			HeadlessProcess: proc,
-			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
-				return wf.HarnessCheckedData{Available: true}
-			},
-			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
-		}).(*wf.Engine)
-		run, err := e.Run(d, nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		warmPolls := 0
-		drv := &wf.RunDriver{
-			Run:         run,
-			Coordinator: wf.Coordinator{Harness: "codex", Session: "coord-cx"},
-			Environ:     []string{"PATH=" + bin},
-			SingleShot:  true,
-			ForkMin:     3,
-			Stagger:     200 * time.Millisecond,
-			Sleep: func(time.Duration) {
-				warmPolls++
-				if w2FirstOut != "" {
-					_ = os.WriteFile(w2FirstOut, []byte(claudeAgentTurnStream("ch-5", "claude-haiku-4-5", 8000, 0, 500, 40)), 0o600)
-					proc.mu.Lock()
-					proc.states[w2FirstPid] = wf.HeadlessExited
-					proc.mu.Unlock()
-				}
-			},
-			Out: &bytes.Buffer{},
-		}
-
-		// Wave 1 (Sonnet): 1 seed + 3 forked children = 4 starts.
-		if _, err := drv.Step(e); err != nil {
-			t.Fatal(err)
-		}
-		if proc.starts != 4 {
-			t.Fatalf("wave 1 starts = %d, want 4 (1 seed + 3 children)", proc.starts)
-		}
-		for i := 1; i <= 3; i++ {
-			if !slices.Contains(proc.argvs[i], "--fork-session") {
-				t.Fatalf("wave 1 child %d expected --fork-session: %q", i, proc.argvs[i])
-			}
-		}
-		for _, k := range []string{"a", "b", "c"} {
-			if _, err := e.Done(run, "ffWave1/"+k+"/ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
-				t.Fatal(err)
-			}
-		}
-
-		// Wave 2 (same model Sonnet): harvestHeadlessUsage inside drive detects Wave 1's ForkCacheMiss
-		// and disables Sonnet seeding/forking -> 0 new seeds, 3 children with --append-system-prompt-file!
-		if _, err := drv.Step(e); err != nil {
-			t.Fatal(err)
-		}
-		if proc.starts != 7 {
-			t.Fatalf("after wave 2 starts = %d, want 7 (0 new seeds + 3 system-file children)", proc.starts)
-		}
-		if warmPolls != 1 {
-			t.Fatalf("wave 2 system-file fallback should stagger siblings via previewWarmKeys (warmPolls=%d, want 1)", warmPolls)
-		}
-		for i := 4; i < 7; i++ {
-			if slices.Contains(proc.argvs[i], "--fork-session") || !slices.Contains(proc.argvs[i], "--append-system-prompt-file") {
-				t.Fatalf("wave 2 child %d expected --append-system-prompt-file without --fork-session: %q", i, proc.argvs[i])
-			}
-		}
-		for _, k := range []string{"d", "e", "f"} {
-			if _, err := e.Done(run, "ffWave2/"+k+"/ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
-				t.Fatal(err)
-			}
-		}
-
-		// Wave 3 (different model Opus): NOT disabled! Starts 1 Opus seed + 3 forked Opus children = 4 starts.
-		if _, err := drv.Step(e); err != nil {
-			t.Fatal(err)
-		}
-		if proc.starts != 11 {
-			t.Fatalf("after wave 3 starts = %d, want 11 (1 Opus seed + 3 forked Opus children)", proc.starts)
-		}
-		if warmPolls != 1 {
-			t.Fatalf("wave 3 seeded Opus children must not stagger (warmPolls=%d, want 1)", warmPolls)
-		}
-		for i := 8; i < 11; i++ {
-			if !slices.Contains(proc.argvs[i], "--fork-session") {
-				t.Fatalf("wave 3 Opus child %d expected --fork-session: %q", i, proc.argvs[i])
-			}
-		}
-		for _, k := range []string{"g", "h", "i"} {
-			if _, err := e.Done(run, "ffWave3/"+k+"/ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		e.DrainEndedHeadless(run, time.Second)
-
-		st, err := e.Status(run)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(st.ForkDisabled) != 1 || st.ForkDisabled[0].Harness != "claude" {
-			t.Fatalf("Status.ForkDisabled = %+v, want 1 claude entry", st.ForkDisabled)
-		}
-		statusText := wf.RenderStatus(st)
-		if !strings.Contains(statusText, "Warning: fork cache miss on ffWave1/a/ffReview#1 (claude") ||
-			!strings.Contains(statusText, "disabled further forking in this run\n") {
-			t.Fatalf("RenderStatus missing fork cache miss warning:\n%s", statusText)
-		}
-
-		rep, err := e.Usage(run)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(rep.ForkDisabled) != 1 {
-			t.Fatalf("UsageReport.ForkDisabled = %+v, want 1 entry", rep.ForkDisabled)
-		}
-		usageText := wf.RenderUsage(rep)
-		if !strings.Contains(usageText, "Fork cache parity: 3/6 hit on turn 1\n") ||
-			!strings.Contains(usageText, "Warning: fork cache miss on ffWave1/a/ffReview#1 (claude") {
-			t.Fatalf("RenderUsage missing parity summary or miss warning:\n%s", usageText)
 		}
 	})
 

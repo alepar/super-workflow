@@ -89,19 +89,15 @@ type HeadlessSpawn struct {
 	// permission mode. False is the read-mostly child, which writes only
 	// under the state dir.
 	Writable bool
-	// SystemFile, when set, is a file of instruction text the definition
-	// declared common to the unit's siblings. The launch gives it to the
-	// CLI as system-prompt text, apart from the prompt on stdin. Only set
-	// for a harness whose HeadlessProfile.SystemFile says its launch does.
-	SystemFile string
-	// Seed marks the launch of a seed session: one that holds a prompt's
-	// shared part for sibling children to fork (HeadlessProfile.Fork). Its
-	// stdin is HeadlessFork.SeedPrompt, and Session names it. The launch
-	// must leave the session unable to run any tool, Writable or not.
+	// Seed marks the launch of a bridge session: a 1-turn fork that replays
+	// an upstream session under a different model or reasoning effort
+	// (HeadlessProfile.Fork). Its stdin is HeadlessFork.BridgePrompt, and
+	// Session names it. The launch must leave the session unable to run any
+	// tool, Writable or not.
 	Seed bool
-	// ForkOf, when set, is the session of a seed: the launch starts the
-	// child as a copy of that session, with Session as the copy's own id,
-	// and the prompt on stdin as its next turn. Only set for a harness
+	// ForkOf, when set, is the upstream or bridge session to fork: the launch
+	// starts the child as a copy of that session, with Session as the copy's
+	// own id, and the prompt on stdin as its next turn. Only set for a harness
 	// whose HeadlessProfile.Fork is set.
 	ForkOf string
 	// NoMCP disables login-home MCP servers on the headless child where
@@ -141,19 +137,9 @@ type HeadlessFork struct {
 	// ProbeArgs, when non-empty, are arguments passed to the resolved CLI
 	// executable (for example []string{"exec", "fork", "--help"}) to verify
 	// that the installed CLI version supports session forking before starting
-	// a seed or forked child. Exit status 0 confirms support; any other exit
+	// a bridge or forked child. Exit status 0 confirms support; any other exit
 	// falls back cleanly to non-forked launches.
 	ProbeArgs []string
-	// SeedPrompt is the stdin of the seed launch for the text shared: the
-	// text and whatever of the CLI's own ends the seed's turns with nothing
-	// done, in the form its launch reads. That framing is launch framing of this CLI, not a
-	// workflow's instruction.
-	SeedPrompt func(shared string) string
-	// SeedOK reads the whole stdout stream the seed launch wrote, at path
-	// stdout: whether it shows, from first event to last, a seed that ended
-	// cleanly and called no tool. Anything else is false: a
-	// stream that is missing, cut short or not wholly read among them.
-	SeedOK func(stdout string) bool
 	// BridgePrompt, when non-nil, is the stdin of a 1-turn cross-model
 	// bridge launch (HeadlessSpawn.Seed && HeadlessSpawn.ForkOf != "").
 	BridgePrompt func() string
@@ -224,12 +210,9 @@ type HeadlessProfile struct {
 	// skipping byte-0 usage aggregation. ReadTailStream falls back to Read
 	// when ReadTail is nil.
 	ReadTail func(stdout string) HeadlessReading
-	// SystemFile says that HeadlessArgv passes HeadlessSpawn.SystemFile to
-	// the CLI as system-prompt text. false: the launch has no such channel,
-	// and the child gets its whole prompt on stdin.
-	SystemFile bool
-	// Fork is set when HeadlessArgv can start children as copies of a seed
-	// session. nil: every child of this harness starts a session of its own.
+	// Fork is set when HeadlessArgv can start children as copies of an
+	// upstream or bridge session. nil: every child of this harness starts a
+	// session of its own.
 	Fork *HeadlessFork
 	// CheckModel, when set, checks a --model-map value for headless children
 	// of this harness in place of ModelChecker (used when headless CLI model
@@ -260,12 +243,9 @@ var headlessProfiles = map[string]HeadlessProfile{
 			s, ok := claudeAuthStatus(out, exit)
 			return ok && s.AuthMethod == claudeSubscription
 		},
-		Read:       claudeHeadlessRead,
-		ReadTail:   claudeHeadlessReadTail,
-		SystemFile: true,
+		Read:     claudeHeadlessRead,
+		ReadTail: claudeHeadlessReadTail,
 		Fork: &HeadlessFork{
-			SeedPrompt:           claudeSeedPrompt,
-			SeedOK:               claudeSeedOK,
 			BridgePrompt:         claudeBridgePrompt,
 			BridgeOK:             claudeBridgeOK,
 			CrossModel:           true,
@@ -284,10 +264,8 @@ var headlessProfiles = map[string]HeadlessProfile{
 		ReadTail:          codexHeadlessReadTail,
 		Fork: &HeadlessFork{
 			ProbeArgs:            []string{"exec", "fork", "--help"},
-			SeedPrompt:           codexSeedPrompt,
-			SeedOK:               codexSeedOK,
 			BridgePrompt:         codexBridgePrompt,
-			BridgeOK:             codexSeedOK,
+			BridgeOK:             codexBridgeOK,
 			CrossModel:           true,
 			WritableFork:         true,
 			CumulativeForkTokens: true,
@@ -610,18 +588,9 @@ func (claude) HeadlessArgv(s HeadlessSpawn) []string {
 		argv = append(argv, "--session-id", s.Session)
 	}
 	if s.Seed || s.ForkOf != "" {
-		// The seed and its copies must send the same prefix: without the
+		// The bridge and its copies must send the same prefix: without the
 		// per-machine sections, which a copy could render differently.
 		argv = append(argv, "--exclude-dynamic-system-prompt-sections")
-	}
-	if s.SystemFile != "" && !s.Seed {
-		// Seed sessions never use --append-system-prompt-file: Claude's
-		// --resume <seed> --fork-session copies persisted conversation turns
-		// from the session transcript, not per-invocation CLI flags. The
-		// seed therefore delivers #shared in its opening user turn
-		// (claudeSeedPrompt) so forked copies inherit it without repeating
-		// --append-system-prompt-file.
-		argv = append(argv, "--append-system-prompt-file", s.SystemFile)
 	}
 	if s.NoMCP {
 		argv = append(argv, "--strict-mcp-config")

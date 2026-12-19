@@ -1706,10 +1706,9 @@ type HeadlessStartedData struct {
 	// Handle is the name the child was started with in the run's HandleEnv
 	// variable (HeadlessConfig), "" when the run sets none.
 	Handle string `json:",omitempty"`
-	// Shared is the hash of the prompt's #shared part, when the child got
-	// that part apart from its prompt: children with the same hash share it.
+	// Shared is retained for historical journal records from earlier releases.
 	Shared string `json:",omitempty"`
-	// Seed is the seed session the child was started as a copy of
+	// Seed is the bridge seed session the child was started as a copy of
 	// (HeadlessSeedData.Session), "" for a child with a session of its own.
 	Seed string `json:",omitempty"`
 	// Model, Effort, Workspace, Program, and Home pin the launch context of
@@ -1721,8 +1720,7 @@ type HeadlessStartedData struct {
 	Program   string `json:",omitempty"`
 	Home      string `json:",omitempty"`
 	// ForkOf is the parent session ID actually forked by this launch (an
-	// upstream agent session, a 1-turn cross-model bridge session, or a
-	// #shared seed session).
+	// upstream agent session or a 1-turn cross-model bridge session).
 	ForkOf string `json:",omitempty"`
 	// ForkBaseline is the raw cumulative lineage usage of ForkOf at fork
 	// time, subtracted for harnesses with cumulative fork counters/costs.
@@ -1733,21 +1731,17 @@ type HeadlessStartedData struct {
 	ForkCrossModel bool `json:",omitempty"`
 }
 
-// HeadlessSeedData is one seed session: a headless session that was sent a
-// prompt's shared part and nothing else, for sibling children to be started
-// as copies of, so each reads that part from cache. Shared, Harness, Model,
-// Effort, Workspace, Program and Home say which children can be its copies:
-// a child whose launch differs in any of them shares no cached prefix with
-// it, or cannot find its session. A seed is written twice: Reserved, under
-// the run's lock before its process starts, and again when its turn ended.
-// A seed left Reserved (its starter died, or could not record the end) is
-// never copied and never started again: the run pays for one seed of a
-// part at most. OK is whether the seed ended cleanly in one turn without
-// calling a tool (HeadlessFork.SeedOK); the children of a seed that did not
-// get the part the way they would have without one. Detail is the CLI's
-// own word for how the seed's turn ended, shown and never parsed.
+// HeadlessSeedData is one 1-turn cross-model/cross-effort bridge seed session
+// forked from an upstream agent session (ForkOf) so sibling children can copy
+// it and read the converted prefix from cache. ForkOf, Harness, Model, Effort,
+// Workspace, Program and Home say which children can be its copies. A seed is
+// written twice: Reserved, under the run's lock before its process starts, and
+// again when its turn ended. A seed left Reserved is never copied and never
+// started again. OK is whether the bridge ended cleanly in one turn without
+// calling a tool (HeadlessFork.BridgeOK). Detail is the CLI's own word for how
+// the seed's turn ended, shown and never parsed.
 type HeadlessSeedData struct {
-	Shared    string // the hash of the shared part (HeadlessStartedData.Shared)
+	Shared    string `json:",omitempty"` // retained for historical journal records
 	Harness   string
 	Model     string `json:",omitempty"`
 	Effort    string `json:",omitempty"`
@@ -1762,8 +1756,8 @@ type HeadlessSeedData struct {
 	ErrLog    string         `json:",omitempty"`
 	Labels    []string       `json:",omitempty"`
 	Usage     *harness.Usage `json:",omitempty"`
-	// ForkOf is non-empty on a 1-turn cross-model bridge fork, naming the
-	// upstream parent session it forked; empty on a fresh #shared seed.
+	// ForkOf names the upstream parent session this 1-turn cross-model bridge
+	// forked from.
 	ForkOf string `json:",omitempty"`
 	// ForkBaseline is the parent session's raw cumulative lineage usage
 	// subtracted to compute Usage on a cross-model bridge fork.
@@ -1838,8 +1832,7 @@ type PromptFetchedData struct {
 	Packet       *PromptPacket `json:",omitempty"`
 	PacketDigest string        `json:",omitempty"`
 	Page         int           `json:",omitempty"`
-	// PromptHash hashes the unit's whole prompt, a template's #shared part in
-	// place even when a spawn delivered that part apart;
+	// PromptHash hashes the unit's whole prompt;
 	// PromptShapeHash ignores run-local identity.
 	PromptHash      string `json:",omitempty"`
 	PromptShapeHash string `json:",omitempty"`

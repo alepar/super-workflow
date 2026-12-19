@@ -392,7 +392,7 @@ func (e *Engine) promptFetch(run RunID, name, claim string, who harness.Caller, 
 	var f PromptFetch
 	err := e.withRun(run, func(c *cycle) error {
 		var err error
-		f, err = c.fetchPrompt(name, claim, who, whole, false, false)
+		f, err = c.fetchPrompt(name, claim, who, whole, false)
 		return err
 	})
 	if err != nil {
@@ -405,7 +405,7 @@ func (e *Engine) promptFetch(run RunID, name, claim string, who harness.Caller, 
 // renders the unit's prompt, claims a handed unit for who and journals the
 // fetch. The prompt verb calls it for a child; the spawn verb calls it for
 // the child it is about to start (single-shot delivery).
-func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, omitShared, forked bool) (PromptFetch, error) {
+func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, forked bool) (PromptFetch, error) {
 	var text string
 	var f PromptFetch
 	err := func() error {
@@ -447,19 +447,18 @@ func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, omitS
 		modelClass := c.fetchModelClass(in, u, claim)
 		submit := c.verbLine("done", args...)
 		var fullText, deliveredText string
-		if fullText, deliveredText, f.Inputs, err = p.renderPrompt(c, in, n, submit, target, modelClass, omitShared, forked); err != nil {
+		if fullText, deliveredText, f.Inputs, err = p.renderPrompt(c, in, n, submit, target, modelClass, forked); err != nil {
 			return refuse(err)
 		}
 		tail := "\n\n" + c.childRules(name, output, claim) + "\n\n" + c.finishLine(name, output, claim) + "\n"
 		fullText += tail
-		// The hashes are of the unit's whole prompt, the shared part in
-		// place, however it is delivered: a replay, and any other fetch,
-		// renders that same text.
+		// The hashes are of the unit's whole prompt, however it is delivered:
+		// a replay, and any other fetch, renders that same text.
 		f.PromptHash = "sha256:" + hashBytes([]byte(fullText))
 		f.PromptShapeHash = c.promptShapeHash(in, fullText)
-		if omitShared || forked {
-			// The caller delivers the template's #shared part or forked
-			// trajectory itself: this child's prompt is the delivered variant.
+		if forked {
+			// The caller delivers the forked trajectory itself: this child's
+			// prompt is the delivered variant.
 			text = deliveredText + tail
 		} else {
 			text = fullText

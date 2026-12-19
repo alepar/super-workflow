@@ -415,35 +415,42 @@ func (p *dwWaveProc) Stop(h wf.HeadlessStartedData) error {
 
 func (p *dwWaveProc) Sandboxed() string { return "" }
 
-func dwSharedWaveDef(t *testing.T, name, family string, lanes ...string) *wf.Def {
+func dwForkWaveDef(t *testing.T, name, family string, lanes ...string) *wf.Def {
 	t.Helper()
 	assets := t.TempDir()
-	const tmpl = "{{#shared}}\n# Shared Role\n\nReview lane carefully.\n\n{{@contract form=types}}\n{{/shared}}\nLane: {{lane}}.\n"
-	if err := os.WriteFile(filepath.Join(assets, "lane.tmpl.md"), []byte(tmpl), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(assets, "scout.tmpl.md"), []byte("Scout.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cd := wf.New("dw-item")
+	if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}Delta {{item}}{{else}}Full {{item}}{{/if}}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cd := wf.New("dw-fork-item")
 	rev := wf.NewAgent[dwLane, dwOut](cd)
 	cok := wf.NewTerminal[dwDone](cd, wf.Success)
 	cstop := wf.NewTerminal[dwStop](cd, wf.Stopped)
 	cd.OnFailure(wf.Blocked, cstop)
 	cd.OnFailure(wf.Unavailable, cstop)
 	rev.Spec(
-		wf.PromptTemplate("{assets}/lane.tmpl.md", wf.Label("lane", wf.ChildInput())),
+		wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked(), wf.Label("item", wf.ChildInput())),
 		wf.Retry[dwLane](wf.Const(1), rev.To(cstop, "x")),
 	)
-	rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed(family)))
+	rev.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed(family)))
 	rev.Then(rev.To(cok, "ok"))
 	wf.Yield(cok, func(wf.Ctx) dwOut { return dwOut{Summary: "ok"} })
 	wf.Yield(cstop, func(wf.Ctx) dwOut { return dwOut{} })
 	cd.Assets(assets)
 
 	def := wf.New(name)
+	scout := wf.NewAgent[dwScout, dwOut](def)
 	fan := wf.NewMap[dwMap](def, wf.FromValues(lanes...), func(s string) string { return s }, wf.Typed[string, dwOut](cd))
 	done := wf.NewTerminal[dwDone](def, wf.Success)
 	stop := wf.NewTerminal[dwStop](def, wf.Stopped)
 	def.OnFailure(wf.Blocked, stop)
 	def.OnFailure(wf.Unavailable, stop)
+	scout.Spec(wf.PromptTemplate("{assets}/scout.tmpl.md"), wf.Retry[dwScout](wf.Const(1), scout.To(stop, "x")))
+	scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed(family)))
+	scout.Then(scout.To(fan, "to-fan"))
+	fan.Dispatch(wf.ForkFrom(scout))
 	fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
 	def.Assets(assets)
 	if ps := def.Lint(); len(ps) != 0 {
@@ -472,208 +479,9 @@ func TestDriveWaveWarmUpHoldOnFirstResponseEvent(t *testing.T) {
 	}
 	bin := dwStubBins(t)
 
-	t.Run("claude shared wave holds across init and releases siblings on first assistant event", func(t *testing.T) {
-		stateDir, ws := t.TempDir(), t.TempDir()
-		def := dwSharedWaveDef(t, "dw-claude-shared", "claude", "a", "b", "c")
-		proc := newDWWaveProc()
-		var events []string
-		proc.onStart = func(idx, _ int, _ []string, _ string) {
-			events = append(events, "start")
-			_ = idx
-		}
-		eng := wf.NewEngine(wf.FileJournal(stateDir), wf.NewAdapters(), wf.EngineOptions{
-			Defs:            []*wf.Def{def},
-			RunID:           "r-cl-wave",
-			StateRoot:       stateDir,
-			Workspace:       ws,
-			Harness:         "codex",
-			HeadlessProcess: proc,
-			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
-				return wf.HarnessCheckedData{Available: true}
-			},
-			RunDir: func(r wf.RunID) string { return filepath.Join(stateDir, "runs", string(r)) },
-		}).(*wf.Engine)
-		run, err := eng.Run(def, nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var sleeps int
-		var drvOut bytes.Buffer
-		drv := &wf.RunDriver{
-			Run:         run,
-			Coordinator: wf.Coordinator{Harness: "codex", Session: "c1"},
-			Environ:     []string{"PATH=" + bin, "CLAUDE_CONFIG_DIR=/home/cl"},
-			SingleShot:  true,
-			ForkMin:     0, // --seed-fork=false
-			Stagger:     wf.DefaultDriveStagger,
-			Out:         &drvOut,
-			Sleep: func(w time.Duration) {
-				sleeps++
-				events = append(events, "sleep")
-				if proc.starts != 1 {
-					t.Errorf("sleep %d happened with %d starts, want only child 1 running", sleeps, proc.starts)
-				}
-				switch sleeps {
-				case 1:
-					// Poll 1: init event only — siblings must remain held!
-					_ = os.WriteFile(proc.streams[0], []byte(`{"type":"system","subtype":"init","session_id":"s1"}`+"\n"), 0o600)
-				case 2:
-					// Poll 2: first assistant event — siblings 2 and 3 must launch immediately!
-					_ = os.WriteFile(proc.streams[0], []byte(
-						`{"type":"system","subtype":"init","session_id":"s1"}`+"\n"+
-							`{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"ok"}]}}`+"\n",
-					), 0o600)
-				}
-				_ = w
-			},
-		}
-		if st, err := drv.Step(eng); err != nil || st != wf.DriveGoing {
-			t.Fatalf("Step = (%v, %v)", st, err)
-		}
-		if proc.starts != 3 || sleeps != 2 {
-			t.Fatalf("starts=%d sleeps=%d, want 3 starts and 2 poll sleeps (events=%v)", proc.starts, sleeps, events)
-		}
-		wantOrder := "start,sleep,sleep,start,start"
-		if got := strings.Join(events, ","); got != wantOrder {
-			t.Fatalf("event order = %q, want %q", got, wantOrder)
-		}
-	})
-
-	t.Run("codex and agy inline shared waves hold via SharedPrefix while keeping journal Shared empty", func(t *testing.T) {
-		for _, tc := range []struct {
-			harness   string
-			coord     string
-			modelMap  map[string]string
-			initLine  string
-			readyLine string
-		}{
-			{
-				harness:   "codex",
-				coord:     "claude",
-				initLine:  `{"type":"thread.started","thread_id":"t1"}` + "\n" + `{"type":"turn.started"}` + "\n",
-				readyLine: `{"type":"item.started","item":{"id":"i0","type":"reasoning","text":""}}` + "\n",
-			},
-			{
-				harness:   "agy",
-				coord:     "claude",
-				modelMap:  map[string]string{"agy.top": "gemini-4-carbon-high"},
-				initLine:  `{"event":"init","init":{"model":"gemini-4-carbon-high"}}` + "\n",
-				readyLine: `{"event":"step_update","step_update":{"step_index":0,"state":"ACTIVE","step_type":"thinking"}}` + "\n",
-			},
-		} {
-			t.Run(tc.harness, func(t *testing.T) {
-				stateDir, ws := t.TempDir(), t.TempDir()
-				def := dwSharedWaveDef(t, "dw-inline-"+tc.harness, tc.harness, "x", "y", "z")
-				proc := newDWWaveProc()
-				var events []string
-				proc.onStart = func(int, int, []string, string) {
-					events = append(events, "start")
-				}
-				eng := wf.NewEngine(wf.FileJournal(stateDir), wf.NewAdapters(), wf.EngineOptions{
-					Defs:            []*wf.Def{def},
-					RunID:           wf.RunID("r-in-" + tc.harness),
-					StateRoot:       stateDir,
-					Workspace:       ws,
-					Harness:         tc.coord,
-					ModelMap:        tc.modelMap,
-					HeadlessProcess: proc,
-					HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
-						return wf.HarnessCheckedData{Available: true}
-					},
-					RunDir: func(r wf.RunID) string { return filepath.Join(stateDir, "runs", string(r)) },
-				}).(*wf.Engine)
-				run, err := eng.Run(def, nil, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				var sleeps int
-				drv := &wf.RunDriver{
-					Run:         run,
-					Coordinator: wf.Coordinator{Harness: tc.coord, Session: "c-in"},
-					Environ:     []string{"PATH=" + bin},
-					SingleShot:  true,
-					ForkMin:     0,
-					Stagger:     wf.DefaultDriveStagger,
-					Out:         &bytes.Buffer{},
-					Sleep: func(time.Duration) {
-						sleeps++
-						events = append(events, "sleep")
-						if sleeps == 1 {
-							_ = os.WriteFile(proc.streams[0], []byte(tc.initLine), 0o600)
-						} else if sleeps == 2 {
-							_ = os.WriteFile(proc.streams[0], []byte(tc.initLine+tc.readyLine), 0o600)
-						}
-					},
-				}
-				if st, err := drv.Step(eng); err != nil || st != wf.DriveGoing {
-					t.Fatalf("Step = (%v, %v)", st, err)
-				}
-				if got := strings.Join(events, ","); got != "start,sleep,sleep,start,start" {
-					t.Fatalf("event order = %q, want start,sleep,sleep,start,start", got)
-				}
-				// Verify HeadlessStartedData.Shared stays empty for inline launches.
-				recs, err := wf.ReadJournal(stateDir, run)
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, rec := range recs {
-					if rec.Kind != wf.JournalHeadlessStarted {
-						continue
-					}
-					var hs wf.HeadlessStartedData
-					if err := json.Unmarshal(rec.Data, &hs); err != nil {
-						t.Fatal(err)
-					}
-					if hs.Shared != "" {
-						t.Fatalf("inline %s HeadlessStartedData.Shared = %q, want empty", tc.harness, hs.Shared)
-					}
-				}
-			})
-		}
-	})
-
 	t.Run("direct ForkFrom cross-model wave without bridge warms child 1 before child 2", func(t *testing.T) {
 		stateDir, ws := t.TempDir(), t.TempDir()
-		assets := t.TempDir()
-		if err := os.WriteFile(filepath.Join(assets, "scout.tmpl.md"), []byte("Scout.\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}Delta {{item}}{{else}}Full {{item}}{{/if}}\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		cd := wf.New("dw-fork-item")
-		rev := wf.NewAgent[dwLane, dwOut](cd)
-		cok := wf.NewTerminal[dwDone](cd, wf.Success)
-		cstop := wf.NewTerminal[dwStop](cd, wf.Stopped)
-		cd.OnFailure(wf.Blocked, cstop)
-		cd.OnFailure(wf.Unavailable, cstop)
-		rev.Spec(
-			wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked(), wf.Label("item", wf.ChildInput())),
-			wf.Retry[dwLane](wf.Const(1), rev.To(cstop, "x")),
-		)
-		// Cross-model relative to TierTop scout: N=2 < DefaultForkMin (3), so no bridge is seeded!
-		rev.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed("claude")))
-		rev.Then(rev.To(cok, "ok"))
-		wf.Yield(cok, func(wf.Ctx) dwOut { return dwOut{Summary: "ok"} })
-		wf.Yield(cstop, func(wf.Ctx) dwOut { return dwOut{} })
-		cd.Assets(assets)
-
-		def := wf.New("dw-fork-direct")
-		scout := wf.NewAgent[dwScout, dwOut](def)
-		fan := wf.NewMap[dwMap](def, wf.FromValues("l1", "l2"), func(s string) string { return s }, wf.Typed[string, dwOut](cd))
-		done := wf.NewTerminal[dwDone](def, wf.Success)
-		stop := wf.NewTerminal[dwStop](def, wf.Stopped)
-		def.OnFailure(wf.Blocked, stop)
-		def.OnFailure(wf.Unavailable, stop)
-		scout.Spec(wf.PromptTemplate("{assets}/scout.tmpl.md"), wf.Retry[dwScout](wf.Const(1), scout.To(stop, "x")))
-		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("claude")))
-		scout.Then(scout.To(fan, "to-fan"))
-		fan.Dispatch(wf.ForkFrom(scout))
-		fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
-		def.Assets(assets)
-		if ps := def.Lint(); len(ps) != 0 {
-			t.Fatalf("Lint: %v", ps)
-		}
+		def := dwForkWaveDef(t, "dw-fork-direct", "claude", "l1", "l2")
 
 		proc := newDWWaveProc()
 		var events []string
@@ -748,14 +556,20 @@ func TestDriveWaveWarmUpHoldOnFirstResponseEvent(t *testing.T) {
 		}
 	})
 
-	t.Run("completed SeedShared wave launches all siblings with zero hold sleeps", func(t *testing.T) {
+	t.Run("completed SeedShared bridge wave launches all siblings with zero hold sleeps", func(t *testing.T) {
 		stateDir, ws := t.TempDir(), t.TempDir()
-		def := dwSharedWaveDef(t, "dw-seeded", "claude", "a", "b", "c")
+		def := dwForkWaveDef(t, "dw-seeded", "claude", "a", "b", "c")
 		proc := newDWWaveProc()
 		proc.onStart = func(idx, pid int, _ []string, stdout string) {
 			if idx == 1 {
-				// Seed launch completes cleanly in 2 guarded turns.
-				_ = os.WriteFile(stdout, []byte(sdSeedReady), 0o600)
+				// Scout completes immediately.
+				_ = os.WriteFile(stdout, []byte(`{"type":"system","subtype":"init","session_id":"scout-s"}`+"\n"+`{"type":"result","subtype":"success","is_error":false}`+"\n"), 0o600)
+				proc.mu.Lock()
+				proc.states[pid] = wf.HeadlessExited
+				proc.mu.Unlock()
+			} else if idx == 2 {
+				// Bridge seed completes cleanly in 1 guarded turn.
+				_ = os.WriteFile(stdout, []byte(sdSeedGuard+sdSeedTurn), 0o600)
 				proc.mu.Lock()
 				proc.states[pid] = wf.HeadlessExited
 				proc.mu.Unlock()
@@ -790,18 +604,32 @@ func TestDriveWaveWarmUpHoldOnFirstResponseEvent(t *testing.T) {
 			Sleep:       func(time.Duration) { sleeps++ },
 		}
 		if st, err := drv.Step(eng); err != nil || st != wf.DriveGoing {
-			t.Fatalf("Step = (%v, %v)", st, err)
+			t.Fatalf("scout Step = (%v, %v)", st, err)
 		}
-		// 1 seed + 3 forked children = 4 starts, 0 hold sleeps!
-		if proc.starts != 4 || sleeps != 0 || !strings.Contains(drvOut.String(), "seeded 1 shared prompt part(s)") {
-			t.Fatalf("starts=%d sleeps=%d, want 4 starts and 0 sleeps:\n%s", proc.starts, sleeps, drvOut.String())
+		if _, err := eng.Done(run, "dwScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"scout"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if st, err := drv.Step(eng); err != nil || st != wf.DriveGoing {
+			t.Fatalf("fan Step = (%v, %v)", st, err)
+		}
+		// 1 scout + 1 bridge seed + 3 forked children = 5 starts, 0 hold sleeps!
+		if proc.starts != 5 || sleeps != 0 || !strings.Contains(drvOut.String(), "seeded 1") {
+			t.Fatalf("starts=%d sleeps=%d, want 5 starts and 0 sleeps:\n%s", proc.starts, sleeps, drvOut.String())
 		}
 	})
 
 	t.Run("Ctx cancellation mid-hold stops Step and preserves unspawned siblings for resume", func(t *testing.T) {
 		stateDir, ws := t.TempDir(), t.TempDir()
-		def := dwSharedWaveDef(t, "dw-ctx-cancel", "claude", "a", "b", "c")
+		def := dwForkWaveDef(t, "dw-ctx-cancel", "claude", "a", "b", "c")
 		proc := newDWWaveProc()
+		proc.onStart = func(idx, pid int, _ []string, stdout string) {
+			if idx == 1 {
+				_ = os.WriteFile(stdout, []byte(`{"type":"system","subtype":"init","session_id":"scout-s"}`+"\n"+`{"type":"result","subtype":"success","is_error":false}`+"\n"), 0o600)
+				proc.mu.Lock()
+				proc.states[pid] = wf.HeadlessExited
+				proc.mu.Unlock()
+			}
+		}
 		eng := wf.NewEngine(wf.FileJournal(stateDir), wf.NewAdapters(), wf.EngineOptions{
 			Defs:            []*wf.Def{def},
 			RunID:           "r-ctx-wave",
@@ -818,8 +646,6 @@ func TestDriveWaveWarmUpHoldOnFirstResponseEvent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		var sleeps int
 		drv := &wf.RunDriver{
 			Run:         run,
 			Coordinator: wf.Coordinator{Harness: "codex", Session: "c-ctx"},
@@ -827,39 +653,54 @@ func TestDriveWaveWarmUpHoldOnFirstResponseEvent(t *testing.T) {
 			SingleShot:  true,
 			ForkMin:     0,
 			Stagger:     wf.DefaultDriveStagger,
-			Ctx:         ctx,
 			Out:         &bytes.Buffer{},
-			Sleep: func(time.Duration) {
-				sleeps++
-				cancel()
-			},
+		}
+		if st, err := drv.Step(eng); err != nil || st != wf.DriveGoing {
+			t.Fatalf("scout Step = (%v, %v)", st, err)
+		}
+		if _, err := eng.Done(run, "dwScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"scout"}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var sleeps int
+		drv.Ctx = ctx
+		drv.Sleep = func(time.Duration) {
+			sleeps++
+			cancel()
 		}
 		if _, err := drv.Step(eng); err == nil {
 			t.Fatal("Step with cancelled Ctx returned nil error")
 		}
-		if proc.starts != 1 || sleeps != 1 {
-			t.Fatalf("after cancel: starts=%d sleeps=%d, want 1 start and 1 sleep", proc.starts, sleeps)
+		if proc.starts != 2 || sleeps != 1 {
+			t.Fatalf("after cancel: starts=%d sleeps=%d, want 2 starts (scout+child1) and 1 sleep", proc.starts, sleeps)
 		}
 		// Child 1 emits its first response while driver was paused/cancelled;
 		// resuming with nil Ctx launches the 2 pending siblings with 0 sleeps.
-		_ = os.WriteFile(proc.streams[0], []byte(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ready"}]}}`+"\n"), 0o600)
+		_ = os.WriteFile(proc.streams[1], []byte(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ready"}]}}`+"\n"), 0o600)
 		drv.Ctx = nil
 		sleeps = 0
 		if st, err := drv.Step(eng); err != nil || st != wf.DriveGoing {
 			t.Fatalf("resumed Step = (%v, %v)", st, err)
 		}
-		if proc.starts != 3 || sleeps != 0 {
-			t.Fatalf("after resume: starts=%d sleeps=%d, want 3 total starts and 0 sleeps", proc.starts, sleeps)
+		if proc.starts != 4 || sleeps != 0 {
+			t.Fatalf("after resume: starts=%d sleeps=%d, want 4 total starts and 0 sleeps", proc.starts, sleeps)
 		}
 	})
 
 	t.Run("resumed Step after Ctx cancellation awaits still-cold child 1 before spawning child 2", func(t *testing.T) {
 		stateDir, ws := t.TempDir(), t.TempDir()
-		def := dwSharedWaveDef(t, "dw-ctx-cold-resume", "claude", "a", "b", "c")
+		def := dwForkWaveDef(t, "dw-ctx-cold-resume", "claude", "a", "b", "c")
 		proc := newDWWaveProc()
 		var events []string
-		proc.onStart = func(int, int, []string, string) {
+		proc.onStart = func(idx, pid int, _ []string, stdout string) {
 			events = append(events, "start")
+			if idx == 1 {
+				_ = os.WriteFile(stdout, []byte(`{"type":"system","subtype":"init","session_id":"scout-s"}`+"\n"+`{"type":"result","subtype":"success","is_error":false}`+"\n"), 0o600)
+				proc.mu.Lock()
+				proc.states[pid] = wf.HeadlessExited
+				proc.mu.Unlock()
+			}
 		}
 		eng := wf.NewEngine(wf.FileJournal(stateDir), wf.NewAdapters(), wf.EngineOptions{
 			Defs:            []*wf.Def{def},
@@ -877,8 +718,6 @@ func TestDriveWaveWarmUpHoldOnFirstResponseEvent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		var step1Sleeps int
 		drv := &wf.RunDriver{
 			Run:         run,
 			Coordinator: wf.Coordinator{Harness: "codex", Session: "c-ctx-cold"},
@@ -886,19 +725,28 @@ func TestDriveWaveWarmUpHoldOnFirstResponseEvent(t *testing.T) {
 			SingleShot:  true,
 			ForkMin:     0,
 			Stagger:     wf.DefaultDriveStagger,
-			Ctx:         ctx,
 			Out:         &bytes.Buffer{},
-			Sleep: func(time.Duration) {
-				step1Sleeps++
-				events = append(events, "sleep")
-				cancel()
-			},
+		}
+		if st, err := drv.Step(eng); err != nil || st != wf.DriveGoing {
+			t.Fatalf("scout Step = (%v, %v)", st, err)
+		}
+		if _, err := eng.Done(run, "dwScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"scout"}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var step1Sleeps int
+		drv.Ctx = ctx
+		drv.Sleep = func(time.Duration) {
+			step1Sleeps++
+			events = append(events, "sleep")
+			cancel()
 		}
 		if _, err := drv.Step(eng); err == nil {
 			t.Fatal("Step 1 with cancelled Ctx returned nil error")
 		}
-		if proc.starts != 1 || step1Sleeps != 1 {
-			t.Fatalf("after Step 1 cancel: starts=%d sleeps=%d, want 1 start and 1 sleep", proc.starts, step1Sleeps)
+		if proc.starts != 2 || step1Sleeps != 1 {
+			t.Fatalf("after Step 1 cancel: starts=%d sleeps=%d, want 2 starts and 1 sleep", proc.starts, step1Sleeps)
 		}
 
 		// Resume Step 2 while child 1 is STILL cold: child 2 must NOT start
@@ -909,16 +757,16 @@ func TestDriveWaveWarmUpHoldOnFirstResponseEvent(t *testing.T) {
 		drv.Sleep = func(time.Duration) {
 			step2Sleeps++
 			events = append(events, "sleep")
-			if proc.starts != 1 {
+			if proc.starts != 2 {
 				t.Errorf("Step 2 sleep %d ran with proc.starts=%d; child 2 started before child 1 warmed", step2Sleeps, proc.starts)
 			}
 			switch step2Sleeps {
 			case 1:
 				// Poll 1: init only — child 2 must remain unspawned.
-				_ = os.WriteFile(proc.streams[0], []byte(`{"type":"system","subtype":"init","session_id":"s-c1"}`+"\n"), 0o600)
+				_ = os.WriteFile(proc.streams[1], []byte(`{"type":"system","subtype":"init","session_id":"s-c1"}`+"\n"), 0o600)
 			case 2:
 				// Poll 2: first partial stream_event — child 2 and child 3 now launch!
-				_ = os.WriteFile(proc.streams[0], []byte(
+				_ = os.WriteFile(proc.streams[1], []byte(
 					`{"type":"system","subtype":"init","session_id":"s-c1"}`+"\n"+
 						`{"type":"stream_event","event":{"type":"message_start"}}`+"\n",
 				), 0o600)
@@ -927,118 +775,11 @@ func TestDriveWaveWarmUpHoldOnFirstResponseEvent(t *testing.T) {
 		if st, err := drv.Step(eng); err != nil || st != wf.DriveGoing {
 			t.Fatalf("resumed Step 2 = (%v, %v)", st, err)
 		}
-		if proc.starts != 3 || step2Sleeps != 2 {
-			t.Fatalf("after Step 2: starts=%d sleeps=%d, want 3 starts and 2 sleeps (events=%v)", proc.starts, step2Sleeps, events)
+		if proc.starts != 4 || step2Sleeps != 2 {
+			t.Fatalf("after Step 2: starts=%d sleeps=%d, want 4 starts and 2 sleeps (events=%v)", proc.starts, step2Sleeps, events)
 		}
 		if got := strings.Join(events, ","); got != "sleep,sleep,start,start" {
 			t.Fatalf("Step 2 event order = %q, want sleep,sleep,start,start (await child 1 before spawning child 2)", got)
 		}
 	})
-}
-
-func dwDistinctWaveDef(t *testing.T, name, family string, lanes ...string) *wf.Def {
-	t.Helper()
-	assets := t.TempDir()
-	def := wf.New(name)
-	var nodes []wf.NodeSpec
-	fan := wf.NewSpawnGraph[dwMap](def, func(wf.Ctx) (wf.GraphSpec, error) {
-		return wf.GraphSpec{Nodes: nodes}, nil
-	})
-	for _, lane := range lanes {
-		tmpl := "{{#shared}}\n# Shared Role\n\nReview lane " + lane + " carefully.\n\n{{@contract form=types}}\n{{/shared}}\nLane: {{lane}}.\n"
-		asset := lane + ".tmpl.md"
-		if err := os.WriteFile(filepath.Join(assets, asset), []byte(tmpl), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		cd := wf.New("dw-item-" + lane)
-		rev := wf.NewAgent[dwLane, dwOut](cd)
-		cok := wf.NewTerminal[dwDone](cd, wf.Success)
-		cstop := wf.NewTerminal[dwStop](cd, wf.Stopped)
-		cd.OnFailure(wf.Blocked, cstop)
-		cd.OnFailure(wf.Unavailable, cstop)
-		rev.Spec(
-			wf.PromptTemplate("{assets}/"+asset, wf.Label("lane", wf.ChildInput())),
-			wf.Retry[dwLane](wf.Const(1), rev.To(cstop, "x")),
-		)
-		rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed(family)))
-		rev.Then(rev.To(cok, "ok"))
-		wf.Yield(cok, func(wf.Ctx) dwOut { return dwOut{Summary: "ok"} })
-		wf.Yield(cstop, func(wf.Ctx) dwOut { return dwOut{} })
-		cd.Assets(assets)
-		fan.Template(lane, wf.Typed[string, dwOut](cd).Def())
-		nodes = append(nodes, wf.NodeSpec{ID: lane, Template: lane, Input: lane})
-	}
-	fan.Bounds(wf.GraphBounds{MaxNodes: 8, MaxDepth: 2})
-	done := wf.NewTerminal[dwDone](def, wf.Success)
-	stop := wf.NewTerminal[dwStop](def, wf.Stopped)
-	def.OnFailure(wf.Blocked, stop)
-	def.OnFailure(wf.Unavailable, stop)
-	fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
-	def.Assets(assets)
-	if ps := def.Lint(); len(ps) != 0 {
-		t.Fatalf("Lint(%s): %v", name, ps)
-	}
-	return def
-}
-
-func TestCoordinatorDistinctWaveDoesNotHold(t *testing.T) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-		t.Skip("single-shot children need a process-group listing")
-	}
-	bin := dwStubBins(t)
-	stateDir, ws := t.TempDir(), t.TempDir()
-	def := dwDistinctWaveDef(t, "review-distinct", "claude", "a", "b", "c")
-	proc := newDWWaveProc()
-	eng := wf.NewEngine(wf.FileJournal(stateDir), wf.NewAdapters(), wf.EngineOptions{
-		Defs:            []*wf.Def{def},
-		RunID:           "review-distinct",
-		StateRoot:       stateDir,
-		Workspace:       ws,
-		Harness:         "codex",
-		HeadlessProcess: proc,
-		HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
-			return wf.HarnessCheckedData{Available: true}
-		},
-		RunDir: func(r wf.RunID) string { return filepath.Join(stateDir, "runs", string(r)) },
-	}).(*wf.Engine)
-	run, err := eng.Run(def, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sleeps := 0
-	drv := &wf.RunDriver{
-		Run:         run,
-		Coordinator: wf.Coordinator{Harness: "codex", Session: "review"},
-		Environ:     []string{"PATH=" + bin, "CLAUDE_CONFIG_DIR=/home/cl"},
-		SingleShot:  true,
-		ForkMin:     0,
-		Stagger:     wf.DefaultDriveStagger,
-		Out:         &bytes.Buffer{},
-		Sleep:       func(time.Duration) { sleeps++ },
-	}
-	if _, err := drv.Step(eng); err != nil {
-		t.Fatal(err)
-	}
-	recs, err := wf.ReadJournal(stateDir, run)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seen := map[string]bool{}
-	for _, rec := range recs {
-		if rec.Kind == wf.JournalHeadlessStarted {
-			var hs wf.HeadlessStartedData
-			if err := json.Unmarshal(rec.Data, &hs); err != nil {
-				t.Fatal(err)
-			}
-			if hs.Pid != 0 {
-				seen[hs.Shared] = true
-			}
-		}
-	}
-	if len(seen) != 3 || seen[""] {
-		t.Fatalf("expected 3 distinct shared digests, got %v", seen)
-	}
-	if sleeps != 0 {
-		t.Fatalf("distinct shared digests %v nevertheless waited %d poll intervals", seen, sleeps)
-	}
 }

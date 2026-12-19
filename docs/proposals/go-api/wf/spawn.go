@@ -24,22 +24,20 @@ var PerCommandSandboxInit = []string{"bwrap", "codex-linux-sandbox", "codex"}
 
 // SpawnResult is what the spawn verb started.
 type SpawnResult struct {
-	Unit         string
-	Harness      string
-	Pid          int
-	Start        uint64 // HeadlessStartedData.Start
-	Session      string // the session id the launch named, "" when the CLI picks its own
-	ErrLog       string
-	Stream       string // HeadlessStartedData.Out
-	Status       string // HeadlessStartedData.Status
-	SingleShot   bool   // HeadlessStartedData.SingleShot
-	Model        string // HeadlessStartedData.Model
-	Effort       string // HeadlessStartedData.Effort
-	Writable     bool   // dispatch Writable flag
-	Shared       string // HeadlessStartedData.Shared
-	SharedPrefix string // #shared content digest for any SingleShot non-forked launch
-	Seed         string // HeadlessStartedData.Seed
-	ForkOf       string // HeadlessStartedData.ForkOf
+	Unit       string
+	Harness    string
+	Pid        int
+	Start      uint64 // HeadlessStartedData.Start
+	Session    string // the session id the launch named, "" when the CLI picks its own
+	ErrLog     string
+	Stream     string // HeadlessStartedData.Out
+	Status     string // HeadlessStartedData.Status
+	SingleShot bool   // HeadlessStartedData.SingleShot
+	Model      string // HeadlessStartedData.Model
+	Effort     string // HeadlessStartedData.Effort
+	Writable   bool   // dispatch Writable flag
+	Seed       string // HeadlessStartedData.Seed
+	ForkOf     string // HeadlessStartedData.ForkOf
 }
 
 // HeadlessProcess starts and checks the processes of headless children.
@@ -229,18 +227,14 @@ type SpawnOptions struct {
 	// spends no turn reading its prompt. The child finishes with the same
 	// done and failed commands, which the prompt prints.
 	SingleShot bool
-	// Seeds are the seed sessions (HeadlessSeedData.Session) the caller
+	// Seeds are the bridge seed sessions (HeadlessSeedData.Session) the caller
 	// started itself and so knows to exist still: a single-shot child whose
-	// shared prompt part one of them holds is started as its copy. A seed
-	// the run journaled but the caller does not name is never copied.
+	// upstream ForkFrom target and launch context match one is started as its
+	// copy. A seed the run journaled but the caller does not name is never copied.
 	Seeds []string
-	// NoSystemFile keeps the shared part of a single-shot child's prompt in
-	// the prompt, where its launch would have taken it in a file apart.
-	NoSystemFile bool
-	// NoUserTurn starts a single-shot child only where its shared prompt
-	// part reaches it by a seed session or a file apart from its prompt.
-	// Any other child gets the brief that tells it to fetch its prompt, as
-	// without SingleShot.
+	// NoUserTurn starts a single-shot child only when it forks an upstream or
+	// bridge session. Any other child gets the brief that tells it to fetch
+	// its prompt, as without SingleShot.
 	NoUserTurn bool
 }
 
@@ -383,7 +377,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		c.commandHarness = target
 		defer func() { c.commandHarness = "" }()
 		brief := c.brief(claim)
-		systemFile, forkOf := "", ""
+		forkOf := ""
 		var forkBaseline *harness.Usage
 		forkedSession := false
 		if o.SingleShot && fork != nil && (!d.Writable || fork.WritableFork) {
@@ -431,47 +425,8 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				}
 			}
 		}
-		// The part of the prompt the definition declared common to the
-		// unit's siblings goes to a single-shot child apart from the rest,
-		// where its launch has a place for it: only when a file or a seed
-		// of this caller's may carry it, since rendering it writes files.
-		// Nothing is claimed or recorded yet. A part that cannot be
-		// rendered or written is left in the prompt, whose own rendering
-		// reports what is wrong with the template.
-		split := false
-		sharedPrefix := ""
-		var sharedData []sharedDataFile
-		canSplit := (!o.NoSystemFile && c.splitsPrompt(target)) || (fork != nil && len(o.Seeds) > 0)
-		if runDir := c.e.opts.RunDir; forkOf == "" && o.SingleShot && canSplit && runDir != nil && runDir(c.run) != "" {
-			var err error
-			systemFile, started.Shared, sharedData, split, err = c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim), runDir(c.run), filepath.Join(runDir(c.run), "prompt", "shared"))
-			if err != nil {
-				systemFile, started.Shared, sharedData, split = "", "", nil, false
-			}
-			if split {
-				sharedPrefix = started.Shared
-			}
-			// A seed session that holds the part: the child is started
-			// as a copy of it, and is given the part by neither file
-			// nor prompt.
-			// Only a unit's first child is one: a child started again
-			// may be so because the copy could not find its seed.
-			if split && fork != nil && !d.Writable && retryCand == "" && u.firstChild(claim) {
-				want := HeadlessSeedData{Shared: started.Shared, Harness: target, Model: d.Model, Effort: d.Effort, Workspace: c.workspace(), Program: program, Home: home}
-				if seed, _ := c.st.seedOf(want); seed.OK && seed.Session != "" && slices.Contains(o.Seeds, seed.Session) {
-					systemFile, forkOf, started.Seed, forkBaseline = "", seed.Session, seed.Session, seed.CumulativeUsage
-					sharedPrefix = ""
-				}
-			}
-			if forkOf == "" && (o.NoSystemFile || !c.splitsPrompt(target)) {
-				systemFile, started.Shared, sharedData, split = "", "", nil, false
-			}
-		}
-		if o.NoUserTurn && systemFile == "" && forkOf == "" {
-			o.SingleShot, started.Shared, sharedPrefix, sharedData, forkedSession = false, "", "", nil, false
-		}
-		if o.SingleShot && forkOf == "" && sharedPrefix == "" && !c.st.started.PagedPrompts {
-			sharedPrefix, _ = c.sharedPromptDigest(in, in.node(), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim))
+		if o.NoUserTurn && forkOf == "" {
+			o.SingleShot, forkedSession = false, false
 		}
 		started.SingleShot = o.SingleShot
 		started.ForkOf = forkOf
@@ -488,27 +443,18 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			// names the status file the child's supervisor keeps: the child
 			// is read as running, and stopped, through it, though its pid
 			// was never journaled. A failure this call still sees is
-			// offered at once (spawnFailed). The part and the seed are
-			// recorded with the started process, as they always were, while
-			// ForkOf and ForkBaseline stay on the pre-launch record so an
-			// interrupted launch still subtracts inherited fork usage.
+			// offered at once (spawnFailed). The seed is recorded with the
+			// started process, while ForkOf and ForkBaseline stay on the
+			// pre-launch record so an interrupted launch still subtracts
+			// inherited fork usage.
 			pending := started
-			pending.Shared, pending.Seed = "", ""
+			pending.Seed = ""
 			if err := c.emit(in, JournalHeadlessStarted, 0, pending); err != nil {
 				return err
 			}
 			var err error
-			if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}, split, forkedSession); err != nil {
+			if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}, forkedSession); err != nil {
 				return c.spawnFailed(in, o, started, err)
-			}
-			if block := sharedDataBlock(sharedData); block != "" {
-				if brief != "" && brief[len(brief)-1] != '\n' {
-					brief += "\n\n" + block
-				} else if brief != "" {
-					brief += "\n" + block
-				} else {
-					brief = block
-				}
 			}
 		}
 		if err := os.WriteFile(briefFile, []byte(brief), 0o600); err != nil {
@@ -516,16 +462,15 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		}
 		ephemeral := forkOf != "" && !isForkTarget(c.st.def, in.node()) && !canBeForkedOnRetry(c.st, in, in.node(), d, fork)
 		hs := c.headless().applySpawn(target, harness.HeadlessSpawn{
-			Model:      d.Model,
-			Effort:     d.Effort,
-			Session:    session,
-			Workspace:  c.workspace(),
-			StateDir:   c.e.opts.StateRoot,
-			WF:         c.e.opts.Binary,
-			Writable:   d.Writable,
-			SystemFile: systemFile,
-			ForkOf:     forkOf,
-			Ephemeral:  ephemeral,
+			Model:     d.Model,
+			Effort:    d.Effort,
+			Session:   session,
+			Workspace: c.workspace(),
+			StateDir:  c.e.opts.StateRoot,
+			WF:        c.e.opts.Binary,
+			Writable:  d.Writable,
+			ForkOf:    forkOf,
+			Ephemeral: ephemeral,
 		})
 		argv, err := headlessArgv(c.headless(), target, hl, hs, c.run, u.Name)
 		if err != nil {
@@ -547,22 +492,20 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			return c.spawnFailed(in, o, started, err)
 		}
 		res = SpawnResult{
-			Unit:         u.Name,
-			Harness:      target,
-			Pid:          pid,
-			Start:        start,
-			Session:      session,
-			ErrLog:       errLog,
-			Stream:       outFile,
-			Status:       statusFile,
-			SingleShot:   started.SingleShot,
-			Model:        started.Model,
-			Effort:       started.Effort,
-			Writable:     d.Writable,
-			Shared:       started.Shared,
-			SharedPrefix: sharedPrefix,
-			Seed:         started.Seed,
-			ForkOf:       started.ForkOf,
+			Unit:       u.Name,
+			Harness:    target,
+			Pid:        pid,
+			Start:      start,
+			Session:    session,
+			ErrLog:     errLog,
+			Stream:     outFile,
+			Status:     statusFile,
+			SingleShot: started.SingleShot,
+			Model:      started.Model,
+			Effort:     started.Effort,
+			Writable:   d.Writable,
+			Seed:       started.Seed,
+			ForkOf:     started.ForkOf,
 		}
 		return nil
 	})
@@ -621,10 +564,6 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 		dir := c.workspace()
 		if dir == "" {
 			dir = c.e.opts.StateRoot
-		}
-		runDirPath := ""
-		if c.e.opts.RunDir != nil {
-			runDirPath = c.e.opts.RunDir(c.run)
 		}
 		byTarget := map[string]*targetCtx{}
 		resolveTarget := func(target string, hl harness.Headless, parent, claim string) *targetCtx {
@@ -740,33 +679,6 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 					Kind:     warmFork,
 					ID:       forkOf,
 				}
-				continue
-			}
-
-			digest, hasShared := c.sharedPromptDigest(in, in.node(), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim))
-			if !hasShared || digest == "" {
-				continue
-			}
-			if runDirPath != "" && fork != nil && !d.Writable && retryCand == "" && u.firstChild(claim) && len(o.Seeds) > 0 {
-				want := HeadlessSeedData{Shared: digest, Harness: target, Model: d.Model, Effort: d.Effort, Workspace: c.workspace(), Program: program, Home: home}
-				if seed, _ := c.st.seedOf(want); seed.OK && seed.Session != "" && slices.Contains(o.Seeds, seed.Session) {
-					continue
-				}
-			}
-			canSystemFile := !o.NoSystemFile && c.splitsPrompt(target) && runDirPath != ""
-			if o.NoUserTurn && !canSystemFile {
-				continue
-			}
-			if out == nil {
-				out = make(map[string]warmKey, len(claims))
-			}
-			out[claim] = warmKey{
-				Harness:  normalizeHarness(target),
-				Model:    d.Model,
-				Effort:   d.Effort,
-				Writable: d.Writable,
-				Kind:     warmShared,
-				ID:       digest,
 			}
 		}
 		return nil
@@ -778,33 +690,14 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 // its child who gets it on stdin: the fetch the child would have made, made
 // for it. A paged run serves its feed as one page in an envelope nothing
 // overflows, so the text is the same feed a fetching child reads.
-func (c *cycle) singleShotPrompt(name, claim string, who harness.Caller, omitShared, forked bool) (string, error) {
+func (c *cycle) singleShotPrompt(name, claim string, who harness.Caller, forked bool) (string, error) {
 	head := toolWorkdirAdvice(c.workspace())
 	if c.st.started.PagedPrompts {
 		page, err := c.fetchPage(name, claim, who, PromptPageRequest{Envelope: wholePromptEnvelope}, nil)
 		return head + page.Delivered, err
 	}
-	f, err := c.fetchPrompt(name, claim, who, true, omitShared, forked)
+	f, err := c.fetchPrompt(name, claim, who, true, forked)
 	return head + f.Prompt, err
-}
-
-// splitsPrompt reports whether the launch of a child of harness target
-// takes a prompt's #shared part apart from the prompt: the adapter's own
-// launch where its profile says so, a launch of the user's where it names
-// the placeholder. A paged run delivers every prompt whole, in pages.
-func (c *cycle) splitsPrompt(target string) bool {
-	if c.st.started.PagedPrompts {
-		return false
-	}
-	if cmd := c.headless().customCmd(target); cmd != nil {
-		for _, word := range cmd {
-			if strings.Contains(word, systemPlaceholder) {
-				return true
-			}
-		}
-		return false
-	}
-	return harness.HeadlessProfileFor(target).SystemFile
 }
 
 // wholePromptEnvelope is the envelope of a prompt read from a file or a
@@ -995,9 +888,10 @@ func childEnv(environ []string, cfg *HeadlessConfig, target string, hl harness.H
 
 // headlessArgv is the launch of a child of harness target: the run's
 // configured template for it, its placeholders replaced, else the adapter's
-// default. Optional placeholders ({model}, {effort}, {session}, {system}) that
-// expand to empty drop their token (and a preceding standalone flag token, or
-// a combined --flag={placeholder} token).
+// default. Optional placeholders ({model}, {effort}, {session}) that expand to
+// empty drop their token (and a preceding standalone flag token, or a combined
+// --flag={placeholder} token). A template referencing the removed {system}
+// placeholder is rejected with an error.
 func headlessArgv(cfg *HeadlessConfig, target string, hl harness.Headless, s harness.HeadlessSpawn, run RunID, unit string) ([]string, error) {
 	tmpl := []string(nil)
 	if cfg != nil {
@@ -1010,19 +904,23 @@ func headlessArgv(cfg *HeadlessConfig, target string, hl harness.Headless, s har
 		}
 		return argv, nil
 	}
+	for _, a := range tmpl {
+		if strings.Contains(a, "{system}") {
+			return nil, fmt.Errorf("headless launch template for %s uses removed placeholder {system}; remove it from --headless-cmd", target)
+		}
+	}
 	var emptyOptional []string
 	for _, kv := range [][2]string{
 		{"{model}", s.Model},
 		{"{effort}", s.Effort},
 		{"{session}", s.Session},
-		{systemPlaceholder, s.SystemFile},
 	} {
 		if kv[1] == "" {
 			emptyOptional = append(emptyOptional, kv[0])
 		}
 	}
 	r := strings.NewReplacer("{workspace}", s.Workspace, "{state}", s.StateDir, "{run}", string(run), "{unit}", unit,
-		"{model}", s.Model, "{effort}", s.Effort, "{session}", s.Session, "{wf}", s.WF, systemPlaceholder, s.SystemFile)
+		"{model}", s.Model, "{effort}", s.Effort, "{session}", s.Session, "{wf}", s.WF)
 	out := make([]string, 0, len(tmpl))
 	prevWasFlag := false
 	for i, a := range tmpl {
@@ -1079,6 +977,11 @@ func ParseHeadlessCmd(v string) (string, []string, error) {
 	var argv []string
 	if err := json.Unmarshal([]byte(raw), &argv); err != nil || len(argv) == 0 || argv[0] == "" {
 		return "", nil, fmt.Errorf("%s: want a nonempty JSON argv array; placeholders: %s", h, strings.Join(headlessPlaceholders, ", "))
+	}
+	for _, a := range argv {
+		if strings.Contains(a, "{system}") {
+			return "", nil, fmt.Errorf("%s: placeholder {system} was removed", h)
+		}
 	}
 	return h, argv, nil
 }

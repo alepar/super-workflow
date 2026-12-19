@@ -13,6 +13,31 @@ import (
 	wf "github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
+func hhDef(t *testing.T, name, family string) *wf.Def {
+	t.Helper()
+	type hhStep struct{}
+	type hhOut struct{ OK bool }
+	type hhDone struct{}
+	type hhStop struct{}
+	d := wf.New(name)
+	a := wf.NewAgent[hhStep, hhOut](d)
+	done := wf.NewTerminal[hhDone](d, wf.Success)
+	stop := wf.NewTerminal[hhStop](d, wf.Stopped)
+	d.OnFailure(wf.Blocked, stop)
+	d.OnFailure(wf.Unavailable, stop)
+	a.Spec(wf.PromptText("Do the task."), wf.Retry[hhStep](wf.Const(2), a.To(stop, "exhausted")))
+	a.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed(family)))
+	a.Then(a.To(done, "ok"))
+	return d
+}
+
+func hhRig(t *testing.T, family, coord string, opts wf.EngineOptions) *drRig {
+	t.Helper()
+	r := newDrRig(t, hhDef(t, "hh-"+family, family), coord, drTurnEnded, opts)
+	r.step(wf.DriveGoing)
+	return r
+}
+
 // A run that names a child-handle variable starts every headless child with
 // it set to a handle the engine minted for that start: the first child and
 // the one restarted after it get different handles, and each one's is the
@@ -22,7 +47,7 @@ import (
 // does), do not reach the child.
 func TestHeadlessChildCarriesAMintedHandle(t *testing.T) {
 	cfg := &wf.HeadlessConfig{HandleEnv: "HERDR_THREADS_SEAT_NAME", EnvDrop: []string{"HERDR_PANE_ID", "HC_TERMINAL_ID"}}
-	r := newDrRig(t, spDef(t, "handle", "claude"), "codex", drTurnEnded, wf.EngineOptions{Headless: cfg})
+	r := newDrRig(t, hhDef(t, "handle", "claude"), "codex", drTurnEnded, wf.EngineOptions{Headless: cfg})
 	r.d.Environ = []string{"KEEP=1", "HERDR_THREADS_SEAT_NAME=the-coordinators-own", "HERDR_PANE_ID=p1", "HC_TERMINAL_ID=t1"}
 	seen := map[string]bool{}
 	for start := 1; start <= 2; start++ {
@@ -74,7 +99,7 @@ func TestHeadlessChildCarriesAMintedHandle(t *testing.T) {
 
 // Without the option no child is named and nothing is recorded.
 func TestHeadlessChildHasNoHandleByDefault(t *testing.T) {
-	r := spRig(t, "claude", "codex", wf.EngineOptions{})
+	r := hhRig(t, "claude", "codex", wf.EngineOptions{})
 	if recs := journalOf(t, r, wf.JournalHeadlessStarted); recs[len(recs)-1].Handle != "" {
 		t.Errorf("a child was named unasked: %+v", recs)
 	}
@@ -85,7 +110,7 @@ func TestHeadlessChildHasNoHandleByDefault(t *testing.T) {
 // run naming one is refused on the library path before anything is
 // journaled, and the flag refuses it on the command line.
 func TestHandleVariableCannotBeOneTheLaunchOwns(t *testing.T) {
-	def := spDef(t, "handle-reserved", "claude")
+	def := hhDef(t, "handle-reserved", "claude")
 	for _, name := range []string{harnesspkg.ParentVar, harnesspkg.ClaimVar, "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "CLAUDE_CODE_SESSION_ID", "PWD", "PATH", "HOME", "GIT_DIR", "GIT_NAMESPACE", "1BAD", "A=B", "a b"} {
 		j := wf.MemJournal()
 		e := wf.NewEngine(j, wf.NewAdapters(), wf.EngineOptions{Defs: []*wf.Def{def}, RunID: "r1", StateRoot: t.TempDir(), Harness: "codex", Headless: &wf.HeadlessConfig{HandleEnv: name}}).(*wf.Engine)
@@ -105,7 +130,7 @@ func TestHandleVariableCannotBeOneTheLaunchOwns(t *testing.T) {
 // The child's bindings to its unit are in its environment once each, with
 // the handle beside them: the handle replaced neither.
 func TestHandleLeavesTheUnitBindingsAlone(t *testing.T) {
-	r := spRig(t, "claude", "codex", wf.EngineOptions{Headless: &wf.HeadlessConfig{HandleEnv: "SEAT_NAME"}})
+	r := hhRig(t, "claude", "codex", wf.EngineOptions{Headless: &wf.HeadlessConfig{HandleEnv: "SEAT_NAME"}})
 	recs := journalOf(t, r, wf.JournalHeadlessStarted)
 	rec := recs[len(recs)-1]
 	if !slices.Contains(r.p.env, harnesspkg.ClaimVar+"="+rec.Claim) || !slices.Contains(r.p.env, "SEAT_NAME="+rec.Handle) {

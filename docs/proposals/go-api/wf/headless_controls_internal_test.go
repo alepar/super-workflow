@@ -2,6 +2,7 @@ package wf
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -146,32 +147,42 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	type scoutStep struct{}
 	assets := t.TempDir()
-	tmpl := "{{#shared}}\nCommon prefix.\n{{/shared}}\nUnique task.\n"
+	tmpl := "{{#if FORKED}}Delta task.{{else}}Full task.{{/if}}\n"
 	if err := os.WriteFile(filepath.Join(assets, "task.tmpl.md"), []byte(tmpl), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	d := New("seed-controls")
+	scout := NewAgent[scoutStep, ssAnswer](d)
 	a := NewAgent[ssAsk, ssAnswer](d)
 	done := NewTerminal[ssDone](d, Success)
 	gaveUp := NewTerminal[ssGaveUp](d, Stopped)
 	d.OnFailure(Blocked, gaveUp)
 	d.OnFailure(Unavailable, gaveUp)
-	a.Spec(PromptTemplate("{assets}/task.tmpl.md"), Retry[ssAsk](Const(1), a.To(gaveUp, "gave up")))
+	scout.Spec(PromptText("Explore the repo."), Retry[scoutStep](Const(1), scout.To(gaveUp, "gave up")))
+	toA := scout.To(a, "explored")
+	scout.Route(func(ssAnswer, Ctx) Edge[scoutStep] { return toA }, toA)
+	scout.Dispatch(OnFamily(FamilyNamed("claude")), ModelTier(TierTop))
+	a.Spec(PromptTemplate("{assets}/task.tmpl.md", Forked()), Retry[ssAsk](Const(1), a.To(gaveUp, "gave up")))
 	next := a.To(done, "ok")
 	a.Route(func(ssAnswer, Ctx) Edge[ssAsk] { return next }, next)
-	a.Dispatch(OnFamily(FamilyNamed("claude")), ModelTier(TierLight))
+	a.Dispatch(OnFamily(FamilyNamed("claude")), ModelTier(TierLight), ForkFrom(scout))
 	d.Assets(assets)
 
 	var startedArgvs [][]string
 	proc := &seedOKProcess{onStart: func(argv []string, stdout string) {
 		startedArgvs = append(startedArgvs, slices.Clone(argv))
+		if len(startedArgvs) == 1 {
+			_ = os.WriteFile(stdout, []byte(`{"type":"system","subtype":"init","session_id":"scout-s"}`+"\n"+`{"type":"result","subtype":"success","is_error":false}`+"\n"), 0o600)
+			return
+		}
 		if slices.Contains(argv, "--settings") {
 			guard := `{"type":"system","subtype":"hook_response","hook_event":"SessionStart","stderr":"wf-seed-guard\n","exit_code":0}` + "\n"
 			initEv := `{"type":"system","subtype":"init","permissionMode":"dontAsk"}` + "\n"
 			okEv := `{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1}` + "\n"
 			turn := initEv + `{"type":"assistant","message":{"content":[{"type":"text","text":"READY"}]}}` + "\n" + okEv
-			_ = os.WriteFile(stdout, []byte(guard+turn+turn), 0o600)
+			_ = os.WriteFile(stdout, []byte(guard+turn), 0o600)
 		}
 	}}
 	root := t.TempDir()
@@ -193,22 +204,36 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 		t.Fatal(err)
 	}
 	co := Coordinator{Harness: "codex", Session: "s1"}
+	env := []string{"PATH=" + t.TempDir()}
+
+	// Complete scout first so its session is recorded for ForkFrom bridge seeding.
+	scoutIns, err := e.HandOutAs(id, 1, co)
+	if err != nil || len(scoutIns) != 1 || scoutIns[0].Claim == "" {
+		t.Fatalf("want scout offer: %v %+v", err, scoutIns)
+	}
+	scoutRes, err := e.SpawnWith(id, scoutIns[0].Claim, co, env, SpawnOptions{SingleShot: true})
+	if err != nil {
+		t.Fatalf("SpawnWith scout failed: %v", err)
+	}
+	if _, err := e.Done(id, scoutIns[0].Name, Submission{Output: json.RawMessage(`{"ok":true}`)}); err != nil {
+		t.Fatalf("Done scout failed: %v", err)
+	}
+
 	ins, err := e.HandOutAs(id, 1, co)
 	if err != nil || len(ins) != 1 || ins[0].Claim == "" {
 		t.Fatalf("want one offer: %v %+v", err, ins)
 	}
 	claim := ins[0].Claim
-	env := []string{"PATH=" + t.TempDir()}
 
 	seeds, err := e.SeedShared(id, []string{claim}, 1, co, env)
 	if err != nil || len(seeds) != 1 {
 		t.Fatalf("SeedShared with additive controls = (%v, %v), want 1 seed", seeds, err)
 	}
-	if len(startedArgvs) != 1 {
-		t.Fatalf("want 1 seed launch, got %d", len(startedArgvs))
+	if len(startedArgvs) != 2 {
+		t.Fatalf("want 2 launches (scout + bridge), got %d", len(startedArgvs))
 	}
-	seedJoined := strings.Join(startedArgvs[0], " ")
-	for _, want := range []string{pinnedBin, "--strict-mcp-config", "--mcp-config /etc/mcp.json", "--disallowedTools WebFetch"} {
+	seedJoined := strings.Join(startedArgvs[1], " ")
+	for _, want := range []string{pinnedBin, "--resume " + scoutRes.Session + " --fork-session", "--strict-mcp-config", "--mcp-config /etc/mcp.json", "--disallowedTools WebFetch"} {
 		if !strings.Contains(seedJoined, want) {
 			t.Errorf("seed argv lacks %q:\n%s", want, seedJoined)
 		}
@@ -224,10 +249,10 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 	if res.Seed != seeds[0] {
 		t.Errorf("SpawnResult.Seed = %q, want %q", res.Seed, seeds[0])
 	}
-	if len(startedArgvs) != 2 {
-		t.Fatalf("want 2 launches (seed + fork), got %d", len(startedArgvs))
+	if len(startedArgvs) != 3 {
+		t.Fatalf("want 3 launches (scout + bridge + fork), got %d", len(startedArgvs))
 	}
-	forkJoined := strings.Join(startedArgvs[1], " ")
+	forkJoined := strings.Join(startedArgvs[2], " ")
 	for _, want := range []string{pinnedBin, "--resume " + seeds[0] + " --fork-session", "--strict-mcp-config", "--mcp-config /etc/mcp.json", "--disallowedTools WebFetch", "WebSearch"} {
 		if !strings.Contains(forkJoined, want) {
 			t.Errorf("fork argv lacks %q:\n%s", want, forkJoined)

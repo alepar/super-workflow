@@ -89,28 +89,29 @@ func (e *Engine) withRunBy(run RunID, by time.Time, f func(c *cycle) error) erro
 	return e.withRunModeBy(run, by, false, nil, nil, f)
 }
 
-// SeedShared starts a seed session for every prompt part that at least min
-// of the units handed out with claims share and the run has reserved no
-// seed for, waits for them to end, and records each. It returns the
-// sessions of those that ended ready to be copied: SpawnOptions.Seeds.
+// SeedShared starts a 1-turn cross-model/cross-effort bridge seed session for
+// every ForkFrom upstream group that at least min of the units handed out with
+// claims share and the run has reserved no seed for, waits for them to end,
+// and records each. It returns the sessions of those that ended ready to be
+// copied: SpawnOptions.Seeds.
 //
 // A unit counts once, by its current claim, and only when its first child
 // is still to be started; it counts with the units whose children would be
-// launched alike (HeadlessSeedData). Units whose harness cannot fork, whose
-// prompt has no shared part, or whose child may change the workspace count
-// for nothing.
+// launched alike (HeadlessSeedData). Units whose harness cannot fork, that
+// have no compatible ForkFrom upstream session, or whose model and effort
+// already match the upstream session count for nothing.
 //
-// Each seed is reserved in the journal and started under one hold of the
-// run's lock, as a unit's child is: a stop or an end committed before it
-// starts no seed, and no other caller starts one for the same launch. A
-// seed whose end is never recorded (a crash, a lock held too long) stays
-// reserved: its units get their prompt as they would without a seed, and
-// no second seed is paid for.
+// Each bridge seed is reserved in the journal and started under one hold of
+// the run's lock, as a unit's child is: a stop or an end committed before it
+// starts no seed, and no other caller starts one for the same launch. A seed
+// whose end is never recorded (a crash, a lock held too long) stays reserved:
+// its units fall back to direct or fresh launches, and no second bridge seed
+// is paid for.
 //
 // The whole call ends within seedWait, lock waits included: a seed still
 // running then is stopped, and an end the lock did not let it record by
 // then is left unrecorded. An error is the engine's own, a held run lock
-// among them; the units are then started as they would be without seeds.
+// among them; the units are then started without bridge seeds.
 func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator, environ []string) ([]string, error) {
 	if min <= 0 || len(claims) < min {
 		return nil, nil
@@ -162,12 +163,11 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			return nil
 		}
 		type group struct {
-			n          int
-			first      seedLaunch
-			sharedFile string
-			labels     []string
+			n      int
+			first  seedLaunch
+			labels []string
 		}
-		addGroup := func(groups []*group, data HeadlessSeedData, fork *harness.HeadlessFork, env []string, dir, sharedFile string, unitLabels []string) []*group {
+		addGroup := func(groups []*group, data HeadlessSeedData, fork *harness.HeadlessFork, env []string, dir string, unitLabels []string) []*group {
 			if _, reserved := c.st.seedOf(data); reserved {
 				return groups
 			}
@@ -180,10 +180,9 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				return groups
 			}
 			return append(groups, &group{
-				n:          1,
-				first:      seedLaunch{data: data, fork: fork, env: env, dir: dir},
-				sharedFile: sharedFile,
-				labels:     unitLabels,
+				n:      1,
+				first:  seedLaunch{data: data, fork: fork, env: env, dir: dir},
+				labels: unitLabels,
 			})
 		}
 		var groups []*group
@@ -204,18 +203,8 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				continue
 			}
 			hasForkFrom := effectiveForkFromNode(c.st, in) != nil && (!d.Writable || fork.WritableFork)
-			if !hasForkFrom && d.Writable {
-				continue
-			}
-			sharedDir := filepath.Join(runDir(c.run), "prompt", "shared")
-			var file, hash string
-			var hasShared bool
 			if !hasForkFrom {
-				var err error
-				file, hash, _, hasShared, err = c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim), runDir(c.run), sharedDir)
-				if err != nil || !hasShared {
-					continue // the unit's own spawn reports a prompt that does not render
-				}
+				continue
 			}
 			dir := c.workspace()
 			if dir == "" {
@@ -243,36 +232,24 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			}
 			home := envValue(env, hl.HeadlessHome())
 			_, _, unitLabels := c.st.pinnedUnitIdentity(in, u.Name, in.Cur)
-			if hasForkFrom {
-				if up, upOK := c.resolveForkUpstream(in); upOK && up.matchesContext(target, c.workspace(), program, home) {
-					if d.Model == up.Model && d.Effort == up.Effort {
-						continue // same model/effort: SpawnWith forks upstream directly
-					}
-					if fork.CrossModel && fork.BridgePrompt != nil && fork.BridgeOK != nil {
-						data := HeadlessSeedData{
-							ForkOf:       up.Session,
-							ForkBaseline: up.CumulativeUsage,
-							Harness:      target,
-							Model:        d.Model,
-							Effort:       d.Effort,
-							Workspace:    c.workspace(),
-							Program:      program,
-							Home:         home,
-						}
-						groups = addGroup(groups, data, fork, env, dir, "", unitLabels)
-						continue
-					}
+			if up, upOK := c.resolveForkUpstream(in); upOK && up.matchesContext(target, c.workspace(), program, home) {
+				if d.Model == up.Model && d.Effort == up.Effort {
+					continue // same model/effort: SpawnWith forks upstream directly
 				}
-				if d.Writable {
-					continue
-				}
-				file, hash, _, hasShared, err = c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim), runDir(c.run), sharedDir)
-				if err != nil || !hasShared {
-					continue
+				if fork.CrossModel && fork.BridgePrompt != nil && fork.BridgeOK != nil {
+					data := HeadlessSeedData{
+						ForkOf:       up.Session,
+						ForkBaseline: up.CumulativeUsage,
+						Harness:      target,
+						Model:        d.Model,
+						Effort:       d.Effort,
+						Workspace:    c.workspace(),
+						Program:      program,
+						Home:         home,
+					}
+					groups = addGroup(groups, data, fork, env, dir, unitLabels)
 				}
 			}
-			data := HeadlessSeedData{Shared: hash, Harness: target, Model: d.Model, Effort: d.Effort, Workspace: c.workspace(), Program: program, Home: home}
-			groups = addGroup(groups, data, fork, env, dir, file, unitLabels)
 		}
 		for _, g := range groups {
 			if g.n < min {
@@ -313,15 +290,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			err := makeChildLogDir(runDir(c.run), sharedDir)
 			var stdin string
 			if err == nil {
-				if l.data.ForkOf != "" {
-					stdin = l.fork.BridgePrompt()
-				} else {
-					var shared []byte
-					shared, err = os.ReadFile(g.sharedFile)
-					if err == nil {
-						stdin = l.fork.SeedPrompt(string(shared))
-					}
-				}
+				stdin = l.fork.BridgePrompt()
 			}
 			if err == nil {
 				err = os.WriteFile(base+".brief", []byte(stdin), 0o600)
@@ -455,12 +424,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			}
 			if !timedOut {
 				l.data.Detail = reading.Detail
-				okStream := false
-				if l.data.ForkOf != "" {
-					okStream = l.fork.BridgeOK != nil && l.fork.BridgeOK(l.data.Out)
-				} else {
-					okStream = l.fork.SeedOK != nil && l.fork.SeedOK(l.data.Out)
-				}
+				okStream := l.fork.BridgeOK != nil && l.fork.BridgeOK(l.data.Out)
 				l.data.OK = l.data.Session != "" && okStream
 			}
 		}

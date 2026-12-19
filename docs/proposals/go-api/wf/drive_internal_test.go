@@ -123,7 +123,7 @@ func TestDriveStaggersTheFirstChildOfASharedPart(t *testing.T) {
 			Effort:  "high",
 			Stream:  stream,
 			Status:  "/tmp/s1.status",
-			Shared:  "sha256:part-a",
+			ForkOf:  "up-part-a",
 		}
 		d.warmUp(proc, res, true)
 		var total time.Duration
@@ -153,7 +153,7 @@ func TestDriveStaggersTheFirstChildOfASharedPart(t *testing.T) {
 				Model:   "sonnet",
 				Stream:  writeStream(t, ""),
 				Status:  "/tmp/exited.status",
-				Shared:  "sha256:fast-exit",
+				ForkOf:  "up-fast-exit",
 			}
 			d.warmUp(proc, res, true)
 			if len(slept) != 0 {
@@ -180,7 +180,7 @@ func TestDriveStaggersTheFirstChildOfASharedPart(t *testing.T) {
 			Model:   "gpt-5.4",
 			Stream:  writeStream(t, `{"type":"thread.started","thread_id":"t1"}`+"\n"+`{"type":"turn.started"}`+"\n"),
 			Status:  "/tmp/t1.status",
-			Shared:  "sha256:cap",
+			ForkOf:  "up-cap",
 		}
 		d.warmUp(proc, res, true)
 		if !slices.Equal(slept, []time.Duration{50 * time.Millisecond, 50 * time.Millisecond, 20 * time.Millisecond}) {
@@ -206,7 +206,7 @@ func TestDriveStaggersTheFirstChildOfASharedPart(t *testing.T) {
 		}
 	})
 
-	t.Run("Seed skips hold; direct ForkOf, SharedPrefix, and distinct Model/Effort/Writable isolate keys", func(t *testing.T) {
+	t.Run("Seed skips hold; direct ForkOf and distinct Model/Effort/Writable isolate keys", func(t *testing.T) {
 		var slept []time.Duration
 		d := &RunDriver{
 			Stagger: 50 * time.Millisecond,
@@ -214,13 +214,12 @@ func TestDriveStaggersTheFirstChildOfASharedPart(t *testing.T) {
 		}
 		proc := &mockWarmProc{state: HeadlessRunning}
 
-		// Completed #shared seed and completed ForkFrom bridge both skip hold.
-		d.warmUp(proc, SpawnResult{Harness: "claude", Seed: "seed-1", ForkOf: "seed-1", Shared: "sha256:s"}, true)
+		// Completed ForkFrom bridge skips hold.
 		d.warmUp(proc, SpawnResult{Harness: "claude", Seed: "bridge-1", ForkOf: "bridge-1"}, true)
-		// Empty prefix / non-forked skips hold.
+		// Non-forked skips hold.
 		d.warmUp(proc, SpawnResult{Harness: "claude"}, true)
 		if len(slept) != 0 {
-			t.Fatalf("seeded or non-shared launch slept: %v", slept)
+			t.Fatalf("seeded or non-forked launch slept: %v", slept)
 		}
 
 		// Direct ForkOf (no bridge) triggers hold.
@@ -234,24 +233,17 @@ func TestDriveStaggersTheFirstChildOfASharedPart(t *testing.T) {
 			t.Fatalf("second direct ForkOf sibling slept again: %v", slept)
 		}
 
-		// Inline SharedPrefix (Shared == "") triggers hold.
-		inlineBase := SpawnResult{Harness: "agy", Model: "gemini-4-neon-medium", SharedPrefix: "sha256:inline", Status: "/tmp/a.status"}
-		d.warmUp(proc, inlineBase, true)
-		if len(slept) != 2 {
-			t.Fatalf("inline SharedPrefix slept %d times, want 2 total", len(slept))
-		}
-
-		// Distinct Model, Effort, Writable, or Harness on same SharedPrefix each get their own warmKey.
+		// Distinct Model, Effort, Writable, or Harness on same ForkOf each get their own warmKey.
 		for _, variant := range []SpawnResult{
-			{Harness: "agy", Model: "gemini-4-carbon-high", SharedPrefix: "sha256:inline", Status: "/tmp/a2.status"},
-			{Harness: "agy", Model: "gemini-4-neon-medium", Effort: "high", SharedPrefix: "sha256:inline", Status: "/tmp/a3.status"},
-			{Harness: "agy", Model: "gemini-4-neon-medium", Writable: true, SharedPrefix: "sha256:inline", Status: "/tmp/a4.status"},
-			{Harness: "codex", Model: "gemini-4-neon-medium", SharedPrefix: "sha256:inline", Status: "/tmp/a5.status"},
+			{Harness: "claude", Model: "opus", Effort: "medium", ForkOf: "up-sess", Status: "/tmp/a2.status"},
+			{Harness: "claude", Model: "sonnet", Effort: "high", ForkOf: "up-sess", Status: "/tmp/a3.status"},
+			{Harness: "claude", Model: "sonnet", Effort: "medium", Writable: true, ForkOf: "up-sess", Status: "/tmp/a4.status"},
+			{Harness: "codex", Model: "sonnet", Effort: "medium", ForkOf: "up-sess", Status: "/tmp/a5.status"},
 		} {
 			before := len(slept)
 			d.warmUp(proc, variant, true)
 			if len(slept) != before+1 {
-				t.Errorf("variant %+v shared warmKey with %+v", variant, inlineBase)
+				t.Errorf("variant %+v shared warmKey with %+v", variant, forkBase)
 			}
 		}
 	})
@@ -264,7 +256,7 @@ func TestDriveStaggersTheFirstChildOfASharedPart(t *testing.T) {
 			Sleep:   func(w time.Duration) { slept = append(slept, w) },
 		}
 		proc := &mockWarmProc{state: HeadlessRunning}
-		res1 := SpawnResult{Harness: "agy", Model: "gemini-4-neon-medium", SharedPrefix: "sha256:sing", Stream: s1, Status: "/tmp/s1.status"}
+		res1 := SpawnResult{Harness: "agy", Model: "gemini-4-neon-medium", ForkOf: "up-sing", Stream: s1, Status: "/tmp/s1.status"}
 
 		// Step 1: singleton (!hasSibling) does not sleep and records ready=false.
 		d.warmUp(proc, res1, false)
@@ -295,9 +287,9 @@ func TestDriveStaggersTheFirstChildOfASharedPart(t *testing.T) {
 				_ = os.WriteFile(sEarly, []byte(`{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"ok"}}`+"\n"), 0o600)
 			},
 		}
-		first := SpawnResult{Harness: "agy", Model: "m", SharedPrefix: "sha256:p", Stream: sEarly, Status: "/tmp/e1.status"}
+		first := SpawnResult{Harness: "agy", Model: "m", ForkOf: "up-p", Stream: sEarly, Status: "/tmp/e1.status"}
 		d2.warmUp(proc, first, false)
-		second := SpawnResult{Harness: "agy", Model: "m", SharedPrefix: "sha256:p", Stream: writeStream(t, ""), Status: "/tmp/e2.status"}
+		second := SpawnResult{Harness: "agy", Model: "m", ForkOf: "up-p", Stream: writeStream(t, ""), Status: "/tmp/e2.status"}
 		d2.warmUp(proc, second, true)
 		if len(slept) != 1 {
 			t.Fatalf("prior singleton responding mid-poll should release after 1 poll, slept=%v", slept)
@@ -308,7 +300,7 @@ func TestDriveStaggersTheFirstChildOfASharedPart(t *testing.T) {
 		proc := &mockWarmProc{state: HeadlessRunning}
 		var slept []time.Duration
 		off := &RunDriver{Stagger: 0, Sleep: func(w time.Duration) { slept = append(slept, w) }}
-		off.warmUp(proc, SpawnResult{Harness: "claude", Shared: "sha256:off", Status: "/tmp/o.status"}, true)
+		off.warmUp(proc, SpawnResult{Harness: "claude", ForkOf: "up-off", Status: "/tmp/o.status"}, true)
 		if len(slept) != 0 {
 			t.Fatalf("zero stagger slept: %v", slept)
 		}
@@ -316,7 +308,7 @@ func TestDriveStaggersTheFirstChildOfASharedPart(t *testing.T) {
 		// Cancellation via d.Ctx wakes a real-clock hold immediately and leaves ready=false.
 		ctx, cancel := context.WithCancel(context.Background())
 		dc := &RunDriver{Ctx: ctx, Stagger: 5 * time.Second}
-		res := SpawnResult{Harness: "claude", Shared: "sha256:ctx", Stream: writeStream(t, ""), Status: "/tmp/c.status"}
+		res := SpawnResult{Harness: "claude", ForkOf: "up-ctx", Stream: writeStream(t, ""), Status: "/tmp/c.status"}
 		go func() {
 			time.Sleep(30 * time.Millisecond)
 			cancel()
@@ -333,34 +325,30 @@ func TestDriveStaggersTheFirstChildOfASharedPart(t *testing.T) {
 	})
 
 	t.Run("hasWarmSibling matches only agent spawns with identical warmKey", func(t *testing.T) {
-		res := SpawnResult{Harness: "claude", Model: "sonnet", Effort: "high", Writable: false, Shared: "sha256:part-1"}
+		res := SpawnResult{Harness: "claude", Model: "sonnet", Effort: "high", Writable: false, ForkOf: "up-1"}
 		wantKey, _ := warmKeyOf(res)
-		otherDigest := wantKey
-		otherDigest.ID = "sha256:part-2"
-		otherKind := wantKey
-		otherKind.Kind, otherKind.ID = warmFork, "sha256:part-1"
+		otherParent := wantKey
+		otherParent.ID = "up-2"
 		otherModel := wantKey
 		otherModel.Model = "opus"
 
 		keys := map[string]warmKey{
 			"c-sub":    wantKey, // Spawn == "" (coordinator subagent, ignored)
-			"c-diff-d": otherDigest,
-			"c-diff-k": otherKind,
+			"c-diff-d": otherParent,
 			"c-diff-m": otherModel,
 			"c-match":  wantKey,
 		}
 		nonMatching := []Instruction{
 			{Kind: InstructionWait},
 			{Kind: InstructionAgent, Spawn: "", Claim: "c-sub"},
-			{Kind: InstructionAgent, Spawn: "wf spawn", Claim: "c-none"}, // seeded or no #shared/ForkOf
+			{Kind: InstructionAgent, Spawn: "wf spawn", Claim: "c-none"}, // seeded or no ForkOf
 			{Kind: InstructionAgent, Spawn: "wf spawn", Claim: "c-diff-d"},
-			{Kind: InstructionAgent, Spawn: "wf spawn", Claim: "c-diff-k"},
 			{Kind: InstructionAgent, Spawn: "wf spawn", Claim: "c-diff-m"},
 		}
 		if hasWarmSibling(nonMatching, keys, res) {
 			t.Fatal("hasWarmSibling matched non-matching warmKeys")
 		}
-		if hasWarmSibling(nonMatching, keys, SpawnResult{Harness: "claude", Seed: "s1", ForkOf: "s1", Shared: "sha256:part-1"}) {
+		if hasWarmSibling(nonMatching, keys, SpawnResult{Harness: "claude", Seed: "s1", ForkOf: "s1"}) {
 			t.Fatal("hasWarmSibling matched seeded SpawnResult")
 		}
 		matching := append(slices.Clone(nonMatching), Instruction{
@@ -381,7 +369,7 @@ func TestDriveStaggersTheFirstChildOfASharedPart(t *testing.T) {
 			Sleep:   func(w time.Duration) { slept = append(slept, w) },
 		}
 		proc := &mockWarmProc{state: HeadlessRunning}
-		res1 := SpawnResult{Harness: "claude", Model: "sonnet", Shared: "sha256:crash", Stream: s1, Status: "/tmp/c1.status"}
+		res1 := SpawnResult{Harness: "claude", Model: "sonnet", ForkOf: "up-crash", Stream: s1, Status: "/tmp/c1.status"}
 		d.warmUp(proc, res1, false)
 		key, _ := warmKeyOf(res1)
 
@@ -580,39 +568,38 @@ func TestHeadlessArgvDropsEmptyOptionalPlaceholders(t *testing.T) {
 	}{
 		{
 			name:  "separate flags all optional empty",
-			tmpl:  []string{"claude", "-p", "--append-system-prompt-file", "{system}", "--model", "{model}", "--effort", "{effort}", "--session-id", "{session}", "--add-dir", "{state}", "-"},
+			tmpl:  []string{"claude", "-p", "--model", "{model}", "--effort", "{effort}", "--session-id", "{session}", "--add-dir", "{state}", "-"},
 			spawn: base,
 			want:  []string{"claude", "-p", "--add-dir", "/st", "-"},
 		},
 		{
 			name:  "combined --flag={placeholder} all optional empty",
-			tmpl:  []string{"claude", "-p", "--append-system-prompt-file={system}", "--model={model}", "-e={effort}", "--session-id={session}", "--ws={workspace}"},
+			tmpl:  []string{"claude", "-p", "--model={model}", "-e={effort}", "--session-id={session}", "--ws={workspace}"},
 			spawn: base,
 			want:  []string{"claude", "-p", "--ws=/ws"},
 		},
 		{
 			name: "non-empty optional placeholders kept in both forms",
-			tmpl: []string{"claude", "-p", "--append-system-prompt-file", "{system}", "--model={model}", "--effort", "{effort}", "--session-id={session}"},
+			tmpl: []string{"claude", "-p", "--model={model}", "--effort", "{effort}", "--session-id={session}"},
 			spawn: harness.HeadlessSpawn{
-				Workspace:  "/ws",
-				StateDir:   "/st",
-				WF:         "/bin/wf",
-				SystemFile: "/tmp/sys.md",
-				Model:      "opus",
-				Effort:     "high",
-				Session:    "sess-1",
+				Workspace: "/ws",
+				StateDir:  "/st",
+				WF:        "/bin/wf",
+				Model:     "opus",
+				Effort:    "high",
+				Session:   "sess-1",
 			},
-			want: []string{"claude", "-p", "--append-system-prompt-file", "/tmp/sys.md", "--model=opus", "--effort", "high", "--session-id=sess-1"},
+			want: []string{"claude", "-p", "--model=opus", "--effort", "high", "--session-id=sess-1"},
 		},
 		{
 			name:  "standalone empty optional not preceded by flag does not eat prior non-flag or earlier flag",
-			tmpl:  []string{"tool", "-p", "--model", "{model}", "{effort}", "pos", "{session}", "-", "{system}"},
+			tmpl:  []string{"tool", "-p", "--model", "{model}", "{effort}", "pos", "{session}", "-"},
 			spawn: base,
 			want:  []string{"tool", "-p", "pos", "-"},
 		},
 		{
 			name:  "partial empty optional drops only empty ones",
-			tmpl:  []string{"claude", "-p", "--model", "{model}", "--effort", "{effort}", "--system={system}", "--session-id={session}"},
+			tmpl:  []string{"claude", "-p", "--model", "{model}", "--effort", "{effort}", "--session-id={session}"},
 			spawn: harness.HeadlessSpawn{Workspace: "/ws", StateDir: "/st", WF: "/bin/wf", Model: "sonnet", Session: "u-9"},
 			want:  []string{"claude", "-p", "--model", "sonnet", "--session-id=u-9"},
 		},
@@ -635,5 +622,18 @@ func TestHeadlessArgvDropsEmptyOptionalPlaceholders(t *testing.T) {
 				t.Errorf("got  %q\nwant %q", got, tc.want)
 			}
 		})
+	}
+
+	for _, tmpl := range [][]string{
+		{"claude", "-p", "--append-system-prompt-file", "{system}", "-"},
+		{"claude", "-p", "--append-system-prompt-file={system}", "-"},
+	} {
+		cfg := &HeadlessConfig{Cmd: map[string][]string{"claude": tmpl}}
+		if _, err := headlessArgv(cfg, "claude", hl, base, "r1", "u1"); err == nil || !strings.Contains(err.Error(), "{system}") {
+			t.Errorf("headlessArgv(%q) err = %v, want error mentioning removed {system}", tmpl, err)
+		}
+	}
+	if _, _, err := ParseHeadlessCmd(`claude=["claude","-p","--append-system-prompt-file","{system}"]`); err == nil || !strings.Contains(err.Error(), "{system}") {
+		t.Errorf("ParseHeadlessCmd with {system} err = %v, want error mentioning removed {system}", err)
 	}
 }

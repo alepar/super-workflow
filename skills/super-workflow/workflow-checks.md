@@ -36,8 +36,7 @@ Template placement rules by kind:
   fences, headings, inline code or links); it renders as an inline code span.
 - `ShellWord` and `ShellWords` (`wf.ShellBound`, `wf.ShellWords`) belong only at bare
   argument positions inside a POSIX shell code fence.
-- `AuthorText` works in prose, headings, lists or non-shell fences (never shell fences);
-  inside `{{#shared}}` it must occupy a top-level standalone line.
+- `AuthorText` works in prose, headings, lists or non-shell fences (never shell fences).
 - `Enum` and `Commit` (`wf.BoundCommit`) work in prose, non-shell fences, or inline code
   spans (such as `` `{{mode}}` `` or `` `git show {{commit}}` ``): the renderer wraps them
   in backticks in prose and emits them bare inside inline code or non-shell fences.
@@ -46,31 +45,10 @@ Template placement rules by kind:
   code-span delimiters.
 - `Record`, `List` and `JSON` cannot be interpolated directly; select a field, loop with
   `{{#each}}`, or render with `{{@json name}}`.
-- Engine slots (`{{@contract}}`, `{{@submission}}`, `{{@artifacts}}`, `{{@inputs}}`),
-  includes (`{{> file}}`) and `{{#shared}}` markers must occupy top-level standalone lines
-  outside code.
+- Engine slots (`{{@contract}}`, `{{@submission}}`, `{{@artifacts}}`, `{{@inputs}}`) and
+  includes (`{{> file}}`) must occupy top-level standalone lines outside code.
 A new run prefers a skills tree installed in the workspace over the global default when
 that tree holds every declared asset; pass `--assets` to pick one.
-
-## Share prompt text between sibling units
-
-When several units of one step run at once (a `Map` item, a `SpawnGraph` node), put the
-text they all get between `{{#shared}}` and `{{/shared}}` in the step's typed template:
-the role, the rules, the reference material and `{{@contract}}`. Keep what differs for
-each unit (its item, its lane, its inputs) after the block. A headless child on a harness
-that supports shared delivery can get the shared part apart from the rest, so its siblings
-can reuse the provider's prompt cache. Other children get the whole prompt in
-place, unchanged.
-
-- Write each marker on a line by itself, outside any `#if`, `#each` or `#match`.
-- Only your own text goes in the block. Inline it takes an enum or a commit; text a run
-  supplies (an untrusted or author text, `{{@json name}}`) is written to a file and named
-  by path. `{{@contract}}` is the only engine block allowed there.
-- The larger and more identical the shared part, the more siblings save. Text that
-  varies by unit inside the block gives each unit a part of its own and saves nothing.
-
-The engine guide's prompt template section has the full rules. Check the split with
-`wf prompt check` and `wf prompt render`.
 
 ## Compose Sub, Map, and SpawnGraph
 
@@ -204,7 +182,7 @@ before adopting a live journal.
 | Structure and hash | Compare baseline and candidate renders and hashes before adopting a live journal. |
 | Scripted paths and `SpawnGraph` | Drive representative results, adapter faults, and node outcomes (`wftest.SubmitAt`, `wftest.SubmitNode`, `wftest.FailNode`) into the real graph; assert route, terminal, dropped nodes, required evidence, and side effects. |
 | Paged delivery | Give the simulation `wftest.Cap(n)` and `wftest.PagedPrompts()` for the 3 KiB default, or use `wftest.PagedPromptsIn(env)` with a harness's own `harness.PromptEnvelope`. |
-| Headless single-shot | Give the simulation `wftest.Cap(n)` and `wftest.WithHeadless(coordinatorHarness, wftest.NewFakeHeadless())` (or `nil`) to test cross-harness single-shot spawns and inspect `tr.HeadlessLaunches()` without starting external CLIs. Use `wf prompt list` (`shared`) and `wf prompt render --split` to inspect `#shared` vs per-unit prompt splits. |
+| Headless single-shot | Give the simulation `wftest.Cap(n)` and `wftest.WithHeadless(coordinatorHarness, wftest.NewFakeHeadless())` (or `nil`) to test cross-harness single-shot spawns and inspect `tr.HeadlessLaunches()` without starting external CLIs. Use `wf prompt list` and `wf prompt render` to inspect declared templates and previews. |
 | Capability hints | Confirm every state that changes the workspace declares `wf.Writable()` (read-only states omit it), and declare `wf.Network()`, `wf.Shell()`, or `wf.Browser()` on roles that require them. |
 | Live eval | Verify that a real harness and model produce usable results, recover within bounds, and leave expected receipts; attribute failures to task, workflow, engine, or setup from the journal. |
 

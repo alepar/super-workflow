@@ -69,7 +69,6 @@ func promptUsesRunArguments(cfg MainConfig, args []string) bool {
 
 type promptTemplateFlags struct {
 	def, assets, state, section, inputs, context, model, harness string
-	split                                                        bool
 }
 
 func (c *cli) promptTemplateCommand(verb string, args []string) int {
@@ -87,7 +86,6 @@ func (c *cli) promptTemplateCommand(verb string, args []string) int {
 		fs.StringVar(&f.context, "context", "", "path to the JSON object of trusted submission and artifact context")
 		fs.StringVar(&f.model, "model", "", "concrete model ID for template variants")
 		fs.StringVar(&f.harness, "harness", "", "harness name for model classification and template variants")
-		fs.BoolVar(&f.split, "split", false, "render the #shared part separately from the per-unit prompt")
 	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -192,7 +190,6 @@ type templateInfo struct {
 	Includes []string            `json:"includes"`
 	Inputs   []templateInputInfo `json:"inputs"`
 	Families []string            `json:"families"`
-	Shared   bool                `json:"shared"`
 }
 
 func (c *cli) listPromptTemplates(name string, states []previewTemplateState) int {
@@ -209,17 +206,9 @@ func (c *cli) listPromptTemplates(name string, states []previewTemplateState) in
 				Name: name, Kind: binding.Type.Kind.String(), Optional: binding.Optional,
 			})
 		}
-		hasShared := false
-		for _, prog := range t.programs {
-			if prog != nil && prog.HasShared() {
-				hasShared = true
-				break
-			}
-		}
 		rows = append(rows, templateInfo{
 			State: state.path, File: t.entry, Sections: append([]string{}, t.sections...),
 			Includes: append([]string{}, t.includes...), Inputs: inputs, Families: append([]string{}, t.families...),
-			Shared: hasShared,
 		})
 	}
 	return c.printJSON(struct {
@@ -310,30 +299,6 @@ func (c *cli) previewPromptTemplate(name string, states []previewTemplateState, 
 		}
 		return nil, false, nil
 	}
-	if f.split {
-		program := t.programs[section]
-		var sharedText string
-		var sharedData []string
-		if program != nil && program.HasShared() {
-			parts, err := program.RenderShared(lookup, ctx.target)
-			if err != nil {
-				return c.failf(exitCheckFailed, "%s: %s: %v", name, state.path, err)
-			}
-			sharedText, sharedData, err = renderSharedParts(state.node, parts)
-			if err != nil {
-				return c.failf(exitCheckFailed, "%s: %s: %v", name, state.path, err)
-			}
-			ctx.target.OmitShared = true
-		}
-		result, err := assembleTemplate(state.node, t, section, lookup, ctx)
-		if err != nil {
-			return c.failf(exitCheckFailed, "%s: %s: %v", name, state.path, err)
-		}
-		out := previewTemplateOutput(result)
-		out.Shared = &sharedText
-		out.SharedData = sharedData
-		return c.printJSON(out)
-	}
 	result, err := assembleTemplate(state.node, t, section, lookup, ctx)
 	if err != nil {
 		return c.failf(exitCheckFailed, "%s: %s: %v", name, state.path, err)
@@ -342,8 +307,6 @@ func (c *cli) previewPromptTemplate(name string, states []previewTemplateState, 
 }
 
 type templatePreviewOutput struct {
-	Shared     *string               `json:"shared,omitempty"`
-	SharedData []string              `json:"shared_data,omitempty"`
 	Prompt     string                `json:"prompt"`
 	Parts      []templatePreviewPart `json:"parts"`
 	Unresolved []string              `json:"unresolved,omitempty"`

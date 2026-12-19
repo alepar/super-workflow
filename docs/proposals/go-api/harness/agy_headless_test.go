@@ -58,15 +58,14 @@ func TestAgyHeadlessArgv(t *testing.T) {
 
 	t.Run("model inherit omitted, canonical and effort emitted, unsupported flags ignored", func(t *testing.T) {
 		inheritArgv := ag.HeadlessArgv(harness.HeadlessSpawn{
-			Model:      "inherit",
-			Effort:     "high",
-			Session:    "ignored-session",
-			SystemFile: "/tmp/ignored.md",
-			Seed:       true,
-			ForkOf:     "ignored-seed",
-			NoMCP:      true,
-			MCPConfig:  "/etc/mcp.json",
-			Profile:    "ignored-profile",
+			Model:     "inherit",
+			Effort:    "high",
+			Session:   "ignored-session",
+			Seed:      true,
+			ForkOf:    "ignored-seed",
+			NoMCP:     true,
+			MCPConfig: "/etc/mcp.json",
+			Profile:   "ignored-profile",
 		})
 		if slices.Contains(inheritArgv, "--model") || slices.Contains(inheritArgv, "-p") || slices.Contains(inheritArgv, "--print") {
 			t.Fatalf("inherit argv leaked unexpected flags: %v", inheritArgv)

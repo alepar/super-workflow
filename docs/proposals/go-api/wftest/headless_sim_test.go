@@ -4,7 +4,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -19,9 +18,9 @@ type hsOut struct {
 }
 type hsDone struct{}
 
-func TestSimWithHeadlessSingleShotAndSharedPrompt(t *testing.T) {
+func TestSimWithHeadlessSingleShotPrompt(t *testing.T) {
 	assets := t.TempDir()
-	tmpl := "{{#shared}}\n# Role\n\nReview the diff.\n\n{{@contract form=types}}\n\n{{diff}}\n{{/shared}}\nCheck lane {{lane}}.\n"
+	tmpl := "# Role\n\nReview the diff.\n\n{{@contract form=types}}\n\n{{diff}}\nCheck lane {{lane}}.\n"
 	if err := os.WriteFile(filepath.Join(assets, "review.tmpl.md"), []byte(tmpl), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -66,19 +65,8 @@ func TestSimWithHeadlessSingleShotAndSharedPrompt(t *testing.T) {
 		t.Fatalf("FakeHeadless.Launches = %d, want 1", len(hl.Launches()))
 	}
 	l := launches[0]
-	sysIdx := slices.Index(l.Argv, "--append-system-prompt-file")
-	if sysIdx < 0 || sysIdx+1 >= len(l.Argv) {
-		t.Fatalf("expected --append-system-prompt-file in argv: %q", l.Argv)
-	}
-	sysBytes, err := os.ReadFile(l.Argv[sysIdx+1])
-	if err != nil {
-		t.Fatalf("read system prompt file: %v", err)
-	}
-	if !strings.Contains(string(sysBytes), "# Role\n\nReview the diff.") || strings.Contains(string(sysBytes), "diff --git") {
-		t.Errorf("unexpected system prompt:\n%s", sysBytes)
-	}
-	if !strings.Contains(l.Brief, "Check lane `correctness`.") || !strings.Contains(l.Brief, "## Task Data") || strings.Contains(l.Brief, "# Role") {
-		t.Errorf("unexpected non-shared brief:\n%s", l.Brief)
+	if !strings.Contains(l.Brief, "# Role\n\nReview the diff.") || !strings.Contains(l.Brief, "diff --git") || !strings.Contains(l.Brief, "Check lane `correctness`.") {
+		t.Errorf("unexpected single-shot brief:\n%s", l.Brief)
 	}
 }
 

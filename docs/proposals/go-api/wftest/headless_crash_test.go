@@ -135,31 +135,32 @@ type seedProc struct{ starts *int }
 
 func (p seedProc) Start(_, _ []string, _, _, stdout, _, _ string) (int, uint64, error) {
 	*p.starts++
-	return 4000 + *p.starts, 1, os.WriteFile(stdout, []byte(`{"type":"system","subtype":"hook_response","hook_event":"SessionStart","stderr":"wf-seed-guard","exit_code":0}`+"\n"+`{"type":"system","subtype":"init","permissionMode":"dontAsk"}`+"\n"+`{"type":"result","subtype":"success","is_error":false,"num_turns":1}`+"\n"+`{"type":"system","subtype":"init","permissionMode":"dontAsk"}`+"\n"+`{"type":"result","subtype":"success","is_error":false,"num_turns":1}`+"\n"), 0o600)
+	return 4000 + *p.starts, 1, os.WriteFile(stdout, []byte(`{"type":"system","subtype":"hook_response","hook_event":"SessionStart","stderr":"wf-seed-guard","exit_code":0}`+"\n"+`{"type":"system","subtype":"init","permissionMode":"dontAsk","session_id":"scout-s"}`+"\n"+`{"type":"result","subtype":"success","is_error":false,"num_turns":1}`+"\n"), 0o600)
 }
-func (seedProc) State(h wf.HeadlessStartedData) wf.HeadlessState {
-	if h.Claim == "" { // a seed: no unit's child
-		return wf.HeadlessExited
-	}
-	return wf.HeadlessRunning
-}
-func (seedProc) Stop(wf.HeadlessStartedData) error { return nil }
-func (seedProc) Sandboxed() string                 { return "" }
+func (seedProc) State(wf.HeadlessStartedData) wf.HeadlessState { return wf.HeadlessExited }
+func (seedProc) Stop(wf.HeadlessStartedData) error             { return nil }
+func (seedProc) Sandboxed() string                             { return "" }
 
-// seedRun is headlessRun for an agent whose template declares a shared part.
+// seedRun is headlessRun for a cross-model ForkFrom step that seeds a bridge session.
 func seedRun(t *testing.T, crash bool) *drv {
 	starts := 0
 	state, assets := t.TempDir(), t.TempDir()
-	if err := os.WriteFile(filepath.Join(assets, "a.tmpl.md"), []byte("{{#shared}}\n# Role\n\nThe same for every unit.\n\n{{@contract form=types}}\n{{/shared}}\nDo it.\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(assets, "a.tmpl.md"), []byte("{{#if FORKED}}Delta.{{else}}Full.{{/if}}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	type crScout struct{}
 	d := wf.New("cr-seed").Version(1)
+	scout := wf.NewAgent[crScout, crOut](d)
 	a := wf.NewAgent[crA, crOut](d)
 	done := wf.NewTerminal[crDone](d, wf.Success)
+	toA := scout.To(a, "explored")
+	scout.Spec(wf.PromptText("Explore."), wf.Retry[crScout](wf.Const(2), toA))
+	scout.Route(func(crOut, wf.Ctx) wf.Edge[crScout] { return toA }, toA)
+	scout.Dispatch(wf.OnFamily(wf.FamilyNamed("claude")), wf.ModelTier(wf.TierTop))
 	next := a.To(done, "done")
-	a.Spec(wf.PromptTemplate("{assets}/a.tmpl.md"), wf.Retry[crA](wf.Const(2), next))
+	a.Spec(wf.PromptTemplate("{assets}/a.tmpl.md", wf.Forked()), wf.Retry[crA](wf.Const(2), next))
 	a.Route(func(crOut, wf.Ctx) wf.Edge[crA] { return next }, next)
-	a.Dispatch(wf.OnFamily(wf.FamilyNamed("claude")), wf.ModelTier(wf.TierLight))
+	a.Dispatch(wf.OnFamily(wf.FamilyNamed("claude")), wf.ModelTier(wf.TierLight), wf.ForkFrom(scout))
 	d.Assets(assets)
 	return newDrv(t, crash, d, nil, func(o *wf.EngineOptions) {
 		o.StateRoot = state
@@ -177,6 +178,18 @@ func seedRun(t *testing.T, crash bool) *drv {
 func init() {
 	crashPoints[wf.JournalHeadlessSeeded] = scenario(wf.JournalHeadlessSeeded, seedRun, func(h *drv) {
 		e := func() *wf.Engine { return h.e.(*wf.Engine) }
+		bin := h.t.TempDir()
+		h.must(os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\n"), 0o755))
+		env := []string{"PATH=" + bin}
+		// Complete scout first so its session is recorded for ForkFrom bridge seeding.
+		scoutWave, err := e().HandOutAs(h.id, 1, crCodex)
+		h.must(err)
+		scoutUnit := agentUnits(scoutWave)[0]
+		_, err = e().SpawnWith(h.id, claimOf(h.t, scoutUnit), crCodex, env, wf.SpawnOptions{SingleShot: true})
+		h.must(err)
+		_, err = e().Done(h.id, scoutUnit.Name, wf.Submission{Output: []byte(`{"OK":true}`)})
+		h.must(err)
+
 		wave, err := e().HandOutAs(h.id, 1, crCodex)
 		h.must(err)
 		units := agentUnits(wave)
@@ -184,9 +197,6 @@ func init() {
 		for _, in := range units {
 			claims = append(claims, claimOf(h.t, in))
 		}
-		bin := h.t.TempDir()
-		h.must(os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\n"), 0o755))
-		env := []string{"PATH=" + bin}
 		seeds := func() (n int) {
 			for _, r := range h.records() {
 				if r.Kind == wf.JournalHeadlessSeeded {

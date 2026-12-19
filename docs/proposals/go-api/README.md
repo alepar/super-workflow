@@ -863,11 +863,11 @@ Placement rules by kind:
 | `UntrustedText`, `{{@json name}}` | Top-level standalone line outside code, headings, lists and quotes | Labeled fenced data block |
 | `Label` (`wf.Label`, `prompt:"label"`) | Ordinary prose or list item (not fences, headings, inline code or links) | Single inline code span |
 | `ShellWord`, `ShellWords` (`wf.ShellBound`, `wf.ShellWords`) | Bare argument position inside a POSIX shell code fence | POSIX-quoted shell words |
-| `AuthorText` | Prose, list, heading or non-shell code fence (not shell fences); top-level standalone line inside `{{#shared}}` | Verbatim Markdown (data block in `#shared`) |
+| `AuthorText` | Prose, list, heading or non-shell code fence (not shell fences) | Verbatim Markdown |
 | `Enum`, `Commit` (`wf.BoundCommit`) | Prose, non-shell code fence, or inline code span (not shell fences or unsafe inline contexts outside inline code) | Inline code span in prose; bare value inside inline code or non-shell fence |
 | `Path`, `Branch`, `ID`, `Flag` | Prose or non-shell code fence (not shell fences, inline code spans or unsafe inline contexts) | Inline code span in prose; bare value in non-shell fence |
 | `Record`, `List`, `JSON` | Not directly interpolatable; select a field (`{{x.f}}`), `#each` or `{{@json x}}` | — |
-| Engine slots (`{{@contract}}`, `{{@submission}}`, `{{@artifacts}}`, `{{@inputs}}`), `{{> include}}`, `{{#shared}}` | Top-level standalone line outside code (`{{@contract}}` is the only slot allowed in `#shared`) | Engine-rendered block |
+| Engine slots (`{{@contract}}`, `{{@submission}}`, `{{@artifacts}}`, `{{@inputs}}`), `{{> include}}` | Top-level standalone line outside code | Engine-rendered block |
 
 An include such as `{{> review/common}}` reads `review/common.tmpl.md` under the
 same root. `{{> review/common#scope}}` includes the declared `scope` section.
@@ -878,18 +878,6 @@ declared list for each typed child item. Static checks cover every candidate.
 A paged run delivers the rendered template as text, with a data block that
 fits no page in a file. Typed templates reject the deprecated `wf.Reference`
 qualifier.
-
-Put the text every unit of a step gets between `{{#shared}}` and `{{/shared}}`,
-each on its own line and outside any `#if`, `#each` or `#match`. By default it
-renders in place. A headless child started with its whole prompt
-(`spawn --single-shot`, `drive`) on a harness whose launch takes system-prompt
-text (claude) gets it apart from the prompt, as a file its sibling units
-share, so the provider's prompt cache can serve it to them. Only your own text
-goes there. Inline, a shared part takes an enum or a commit; text a run
-supplies (an untrusted or author text on its own line, `{{@json name}}`) is
-written to a file of its own and named by path, never placed in the system
-text. Of the engine blocks only `{{@contract}}` may stand in it. Any other
-child gets the whole prompt as before.
 
 Use `{{#match @model}}` to match `claude`, `gpt`, `gemini` or `open`. Use
 `{{#match @class}}` to match `light`, `standard`, `strong` or `top`. Both
@@ -944,15 +932,12 @@ A named workflow binary exposes three offline inspection commands.
 `check` validates template declarations and literal values in `BoundPath`,
 `BoundCommit` and `BoundBranch`. Values with scope placeholders resolve and
 validate at issue. `list` shows source files, includes, sections, input kinds,
-named model families and whether each template declares a `#shared` part
-(`shared`). Both accept `--assets` to check an alternate root.
+and named model families. Both accept `--assets` to check an alternate root.
 To preview a per-item template, pass a declared `--section`. To preview a
 model variant, pass a concrete ID with `--model`. The preview uses
 `#otherwise` for an omitted ID, unknown ID or harness-specific alias.
 `render` reads a JSON object keyed by declared input
-name and prints the preview as JSON. Pass `--split` to render the `#shared`
-part (`shared`, plus any logical data names in `shared_data`) separately from
-the per-unit `prompt`. The response's `parts` preserve slots
+name and prints the preview as JSON. The response's `parts` preserve slots
 the preview cannot fill, and `unresolved` lists their names (for example,
 `["submission"]`).
 

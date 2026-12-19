@@ -66,14 +66,13 @@ including retries, re-entry, and failed producers.
 | Optional path parameter | `d.Param("spec").OptionalPath(wf.WorkspaceRelative)` (or `wf.RunRelative`): absent or empty stays unset, non-empty validates/normalizes like `Path(base)`, and `PromptTemplate` binds it as an optional `Path`. |
 | Prior command, retry refusal, or child calibration | `wf.CommandOutputOf(c, cmd)` reads a prior `Command`'s `RunResult`; `wf.LastRefusal()` exposes prior attempt refusal reasons to retry prompts; `wf.ExampleChildResult(sub, val)` supplies a `Sub` child result override in calibration checks. |
 | Per-visit `SpawnGraph` concurrency | Set `wf.GraphSpec.Parallel` in the builder's returned spec. It does not change the definition hash; zero or less uses the builder's limit. |
-| Prompt text every unit of a step shares | `{{#shared}}` ... `{{/shared}}` in the step's typed template, so sibling children can read it from the provider's prompt cache. |
 | Zero-copy trajectory forking from an upstream agent | `wf.ForkFrom(upstream)` on `Agent.Dispatch(...)`, `Map.Dispatch(...)`, or `SpawnGraph.Dispatch(...)` so single-shot headless children fork `upstream`'s session trajectory (falling back to a fresh session when unavailable or mismatched; on verifier-driven retries and `SendBack`/`wf.Reject` returns, retry-forking the state's own prior settled session takes precedence); pair with `wf.Forked()` (`FORKED` flag in `PromptTemplate` for `{{#if FORKED}}...{{else}}...{{/if}}`) to omit redundant context when forked while keeping a complete fallback prompt. |
 | Per-model-class prompt guidance | Pass `wf.ModelClass()` to `PromptTemplate` (binds `MODEL_CLASS` as an Enum: `compact`, `standard`, `frontier`, `unknown`) and branch with `{{#if MODEL_CLASS is compact}}...{{/if}}`. |
 | Delivered result with work outstanding | `PartialWhen` on a success terminal; a child ending `Partial` settles `Accepted`. Read readiness at parent via `wf.ChildOutcome` or yielded fields. |
 | Usage attribution by phase or role | Call `.Labels(labels ...string)` on `Agent`, `Sub`, `Map`, `SpawnGraph`, or `Def` (`[a-z0-9][a-z0-9_-]*`; multiple calls accumulate). Units inherit the sorted deduplicated union of their own, their `Def`'s, and every ancestor spawner/definition's labels; the driving coordinator session is labeled `"coordinator"`. Totals print at run end and via `wf usage`. |
 
 Read [Workflow recovery, contracts, and verification](workflow-checks.md) for `SpawnGraph`
-composition, shared prompt parts, typed contracts, single immutable assessment design, write coordination, and
+composition, typed contracts, single immutable assessment design, write coordination, and
 verification checks.
 
 ## Design for token and KV-cache efficiency
@@ -83,7 +82,7 @@ most of the variance. Design around **zero-copy tokens**: never ask an agent to 
 content it just read, and offload mechanical work to `Command`/`Compute`.
 
 - **Zero-copy trajectory forking (`wf.ForkFrom` + `wf.Forked()`):** When a `Map` or
-  `SpawnGraph` fan-out needs shared dynamic context (files, diffs, specs) in KV cache, run
+  `SpawnGraph` fan-out needs shared context (files, diffs, specs) in KV cache, run
   one terse, read-only explorer agent that opens only the shared inputs and submits a
   minimal done output (never summarizing what it read). Attach `wf.ForkFrom(explorer)` on
   the downstream `Agent`, `Map`, or `SpawnGraph` so headless siblings fork that trajectory
@@ -106,16 +105,9 @@ content it just read, and offload mechanical work to `Command`/`Compute`.
   writable sandboxes (falling back to fresh launches), do not place a pre-explorer before
   writable worker waves unless the target harness supports writable forks, or the explorer
   is pure unamortized overhead.
-- **Static shared prefixes (`{{#shared}}`):** `RenderShared` offloads `UntrustedText`,
-  `AuthorText`, and `{{@json}}` bindings inside `{{#shared}}` to external file pointers, so
-  dynamic `Command` outputs placed in `{{#shared}}` get 0% KV-cache reuse of their contents.
-  Use `{{#shared}}...{{/shared}}` strictly for static prose, instructions, rubrics, and
-  `{{@contract}}` ahead of per-unit fields, and use a terse read-only explorer +
-  `wf.ForkFrom` when siblings need shared dynamic context in KV cache.
 
 | Use this | Avoid this |
 | --- | --- |
-| `{{#shared}}...{{/shared}}` for static prose, instructions, rubrics, and `{{@contract}}`, with unique IDs, timestamps, and lens names **after** it | Putting dynamic `Command` bundles (`UntrustedText`, `AuthorText`, `{{@json}}` offload to file pointers with 0% KV-cache reuse) or per-unit IDs/timestamps inside or ahead of `{{#shared}}` |
 | `wf.ForkFrom` + `wf.Forked()` on broad-context waves (scouts) or compact spec waves, reading in the format downstream consumers cite (e.g. `nl -ba` when reviewers cite line numbers) | Forking a large explorer tail into localized 10+-turn workers (`0.1x`/turn prefix rent), reading raw files that downstream reviewers re-read for line numbers, or requiring a fork hit for correctness |
 | Matching explorer and child effort/model where possible (or keeping the explorer tail compact before a cross-effort/cross-model bridge), and checking writable-fork support before writable waves | Changing effort (`high -> medium`) after a large explorer without accounting for `1x` bridge prefill, or adding a pre-explorer before writable `wf.Writable()` waves on harnesses that fall back to fresh launches |
 | `Command` and `Compute` for deterministic work (tests, rebases, key dedupe, joins, report tables), routing to an `Agent` only on failure | Using an `Agent` to count rows, transcribe logs, restate inputs, or rebuild tables |

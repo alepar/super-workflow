@@ -230,13 +230,6 @@ func TestEnumAndCommitInlineCodePlacement(t *testing.T) {
 			vals:   `{"commit":"` + sha + `"}`,
 			want:   "Run `git show " + sha + "`.",
 		},
-		{
-			name:   "enum and commit in shared inline code",
-			src:    "{{#shared}}\nUse `{{mode}}` at `{{commit}}`.\n{{/shared}}\n",
-			inputs: map[string]Field{"mode": schema.Inputs["mode"], "commit": schema.Inputs["commit"]},
-			vals:   `{"mode":"strict","commit":"` + sha + `"}`,
-			want:   "Use `strict` at `" + sha + "`.\n",
-		},
 	}
 	for _, tc := range okCases {
 		t.Run(tc.name, func(t *testing.T) {

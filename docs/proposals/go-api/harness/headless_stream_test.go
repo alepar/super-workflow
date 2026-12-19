@@ -721,10 +721,7 @@ func TestClaudeSeedLaunchRefusesEveryToolCall(t *testing.T) {
 	h := harness.HeadlessFor("claude")
 	want := []string{"--allowedTools", "Grep(//wf-seed-none/**)", "Glob(//wf-seed-none/**)"}
 	for _, writable := range []bool{false, true} {
-		argv := h.HeadlessArgv(harness.HeadlessSpawn{Seed: true, Writable: writable, Session: "s", StateDir: "/state", WF: "/bin/wf", Workspace: "/ws", SystemFile: "/state/ignored.system.md"})
-		if slices.Contains(argv, "--append-system-prompt-file") {
-			t.Errorf("writable %v: seed launch must not pass --append-system-prompt-file (forked copies inherit user turns, not CLI flags): %q", writable, argv)
-		}
+		argv := h.HeadlessArgv(harness.HeadlessSpawn{Seed: true, Writable: writable, Session: "s", StateDir: "/state", WF: "/bin/wf", Workspace: "/ws"})
 		mode, settings, input := "", "", ""
 		for i, a := range argv[:len(argv)-1] {
 			switch a {
@@ -750,49 +747,6 @@ func TestClaudeSeedLaunchRefusesEveryToolCall(t *testing.T) {
 		if mode != "dontAsk" || input != "stream-json" || !slices.Equal(argv[slices.Index(argv, "--allowedTools"):], want) {
 			t.Errorf("writable %v: the seed's launch: %q", writable, argv)
 		}
-	}
-	var texts []string
-	for _, line := range strings.Split(strings.TrimSpace(harness.HeadlessProfileFor("claude").Fork.SeedPrompt("SHARED")), "\n") {
-		var m struct {
-			Type    string
-			Message struct{ Role, Content string }
-		}
-		if err := json.Unmarshal([]byte(line), &m); err != nil || m.Type != "user" || m.Message.Role != "user" {
-			t.Fatalf("the seed's stdin line %q: %v", line, err)
-		}
-		texts = append(texts, m.Message.Content)
-	}
-	if len(texts) != 2 || !strings.HasPrefix(texts[0], "SHARED") || strings.Contains(texts[1], "SHARED") {
-		t.Errorf("the seed's two messages: %q", texts)
-	}
-}
-
-// A real seed's stream of two turns (claude 2.1.335, captured 2026-12-03
-// and cut down to the fields a reader may use) is accepted, with a hook of
-// the user's own running beside the seed's; without the seed's guard line
-// it is not.
-func TestClaudeSeedOKReadsARealStream(t *testing.T) {
-	const file = "testdata/seed/claude-ready.jsonl"
-	ok := harness.HeadlessProfileFor("claude").Fork.SeedOK
-	if !ok(file) {
-		t.Fatalf("%s is not accepted", file)
-	}
-	raw, err := os.ReadFile(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var kept []string
-	for _, line := range strings.SplitAfter(string(raw), "\n") {
-		if !strings.Contains(line, "wf-seed-guard") {
-			kept = append(kept, line)
-		}
-	}
-	unguarded := filepath.Join(t.TempDir(), "s.jsonl")
-	if err := os.WriteFile(unguarded, []byte(strings.Join(kept, "")), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if len(kept) != strings.Count(string(raw), "\n") || ok(unguarded) {
-		t.Errorf("a stream without the seed's guard is accepted (%d lines kept)", len(kept))
 	}
 }
 
@@ -834,13 +788,10 @@ func TestClaudeBridgePromptAndBridgeOK(t *testing.T) {
 	}
 }
 
-func TestCodexSeedAndBridgeVerification(t *testing.T) {
+func TestCodexBridgeVerification(t *testing.T) {
 	fork := harness.HeadlessProfileFor("codex").Fork
-	if fork == nil || fork.SeedPrompt == nil || fork.SeedOK == nil || fork.BridgePrompt == nil || fork.BridgeOK == nil {
-		t.Fatal("codex profile lacks Fork callbacks")
-	}
-	if !strings.HasPrefix(fork.SeedPrompt("SHARED"), "SHARED") || !strings.Contains(fork.SeedPrompt("SHARED"), "READY") {
-		t.Errorf("unexpected codex SeedPrompt: %q", fork.SeedPrompt("SHARED"))
+	if fork == nil || fork.BridgePrompt == nil || fork.BridgeOK == nil {
+		t.Fatal("codex profile lacks Fork bridge callbacks")
 	}
 	if !strings.Contains(fork.BridgePrompt(), "READY") {
 		t.Errorf("unexpected codex BridgePrompt: %q", fork.BridgePrompt())
@@ -861,8 +812,8 @@ func TestCodexSeedAndBridgeVerification(t *testing.T) {
 		topErr    = `{"type":"error","message":"boom"}`
 	)
 
-	if !fork.SeedOK(stream(t, started, turnStart, reason, msg, turnDone)) {
-		t.Fatal("valid 1-turn codex seed stream was rejected")
+	if !fork.BridgeOK(stream(t, started, turnStart, reason, msg, turnDone)) {
+		t.Fatal("valid 1-turn codex bridge stream was rejected")
 	}
 	if !fork.BridgeOK(stream(t, started, turnStart, msg, turnDone)) {
 		t.Fatal("valid 1-turn codex bridge stream was rejected")
@@ -882,8 +833,8 @@ func TestCodexSeedAndBridgeVerification(t *testing.T) {
 		"duplicate thread.started": {started, started, turnStart, msg, turnDone},
 	}
 	for name, lines := range rejects {
-		if fork.SeedOK(stream(t, lines...)) {
-			t.Errorf("%s was accepted by codexSeedOK", name)
+		if fork.BridgeOK(stream(t, lines...)) {
+			t.Errorf("%s was accepted by codexBridgeOK", name)
 		}
 	}
 
@@ -893,8 +844,8 @@ func TestCodexSeedAndBridgeVerification(t *testing.T) {
 	if err := os.WriteFile(trunc, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if fork.SeedOK(trunc) {
-		t.Error("truncated trailing line without newline was accepted by codexSeedOK")
+	if fork.BridgeOK(trunc) {
+		t.Error("truncated trailing line without newline was accepted by codexBridgeOK")
 	}
 }
 

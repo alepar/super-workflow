@@ -206,9 +206,8 @@ var wiScenarios = map[string]func(w *wiEnv){
 		w.vars["{claim}"], w.vars["{name}"] = in.Claim, in.Name
 	},
 	"headless-fresh": wiHeadlessFresh,
-	// A run whose one unit is a claude child with a shared prompt part,
-	// with fake CLIs on PATH.
-	"shared-claude": func(w *wiEnv) {
+	// A run whose unit is a claude child, with fake CLIs on PATH.
+	"bridge-claude": func(w *wiEnv) {
 		bin, err := os.Executable()
 		if err != nil {
 			w.t.Fatal(err)
@@ -223,8 +222,21 @@ var wiScenarios = map[string]func(w *wiEnv){
 		w.t.Setenv("PATH", fakes+string(os.PathListSeparator)+os.Getenv("PATH"))
 		w.t.Setenv("WF_TEST_FAKE_DIR", fakes)
 		w.t.Setenv("WF_TEST_FAKE_MODE", "exit-before")
-		w.cfg.Defs = append(w.cfg.Defs, wf.Registration{Def: spDef(w.t, "shared-claude", "claude")})
-		w.must("run", "shared-claude", "--workspace", w.ws, "--run-id", "w1", "--headless", "codex")
+		type bcAsk struct{}
+		type bcOut struct{ OK bool }
+		type bcDone struct{}
+		type bcStop struct{}
+		d := wf.New("bridge-claude")
+		a := wf.NewAgent[bcAsk, bcOut](d)
+		done := wf.NewTerminal[bcDone](d, wf.Success)
+		stop := wf.NewTerminal[bcStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+		a.Spec(wf.PromptText("Do the task."), wf.Retry[bcAsk](wf.Const(1), a.To(stop, "x")))
+		a.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed("claude")))
+		a.Then(a.To(done, "ok"))
+		w.cfg.Defs = append(w.cfg.Defs, wf.Registration{Def: d})
+		w.must("run", "bridge-claude", "--workspace", w.ws, "--run-id", "w1", "--headless", "codex")
 		wiChildrenExit(w)
 	},
 	"stopped": func(w *wiEnv) {
@@ -410,8 +422,7 @@ var wiProbes = map[string]wiProbe{
 	"drive --stagger":              {"ended", "drive w1 --stagger -1s", "drive w1"},
 	"drive --fork-min":             {"ended", "drive w1 --fork-min -1", "drive w1"},
 	"drive --single-shot":          {"headless-fresh", "drive w1 --poll 20ms --once --single-shot=false", "drive w1 --poll 20ms --once"},
-	"drive --system-file":          {"shared-claude", "drive w1 --poll 20ms --once --fork-min 0 --system-file=false", "drive w1 --poll 20ms --once --fork-min 0"},
-	"drive --seed-fork":            {"shared-claude", "drive w1 --poll 20ms --once --fork-min 1 --seed-fork=false", "drive w1 --poll 20ms --once --fork-min 1"},
+	"drive --seed-fork":            {"bridge-claude", "drive w1 --poll 20ms --once --fork-min 1 --seed-fork=false", "drive w1 --poll 20ms --once --fork-min 1"},
 	"drive --children":             {"ended", "drive w1 --children -1", "drive w1"},
 	"drive --json":                 {"ended", "drive w1 --json", "drive w1"},
 	"recover --class":              {"recovery", "recover w1 {name} give-up --class unavailable", "recover w1 {name} give-up"},

@@ -86,9 +86,6 @@ func assembleTemplate(n *node, t *checkedTemplate, section string, source prompt
 		}
 		return nil
 	}
-	for _, kind := range rendered.SharedSlots {
-		placed[kind] = true // filled where the shared part is delivered
-	}
 	for _, part := range rendered.Parts {
 		if part.Slot.Kind == 0 {
 			write(part.Text)
@@ -184,7 +181,7 @@ func templateArtifactBlock(artifacts []templateArtifact) string {
 }
 
 func (c *cycle) renderTypedTemplate(in *instance, n *node, submit string, target prompttmpl.Target, modelClass string) (string, map[string]string, []ObservedData, bool, error) {
-	full, _, originals, reads, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, modelClass, false, false)
+	full, _, originals, reads, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, modelClass, false)
 	return full, originals, reads, ok, err
 }
 
@@ -204,7 +201,7 @@ func forkedInputNames(k *agentKind) map[string]bool {
 	return out
 }
 
-func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, omitShared, forked bool) (string, string, map[string]string, []ObservedData, bool, error) {
+func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, forked bool) (string, string, map[string]string, []ObservedData, bool, error) {
 	k := n.kind.(*agentKind)
 	t, err := c.checkedTemplate(in, n)
 	if errors.Is(err, ErrDefChanged) {
@@ -308,22 +305,16 @@ func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit string, ta
 	preamble := c.promptPreamble(in, n)
 	fullText := preamble + rendered.Prompt
 	deliveredText := fullText
-	program := t.programs[section]
-	needOmit := omitShared && program != nil && program.HasShared()
 	forkedNames := forkedInputNames(k)
 	needForked := forked && len(forkedNames) > 0
-	if needOmit || needForked {
+	if needForked {
 		deliveredCtx := ctx
-		deliveredCtx.target.OmitShared = needOmit
-		deliveredSource := source
-		if needForked {
-			scDelivered := c.scopeWithPromptContext(in, modelClass, true)
-			deliveredSource = func(name string) (json.RawMessage, bool, error) {
-				if forkedNames[name] {
-					return scDelivered.templateInput(n, name)
-				}
-				return source(name)
+		scDelivered := c.scopeWithPromptContext(in, modelClass, true)
+		deliveredSource := func(name string) (json.RawMessage, bool, error) {
+			if forkedNames[name] {
+				return scDelivered.templateInput(n, name)
 			}
+			return source(name)
 		}
 		delivered, err := assembleTemplate(n, t, section, deliveredSource, deliveredCtx)
 		if errors.Is(err, ErrUnavailable) {

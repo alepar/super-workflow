@@ -1064,7 +1064,7 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 
 	t.Run("claude_and_codex_writable_fork_with_shared_inline_and_cost_delta", func(t *testing.T) {
 		assets := t.TempDir()
-		const tmpl = "{{#shared}}\nSHARED-IMPLEMENTER-SPEC\n\n{{@contract}}\n{{/shared}}\n\n{{#if FORKED}}\nFORKED-FIX\n{{else}}\nFRESH-IMPL\n{{/if}}\n\n{{@submission}}\n"
+		const tmpl = "SHARED-IMPLEMENTER-SPEC\n\n{{@contract}}\n\n{{#if FORKED}}\nFORKED-FIX\n{{else}}\nFRESH-IMPL\n{{/if}}\n\n{{@submission}}\n"
 		if err := os.WriteFile(filepath.Join(assets, "impl.tmpl.md"), []byte(tmpl), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -1135,18 +1135,17 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 			return proc, e, run
 		}
 
-		// Claude WritableFork == true: attempt 1 splits #shared to --append-system-prompt-file;
-		// attempt 2 forks attempt 1 at medium effort AND keeps #shared inline on stdin!
+		// Claude WritableFork == true: attempt 2 forks attempt 1 at medium effort with FORKED=true.
 		clProc, clEng, clRun := runWritable("claude", "codex")
 		s1 := argAfter(clProc.argvs[0], "--session-id")
-		if !slices.Contains(clProc.argvs[0], "--append-system-prompt-file") || argAfter(clProc.argvs[0], "--effort") != "low" {
+		if argAfter(clProc.argvs[0], "--effort") != "low" {
 			t.Fatalf("claude attempt 1 argv = %q", clProc.argvs[0])
 		}
 		if argAfter(clProc.argvs[1], "--resume") != s1 || !slices.Contains(clProc.argvs[1], "--fork-session") || argAfter(clProc.argvs[1], "--effort") != "medium" {
 			t.Fatalf("claude writable attempt 2 did not fork %s at medium: %q", s1, clProc.argvs[1])
 		}
-		if slices.Contains(clProc.argvs[1], "--append-system-prompt-file") || !strings.Contains(clProc.stdins[1], "SHARED-IMPLEMENTER-SPEC") || !strings.Contains(clProc.stdins[1], "FORKED-FIX") {
-			t.Fatalf("claude forked retry lost #shared or FORKED=true:\nargv=%q\nstdin=%s", clProc.argvs[1], clProc.stdins[1])
+		if !strings.Contains(clProc.stdins[1], "SHARED-IMPLEMENTER-SPEC") || !strings.Contains(clProc.stdins[1], "FORKED-FIX") {
+			t.Fatalf("claude forked retry lost spec or FORKED=true:\nargv=%q\nstdin=%s", clProc.argvs[1], clProc.stdins[1])
 		}
 		clUsage, err := clEng.Usage(clRun)
 		if err != nil {

@@ -943,6 +943,25 @@ func (p *seedInstantProc) State(HeadlessStartedData) HeadlessState { return Head
 func (p *seedInstantProc) Stop(HeadlessStartedData) error          { return nil }
 func (p *seedInstantProc) Sandboxed() string                       { return "" }
 
+type seedSplitProc struct {
+	scout     HeadlessProcess
+	rest      HeadlessProcess
+	scoutDone *bool
+}
+
+func (p *seedSplitProc) pick() HeadlessProcess {
+	if *p.scoutDone {
+		return p.rest
+	}
+	return p.scout
+}
+func (p *seedSplitProc) Start(argv, env []string, dir, in, out, errLog, meta string) (int, uint64, error) {
+	return p.pick().Start(argv, env, dir, in, out, errLog, meta)
+}
+func (p *seedSplitProc) State(h HeadlessStartedData) HeadlessState { return p.pick().State(h) }
+func (p *seedSplitProc) Stop(h HeadlessStartedData) error          { return p.pick().Stop(h) }
+func (p *seedSplitProc) Sandboxed() string                         { return p.pick().Sandboxed() }
+
 func TestSeedSharedLabelIntersectionAndUsageFolding(t *testing.T) {
 	type (
 		item        struct{ Key string }
@@ -962,7 +981,8 @@ func TestSeedSharedLabelIntersectionAndUsageFolding(t *testing.T) {
 		t.Fatalf("intersectSortedLabels disjoint = %v, want nil", got)
 	}
 
-	const seedTmpl = "{{#shared}}\n# Role\n\nYou review one lane of a change.\n\n{{@contract form=types}}\n{{/shared}}\nYour lane is {{lane}}.\n"
+	type scoutStep struct{}
+	const seedTmpl = "{{#if FORKED}}Your lane is {{lane}}.{{else}}Review lane {{lane}}.{{/if}}\n"
 	assets := t.TempDir()
 	if err := os.WriteFile(filepath.Join(assets, "lane.tmpl.md"), []byte(seedTmpl), 0o600); err != nil {
 		t.Fatal(err)
@@ -975,21 +995,27 @@ func TestSeedSharedLabelIntersectionAndUsageFolding(t *testing.T) {
 	Yield(okT, func(Ctx) ans { return ans{OK: true} })
 	stopT := NewTerminal[childStop](child, Stopped)
 	ca.Spec(
-		PromptTemplate("{assets}/lane.tmpl.md", Label("lane", Bound("lane", "security"))),
+		PromptTemplate("{assets}/lane.tmpl.md", Forked(), Label("lane", Bound("lane", "security"))),
 		Retry[childStep](Const(1), ca.To(stopT, "exhausted")),
 	)
 	toOK := ca.To(okT, "ok")
 	ca.Route(func(ans, Ctx) Edge[childStep] { return toOK }, toOK)
-	ca.Dispatch(ModelTier(TierTop), OnFamily(FamilyNamed("claude")))
+	ca.Dispatch(ModelTier(TierLight), OnFamily(FamilyNamed("claude")))
 	child.Assets(assets)
 
 	def := New("seed-usage").Labels("common-root")
+	scout := NewAgent[scoutStep, ans](def)
 	m := NewMap[mapStep, item, string, ans](def, FromValues(item{Key: "1"}, item{Key: "2"}), func(i item) string { return i.Key }, Typed[item, ans](child))
 	m.n.labels = []string{"map-lbl"}
 	done := NewTerminal[rootOK](def, Success)
 	stopped := NewTerminal[rootStopped](def, Stopped)
 	def.OnFailure(Blocked, stopped)
 	def.OnFailure(Unavailable, stopped)
+	scout.Spec(PromptText("Explore the repo."), Retry[scoutStep](Const(1), scout.To(stopped, "exhausted")))
+	toMap := scout.To(m, "to-map")
+	scout.Route(func(ans, Ctx) Edge[scoutStep] { return toMap }, toMap)
+	scout.Dispatch(ModelTier(TierTop), OnFamily(FamilyNamed("claude")))
+	m.Dispatch(ForkFrom(scout))
 	m.Join(AllOK(), m.To(done, "done"), m.To(stopped, "partial"))
 	def.Assets(assets)
 
@@ -1001,12 +1027,9 @@ func TestSeedSharedLabelIntersectionAndUsageFolding(t *testing.T) {
 	ws := t.TempDir()
 
 	seedStream := `{"type":"system","subtype":"hook_response","hook_event":"SessionStart","stderr":"wf-seed-guard\n","exit_code":0}` + "\n" +
-		`{"type":"system","subtype":"init","permissionMode":"dontAsk"}` + "\n" +
+		`{"type":"system","subtype":"init","permissionMode":"dontAsk","session_id":"scout-s"}` + "\n" +
 		`{"type":"assistant","message":{"content":[{"type":"text","text":"READY"}]}}` + "\n" +
-		`{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1,"usage":{"input_tokens":50,"cache_creation_input_tokens":500,"output_tokens":10}}` + "\n" +
-		`{"type":"system","subtype":"init","permissionMode":"dontAsk"}` + "\n" +
-		`{"type":"assistant","message":{"content":[{"type":"text","text":"READY"}]}}` + "\n" +
-		`{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1,"usage":{"input_tokens":10,"cache_creation_input_tokens":40,"output_tokens":5}}` + "\n"
+		`{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1,"usage":{"input_tokens":50,"cache_creation_input_tokens":500,"output_tokens":10}}` + "\n"
 
 	proc := &seedInstantProc{stream: seedStream}
 	e := NewEngine(FileJournal(stateDir), NewAdapters(), EngineOptions{
@@ -1028,6 +1051,16 @@ func TestSeedSharedLabelIntersectionAndUsageFolding(t *testing.T) {
 		t.Fatal(err)
 	}
 	co := Coordinator{Harness: "codex", Session: "s-seed", Program: true}
+	scoutIns, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(scoutIns) != 1 {
+		t.Fatalf("HandOutAs scout = %v, %v", scoutIns, err)
+	}
+	if _, err := e.SpawnWith(run, scoutIns[0].Claim, co, []string{"PATH=" + binDir}, SpawnOptions{SingleShot: true}); err != nil {
+		t.Fatalf("SpawnWith scout = %v", err)
+	}
+	if _, err := e.Done(run, scoutIns[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+		t.Fatalf("Done scout = %v", err)
+	}
 	ins, err := e.HandOutAs(run, 2, co)
 	if err != nil || len(ins) != 2 {
 		t.Fatalf("HandOutAs 2 = %v, %v", ins, err)
@@ -1064,11 +1097,8 @@ func TestSeedSharedLabelIntersectionAndUsageFolding(t *testing.T) {
 	// transitions to HeadlessDraining and exits asynchronously after SeedShared's
 	// first post-stop drain poll -> post-stop drain loop runs and Usage is harvested!
 	stateDir2 := t.TempDir()
+	scoutDone := false
 	timeoutProc := newUsageTestHeadlessProc()
-	timeoutProc.setAsyncStop(t, func(_ int, out string) {
-		_ = os.MkdirAll(filepath.Dir(out), 0o755)
-		_ = os.WriteFile(out, []byte(`{"type":"result","subtype":"error_during_execution","is_error":true,"usage":{"input_tokens":30,"cache_creation_input_tokens":70,"output_tokens":15}}`+"\n"), 0o600)
-	})
 	e2 := NewEngine(FileJournal(stateDir2), NewAdapters(), EngineOptions{
 		Defs:            []*Def{def},
 		RunID:           "seed-timeout",
@@ -1077,15 +1107,30 @@ func TestSeedSharedLabelIntersectionAndUsageFolding(t *testing.T) {
 		Harness:         "codex",
 		HandOutWindow:   4 * time.Second,
 		RunDir:          func(r RunID) string { return filepath.Join(stateDir2, "runs", string(r)) },
-		HeadlessProcess: timeoutProc,
+		HeadlessProcess: &seedSplitProc{scout: proc, rest: timeoutProc, scoutDone: &scoutDone},
 		HeadlessCheck: func(_, _ string, _ *HeadlessConfig, _ string) HarnessCheckedData {
 			return HarnessCheckedData{Available: true}
 		},
 	}).(*Engine)
+	timeoutProc.setAsyncStop(t, func(_ int, out string) {
+		_ = os.MkdirAll(filepath.Dir(out), 0o755)
+		_ = os.WriteFile(out, []byte(`{"type":"result","subtype":"error_during_execution","is_error":true,"usage":{"input_tokens":30,"cache_creation_input_tokens":70,"output_tokens":15}}`+"\n"), 0o600)
+	})
 	run2, err := e2.Run(def, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	scoutIns2, err := e2.HandOutAs(run2, 1, co)
+	if err != nil || len(scoutIns2) != 1 {
+		t.Fatalf("HandOutAs scout2 = %v, %v", scoutIns2, err)
+	}
+	if _, err := e2.SpawnWith(run2, scoutIns2[0].Claim, co, []string{"PATH=" + binDir}, SpawnOptions{SingleShot: true}); err != nil {
+		t.Fatalf("SpawnWith scout2 = %v", err)
+	}
+	if _, err := e2.Done(run2, scoutIns2[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+		t.Fatalf("Done scout2 = %v", err)
+	}
+	scoutDone = true
 	insT, err := e2.HandOutAs(run2, 2, co)
 	if err != nil || len(insT) != 2 {
 		t.Fatalf("HandOutAs timeout = %v, %v", insT, err)
@@ -1101,8 +1146,15 @@ func TestSeedSharedLabelIntersectionAndUsageFolding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(repT.Units) != 1 || repT.Units[0].State != "seed" || repT.Units[0].TotalTokens != 115 {
-		t.Fatalf("timed-out seed usage = %+v, want 1 seed row with 115 tokens", repT.Units)
+	var foundSeed *UnitUsageRow
+	for i := range repT.Units {
+		if repT.Units[i].State == "seed" {
+			foundSeed = &repT.Units[i]
+			break
+		}
+	}
+	if foundSeed == nil || foundSeed.TotalTokens != 115 {
+		t.Fatalf("timed-out seed usage = %+v, want seed row with 115 tokens", repT.Units)
 	}
 }
 

@@ -144,11 +144,9 @@ type RunDriver struct {
 	// for a seed session to be started for them first (Engine.SeedShared);
 	// 0 starts none.
 	ForkMin int
-	// NoSystemFile and NoUserTurn turn off the two other ways a child is
-	// given its whole prompt at its start (SpawnOptions): the shared part
-	// in a file apart, and the whole prompt on stdin. With both off and
-	// ForkMin 0, every child fetches its prompt.
-	NoSystemFile, NoUserTurn bool
+	// NoUserTurn leaves a child without a fork to fetch its prompt via wf
+	// prompt instead of receiving it on stdin.
+	NoUserTurn bool
 
 	seeds []string // the seed sessions this driver started
 
@@ -214,10 +212,9 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 	proc := e.headlessProcess()
 	spawnOpts := func() SpawnOptions {
 		return SpawnOptions{
-			SingleShot:   d.SingleShot,
-			Seeds:        d.seeds,
-			NoSystemFile: d.NoSystemFile,
-			NoUserTurn:   d.NoUserTurn,
+			SingleShot: d.SingleShot,
+			Seeds:      d.seeds,
+			NoUserTurn: d.NoUserTurn,
 		}
 	}
 	warmKeysFor := func(list []Instruction) map[string]warmKey {
@@ -299,7 +296,7 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 			return DriveGoing, err
 		case len(seeds) > 0:
 			if !d.JSON {
-				fmt.Fprintf(out, "seeded %d shared prompt part(s)\n", len(seeds))
+				fmt.Fprintf(out, "seeded %d bridge session(s)\n", len(seeds))
 			}
 		}
 	}
@@ -398,9 +395,8 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 type warmKind uint8
 
 const (
-	warmNone   warmKind = iota
-	warmShared          // #shared prompt prefix (system-file or inline SingleShot)
-	warmFork            // direct ForkFrom upstream session without a completed bridge
+	warmNone warmKind = iota
+	warmFork          // direct ForkFrom upstream session without a completed bridge
 )
 
 type warmKey struct {
@@ -429,10 +425,6 @@ func warmKeyOf(res SpawnResult) (warmKey, bool) {
 	switch {
 	case res.ForkOf != "":
 		kind, id = warmFork, res.ForkOf
-	case res.Shared != "":
-		kind, id = warmShared, res.Shared
-	case res.SharedPrefix != "":
-		kind, id = warmShared, res.SharedPrefix
 	default:
 		return warmKey{}, false
 	}
@@ -603,7 +595,7 @@ func (c *cli) driveRun(row Subcommand, stateDir string, run RunID, f *flags) int
 	if f.children < 0 || f.poll < 0 || f.stagger < 0 || f.forkMin < 0 {
 		return c.failf(exitUsage, "%s: --children, --poll, --stagger and --fork-min must be 0 or more", row.Name)
 	}
-	d := &RunDriver{Run: run, Coordinator: envCoordinator(c.env), Environ: os.Environ(), SingleShot: headlessGroupVerified, Out: c.stdout, JSON: f.json, Stagger: f.stagger, ForkMin: f.forkMin, NoSystemFile: !f.systemFile, NoUserTurn: !f.driveSingleShot}
+	d := &RunDriver{Run: run, Coordinator: envCoordinator(c.env), Environ: os.Environ(), SingleShot: headlessGroupVerified, Out: c.stdout, JSON: f.json, Stagger: f.stagger, ForkMin: f.forkMin, NoUserTurn: !f.driveSingleShot}
 	if !f.seedFork {
 		d.ForkMin = 0
 	}

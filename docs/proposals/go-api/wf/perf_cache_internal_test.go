@@ -6,13 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/foldcheck"
 )
 
@@ -190,89 +188,6 @@ func TestDefinitionHashCachesTemplateAndAssetDigests(t *testing.T) {
 	}
 	if want := hashView(Inspect(d)); h3 != want {
 		t.Fatalf("hash after asset edit = %s, Inspect hash = %s", h3, want)
-	}
-}
-
-func TestFetchPromptOmitSharedRendersOnce(t *testing.T) {
-	root := t.TempDir()
-	tmpl := "{{#shared}}\nSHARED RULES BLOCK\n{{/shared}}\n\nTask body for {{topic}}.\n"
-	if err := os.WriteFile(filepath.Join(root, "task.tmpl.md"), []byte(tmpl), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	d := New("omit-shared-once").Assets(root)
-	d.Param("topic")
-	a := NewAgent[pcStep, string](d)
-	done := NewTerminal[pcDone](d, Success)
-	a.Spec(
-		PromptTemplate("{assets}/task.tmpl.md", Label("topic", Bound("topic", "{topic}"))),
-		Retry(Const(1), a.To(done, "done")),
-	)
-	toDone := a.To(done, "finish")
-	a.Route(func(string, Ctx) Edge[pcStep] { return toDone }, toDone)
-
-	e := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
-		Defs:      []*Def{d},
-		Workspace: t.TempDir(),
-	}).(*Engine)
-	run, err := e.Run(d, map[string]string{"topic": "alpha"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ins, err := e.HandOut(run, 1)
-	if err != nil || len(ins) != 1 {
-		t.Fatalf("HandOut: %+v %v", ins, err)
-	}
-
-	// Warm cache: fetchPrompt(omitShared=true) and fetchPrompt(omitShared=false)
-	// should both perform 0 template reparses, and omitShared=true should omit
-	// the #shared block while preserving the full prompt's hashes.
-	var parses atomic.Int64
-	prevParse := onTemplateParseHook
-	onTemplateParseHook = func(name string) {
-		if name == "task.tmpl.md" {
-			parses.Add(1)
-		}
-	}
-	t.Cleanup(func() { onTemplateParseHook = prevParse })
-
-	var omitted PromptFetch
-	if err := e.withRun(run, func(c *cycle) error {
-		var err error
-		omitted, err = c.fetchPrompt(ins[0].Name, ins[0].Claim, harness.Caller{}, false, true, false)
-		return err
-	}); err != nil {
-		t.Fatalf("fetchPrompt(omitShared=true): %v", err)
-	}
-	if strings.Contains(omitted.Prompt, "SHARED RULES BLOCK") {
-		t.Fatalf("omitShared=true prompt still contained shared block:\n%s", omitted.Prompt)
-	}
-	if !strings.Contains(omitted.Prompt, "Task body for `alpha`.") {
-		t.Fatalf("omitShared=true prompt missing task body:\n%s", omitted.Prompt)
-	}
-	if parses.Load() != 0 {
-		t.Fatalf("warm fetchPrompt(omitShared=true) parsed template %d times, want 0", parses.Load())
-	}
-
-	var full PromptFetch
-	if err := e.withRun(run, func(c *cycle) error {
-		var err error
-		full, err = c.fetchPrompt(ins[0].Name, ins[0].Claim, harness.Caller{}, false, false, false)
-		return err
-	}); err != nil {
-		t.Fatalf("fetchPrompt(omitShared=false): %v", err)
-	}
-	if !strings.Contains(full.Prompt, "SHARED RULES BLOCK") {
-		t.Fatalf("omitShared=false prompt missing shared block:\n%s", full.Prompt)
-	}
-	if omitted.PromptHash != full.PromptHash {
-		t.Fatalf("PromptHash mismatch: omitShared=%s full=%s", omitted.PromptHash, full.PromptHash)
-	}
-	if omitted.PromptShapeHash != full.PromptShapeHash {
-		t.Fatalf("PromptShapeHash mismatch: omitShared=%s full=%s", omitted.PromptShapeHash, full.PromptShapeHash)
-	}
-	if parses.Load() != 0 {
-		t.Fatalf("warm fetchPrompt(omitShared=false) parsed template %d times, want 0", parses.Load())
 	}
 }
 

@@ -323,14 +323,14 @@ func (c *cycle) fetched(name string) bool {
 // prompter is implemented by the ops of a kind that renders a prompt at fetch
 // time (wf prompt).
 type prompter interface {
-	renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, omitShared, forked bool) (full, delivered string, inputs map[string]string, err error)
+	renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, forked bool) (full, delivered string, inputs map[string]string, err error)
 }
 
 // renderPrompt renders the state's prompt for a subagent that fetches it. A failed
 // render is journaled by render; the caller sees ErrRejected.
-func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, omitShared, forked bool) (string, string, map[string]string, error) {
+func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit string, target prompttmpl.Target, modelClass string, forked bool) (string, string, map[string]string, error) {
 	if o.a.k.prompt.template != nil {
-		full, delivered, inputs, _, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, modelClass, omitShared, forked)
+		full, delivered, inputs, _, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, modelClass, forked)
 		if err != nil {
 			return "", "", nil, err
 		}

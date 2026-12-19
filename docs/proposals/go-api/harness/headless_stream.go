@@ -655,17 +655,6 @@ func codexHeadlessRead(stdout string) HeadlessReading {
 	return r
 }
 
-// claudeSeedClose ends a seed session's first turn: the model has the
-// shared text and does nothing with it yet.
-const claudeSeedClose = "\nThe text above is shared context for a task that follows in a later message. Do nothing with it yet and call no tools: reply with exactly `READY` and nothing else.\n"
-
-// claudeSeedAgain is the seed's second turn. A copy does not read the
-// first turn of its seed from cache as the seed sent it (the CLI sends a
-// session's opening message differently when it replays it), but it does
-// read what the second turn's request cached: the opening message as
-// replayed, shared text included.
-const claudeSeedAgain = "Reply with exactly `READY` once more and nothing else. Call no tools."
-
 const claudeBridgeTurn = "Reply with exactly `READY` and nothing else. Call no tools."
 
 func claudeStreamUserTurns(turns ...string) string {
@@ -684,19 +673,6 @@ func claudeStreamUserTurns(turns ...string) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
-}
-
-// claudeSeedPrompt is the seed's stdin: its two turns as the user messages
-// of the CLI's stream-json input, one a line.
-//
-// #shared is sent in the first user turn rather than via
-// --append-system-prompt-file because Claude's --resume <seed> --fork-session
-// forks the persisted conversation transcript (user/assistant turns), not
-// per-invocation CLI flags. Placing #shared in the first turn ensures every
-// forked copy inherits it from the session transcript and reads the cached
-// prefix through the replayed first turn without passing a system-prompt file.
-func claudeSeedPrompt(shared string) string {
-	return claudeStreamUserTurns(shared+claudeSeedClose, claudeSeedAgain)
 }
 
 // claudeBridgePrompt is the 1-turn cross-model bridge stdin in stream-json
@@ -719,17 +695,8 @@ const claudeSeedGuard = "wf-seed-guard"
 const claudeSeedSettings = `{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"exit 2"}]}],` +
 	`"SessionStart":[{"hooks":[{"type":"command","command":"echo ` + claudeSeedGuard + ` >&2"}]}]}}`
 
-// claudeSeedOK: every line of the stream is an event; the session says it
-// ran in the mode that denies what is not allowed, and that the seed's own
-// session-start hook ran, so its tool-refusing hook was in force; no event
-// is a tool call or its result; and there are exactly two result events,
-// one for each message it was sent, each a success after one turn.
-func claudeSeedOK(stdout string) bool {
-	return claudeSeedStreamOK(stdout, 2)
-}
-
-// claudeBridgeOK verifies a 1-turn cross-model bridge launch under the same
-// dontAsk and PreToolUse/SessionStart hook guards as claudeSeedOK.
+// claudeBridgeOK verifies a 1-turn cross-model bridge launch under dontAsk
+// and PreToolUse/SessionStart hook guards.
 func claudeBridgeOK(stdout string) bool {
 	return claudeSeedStreamOK(stdout, 1)
 }
@@ -797,20 +764,16 @@ func claudeSeedStreamOK(stdout string, wantResults int) bool {
 	}
 }
 
-const codexSeedClose = "\nThe text above is shared context for a task that follows in a later message. Do nothing with it yet and do not call any tools or run any commands: reply with exactly `READY` and nothing else.\n"
-
 const codexBridgeTurn = "Reply with exactly `READY` and nothing else. Do not call any tools or run any commands."
-
-func codexSeedPrompt(shared string) string { return shared + codexSeedClose }
 
 func codexBridgePrompt() string { return codexBridgeTurn }
 
-// codexSeedOK verifies a 1-turn Codex seed or bridge JSONL stream: every
+// codexBridgeOK verifies a 1-turn Codex bridge JSONL stream: every
 // non-blank line is valid newline-terminated JSON, thread.started carried a
 // non-empty thread_id, no error or turn.failed event appeared, no item
 // outside agent_message or reasoning was emitted, and exactly one
 // turn.completed event closed the stream.
-func codexSeedOK(stdout string) bool {
+func codexBridgeOK(stdout string) bool {
 	file, err := os.Open(stdout)
 	if err != nil {
 		return false

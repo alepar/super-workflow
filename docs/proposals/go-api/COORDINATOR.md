@@ -620,24 +620,19 @@ on one thing only: the final event of the child's own event stream, parsed,
 says its CLI ended the turn normally. A reported limit, a failed turn, a
 stream that is missing, empty or cut short, a launch of your own
 (`--headless-cmd`) and every other recovery offer are left to a person. A
-spawn of a run that was stopped or has ended is refused. When a cold wave shares a cacheable prefix (a template's
-`#shared` block, whether delivered in a file apart or inline on stdin) or forks an upstream session directly (`ForkFrom` without a completed bridge) without a completed seed session, drive starts the first child and holds matching siblings until that child's stream emits its first response event or the child exits, capped at `--stagger` (default 5s, 0 for none), so siblings read the prefix from cache.
-Drive gives each child its prompt by the first of three ways its harness has:
-as a copy of a seed session that holds the shared part, with the shared part
-in a file apart, or whole on stdin. All three are on, and each is turned off by
-itself: `--seed-fork=false`, `--system-file=false`, `--single-shot=false`. A
-child none of them serves is started with the brief that tells it to fetch its
-prompt, as `spawn` without `--single-shot` does. Where the
-children's harness can copy a session (Claude, and Codex when the installed CLI supports `codex exec fork`; an older Codex CLI without `exec fork` falls back to fresh `codex exec` launches) and at least `--fork-min` units
-(default 3, where a seed starts to pay) of one
-hand-out share a part, drive first starts one seed session that is sent the part in its opening user turn (rather than `--append-system-prompt-file`, because Claude's `--resume <seed> --fork-session` and Codex's `codex exec fork` copy persisted conversation turns rather than per-invocation CLI flags) — on Claude followed by one short
-message more, replying one word to each (a copy reads from cache what the
-second request stored, not the first), and on Codex in one read-only turn whose `thread_id` is read from stdout — then starts each such child as a copy of it: the copies read the
-part from cache whenever they start, so there is no wait. When a state declares `ForkFrom` of an earlier agent state whose headless child ran in the same workspace, program, and login home, a single-shot first attempt forks that upstream session directly when model and effort match, or runs one 1-turn read-only bridge fork first when model or effort changes across at least `--fork-min` sibling units (falling back to a direct cross-model fork below `--fork-min`, or to a fresh session on harness/context mismatch or unsupported CLI version). On a verifier-driven retry or `SendBack`/`Reject` return, a single-shot launch instead forks the state's own prior cleanly-settled headless session directly with the escalated model or effort when compatible and `WritableFork` permits (taking precedence over `ForkFrom` and falling back cleanly to a fresh session if any check fails, if re-offered after a crash, or when disabled by `NoForkRetry` or `--fork-retries=false`). Units are counted
-together only when their children are launched alike: same part, harness,
-model, effort, workspace, program and login home. A unit whose child may
-change the workspace is never counted, and only a unit's first child is a
-copy: one started again gets the part in full. Each seed is launched to run
+spawn of a run that was stopped or has ended is refused. When a cold wave
+forks an upstream session directly (`ForkFrom` without a completed bridge),
+drive starts the first child and holds matching siblings until that child's
+stream emits its first response event or the child exits, capped at `--stagger`
+(default 5s, 0 for none), so siblings read the prefix from cache.
+Drive gives each child its prompt on stdin (`--single-shot`, on by default; turn off with
+`--single-shot=false`), and seeds 1-turn cross-model/cross-effort `ForkFrom` bridges
+when `--seed-fork` is on (default true; turn off with `--seed-fork=false`). A
+child launched without `--single-shot` is started with the brief that tells it to fetch its
+prompt, as `spawn` without `--single-shot` does. When a state declares `ForkFrom` of an earlier agent state whose headless child ran in the same workspace, program, and login home, a single-shot first attempt forks that upstream session directly when model and effort match, or runs one 1-turn read-only bridge fork first when model or effort changes across at least `--fork-min` (default 3) sibling units (falling back to a direct cross-model fork below `--fork-min`, or to a fresh session on harness/context mismatch or unsupported CLI version). On a verifier-driven retry or `SendBack`/`Reject` return, a single-shot launch instead forks the state's own prior cleanly-settled headless session directly with the escalated model or effort when compatible and `WritableFork` permits (taking precedence over `ForkFrom` and falling back cleanly to a fresh session if any check fails, if re-offered after a crash, or when disabled by `NoForkRetry` or `--fork-retries=false`). Units are counted
+together for bridge seeding only when their children are launched alike: same upstream session, harness,
+model, effort, workspace, program and login home. Only a unit's first child is a
+bridge copy: one started again gets the prompt in full. Each bridge seed is launched to run
 no tool, verified from its stdout stream before any child copies it. On Claude, the seed launch allows no tool (it names the two search tools a copy's
 allow list adds, for a path that does not exist, because both must send the
 same tools for the copies to read from cache), and its own hook refuses every
