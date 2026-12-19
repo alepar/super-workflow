@@ -1,0 +1,1442 @@
+package wf
+
+import (
+	"cmp"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
+	"slices"
+	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+)
+
+// foldedUnitUsage is the pure journal-folded usage state of one retired/held
+// agent attempt or completed prompt-cache seed session.
+type foldedUnitUsage struct {
+	Unit            string
+	Instance        string
+	State           string
+	Labels          []string
+	Usage           harness.Usage
+	CumulativeUsage *harness.Usage `json:",omitempty"`
+	HasUsage        bool
+	HeadlessFinal   bool
+	EndedAt         time.Time
+}
+
+// coordUsageSpan is the pure journal-folded baseline/final state of one
+// non-program driving interval of a named coordinator session.
+type coordUsageSpan struct {
+	Session       string
+	Harness       string
+	Root          string
+	Baseline      harness.Usage
+	BaselineKnown bool
+	Final         harness.Usage
+	FinalKnown    bool
+	UpdatedAt     time.Time
+}
+
+func (st *runState) activeCoord() *coordUsageSpan {
+	if st == nil || st.activeCoordSpan <= 0 || st.activeCoordSpan > len(st.coordSpans) {
+		return nil
+	}
+	return &st.coordSpans[st.activeCoordSpan-1]
+}
+
+// readHeadlessStreamHook observes headless stream reads in tests; nil in production.
+var readHeadlessStreamHook func(harnessName, out string)
+
+func readHeadlessStream(harnessName, out string) harness.HeadlessReading {
+	if h := readHeadlessStreamHook; h != nil {
+		h(harnessName, out)
+	}
+	return harness.HeadlessProfileFor(harnessName).ReadStream(out)
+}
+
+// normalizeHeadlessUsage converts a parsed HeadlessReading into a normalized
+// harness.Usage (falling back to token-only readings when Usage is zero) and
+// fills default harness and model names. ok is true iff r carries stream usage.
+func normalizeHeadlessUsage(r harness.HeadlessReading, defaultHarness, defaultModel string) (harness.Usage, bool) {
+	var u harness.Usage
+	switch {
+	case !r.Usage.IsZero():
+		u = r.Usage
+	case r.Tokens > 0:
+		u = harness.Usage{TotalTokens: int64(r.Tokens), UnpricedTurns: 1}
+	default:
+		return harness.Usage{}, false
+	}
+	u.Harness = cmp.Or(u.Harness, normalizeHarness(defaultHarness))
+	u.Model = cmp.Or(u.Model, defaultModel)
+	return u, true
+}
+
+// normalizeForkedHeadlessUsage computes both the per-unit delta usage and the
+// raw cumulative lineage usage for a headless reading. For harnesses whose
+// forked streams report cumulative lineage counters or cumulative session cost
+// (HeadlessFork.CumulativeForkTokens / CumulativeForkCost), baseline is
+// subtracted from delta and clamped at zero on rollover.
+func normalizeForkedHeadlessUsage(r harness.HeadlessReading, defaultHarness, defaultModel, forkOf string, baseline *harness.Usage) (delta, raw harness.Usage, ok bool) {
+	raw, ok = normalizeHeadlessUsage(r, defaultHarness, defaultModel)
+	if !ok {
+		return harness.Usage{}, harness.Usage{}, false
+	}
+	delta = raw
+	if forkOf == "" || baseline == nil {
+		return delta, raw, true
+	}
+	fork := harness.HeadlessProfileFor(delta.Harness).Fork
+	if fork == nil {
+		return delta, raw, true
+	}
+	if fork.CumulativeForkTokens {
+		sub := func(a, b int64) int64 {
+			if a <= b {
+				return 0
+			}
+			return a - b
+		}
+		delta.InputTokens = sub(raw.InputTokens, baseline.InputTokens)
+		delta.OutputTokens = sub(raw.OutputTokens, baseline.OutputTokens)
+		delta.CacheReadTokens = sub(raw.CacheReadTokens, baseline.CacheReadTokens)
+		delta.CacheWriteTokens = sub(raw.CacheWriteTokens, baseline.CacheWriteTokens)
+		delta.ReasoningTokens = sub(raw.ReasoningTokens, baseline.ReasoningTokens)
+		delta.TotalTokens = sub(raw.TotalTokens, baseline.TotalTokens)
+	}
+	if fork.CumulativeForkCost && baseline.CostUSD > 0 {
+		if r.CumulativeCost {
+			if raw.CostUSD < baseline.CostUSD {
+				delta.CostUSD = 0
+				delta.CostReported = false
+			} else {
+				d := raw.CostUSD - baseline.CostUSD
+				if d < 1e-12 {
+					d = 0
+				}
+				delta.CostUSD = d
+			}
+		} else if raw.CostReported {
+			raw.CostUSD += baseline.CostUSD
+		}
+	}
+	return delta, raw, true
+}
+
+// isHeadlessFinal reports whether name's retired headless stream usage has been
+// finalized in st.usageUnits.
+func (st *runState) isHeadlessFinal(name string) bool {
+	return st != nil && st.usageUnits[name].HeadlessFinal
+}
+
+func (st *runState) headlessConfig() *HeadlessConfig {
+	if st == nil || st.started == nil {
+		return nil
+	}
+	return st.started.Headless
+}
+
+func hasCoordinatorTelemetry(harnessName string) bool {
+	h := normalizeHarness(harnessName)
+	if h == "" {
+		return false
+	}
+	_, ok := harness.For(h).(harness.Telemetry)
+	return ok
+}
+
+// hasReadableHeadlessStream reports whether hs writes a harness-owned stdout
+// stream that wf can parse (non-empty Out and no user --headless-cmd override).
+func (st *runState) hasReadableHeadlessStream(hs HeadlessStartedData) bool {
+	return hs.Out != "" && st.headlessConfig().customCmd(hs.Harness) == nil
+}
+
+// eachUnfinalizedHeadless calls fn in deterministic unit-name order for each
+// retired headless launch with a readable stream that is not yet finalized.
+// Returning false from fn stops iteration early.
+func (st *runState) eachUnfinalizedHeadless(fn func(name string, hs HeadlessStartedData) bool) {
+	if st == nil || len(st.retiredHeadless) == 0 {
+		return
+	}
+	for _, name := range slices.Sorted(maps.Keys(st.retiredHeadless)) {
+		if st.isHeadlessFinal(name) {
+			continue
+		}
+		hs, ok := st.retiredHeadless[name]
+		if !ok || !st.hasReadableHeadlessStream(hs) {
+			continue
+		}
+		if !fn(name, hs) {
+			return
+		}
+	}
+}
+
+// unitSpawnModel returns the fallback model recorded on u's bound or latest
+// offered hand-out, else on in's open instruction, or "" when none was set.
+func (st *runState) unitSpawnModel(in *instance, u *unit) string {
+	if u != nil {
+		if u.Bound != "" {
+			if o, ok := u.Origins[u.Bound]; ok && o.Spawn != nil && o.Spawn.Model != "" {
+				return o.Spawn.Model
+			}
+		}
+		if len(u.Offered) > 0 {
+			if o, ok := u.Origins[u.Offered[len(u.Offered)-1]]; ok && o.Spawn != nil && o.Spawn.Model != "" {
+				return o.Spawn.Model
+			}
+		}
+	}
+	if in != nil && in.Issued != nil && in.Issued.Dispatch.Model != "" {
+		return in.Issued.Dispatch.Model
+	}
+	return ""
+}
+
+// usageUnitHarness returns the normalized harness that ran u.
+func (st *runState) usageUnitHarness(u *unit) string {
+	if u == nil {
+		return ""
+	}
+	if u.ChildHarness != "" {
+		return normalizeHarness(u.ChildHarness)
+	}
+	if u.Claim != nil && u.Claim.Harness != "" {
+		return normalizeHarness(u.Claim.Harness)
+	}
+	return st.unitHarness(u)
+}
+
+// pinnedUnitIdentity resolves name's pinned (instance, graph state, effective
+// labels), preserving any already-folded identity so post-settlement metadata
+// updates never read a transitioned in.Cur.
+func (st *runState) pinnedUnitIdentity(in *instance, name, fallbackState string) (instID, state string, labels []string) {
+	if prev, ok := st.usageUnits[name]; ok {
+		return prev.Instance, prev.State, prev.Labels
+	}
+	if ref, ok := st.names[name]; ok {
+		instID, state = ref.Instance, ref.State
+		inst := st.insts[instID]
+		if inst != nil && inst.def != nil && inst.def.find(state) == nil && fallbackState != "" && inst.def.find(fallbackState) != nil {
+			state = fallbackState
+		}
+		return instID, state, st.effectiveLabels(inst, state)
+	}
+	if in != nil {
+		instID = in.ID
+		state = cmp.Or(fallbackState, in.Cur)
+	} else {
+		state = fallbackState
+	}
+	return instID, state, st.effectiveLabels(st.insts[instID], state)
+}
+
+// headlessStreamPresent reports whether hs's output file exists on disk (as
+// every real supervised launch creates before starting its child) or hs never
+// recorded a started pid (an abandoned pending launch).
+func headlessStreamPresent(hs HeadlessStartedData) bool {
+	if hs.Pid == 0 {
+		return true
+	}
+	if hs.Out == "" {
+		return false
+	}
+	_, err := os.Stat(hs.Out)
+	return err == nil
+}
+
+// captureUnitUsage harvests transcript or headless stream usage for a claimed
+// (or held) non-wave unit at retirement or hold.
+func (c *cycle) captureUnitUsage(in *instance, u *unit, explicitTokens int, entersEndedUnits bool) *UnitUsageSnapshot {
+	if c == nil || c.st == nil || u == nil || u.Name == "" || u.Claim == nil || u.waveClaim() {
+		return nil
+	}
+	if !u.State.claimed() && u.State != UnitHeld {
+		return nil
+	}
+	fallbackState := ""
+	if in != nil {
+		fallbackState = in.Cur
+	}
+	instID, stateName, labels := c.st.pinnedUnitIdentity(in, u.Name, fallbackState)
+	unitHarness := c.st.usageUnitHarness(u)
+	fallbackModel := c.st.unitSpawnModel(in, u)
+	tokens := max(explicitTokens, c.st.unitTokens[u.Name])
+
+	var usage harness.Usage
+	var cumulativeUsage *harness.Usage
+	var hasUsage, headlessFinal bool
+
+	if hs := headlessOf(u); hs != nil {
+		unitHarness = cmp.Or(normalizeHarness(hs.Harness), unitHarness)
+		fallbackModel = cmp.Or(fallbackModel, hs.Model)
+		readable := c.st.hasReadableHeadlessStream(*hs)
+		// Poll exit state before reading hs.Out so HeadlessExited happens-before
+		// the stream read and captureUnitUsage never seals HeadlessFinal=true
+		// from a pre-exit empty or partial stream.
+		exited := readable && !c.headlessInert() && pollRetiredHeadlessState(c.e.headlessProcess(), *hs) == HeadlessExited
+		var r harness.HeadlessReading
+		if !c.e.recordedReplay && readable {
+			r = readHeadlessStream(hs.Harness, hs.Out)
+		}
+		deltaTokens := 0
+		if streamUsage, rawUsage, ok := normalizeForkedHeadlessUsage(r, unitHarness, fallbackModel, hs.ForkOf, hs.ForkBaseline); ok {
+			usage = streamUsage
+			rawCopy := rawUsage
+			cumulativeUsage = &rawCopy
+			hasUsage = true
+			if streamUsage.TotalTokens > 0 {
+				deltaTokens = int(streamUsage.TotalTokens)
+			}
+		} else {
+			if tokens > 0 {
+				usage = harness.Usage{TotalTokens: int64(tokens), UnpricedTurns: 1}
+				hasUsage = true
+			}
+			usage.Harness = unitHarness
+			usage.Model = fallbackModel
+		}
+		if !readable {
+			headlessFinal = true
+		} else {
+			hasStreamUsage := !r.Usage.IsZero() || r.Tokens > 0
+			needsBudgetHarvest := entersEndedUnits && tokens == 0 && deltaTokens > 0
+			needsSessionHarvest := entersEndedUnits && hs.Session == "" && u.Claim.Agent == "" && r.Session != ""
+			headlessFinal = exited && (hasStreamUsage || headlessStreamPresent(*hs)) && !needsBudgetHarvest && !needsSessionHarvest
+		}
+	} else {
+		var readOK bool
+		if !c.e.recordedReplay && u.Claim.Transcript != "" {
+			usage, readOK = harness.ReadUsage(harness.For(unitHarness), u.Claim.Transcript)
+		}
+		switch {
+		case readOK:
+			hasUsage = true
+		case tokens > 0:
+			usage = harness.Usage{TotalTokens: int64(tokens), UnpricedTurns: 1}
+			hasUsage = true
+		}
+		usage.Harness = cmp.Or(usage.Harness, unitHarness)
+		usage.Model = cmp.Or(usage.Model, fallbackModel)
+	}
+
+	return &UnitUsageSnapshot{
+		Unit:            u.Name,
+		Instance:        instID,
+		State:           stateName,
+		Labels:          labels,
+		Usage:           usage,
+		CumulativeUsage: cumulativeUsage,
+		HasUsage:        hasUsage,
+		HeadlessFinal:   headlessFinal,
+	}
+}
+
+// captureEndedTranscriptUsage harvests transcript usage when a late StartedNote
+// attaches a transcript path to an already-ended native unit lacking rich
+// transcript telemetry.
+func (c *cycle) captureEndedTranscriptUsage(name string, end endedUnit, merged unitClaim) *UnitUsageSnapshot {
+	if c == nil || c.e.recordedReplay || merged.Transcript == "" || end.Headless != nil {
+		return nil
+	}
+	existing, hasExisting := c.st.usageUnits[name]
+	if end.Claim.Transcript != "" && hasExisting && existing.HasUsage {
+		return nil
+	}
+	unitHarness := cmp.Or(normalizeHarness(merged.Harness), existing.Usage.Harness, c.st.segmentHarness(len(c.st.segments)-1))
+	uRead, ok := harness.ReadUsage(harness.For(unitHarness), merged.Transcript)
+	if !ok {
+		return nil
+	}
+	instID, stateName, labels := c.st.pinnedUnitIdentity(nil, name, "")
+	uRead.Harness = cmp.Or(uRead.Harness, unitHarness)
+	uRead.Model = cmp.Or(uRead.Model, existing.Usage.Model)
+	return &UnitUsageSnapshot{
+		Unit:     name,
+		Instance: instID,
+		State:    stateName,
+		Labels:   labels,
+		Usage:    uRead,
+		HasUsage: true,
+	}
+}
+
+// captureAttachedTokenUsage builds a fallback token-only UnitUsageSnapshot for
+// Engine.AttachUsage only when the ended unit has no existing usage reading.
+func (c *cycle) captureAttachedTokenUsage(name string, end endedUnit, tokens int) *UnitUsageSnapshot {
+	if c == nil || c.st == nil {
+		return nil
+	}
+	existing, hasExisting := c.st.usageUnits[name]
+	if hasExisting && existing.HasUsage {
+		return nil
+	}
+	instID, stateName, labels := c.st.pinnedUnitIdentity(nil, name, "")
+	unitHarness := cmp.Or(existing.Usage.Harness, normalizeHarness(end.Claim.Harness), c.st.segmentHarness(len(c.st.segments)-1))
+	var unpriced int64
+	if tokens > 0 {
+		unpriced = 1
+	}
+	return &UnitUsageSnapshot{
+		Unit:     name,
+		Instance: instID,
+		State:    stateName,
+		Labels:   labels,
+		Usage: harness.Usage{
+			TotalTokens:   int64(tokens),
+			UnpricedTurns: unpriced,
+			Harness:       unitHarness,
+			Model:         existing.Usage.Model,
+		},
+		HasUsage: tokens > 0,
+	}
+}
+
+// buildFinalHeadlessSnapshot builds the post-exit finalized UnitUsageSnapshot
+// for a retired headless launch.
+func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, r harness.HeadlessReading) UnitUsageSnapshot {
+	existing := c.st.usageUnits[name]
+	instID, stateName, labels := c.st.pinnedUnitIdentity(nil, name, "")
+	defaultHarness := cmp.Or(normalizeHarness(hs.Harness), existing.Usage.Harness)
+	defaultModel := cmp.Or(existing.Usage.Model, hs.Model)
+	usage, rawUsage, hasUsage := normalizeForkedHeadlessUsage(r, defaultHarness, defaultModel, hs.ForkOf, hs.ForkBaseline)
+	var cumulativeUsage *harness.Usage
+	if hasUsage {
+		rawCopy := rawUsage
+		cumulativeUsage = &rawCopy
+	} else {
+		cumulativeUsage = existing.CumulativeUsage
+		switch {
+		case existing.HasUsage:
+			usage = existing.Usage
+			usage.Harness = cmp.Or(usage.Harness, defaultHarness)
+			hasUsage = true
+		case c.st.unitTokens[name] > 0:
+			usage = harness.Usage{
+				TotalTokens:   int64(c.st.unitTokens[name]),
+				UnpricedTurns: 1,
+				Harness:       defaultHarness,
+				Model:         defaultModel,
+			}
+			hasUsage = true
+		default:
+			usage = existing.Usage
+			usage.Harness = cmp.Or(usage.Harness, defaultHarness)
+		}
+	}
+	return UnitUsageSnapshot{
+		Unit:            name,
+		Instance:        instID,
+		State:           stateName,
+		Labels:          labels,
+		Usage:           usage,
+		CumulativeUsage: cumulativeUsage,
+		HasUsage:        hasUsage,
+		HeadlessFinal:   true,
+	}
+}
+
+// readCoordinatorUsage resolves and reads a coordinator session transcript via
+// the harness adapter's Telemetry + ReadUsage capabilities.
+func (e *Engine) readCoordinatorUsage(harnessName, root, session string) (harness.Usage, bool) {
+	if e == nil || e.recordedReplay || session == "" {
+		return harness.Usage{}, false
+	}
+	h := normalizeHarness(harnessName)
+	if h == "" {
+		return harness.Usage{}, false
+	}
+	a := harness.For(h)
+	tel, ok := a.(harness.Telemetry)
+	if !ok {
+		return harness.Usage{}, false
+	}
+	path := tel.CoordinatorTranscript(root, session)
+	if path == "" {
+		return harness.Usage{}, false
+	}
+	u, ok := harness.ReadUsage(a, path)
+	if !ok {
+		return harness.Usage{}, false
+	}
+	u.Harness = cmp.Or(u.Harness, h)
+	return u, true
+}
+
+// readCoordinatorBaseline reads a coordinator session's baseline usage at bind.
+// It returns (usage, true) when the transcript is readable, or (zero, true)
+// when the adapter resolves a transcript path that is positively confirmed to
+// be a brand-new empty session (does not exist yet or is a readable 0-byte
+// regular file). When no path resolves, the path cannot be opened/stat'd, or a
+// non-empty file yields no usage, it returns (zero, false) so the span stays
+// BaselineKnown=false.
+func (e *Engine) readCoordinatorBaseline(harnessName, root, session string) (harness.Usage, bool) {
+	if e == nil || e.recordedReplay || session == "" {
+		return harness.Usage{}, false
+	}
+	h := normalizeHarness(harnessName)
+	if h == "" {
+		return harness.Usage{}, false
+	}
+	a := harness.For(h)
+	tel, ok := a.(harness.Telemetry)
+	if !ok {
+		return harness.Usage{}, false
+	}
+	path := tel.CoordinatorTranscript(root, session)
+	if path == "" {
+		return harness.Usage{}, false
+	}
+	if u, ok := harness.ReadUsage(a, path); ok {
+		u.Harness = cmp.Or(u.Harness, h)
+		return u, true
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return harness.Usage{Harness: h}, true
+		}
+		return harness.Usage{}, false
+	}
+	info, statErr := f.Stat()
+	_ = f.Close()
+	if statErr == nil && !info.IsDir() && info.Size() == 0 {
+		return harness.Usage{Harness: h}, true
+	}
+	return harness.Usage{}, false
+}
+
+// coordinatorRecordData builds a JournalCoordinator payload, snapshotting any
+// superseded open coordinator span's final reading before checking co.Program
+// and capturing co's baseline when opening a new non-program span.
+func (c *cycle) coordinatorRecordData(co Coordinator, segStart int64, sm *SegmentModels) CoordinatorData {
+	d := CoordinatorData{
+		Harness:      co.Harness,
+		Session:      co.Session,
+		Root:         co.Root,
+		SegmentStart: segStart,
+		Models:       sm,
+		Program:      co.Program,
+	}
+	if c.st.ended || c.dry {
+		return d
+	}
+	prev := c.st.activeCoord()
+	if prev != nil && (co.Program || co.Session == "" || co.Session != prev.Session) && !prev.FinalKnown {
+		if u, ok := c.e.readCoordinatorUsage(prev.Harness, prev.Root, prev.Session); ok {
+			d.PrevFinal = &CoordinatorUsageSnapshot{
+				Harness: prev.Harness,
+				Session: prev.Session,
+				Root:    prev.Root,
+				Usage:   u,
+				Known:   true,
+			}
+		}
+	}
+	if co.Program || co.Session == "" {
+		return d
+	}
+	h := normalizeHarness(co.Harness)
+	if prev == nil || prev.Session != co.Session {
+		if u, ok := c.e.readCoordinatorBaseline(h, co.Root, co.Session); ok {
+			d.Baseline = &CoordinatorUsageSnapshot{
+				Harness: h,
+				Session: co.Session,
+				Root:    co.Root,
+				Usage:   u,
+				Known:   true,
+			}
+		}
+	}
+	return d
+}
+
+// captureCoordinatorFinal snapshots the open driving coordinator span at root
+// JournalRunEnded using its stored per-span Root.
+func (c *cycle) captureCoordinatorFinal() *CoordinatorUsageSnapshot {
+	if c == nil || c.dry || c.e.recordedReplay {
+		return nil
+	}
+	cur := c.st.activeCoord()
+	if cur == nil || cur.Session == "" || cur.FinalKnown {
+		return nil
+	}
+	u, ok := c.e.readCoordinatorUsage(cur.Harness, cur.Root, cur.Session)
+	if !ok {
+		return nil
+	}
+	return &CoordinatorUsageSnapshot{
+		Harness: cur.Harness,
+		Session: cur.Session,
+		Root:    cur.Root,
+		Usage:   u,
+		Known:   true,
+	}
+}
+
+// recordUnitUsage folds snap into st.usageUnits, preserving pinned (Instance,
+// State, Labels) across post-settlement updates.
+func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preserveEndedAt bool) {
+	if snap.Unit == "" {
+		return
+	}
+	if st.usageUnits == nil {
+		st.usageUnits = map[string]foldedUnitUsage{}
+	}
+	prev, exists := st.usageUnits[snap.Unit]
+	instID, stateName, labels := snap.Instance, snap.State, canonicalLabels(snap.Labels)
+	if exists {
+		instID, stateName, labels = prev.Instance, prev.State, prev.Labels
+	} else {
+		st.usageOrder = append(st.usageOrder, snap.Unit)
+	}
+	endedAt := at
+	if preserveEndedAt && exists && !prev.EndedAt.IsZero() {
+		endedAt = prev.EndedAt
+	}
+	headlessFinal := snap.HeadlessFinal || (exists && prev.HeadlessFinal)
+	if headlessFinal && st.retiredHeadless != nil {
+		delete(st.retiredHeadless, snap.Unit)
+		if len(st.retiredHeadless) == 0 {
+			st.retiredHeadless = nil
+		}
+	}
+	usage := snap.Usage
+	cum := snap.CumulativeUsage
+	if exists {
+		usage.Harness = cmp.Or(usage.Harness, prev.Usage.Harness)
+		usage.Model = cmp.Or(usage.Model, prev.Usage.Model)
+		if cum == nil {
+			cum = prev.CumulativeUsage
+		}
+	}
+	if cum != nil {
+		cumCopy := *cum
+		cumCopy.Harness = cmp.Or(cumCopy.Harness, usage.Harness)
+		cumCopy.Model = cmp.Or(cumCopy.Model, usage.Model)
+		cum = &cumCopy
+	}
+	st.usageUnits[snap.Unit] = foldedUnitUsage{
+		Unit:            snap.Unit,
+		Instance:        instID,
+		State:           stateName,
+		Labels:          labels,
+		Usage:           usage,
+		CumulativeUsage: cum,
+		HasUsage:        snap.HasUsage || (exists && prev.HasUsage && usage.HasTokens()),
+		HeadlessFinal:   headlessFinal,
+		EndedAt:         endedAt,
+	}
+}
+
+// recordLegacyUnitUsage synthesizes foldedUnitUsage for pre-feature journal
+// records that carry no UnitUsage snapshot.
+func (st *runState) recordLegacyUnitUsage(in *instance, u *unit, fallbackState string, at time.Time) {
+	if u == nil || u.Name == "" || u.Claim == nil || u.waveClaim() || (!u.State.claimed() && u.State != UnitHeld) {
+		return
+	}
+	instID, stateName, labels := st.pinnedUnitIdentity(in, u.Name, fallbackState)
+	tokens := st.unitTokens[u.Name]
+	var unpriced int64
+	if tokens > 0 {
+		unpriced = 1
+	}
+	st.recordUnitUsage(UnitUsageSnapshot{
+		Unit:     u.Name,
+		Instance: instID,
+		State:    stateName,
+		Labels:   labels,
+		Usage: harness.Usage{
+			TotalTokens:   int64(tokens),
+			UnpricedTurns: unpriced,
+			Harness:       st.usageUnitHarness(u),
+			Model:         st.unitSpawnModel(in, u),
+		},
+		HasUsage: tokens > 0,
+	}, at, false)
+}
+
+// updateLegacyAttachedTokens applies a legacy MetadataAttachedData.Tokens
+// reading onto a synthesized legacy unit entry that still lacks usage.
+func (st *runState) updateLegacyAttachedTokens(name string) {
+	prev, ok := st.usageUnits[name]
+	if !ok || prev.HasUsage {
+		return
+	}
+	tokens := st.unitTokens[name]
+	if tokens <= 0 {
+		return
+	}
+	prev.Usage.TotalTokens = int64(tokens)
+	prev.Usage.UnpricedTurns = 1
+	prev.HasUsage = true
+	st.usageUnits[name] = prev
+}
+
+// recordRetiredHeadless tracks a retired claimed headless launch so post-exit
+// stream harvesting can finalize it even when retired via loss or withdrawal.
+func (st *runState) recordRetiredHeadless(u *unit) {
+	if u == nil || u.Name == "" || u.Claim == nil || u.waveClaim() || (!u.State.claimed() && u.State != UnitHeld) {
+		return
+	}
+	if st.isHeadlessFinal(u.Name) {
+		return
+	}
+	hs := headlessOf(u)
+	if hs == nil {
+		return
+	}
+	if st.retiredHeadless == nil {
+		st.retiredHeadless = map[string]HeadlessStartedData{}
+	}
+	st.retiredHeadless[u.Name] = *hs
+}
+
+// foldHeadlessSeedUsage folds a completed non-reserved prompt-cache seed record
+// with harvested stream usage into st.usageUnits as "seed:<session>".
+func (st *runState) foldHeadlessSeedUsage(d HeadlessSeedData, at time.Time) {
+	if d.Reserved || d.Session == "" || d.Usage == nil {
+		return
+	}
+	u := *d.Usage
+	u.Harness = cmp.Or(u.Harness, normalizeHarness(d.Harness))
+	u.Model = cmp.Or(u.Model, d.Model)
+	cum := d.CumulativeUsage
+	if cum == nil && d.ForkOf == "" {
+		uCopy := u
+		cum = &uCopy
+	}
+	st.recordUnitUsage(UnitUsageSnapshot{
+		Unit:            "seed:" + d.Session,
+		Instance:        "",
+		State:           "seed",
+		Labels:          canonicalLabels(d.Labels),
+		Usage:           u,
+		CumulativeUsage: cum,
+		HasUsage:        true,
+	}, at, false)
+}
+
+func (st *runState) finalizeCoordSpan(idx int, snap CoordinatorUsageSnapshot, at time.Time) {
+	if idx < 0 || idx >= len(st.coordSpans) {
+		return
+	}
+	sp := &st.coordSpans[idx]
+	sp.Harness = cmp.Or(sp.Harness, normalizeHarness(snap.Harness))
+	sp.Root = cmp.Or(sp.Root, snap.Root)
+	sp.Final = snap.Usage
+	sp.Final.Harness = cmp.Or(sp.Final.Harness, normalizeHarness(snap.Harness), sp.Harness)
+	sp.FinalKnown = true
+	if !at.IsZero() {
+		sp.UpdatedAt = at
+	}
+	if st.activeCoordSpan == idx+1 {
+		st.activeCoordSpan = 0
+	}
+}
+
+// foldCoordinatorData updates st.coordSpans and st.activeCoordSpan from a
+// JournalCoordinator record, closing any superseded active span first and
+// opening a fresh non-program span per driving interval.
+func (st *runState) foldCoordinatorData(d CoordinatorData, at time.Time) {
+	prev := st.activeCoord()
+	if prev != nil && (d.Program || d.Session == "" || d.Session != prev.Session) {
+		if d.PrevFinal != nil && d.PrevFinal.Known && d.PrevFinal.Session == prev.Session {
+			st.finalizeCoordSpan(st.activeCoordSpan-1, *d.PrevFinal, at)
+			d.PrevFinal = nil
+		}
+		st.activeCoordSpan = 0
+	}
+	if d.PrevFinal != nil && d.PrevFinal.Known && d.PrevFinal.Session != "" {
+		st.applyCoordinatorFinal(*d.PrevFinal, at)
+	}
+	if d.Program || d.Session == "" {
+		return
+	}
+	if cur := st.activeCoord(); cur != nil && cur.Session == d.Session {
+		cur.Harness = cmp.Or(normalizeHarness(d.Harness), cur.Harness)
+		cur.Root = cmp.Or(d.Root, cur.Root)
+		if !at.IsZero() {
+			cur.UpdatedAt = at
+		}
+		if !cur.BaselineKnown && d.Baseline != nil && d.Baseline.Known {
+			cur.Baseline = d.Baseline.Usage
+			cur.Baseline.Harness = cmp.Or(cur.Baseline.Harness, normalizeHarness(d.Baseline.Harness), cur.Harness)
+			cur.BaselineKnown = true
+			cur.Root = cmp.Or(d.Baseline.Root, cur.Root)
+		}
+		return
+	}
+	span := coordUsageSpan{
+		Session:   d.Session,
+		Harness:   normalizeHarness(d.Harness),
+		Root:      d.Root,
+		UpdatedAt: at,
+	}
+	if d.Baseline != nil && d.Baseline.Known {
+		span.Baseline = d.Baseline.Usage
+		span.Baseline.Harness = cmp.Or(span.Baseline.Harness, normalizeHarness(d.Baseline.Harness), span.Harness)
+		span.BaselineKnown = true
+		span.Root = cmp.Or(d.Baseline.Root, span.Root)
+	}
+	st.coordSpans = append(st.coordSpans, span)
+	st.activeCoordSpan = len(st.coordSpans)
+}
+
+// applyCoordinatorFinal records a finalized coordinator transcript snapshot on
+// the active or latest unfinalized span of snap.Session.
+func (st *runState) applyCoordinatorFinal(snap CoordinatorUsageSnapshot, at time.Time) {
+	if snap.Session == "" || !snap.Known {
+		return
+	}
+	if cur := st.activeCoord(); cur != nil && cur.Session == snap.Session && !cur.FinalKnown {
+		st.finalizeCoordSpan(st.activeCoordSpan-1, snap, at)
+		return
+	}
+	for i := len(st.coordSpans) - 1; i >= 0; i-- {
+		if st.coordSpans[i].Session == snap.Session && !st.coordSpans[i].FinalKnown {
+			st.finalizeCoordSpan(i, snap, at)
+			return
+		}
+	}
+	h := normalizeHarness(snap.Harness)
+	u := snap.Usage
+	u.Harness = cmp.Or(u.Harness, h)
+	st.coordSpans = append(st.coordSpans, coordUsageSpan{
+		Session:    snap.Session,
+		Harness:    h,
+		Root:       snap.Root,
+		Final:      u,
+		FinalKnown: true,
+		UpdatedAt:  at,
+	})
+}
+
+// updateCoordRoot updates the active (or latest unfinalized) coordinator span's
+// records root after a DegradedRootChanged record.
+func (st *runState) updateCoordRoot(session, root string, at time.Time) {
+	if session == "" || root == "" {
+		return
+	}
+	if cur := st.activeCoord(); cur != nil && cur.Session == session {
+		cur.Root = root
+		if !at.IsZero() {
+			cur.UpdatedAt = at
+		}
+		return
+	}
+	for i := len(st.coordSpans) - 1; i >= 0; i-- {
+		if st.coordSpans[i].Session == session && !st.coordSpans[i].FinalKnown {
+			st.coordSpans[i].Root = root
+			if !at.IsZero() {
+				st.coordSpans[i].UpdatedAt = at
+			}
+			return
+		}
+	}
+}
+
+// clearUnfinalizedCoordOnRewind drops unfinalized pre-rewind coordinator
+// spans and source-run headless tracking on *RewoundData fold so driving a
+// rewind fork captures a clean post-rewind baseline.
+func (st *runState) clearUnfinalizedCoordOnRewind() {
+	st.retiredHeadless = nil
+	st.activeCoordSpan = 0
+	if len(st.coordSpans) == 0 {
+		st.coordSpans = nil
+		return
+	}
+	var kept []coordUsageSpan
+	for _, sp := range st.coordSpans {
+		if sp.FinalKnown {
+			kept = append(kept, sp)
+		}
+	}
+	st.coordSpans = kept
+}
+
+// runPhase derives the run's phase using heldAt and waitingOnHolds so
+// Engine.Status and Engine.Usage report RunEnded, RunBlocked, and RunRunning
+// identically across root and nested Sub, Map, and SpawnGraph instances.
+func (c *cycle) runPhase() string {
+	if c.st.ended {
+		return RunEnded
+	}
+	if _, held := c.heldAt(); held || c.waitingOnHolds() {
+		return RunBlocked
+	}
+	return RunRunning
+}
+
+// endedUsageComplete reports whether run's materialized usage tables have no
+// remaining unresolved coordinator transcript or unexited headless stream.
+// Active (!st.ended) runs always report true for their committed snapshot.
+func (st *runState) endedUsageComplete(liveCoord map[int]harness.Usage, exitedHeadless map[string]bool) bool {
+	if st == nil || !st.ended {
+		return true
+	}
+	if idx := st.activeCoordSpan - 1; idx >= 0 && idx < len(st.coordSpans) {
+		sp := st.coordSpans[idx]
+		if !sp.FinalKnown {
+			if _, hasLive := liveCoord[idx]; !hasLive {
+				if sp.BaselineKnown || (sp.Root != "" && hasCoordinatorTelemetry(sp.Harness)) {
+					return false
+				}
+			}
+		}
+	}
+	complete := true
+	st.eachUnfinalizedHeadless(func(name string, _ HeadlessStartedData) bool {
+		if !exitedHeadless[name] {
+			complete = false
+			return false
+		}
+		return true
+	})
+	return complete
+}
+
+// usageCacheDelta tracks whether a cycle mutated usage state since cleanFrom
+// and which usage_units rows (when !full) changed.
+type usageCacheDelta struct {
+	cleanFrom int64
+	dirty     bool
+	full      bool
+	units     map[string]bool
+}
+
+func claimedInstanceUnitName(st *runState, instID string) string {
+	if st == nil {
+		return ""
+	}
+	in := st.insts[instID]
+	if in == nil || in.Unit == nil || in.Unit.Name == "" || in.Unit.Claim == nil || in.Unit.waveClaim() {
+		return ""
+	}
+	if !in.Unit.State.claimed() && in.Unit.State != UnitHeld {
+		return ""
+	}
+	return in.Unit.Name
+}
+
+// dirtyUsageForRecord reports, before r is applied to st, whether folding r
+// can change st.usageReport or st.endedUsageComplete, naming the single affected
+// unit row when the change is localized to one unit (or full=true when all
+// usage rows may be affected).
+func dirtyUsageForRecord(st *runState, r JournalRecord) (unitName string, dirty, full bool) {
+	switch r.Kind {
+	case JournalRunStarted, JournalRewound, JournalCoordinator:
+		return "", true, true
+	case JournalRunEnded:
+		if r.Instance != "" {
+			return "", false, false
+		}
+		return "", true, false
+	case JournalAccepted:
+		var d struct {
+			Computed  bool
+			UnitUsage *UnitUsageSnapshot
+		}
+		if json.Unmarshal(r.Data, &d) != nil {
+			return "", true, true
+		}
+		if d.Computed {
+			return "", false, false
+		}
+		if d.UnitUsage != nil && d.UnitUsage.Unit != "" {
+			return d.UnitUsage.Unit, true, false
+		}
+		if name := claimedInstanceUnitName(st, r.Instance); name != "" {
+			return name, true, false
+		}
+		return "", false, false
+	case JournalRefused, JournalRouteOffCandidates, JournalPromptOffCandidates,
+		JournalBackoffScheduled, JournalRetried:
+		var d struct {
+			UnitUsage *UnitUsageSnapshot
+		}
+		if json.Unmarshal(r.Data, &d) != nil {
+			return "", true, true
+		}
+		if d.UnitUsage != nil && d.UnitUsage.Unit != "" {
+			return d.UnitUsage.Unit, true, false
+		}
+		if st == nil {
+			return "", true, true
+		}
+		if name := claimedInstanceUnitName(st, r.Instance); name != "" {
+			return name, true, false
+		}
+		return "", false, false
+	case JournalChildSettled:
+		var d struct {
+			ID        string
+			Running   bool
+			UnitUsage *UnitUsageSnapshot
+		}
+		if json.Unmarshal(r.Data, &d) != nil {
+			return "", true, true
+		}
+		if d.Running {
+			return "", false, false
+		}
+		if d.UnitUsage != nil && d.UnitUsage.Unit != "" {
+			return d.UnitUsage.Unit, true, false
+		}
+		if st == nil {
+			return "", true, true
+		}
+		if name := claimedInstanceUnitName(st, d.ID); name != "" {
+			if ch := st.insts[d.ID]; ch != nil && ch.Unit != nil && !ch.Unit.State.terminal() {
+				return name, true, false
+			}
+		}
+		return "", false, false
+	case JournalAttemptLost, JournalWithdrawn, JournalUnitHeld, JournalLateVote:
+		var d struct {
+			Name      string
+			Cause     string
+			UnitUsage *UnitUsageSnapshot
+		}
+		if json.Unmarshal(r.Data, &d) != nil {
+			return "", true, true
+		}
+		if r.Kind == JournalAttemptLost && d.Cause == LostCauseFork {
+			return "", false, false
+		}
+		if d.UnitUsage != nil && d.UnitUsage.Unit != "" {
+			return d.UnitUsage.Unit, true, false
+		}
+		if r.Kind == JournalLateVote {
+			if d.Name != "" {
+				return d.Name, true, false
+			}
+			return "", true, true
+		}
+		if st == nil {
+			return "", true, true
+		}
+		if d.Name != "" {
+			if _, u, ok := st.unitByName(d.Name); ok && u.Claim != nil && !u.waveClaim() && (u.State.claimed() || u.State == UnitHeld) {
+				return u.Name, true, false
+			}
+		}
+		if name := claimedInstanceUnitName(st, r.Instance); name != "" {
+			return name, true, false
+		}
+		return "", false, false
+	case JournalMetadataAttached:
+		var d struct {
+			Name      string
+			Tokens    int
+			UnitUsage *UnitUsageSnapshot
+		}
+		if json.Unmarshal(r.Data, &d) != nil {
+			return "", true, true
+		}
+		if d.UnitUsage == nil && d.Tokens <= 0 {
+			return "", false, false
+		}
+		if d.UnitUsage != nil && d.UnitUsage.Unit != "" {
+			return d.UnitUsage.Unit, true, false
+		}
+		if d.Name != "" {
+			return d.Name, true, false
+		}
+		return "", true, true
+	case JournalHeadlessSeeded:
+		var d struct {
+			Reserved bool
+			Session  string
+			Usage    *harness.Usage
+		}
+		if json.Unmarshal(r.Data, &d) != nil {
+			return "", true, true
+		}
+		if d.Reserved || d.Session == "" || d.Usage == nil {
+			return "", false, false
+		}
+		return "seed:" + d.Session, true, false
+	case JournalDegraded:
+		var d struct {
+			Kind DegradedKind
+		}
+		if json.Unmarshal(r.Data, &d) != nil {
+			return "", true, true
+		}
+		if d.Kind == DegradedRootChanged {
+			return "", true, false
+		}
+		return "", false, false
+	case JournalEffectSettled:
+		var d struct {
+			Applied bool
+			Refused *RefusedData
+		}
+		if json.Unmarshal(r.Data, &d) != nil {
+			return "", true, true
+		}
+		if !d.Applied && d.Refused != nil && d.Refused.UnitUsage != nil {
+			if d.Refused.UnitUsage.Unit != "" {
+				return d.Refused.UnitUsage.Unit, true, false
+			}
+			return "", true, true
+		}
+		return "", false, false
+	default:
+		return "", false, false
+	}
+}
+
+// usageReport derives an immutable UsageReport from st and optional read-only
+// live coordinator/headless samples.
+func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harness.Usage, liveHeadless map[string]harness.Usage) UsageReport {
+	if phase == "" {
+		if st != nil && st.ended {
+			phase = RunEnded
+		} else {
+			phase = RunRunning
+		}
+	}
+	rep := UsageReport{
+		Run:     run,
+		Phase:   phase,
+		ByLabel: []LabelUsage{},
+		Total:   LabelUsage{Label: "TOTAL", IsTotal: true},
+		Units:   []UnitUsageRow{},
+	}
+
+	for _, name := range st.usageOrder {
+		u, ok := st.usageUnits[name]
+		if !ok {
+			continue
+		}
+		usage := u.Usage
+		if live, hasLive := liveHeadless[name]; hasLive && !u.HeadlessFinal {
+			live.Harness = cmp.Or(live.Harness, usage.Harness)
+			live.Model = cmp.Or(live.Model, usage.Model)
+			usage = live
+		}
+		labels := []string{}
+		if len(u.Labels) > 0 {
+			labels = slices.Clone(u.Labels)
+		}
+		endedAt := ""
+		if !u.EndedAt.IsZero() {
+			endedAt = u.EndedAt.UTC().Format(time.RFC3339Nano)
+		}
+		rep.Units = append(rep.Units, UnitUsageRow{
+			RunID:            run,
+			UnitName:         u.Unit,
+			InstanceID:       u.Instance,
+			State:            u.State,
+			Harness:          usage.Harness,
+			Model:            usage.Model,
+			Labels:           labels,
+			InputTokens:      usage.InputTokens,
+			OutputTokens:     usage.OutputTokens,
+			CacheReadTokens:  usage.CacheReadTokens,
+			CacheWriteTokens: usage.CacheWriteTokens,
+			ReasoningTokens:  usage.ReasoningTokens,
+			TotalTokens:      usage.TotalTokens,
+			CostUSD:          usage.CostUSD,
+			CostReported:     usage.CostReported,
+			EndedAt:          endedAt,
+		})
+	}
+
+	var (
+		coordCount         int
+		anyClamped         bool
+		anyUnknownBaseline bool
+		coordAgg           harness.Usage
+		coordEndedAt       time.Time
+	)
+	for i, sp := range st.coordSpans {
+		var (
+			after        harness.Usage
+			hasAfter     bool
+			missingFinal bool
+		)
+		switch {
+		case sp.FinalKnown:
+			after, hasAfter = sp.Final, true
+		case liveCoord != nil:
+			if live, ok := liveCoord[i]; ok {
+				after, hasAfter = live, true
+			}
+		}
+		if !hasAfter {
+			if !st.ended {
+				continue
+			}
+			if sp.BaselineKnown {
+				after, hasAfter, missingFinal = sp.Baseline, true, true
+			}
+		}
+		if !sp.BaselineKnown {
+			if hasAfter && (after.HasTokens() || after.CostUSD > 0) {
+				anyUnknownBaseline = true
+			}
+			continue
+		}
+		if !hasAfter {
+			continue
+		}
+		delta, clamped := after.Diff(sp.Baseline)
+		if missingFinal {
+			delta.UnpricedTurns = max(delta.UnpricedTurns, 1)
+			delta.CostReported = false
+		}
+		delta.Harness = cmp.Or(delta.Harness, sp.Harness)
+
+		if coordCount == 0 {
+			coordAgg = delta
+		} else {
+			coordAgg = coordAgg.Add(delta)
+		}
+		coordCount++
+		anyClamped = anyClamped || clamped
+		if sp.UpdatedAt.After(coordEndedAt) {
+			coordEndedAt = sp.UpdatedAt
+		}
+	}
+	if anyClamped || anyUnknownBaseline {
+		rep.CoordinatorPartial = true
+	}
+	if coordCount > 0 {
+		if st.endedAt.After(coordEndedAt) {
+			coordEndedAt = st.endedAt
+		}
+		if anyClamped {
+			coordAgg.CostUSD = 0
+			coordAgg.CostReported = false
+		}
+		endedAt := ""
+		if !coordEndedAt.IsZero() {
+			endedAt = coordEndedAt.UTC().Format(time.RFC3339Nano)
+		}
+		rep.Units = append(rep.Units, UnitUsageRow{
+			RunID:            run,
+			UnitName:         "coordinator",
+			InstanceID:       "",
+			State:            "coordinator",
+			Harness:          coordAgg.Harness,
+			Model:            coordAgg.Model,
+			Labels:           []string{"coordinator"},
+			InputTokens:      coordAgg.InputTokens,
+			OutputTokens:     coordAgg.OutputTokens,
+			CacheReadTokens:  coordAgg.CacheReadTokens,
+			CacheWriteTokens: coordAgg.CacheWriteTokens,
+			ReasoningTokens:  coordAgg.ReasoningTokens,
+			TotalTokens:      coordAgg.TotalTokens,
+			CostUSD:          coordAgg.CostUSD,
+			CostReported:     coordAgg.CostReported,
+			Partial:          anyClamped || anyUnknownBaseline,
+			EndedAt:          endedAt,
+		})
+	}
+
+	labelSet := map[string]bool{}
+	for _, row := range rep.Units {
+		accumulateUsageRow(&rep.Total, row)
+		for _, l := range row.Labels {
+			labelSet[l] = true
+		}
+	}
+	for _, label := range slices.Sorted(maps.Keys(labelSet)) {
+		lu := LabelUsage{Label: label}
+		for _, row := range rep.Units {
+			if slices.Contains(row.Labels, label) {
+				accumulateUsageRow(&lu, row)
+			}
+		}
+		rep.ByLabel = append(rep.ByLabel, lu)
+	}
+	return rep
+}
+
+func accumulateUsageRow(dst *LabelUsage, row UnitUsageRow) {
+	dst.UnitCount++
+	if row.CostReported {
+		dst.ReportedCostUnits++
+	} else {
+		dst.UnreportedCostUnits++
+	}
+	dst.InputTokens += row.InputTokens
+	dst.OutputTokens += row.OutputTokens
+	dst.CacheReadTokens += row.CacheReadTokens
+	dst.CacheWriteTokens += row.CacheWriteTokens
+	dst.ReasoningTokens += row.ReasoningTokens
+	dst.TotalTokens += row.TotalTokens
+	dst.CostUSD += row.CostUSD
+	dst.CostReported = dst.UnitCount > 0 && dst.UnreportedCostUnits == 0
+}
+
+// Usage computes the current or final UsageReport of run without mutating the
+// journal events table. Active or sandbox-unfinalized coordinator spans and
+// unfinalized retired headless streams are sampled read-only in memory; when
+// run is backed by a SQLite run.db with missing, stale, or newly completable
+// materialized usage tables, Usage best-effort materializes usage_units and
+// usage_by_label.
+func (e *Engine) Usage(run RunID) (UsageReport, error) {
+	return e.UsageSince(run, 0)
+}
+
+// UsageSince computes the UsageReport of run counting only work and coordinator
+// spans strictly after journal sequence number sinceSeq. When sinceSeq is 0, it
+// returns the full run report and best-effort materializes SQLite usage tables;
+// when sinceSeq > 0, it folds from the journal in memory without touching
+// cached full-run usage tables.
+func (e *Engine) UsageSince(run RunID, sinceSeq int64) (UsageReport, error) {
+	if sinceSeq < 0 {
+		return UsageReport{}, fmt.Errorf("%w: --since-seq must be 0 or more", ErrRejected)
+	}
+	if sinceSeq > 0 {
+		return e.usageSinceSlice(run, sinceSeq)
+	}
+	var (
+		rep             UsageReport
+		lastSeq         int64
+		ended           bool
+		complete        bool
+		resolvedAnyLive bool
+		committedRep    UsageReport
+	)
+	err := e.withReadOnly(run, func(c *cycle) error {
+		rep, committedRep, ended, lastSeq, complete, resolvedAnyLive = c.sampleAndReportUsage(run)
+		return nil
+	})
+	if err != nil {
+		return UsageReport{}, err
+	}
+	e.ensureSQLiteUsageMaterialized(run, committedRep, lastSeq, ended, complete, resolvedAnyLive)
+	return rep, nil
+}
+
+func (e *Engine) usageSinceSlice(run RunID, sinceSeq int64) (UsageReport, error) {
+	recs, err := e.readRecords(run)
+	if err != nil {
+		return UsageReport{}, err
+	}
+	def, err := e.defFor(recs[0])
+	if err != nil {
+		return UsageReport{}, err
+	}
+	st := &runState{def: def, insts: map[string]*instance{}}
+	st.initIndex()
+	var (
+		cutDone     bool
+		preCutUnits map[string]bool
+	)
+	resetUsage := func() {
+		if len(st.usageUnits) > 0 {
+			preCutUnits = make(map[string]bool, len(st.usageUnits))
+			for name := range st.usageUnits {
+				preCutUnits[name] = true
+			}
+		}
+		st.usageUnits = nil
+		st.usageOrder = nil
+		st.retiredHeadless = nil
+		st.coordSpans = nil
+		st.activeCoordSpan = 0
+		cutDone = true
+	}
+	for i, r := range recs {
+		if !cutDone && r.Seq > sinceSeq {
+			resetUsage()
+		}
+		if i == 0 && r.Kind != JournalRunStarted {
+			return UsageReport{}, fmt.Errorf("%w: first record is %s, not run_started", ErrCorruptJournal, r.Kind)
+		}
+		if err := st.apply(r); err != nil {
+			return UsageReport{}, err
+		}
+	}
+	if !cutDone {
+		resetUsage()
+	}
+	if len(preCutUnits) > 0 && len(st.usageUnits) > 0 {
+		for name := range preCutUnits {
+			delete(st.usageUnits, name)
+			delete(st.retiredHeadless, name)
+		}
+		st.usageOrder = slices.DeleteFunc(st.usageOrder, func(name string) bool {
+			return preCutUnits[name]
+		})
+	}
+	c := &cycle{
+		e:          e,
+		run:        run,
+		loadedRecs: recs,
+		firstRec:   recs[0],
+		lastSeq:    recs[len(recs)-1].Seq,
+		defHash:    def.Hash(),
+		st:         st,
+		dry:        true,
+		lockFree:   true,
+	}
+	rep, _, _, _, _, _ := c.sampleAndReportUsage(run)
+	return rep, nil
+}
+
+func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, ended bool, lastSeq int64, complete, resolvedAnyLive bool) {
+	var liveCoord map[int]harness.Usage
+	var liveHeadless map[string]harness.Usage
+	var exitedHeadless map[string]bool
+	resolvedNewHeadless := false
+
+	if !c.e.recordedReplay {
+		if idx := c.st.activeCoordSpan - 1; idx >= 0 && idx < len(c.st.coordSpans) {
+			sp := c.st.coordSpans[idx]
+			if !sp.FinalKnown {
+				if u, ok := c.e.readCoordinatorUsage(sp.Harness, sp.Root, sp.Session); ok {
+					liveCoord = map[int]harness.Usage{idx: u}
+				}
+			}
+		}
+		c.st.eachUnfinalizedHeadless(func(name string, hs HeadlessStartedData) bool {
+			if c.e.headlessProcess().State(hs) == HeadlessExited {
+				if exitedHeadless == nil {
+					exitedHeadless = map[string]bool{}
+				}
+				exitedHeadless[name] = true
+			}
+			r := readHeadlessStream(hs.Harness, hs.Out)
+			if u, _, ok := normalizeForkedHeadlessUsage(r, hs.Harness, hs.Model, hs.ForkOf, hs.ForkBaseline); ok {
+				if prev, hasPrev := c.st.usageUnits[name]; hasPrev {
+					u.Harness = cmp.Or(u.Harness, prev.Usage.Harness)
+					u.Model = cmp.Or(u.Model, prev.Usage.Model)
+					if u != prev.Usage {
+						resolvedNewHeadless = true
+					}
+				} else {
+					resolvedNewHeadless = true
+				}
+				if liveHeadless == nil {
+					liveHeadless = map[string]harness.Usage{}
+				}
+				liveHeadless[name] = u
+			}
+			return true
+		})
+	}
+
+	phase := c.runPhase()
+	rep = c.st.usageReport(run, phase, liveCoord, liveHeadless)
+	ended = c.st.ended
+	lastSeq = c.lastSeq
+	if !ended {
+		committedRep = c.st.usageReport(run, phase, nil, nil)
+		complete = true
+		resolvedAnyLive = false
+	} else {
+		committedRep = rep
+		complete = c.st.endedUsageComplete(liveCoord, exitedHeadless)
+		resolvedAnyLive = complete || len(liveCoord) > 0 || resolvedNewHeadless || len(exitedHeadless) > 0
+	}
+	return rep, committedRep, ended, lastSeq, complete, resolvedAnyLive
+}
