@@ -701,6 +701,9 @@ func TestUsageCLIVerbMultiNamedAndChildAccess(t *testing.T) {
 			t.Errorf("workflow usage r1 missing %q:\n%s", want, textPos)
 		}
 	}
+	if strings.Contains(textPos, "had partial usage") || strings.Contains(textPos, "had unknown usage") {
+		t.Errorf("coordinator-only compaction printed unexpected unit partial/unknown note:\n%s", textPos)
+	}
 
 	// 2. workflow usage --run-id <id> and workflow usage --json --run-id <id>
 	textFlag := mustCfg(multiCfg, "usage", "--run-id", "r1", "--state-dir", stateDir)
@@ -931,4 +934,176 @@ func TestUsageCLIVerbUnfinalizedHeadlessStreamOverlayAndSealing(t *testing.T) {
 		t.Fatalf("post-exit pre-harvest usage --json Total = %+v", finalJSON.Total)
 	}
 	checkUsageSeq(true)
+}
+
+func TestRenderUsageUnknownAndPartialNotes(t *testing.T) {
+	t.Run("all-unknown report renders dashes and singular note", func(t *testing.T) {
+		rep := wf.UsageReport{
+			Run:   "r-unknown-1",
+			Phase: wf.RunEnded,
+			ByLabel: []wf.LabelUsage{
+				{
+					Label:               "codex-worker",
+					UnitCount:           1,
+					UnreportedCostUnits: 1,
+					UnknownUsageUnits:   1,
+					PartialUnits:        1,
+				},
+			},
+			Total: wf.LabelUsage{
+				Label:               "TOTAL",
+				IsTotal:             true,
+				UnitCount:           1,
+				UnreportedCostUnits: 1,
+				UnknownUsageUnits:   1,
+				PartialUnits:        1,
+			},
+			Units: []wf.UnitUsageRow{
+				{
+					RunID:            "r-unknown-1",
+					UnitName:         "Work#1",
+					State:            "Work",
+					Harness:          "codex",
+					Labels:           []string{"codex-worker"},
+					Partial:          true,
+					UsageUnavailable: true,
+				},
+			},
+		}
+		got := wf.RenderUsage(rep)
+		lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
+		// Header, codex-worker, separator, TOTAL, unreported cost note, unknown usage note.
+		if len(lines) != 6 {
+			t.Fatalf("line count = %d, want 6:\n%s", len(lines), got)
+		}
+		for _, rowLine := range []string{lines[1], lines[3]} {
+			fields := strings.Fields(rowLine)
+			// LABEL, UNITS ("1"), INPUT ("--"), OUTPUT ("--"), CACHE READ ("--"), CACHE WRITE ("--"), COST ("--")
+			if len(fields) != 7 || fields[1] != "1" {
+				t.Fatalf("unexpected row fields %v in:\n%s", fields, got)
+			}
+			for col := 2; col < 7; col++ {
+				if fields[col] != "--" {
+					t.Errorf("col %d = %q, want \"--\" in row %q", col, fields[col], rowLine)
+				}
+			}
+		}
+		if !strings.Contains(got, "Note: 1 unit had unknown usage (no usage emitted before exit or transcript unavailable)\n") {
+			t.Errorf("missing singular unknown usage note:\n%s", got)
+		}
+		if strings.Contains(got, "had partial usage") {
+			t.Errorf("unknown-usage unit should not duplicate partial-usage note:\n%s", got)
+		}
+	})
+
+	t.Run("mixed known and unknown labels with reasoning and partial known units", func(t *testing.T) {
+		rep := wf.UsageReport{
+			Run:   "r-mixed",
+			Phase: wf.RunEnded,
+			ByLabel: []wf.LabelUsage{
+				{
+					Label:               "all-unknown",
+					UnitCount:           2,
+					UnreportedCostUnits: 2,
+					UnknownUsageUnits:   2,
+					PartialUnits:        2,
+				},
+				{
+					Label:               "mixed",
+					UnitCount:           3,
+					ReportedCostUnits:   1,
+					UnreportedCostUnits: 2,
+					UnknownUsageUnits:   1,
+					PartialUnits:        2,
+					InputTokens:         1500,
+					OutputTokens:        300,
+					CacheReadTokens:     4000,
+					CacheWriteTokens:    200,
+					ReasoningTokens:     120,
+					TotalTokens:         1920,
+					CostUSD:             0.25,
+					CostReported:        false,
+				},
+			},
+			Total: wf.LabelUsage{
+				Label:               "TOTAL",
+				IsTotal:             true,
+				UnitCount:           4,
+				ReportedCostUnits:   1,
+				UnreportedCostUnits: 3,
+				UnknownUsageUnits:   2,
+				PartialUnits:        4,
+				InputTokens:         2500,
+				OutputTokens:        500,
+				CacheReadTokens:     4000,
+				CacheWriteTokens:    200,
+				ReasoningTokens:     120,
+				TotalTokens:         3120,
+				CostUSD:             0.25,
+			},
+			Units: []wf.UnitUsageRow{
+				{UnitName: "U1#1", Labels: []string{"all-unknown", "mixed"}, Partial: true, UsageUnavailable: true},
+				{UnitName: "U2#1", Labels: []string{"all-unknown"}, Partial: true, UsageUnavailable: true},
+				{UnitName: "C1#1", Labels: []string{"mixed"}, InputTokens: 1500, OutputTokens: 300, CacheReadTokens: 4000, CacheWriteTokens: 200, ReasoningTokens: 120, TotalTokens: 1920, CostUSD: 0.25, CostReported: true, Partial: true},
+				{UnitName: "C2#1", Labels: []string{"mixed"}, InputTokens: 1000, OutputTokens: 200, TotalTokens: 1200, Partial: true},
+			},
+		}
+		got := wf.RenderUsage(rep)
+		lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
+		if !strings.Contains(lines[0], "REASONING") {
+			t.Fatalf("expected REASONING column:\n%s", got)
+		}
+		// all-unknown row must show "--" across all 6 numeric token/cost columns (including REASONING).
+		unknownFields := strings.Fields(lines[1])
+		if len(unknownFields) != 8 || unknownFields[0] != "all-unknown" || unknownFields[1] != "2" {
+			t.Fatalf("unexpected all-unknown fields %v:\n%s", unknownFields, got)
+		}
+		for col := 2; col < 8; col++ {
+			if unknownFields[col] != "--" {
+				t.Errorf("all-unknown col %d = %q, want \"--\"", col, unknownFields[col])
+			}
+		}
+		// mixed row must show partial known sums rather than "--".
+		if !strings.Contains(lines[2], "1,500") || !strings.Contains(lines[2], "4,000") || !strings.Contains(lines[2], "120") || !strings.HasSuffix(lines[2], "$0.25") {
+			t.Errorf("mixed row mismatch: %q", lines[2])
+		}
+		for _, want := range []string{
+			"Note: 2 units had unknown usage (no usage emitted before exit or transcript unavailable)\n",
+			"Note: 2 units had partial usage (stopped before clean exit)\n",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("missing %q in:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("singular partial usage note and synthetic Units-free fallback", func(t *testing.T) {
+		synth := wf.UsageReport{
+			Run:   "r-synth-partial",
+			Phase: wf.RunEnded,
+			ByLabel: []wf.LabelUsage{
+				{Label: "claude", UnitCount: 1, UnreportedCostUnits: 1, PartialUnits: 1, InputTokens: 800, OutputTokens: 150, TotalTokens: 950},
+			},
+			Total: wf.LabelUsage{
+				Label:               "TOTAL",
+				IsTotal:             true,
+				UnitCount:           2,
+				UnreportedCostUnits: 2,
+				PartialUnits:        2,
+				InputTokens:         1000,
+				OutputTokens:        200,
+				TotalTokens:         1200,
+			},
+			CoordinatorPartial: true,
+		}
+		got := wf.RenderUsage(synth)
+		for _, want := range []string{
+			"Note: coordinator usage is partial (baseline unavailable, or transcript rotated/compacted)\n",
+			"Note: 1 unit had partial usage (stopped before clean exit)\n",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("synthetic partial report missing %q:\n%s", want, got)
+			}
+		}
+	})
 }

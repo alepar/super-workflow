@@ -712,10 +712,12 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			if d.UnitUsage != nil && u.State.claimed() && u.Claim != nil && !u.waveClaim() {
 				st.recordUnitUsage(*d.UnitUsage, r.At, false)
 			}
-			if in.Lost == nil {
-				in.Lost = map[string]int{}
+			if d.Cause != LostCauseStopped {
+				if in.Lost == nil {
+					in.Lost = map[string]int{}
+				}
+				in.Lost[u.State.String()]++
 			}
-			in.Lost[u.State.String()]++
 		}
 		u.Recovery, u.RecoveryAnswer, u.RecoveryRecorded = nil, "", false
 		in.LastRefusedUnit = ""
@@ -782,8 +784,11 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 				st.failedClaims[u.Bound] = failedClaim{Name: u.Name, ApprovalAction: d.ApprovalAction}
 			}
 		}
-		if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
-			st.recordUnitUsage(*d.UnitUsage, r.At, false)
+		if u.Claim != nil && !u.waveClaim() {
+			st.recordRetiredHeadless(u)
+			if d.UnitUsage != nil {
+				st.recordUnitUsage(*d.UnitUsage, r.At, false)
+			}
 		}
 		u.State, u.Held = UnitHeld, d
 		in.LastRefusedUnit = ""
@@ -809,6 +814,14 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		if _, u, ok := st.unitByName(d.Name); ok {
 			if d.Tokens > 0 {
 				return true, corrupt(r, "metadata_attached: usage for unit %q before it ended", d.Name)
+			}
+			if u.State == UnitHeld {
+				if u.Claim == nil || u.waveClaim() || d.UnitUsage == nil || add != (unitClaim{}) {
+					return true, corrupt(r, "metadata_attached: unit %q is %s", d.Name, u.State)
+				}
+				st.recordRetiredHeadless(u)
+				st.recordUnitUsage(*d.UnitUsage, r.At, true)
+				return true, nil
 			}
 			if !u.State.claimed() || u.Claim == nil {
 				return true, corrupt(r, "metadata_attached: unit %q is %s", d.Name, u.State)

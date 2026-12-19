@@ -218,6 +218,7 @@ CREATE TABLE IF NOT EXISTS usage_units (
 	cost_usd REAL NOT NULL,
 	cost_reported INTEGER NOT NULL,
 	partial INTEGER NOT NULL DEFAULT 0,
+	usage_unavailable INTEGER NOT NULL DEFAULT 0,
 	ended_at TEXT NOT NULL,
 	PRIMARY KEY (run_id, unit_name)
 );
@@ -228,6 +229,8 @@ CREATE TABLE IF NOT EXISTS usage_by_label (
 	ord INTEGER NOT NULL,
 	unit_count INTEGER NOT NULL,
 	unreported_cost_units INTEGER NOT NULL,
+	unknown_usage_units INTEGER NOT NULL DEFAULT 0,
+	partial_units INTEGER NOT NULL DEFAULT 0,
 	input_tokens INTEGER NOT NULL,
 	output_tokens INTEGER NOT NULL,
 	cache_read_tokens INTEGER NOT NULL,
@@ -311,6 +314,7 @@ func sqliteUsageTablesHaveCurrentCols(q sqlQuerier) (bool, error) {
 		"cache_drop_lost_tokens",
 		"fork_cache_status",
 		"fork_parent_context",
+		"usage_unavailable",
 	})
 	if err != nil || !okUnits {
 		return false, err
@@ -318,6 +322,8 @@ func sqliteUsageTablesHaveCurrentCols(q sqlQuerier) (bool, error) {
 	return sqliteTableHasCols(q, "usage_by_label", []string{
 		"cache_drop_count",
 		"cache_drop_lost_tokens",
+		"unknown_usage_units",
+		"partial_units",
 	})
 }
 
@@ -749,8 +755,8 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 				reasoning_tokens, total_tokens,
 				first_turn_input_tokens, first_turn_cache_read_tokens, first_turn_cache_write_tokens,
 				cache_drop_count, cache_drop_lost_tokens, fork_cache_status, fork_parent_context,
-				cost_usd, cost_reported, partial, ended_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				cost_usd, cost_reported, partial, usage_unavailable, ended_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(run_id, unit_name) DO UPDATE SET
 				ord = excluded.ord,
 				instance_id = excluded.instance_id,
@@ -774,6 +780,7 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 				cost_usd = excluded.cost_usd,
 				cost_reported = excluded.cost_reported,
 				partial = excluded.partial,
+				usage_unavailable = excluded.usage_unavailable,
 				ended_at = excluded.ended_at`)
 			if err != nil {
 				return err
@@ -794,7 +801,7 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 			row.FirstTurnInputTokens, row.FirstTurnCacheReadTokens, row.FirstTurnCacheWriteTokens,
 			row.CacheDropCount, row.CacheDropLostTokens, string(row.ForkCacheStatus), row.ForkParentContext,
 			row.CostUSD,
-			sqliteBoolInt(row.CostReported), sqliteBoolInt(row.Partial), row.EndedAt,
+			sqliteBoolInt(row.CostReported), sqliteBoolInt(row.Partial), sqliteBoolInt(row.UsageUnavailable), row.EndedAt,
 		); err != nil {
 			return err
 		}
@@ -810,10 +817,11 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 	}
 	labelStmt, err := tx.Prepare(`INSERT INTO usage_by_label (
 		run_id, label, is_total, ord, unit_count, unreported_cost_units,
+		unknown_usage_units, partial_units,
 		input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
 		reasoning_tokens, total_tokens, cache_drop_count, cache_drop_lost_tokens,
 		cost_usd, cost_reported
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -821,6 +829,7 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 	for ord, lu := range rep.ByLabel {
 		if _, err := labelStmt.Exec(
 			string(run), lu.Label, 0, ord, lu.UnitCount, lu.UnreportedCostUnits,
+			lu.UnknownUsageUnits, lu.PartialUnits,
 			lu.InputTokens, lu.OutputTokens, lu.CacheReadTokens, lu.CacheWriteTokens,
 			lu.ReasoningTokens, lu.TotalTokens, lu.CacheDropCount, lu.CacheDropLostTokens,
 			lu.CostUSD, sqliteBoolInt(lu.CostReported),
@@ -832,6 +841,7 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 		tot := rep.Total
 		if _, err := labelStmt.Exec(
 			string(run), "TOTAL", 1, len(rep.ByLabel), tot.UnitCount, tot.UnreportedCostUnits,
+			tot.UnknownUsageUnits, tot.PartialUnits,
 			tot.InputTokens, tot.OutputTokens, tot.CacheReadTokens, tot.CacheWriteTokens,
 			tot.ReasoningTokens, tot.TotalTokens, tot.CacheDropCount, tot.CacheDropLostTokens,
 			tot.CostUSD, sqliteBoolInt(tot.CostReported),
@@ -1488,7 +1498,7 @@ func sqliteUsageUnitsMatch(q sqlQuerier, run RunID, want []UnitUsageRow) (bool, 
 		reasoning_tokens, total_tokens,
 		first_turn_input_tokens, first_turn_cache_read_tokens, first_turn_cache_write_tokens,
 		cache_drop_count, cache_drop_lost_tokens, fork_cache_status, fork_parent_context,
-		cost_usd, cost_reported, partial, ended_at
+		cost_usd, cost_reported, partial, usage_unavailable, ended_at
 		FROM usage_units WHERE run_id = ? ORDER BY ord ASC`, string(run))
 	if err != nil {
 		return false, err
@@ -1506,7 +1516,7 @@ func sqliteUsageUnitsMatch(q sqlQuerier, run RunID, want []UnitUsageRow) (bool, 
 			ftIn, ftCR, ftCW, dropLost, forkParentCtx                          int64
 			dropCount                                                          int
 			costUSD                                                            float64
-			costRep, partial                                                   int
+			costRep, partial, usageUnavail                                     int
 		)
 		if err := rows.Scan(
 			&unitName, &instID, &state, &h, &model, &labelsJSON,
@@ -1514,7 +1524,7 @@ func sqliteUsageUnitsMatch(q sqlQuerier, run RunID, want []UnitUsageRow) (bool, 
 			&rTok, &totTok,
 			&ftIn, &ftCR, &ftCW,
 			&dropCount, &dropLost, &forkStatus, &forkParentCtx,
-			&costUSD, &costRep, &partial, &endedAt,
+			&costUSD, &costRep, &partial, &usageUnavail, &endedAt,
 		); err != nil {
 			return false, err
 		}
@@ -1535,7 +1545,8 @@ func sqliteUsageUnitsMatch(q sqlQuerier, run RunID, want []UnitUsageRow) (bool, 
 			dropCount != w.CacheDropCount || dropLost != w.CacheDropLostTokens ||
 			forkStatus != string(w.ForkCacheStatus) || forkParentCtx != w.ForkParentContext ||
 			costUSD != w.CostUSD || costRep != sqliteBoolInt(w.CostReported) ||
-			partial != sqliteBoolInt(w.Partial) || endedAt != w.EndedAt {
+			partial != sqliteBoolInt(w.Partial) || usageUnavail != sqliteBoolInt(w.UsageUnavailable) ||
+			endedAt != w.EndedAt {
 			return false, nil
 		}
 		i++

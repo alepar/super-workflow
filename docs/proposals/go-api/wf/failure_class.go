@@ -130,10 +130,11 @@ func (c *cycle) releaseHeld(in *instance, h *UnitHeldData) error {
 	if c.st.ended {
 		return fmt.Errorf("%w: run %s already ended", ErrRejected, c.run)
 	}
+	killed := c.killHeadless(in.Unit)
 	if err := c.emit(in, JournalRetried, 0, RetriedData{
 		Child:     in.ID,
 		Reason:    "held: " + h.Cause,
-		UnitUsage: c.captureUnitUsage(in, in.Unit, 0, true),
+		UnitUsage: c.captureUnitUsageWithPartial(in, in.Unit, 0, true, killed),
 	}); err != nil {
 		return err
 	}

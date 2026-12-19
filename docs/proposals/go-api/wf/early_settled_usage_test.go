@@ -354,8 +354,13 @@ func TestHeadlessEarlySettledLoserUsageAtRunEnded(t *testing.T) {
 						loserRow, foundLoser = u, true
 					}
 				}
-				if !foundLoser || loserRow.TotalTokens != 600 || !loserRow.CostReported {
-					t.Fatalf("loser unit row = %+v (found=%v), want 600 tokens CostReported=true", loserRow, foundLoser)
+				if !foundLoser || loserRow.TotalTokens != 600 || !loserRow.CostReported || !loserRow.Partial || loserRow.UsageUnavailable {
+					t.Fatalf("loser unit row = %+v (found=%v), want 600 tokens CostReported=true Partial=true UsageUnavailable=false", loserRow, foundLoser)
+				}
+				for _, u := range rep.Units {
+					if u.UnitName == ins[0].Name && (u.Partial || u.UsageUnavailable) {
+						t.Fatalf("winner unit row unexpectedly marked partial/unavailable: %+v", u)
+					}
 				}
 				wantLabels := []string{"child-def", "fan", "seat", "wf-root"}
 				if !slices.Equal(loserRow.Labels, wantLabels) {
@@ -458,8 +463,13 @@ func TestHeadlessEarlySettledLoserExitsBeforeRunEnded(t *testing.T) {
 	if rep.Phase != wf.RunRunning {
 		t.Fatalf("Phase = %q, want %q", rep.Phase, wf.RunRunning)
 	}
-	if rep.Total.UnitCount != 2 || rep.Total.TotalTokens != 1050 || !rep.Total.CostReported {
-		t.Fatalf("mid-run Total = %+v, want 2 units, 1050 tokens, CostReported=true", rep.Total)
+	if rep.Total.UnitCount != 2 || rep.Total.TotalTokens != 1050 || !rep.Total.CostReported || rep.Total.PartialUnits != 0 || rep.Total.UnknownUsageUnits != 0 {
+		t.Fatalf("mid-run Total = %+v, want 2 units, 1050 tokens, CostReported=true, 0 partial/unknown", rep.Total)
+	}
+	for _, u := range rep.Units {
+		if u.Partial || u.UsageUnavailable {
+			t.Fatalf("self-exited unit row %q unexpectedly marked partial/unavailable: %+v", u.UnitName, u)
+		}
 	}
 	assertSQLiteTotalRow(t, stateDir, run, 2, 1050, 1.25)
 }

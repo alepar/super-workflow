@@ -25,7 +25,7 @@ const (
 
 	// sqliteCacheVersion versions the JSON layout of run_meta and instances
 	// rows. A mismatch is never an error: the cache is rebuilt from events.
-	sqliteCacheVersion = 5
+	sqliteCacheVersion = 6
 )
 
 type cachedSegment struct {

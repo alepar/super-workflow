@@ -2342,7 +2342,7 @@ func (c *cycle) driveOnce() error {
 	if err := c.loseGoneHeadless(); err != nil {
 		return err
 	}
-	if err := c.harvestHeadlessUsage(); err != nil {
+	if err := c.harvestHeadlessUsage(nil); err != nil {
 		return err
 	}
 	if err := c.expireTimers(); err != nil {

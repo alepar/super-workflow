@@ -869,3 +869,538 @@ func TestZeroUsageExitedHeadlessStreamFinalizedOnceWithoutRescan(t *testing.T) {
 		}
 	})
 }
+
+func TestHeadlessSettledChildrenSurviveRunEndedAndCancelTree(t *testing.T) {
+	type (
+		childIn   struct{ Key string }
+		ans       struct{ OK bool }
+		workStep  struct{}
+		childDone struct{}
+		childStop struct{}
+		wrapStep  struct{}
+		rootDone  struct{}
+		rootStop  struct{}
+	)
+
+	t.Run("Sub child settled via UnitFailed halted without TransitionData survives RunEnded", func(t *testing.T) {
+		child := New("sub-fail-child").Labels("sub-child")
+		a := NewAgent[workStep, ans](child).Labels("worker")
+		cDone := NewTerminal[childDone](child, Success)
+		Yield(cDone, func(Ctx) ans { return ans{OK: true} })
+		cStop := NewTerminal[childStop](child, Stopped)
+		// Route returns an off-candidates edge: child halts with JournalRouteOffCandidates -> UnitFailed (no TransitionData),
+		// Sub settles child Blocked, and root transitions to rStop (RunEnded -> killAllHeadless).
+		a.Spec(PromptText("do sub work"), Retry[workStep](Const(1), a.To(cStop, "exhausted")).NoRecovery())
+		toOK := a.To(cDone, "ok")
+		a.Route(func(ans, Ctx) Edge[workStep] { return Edge[workStep]{} }, toOK)
+		a.Dispatch(ModelTier(TierTop), OnFamily(FamilyNamed("claude")))
+
+		root := New("sub-fail-root")
+		sub := NewSub[wrapStep](root, Typed[childIn, ans](child), func(Ctx) childIn { return childIn{Key: "s1"} })
+		rDone := NewTerminal[rootDone](root, Success)
+		rStop := NewTerminal[rootStop](root, Stopped)
+		root.OnFailure(Blocked, rStop)
+		sub.Exits(OnExit[childDone](sub.To(rDone, "ok")))
+
+		stateDir := t.TempDir()
+		p := newHDMockProc()
+		e := NewEngine(FileJournal(stateDir), NewAdapters(), EngineOptions{
+			Defs:            []*Def{root},
+			RunID:           "r-sub-fail",
+			StateRoot:       stateDir,
+			Workspace:       t.TempDir(),
+			Harness:         "codex",
+			HeadlessProcess: p,
+			HeadlessCheck: func(_, _ string, _ *HeadlessConfig, _ string) HarnessCheckedData {
+				return HarnessCheckedData{Available: true}
+			},
+		}).(*Engine)
+
+		run, err := e.Run(root, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := Coordinator{Harness: "codex", Session: "coord-sub", Program: true}
+		ins, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins) != 1 {
+			t.Fatalf("HandOutAs = %v, %v", ins, err)
+		}
+		sp, err := e.Spawn(run, ins[0].Claim, co, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.PromptClaim(run, ins[0].Name, ins[0].Claim); err != nil {
+			t.Fatal(err)
+		}
+		// Child submits Done -> off-candidates route halts child with UnitFailed (no TransitionData) while its CLI is still running.
+		// Sub settles child Blocked and root transitions to rStop (RunEnded -> killAllHeadless).
+		if _, err := e.Done(run, ins[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatal(err)
+		}
+		st, err := e.Status(run)
+		if err != nil || st.Phase != RunEnded {
+			t.Fatalf("Status = (%+v, %v), want RunEnded", st, err)
+		}
+		if _, stops, _ := p.counts(sp.Pid); stops != 0 {
+			t.Fatalf("killAllHeadless prematurely stopped already-settled UnitFailed Sub child (stops=%d, want 0)", stops)
+		}
+
+		// Child now flushes its closing result event and exits cleanly.
+		closing := `{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.33,"usage":{"input_tokens":900,"cache_creation_input_tokens":100,"cache_read_input_tokens":2000,"output_tokens":250}}` + "\n"
+		if err := os.WriteFile(p.outPath(sp.Pid), []byte(closing), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p.setState(sp.Pid, HeadlessExited, nil)
+		e.DrainEndedHeadless(run, time.Second)
+
+		rep, err := e.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row, ok := hdFindUnitRow(rep, ins[0].Name)
+		if !ok || row.TotalTokens != 1250 || !row.CostReported || math.Abs(row.CostUSD-0.33) > 1e-6 || row.Partial || row.UsageUnavailable {
+			t.Fatalf("harvested Sub row = %+v (ok=%v), want 1250 tokens $0.33 Partial=false UsageUnavailable=false", row, ok)
+		}
+	})
+
+	for _, loserMode := range []string{"late_vote", "late_failure"} {
+		t.Run("Map_"+loserMode+"_survives_RunEnded", func(t *testing.T) {
+			child := New("map-late-child").Labels("map-child")
+			a := NewAgent[workStep, ans](child)
+			cDone := NewTerminal[childDone](child, Success)
+			Yield(cDone, func(Ctx) ans { return ans{OK: true} })
+			cStop := NewTerminal[childStop](child, Stopped)
+			a.Spec(PromptText("do map seat"), Retry[workStep](Const(1), a.To(cStop, "fail")))
+			toOK := a.To(cDone, "ok")
+			a.Route(func(ans, Ctx) Edge[workStep] { return toOK }, toOK)
+			a.Dispatch(ModelTier(TierTop), OnFamily(FamilyNamed("codex")))
+
+			type pubStep struct{}
+			root := New("map-late-root")
+			m := NewMap[wrapStep, childIn, string, ans](root,
+				FromValues(childIn{Key: "a"}, childIn{Key: "b"}),
+				func(x childIn) string { return x.Key },
+				Typed[childIn, ans](child))
+			pub := NewAgent[pubStep, ans](root)
+			rDone := NewTerminal[rootDone](root, Success)
+			rStop := NewTerminal[rootStop](root, Stopped)
+			root.OnFailure(Blocked, rStop)
+			m.Join(Quorum(1), m.To(pub, "quorum"), m.To(rStop, "short"))
+			toEnd := pub.To(rDone, "published")
+			pub.Spec(PromptText("publish"), Retry[pubStep](Const(1), pub.To(rStop, "fail")))
+			pub.Route(func(ans, Ctx) Edge[pubStep] { return toEnd }, toEnd)
+
+			stateDir := t.TempDir()
+			p := newHDMockProc()
+			e := NewEngine(FileJournal(stateDir), NewAdapters(), EngineOptions{
+				Defs:            []*Def{root},
+				RunID:           RunID("r-map-" + loserMode),
+				StateRoot:       stateDir,
+				Workspace:       t.TempDir(),
+				Harness:         "claude",
+				HeadlessProcess: p,
+				HeadlessCheck: func(_, _ string, _ *HeadlessConfig, _ string) HarnessCheckedData {
+					return HarnessCheckedData{Available: true}
+				},
+			}).(*Engine)
+
+			run, err := e.Run(root, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			co := Coordinator{Harness: "claude", Session: "coord-map", Program: true}
+			ins, err := e.HandOutAs(run, 2, co)
+			if err != nil || len(ins) != 2 {
+				t.Fatalf("HandOutAs = %v, %v", ins, err)
+			}
+			sp0, err := e.Spawn(run, ins[0].Claim, co, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sp1, err := e.Spawn(run, ins[1].Claim, co, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, in := range ins {
+				if _, err := e.PromptClaim(run, in.Name, in.Claim); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Winner (seat 0) completes and exits cleanly; Map settles seat 1 with Running=true and moves root to pub.
+			stream0 := `{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":50,"output_tokens":40}}` + "\n"
+			if err := os.WriteFile(p.outPath(sp0.Pid), []byte(stream0), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p.setState(sp0.Pid, HeadlessExited, nil)
+			if _, err := e.Done(run, ins[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Loser (seat 1) settles via LateVote (UnitDone) or late failure (UnitWithdrawn) while its Codex CLI is still running.
+			if loserMode == "late_vote" {
+				if _, err := e.Done(run, ins[1].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := e.Failed(run, ins[1].Name, "too late"); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Root pub finishes, triggering RunEnded -> killAllHeadless while seat 1's settled CLI is still flushing turn.completed.
+			pubIns, err := e.HandOutAs(run, 1, co)
+			if err != nil || len(pubIns) != 1 {
+				t.Fatalf("HandOutAs pub = %v, %v", pubIns, err)
+			}
+			if _, err := e.PromptClaim(run, pubIns[0].Name, pubIns[0].Claim); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.Done(run, pubIns[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`), Tokens: 50}); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, stops, _ := p.counts(sp1.Pid); stops != 0 {
+				t.Fatalf("killAllHeadless prematurely stopped settled %s child (stops=%d, want 0)", loserMode, stops)
+			}
+
+			// Seat 1's Codex CLI flushes turn.completed and exits cleanly.
+			stream1 := `{"type":"turn.completed","usage":{"input_tokens":700,"cached_input_tokens":300,"output_tokens":150}}` + "\n"
+			if err := os.WriteFile(p.outPath(sp1.Pid), []byte(stream1), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p.setState(sp1.Pid, HeadlessExited, nil)
+			e.DrainEndedHeadless(run, time.Second)
+
+			rep, err := e.Usage(run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row1, ok := hdFindUnitRow(rep, ins[1].Name)
+			// Codex input_tokens=700 includes cached_input_tokens=300 -> non-cached input=400 + output=150 = 550 total tokens.
+			if !ok || row1.TotalTokens != 550 || row1.CacheReadTokens != 300 || row1.Partial || row1.UsageUnavailable {
+				t.Fatalf("harvested %s row = %+v (ok=%v), want TotalTokens=550 CacheRead=300 Partial=false UsageUnavailable=false", loserMode, row1, ok)
+			}
+		})
+	}
+
+	t.Run("SpawnGraph CancelSiblings skips settled backoff child and marks live cancelled sibling partial", func(t *testing.T) {
+		backoffChild := New("sg-backoff-child")
+		ba := NewAgent[workStep, ans](backoffChild)
+		bcDone := NewTerminal[childDone](backoffChild, Success)
+		Yield(bcDone, func(Ctx) ans { return ans{OK: true} })
+		bcStop := NewTerminal[childStop](backoffChild, Stopped)
+		ba.Spec(PromptText("backoff node"),
+			Retry[workStep](Const(1), ba.To(bcStop, "fail")).NoRecovery().
+				OnClassBackoff(Aborted, ba.To(bcStop, "aborted"), time.Hour))
+		bToOK := ba.To(bcDone, "ok")
+		ba.Route(func(ans, Ctx) Edge[workStep] { return bToOK }, bToOK)
+		ba.Dispatch(ModelTier(TierTop), OnFamily(FamilyNamed("claude")))
+		Typed[childIn, ans](backoffChild)
+
+		failChild := New("sg-fail-child")
+		fa := NewAgent[workStep, ans](failChild)
+		fcDone := NewTerminal[childDone](failChild, Success)
+		Yield(fcDone, func(Ctx) ans { return ans{OK: true} })
+		fcStop := NewTerminal[childStop](failChild, Stopped)
+		fa.Spec(PromptText("fail node"), Retry[workStep](Const(1), fa.To(fcStop, "fail")).NoRecovery())
+		fToOK := fa.To(fcDone, "ok")
+		fa.Route(func(ans, Ctx) Edge[workStep] { return fToOK }, fToOK)
+		fa.Dispatch(ModelTier(TierTop), OnFamily(FamilyNamed("claude")))
+		Typed[childIn, ans](failChild)
+
+		root := New("sg-cancel-root")
+		g := NewSpawnGraph[wrapStep](root, func(Ctx) (GraphSpec, error) {
+			return GraphSpec{
+				Nodes: []NodeSpec{
+					{ID: "n1", Template: "backoff", Input: childIn{Key: "n1"}},
+					{ID: "n2", Template: "fail", Input: childIn{Key: "n2"}},
+					{ID: "n3", Template: "backoff", Input: childIn{Key: "n3"}},
+				},
+			}, nil
+		}).Template("backoff", backoffChild).Template("fail", failChild).
+			OnSiblingFailure(CancelSiblings).
+			Bounds(GraphBounds{MaxNodes: 4, MaxDepth: 2})
+		rDone := NewTerminal[rootDone](root, Success)
+		rStop := NewTerminal[rootStop](root, Stopped)
+		g.Join(AllOK(), g.To(rDone, "ok"), g.To(rStop, "stopped"))
+
+		stateDir := t.TempDir()
+		p := newHDMockProc()
+		e := NewEngine(FileJournal(stateDir), NewAdapters(), EngineOptions{
+			Defs:            []*Def{root},
+			RunID:           "r-sg-cancel",
+			StateRoot:       stateDir,
+			Workspace:       t.TempDir(),
+			Harness:         "codex",
+			HeadlessProcess: p,
+			HeadlessCheck: func(_, _ string, _ *HeadlessConfig, _ string) HarnessCheckedData {
+				return HarnessCheckedData{Available: true}
+			},
+		}).(*Engine)
+
+		run, err := e.Run(root, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := Coordinator{Harness: "codex", Session: "coord-sg", Program: true}
+		ins, err := e.HandOutAs(run, 3, co)
+		if err != nil || len(ins) != 3 {
+			t.Fatalf("HandOutAs = %v, %v", ins, err)
+		}
+		byChild := map[string]Instruction{}
+		pids := map[string]int{}
+		for _, in := range ins {
+			byChild[in.Child] = in
+			sp, err := e.Spawn(run, in.Claim, co, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pids[in.Child] = sp.Pid
+			if _, err := e.PromptClaim(run, in.Name, in.Claim); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		n1, n2, n3 := byChild["wrapStep[n1]"], byChild["wrapStep[n2]"], byChild["wrapStep[n3]"]
+		// n3 writes mid-turn assistant usage before being cancelled.
+		midN3 := `{"type":"assistant","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":300,"output_tokens":60}}}` + "\n"
+		if err := os.WriteFile(p.outPath(pids[n3.Child]), []byte(midN3), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// n1 settles its attempt into 1h backoff (UnitFailed, no TransitionData) while its CLI is still flushing result.
+		if _, err := e.Failed(run, n1.Name, "rate limited"); err != nil {
+			t.Fatal(err)
+		}
+		// n2 fails terminally -> CancelSiblings runs cancelTree on n1 and n3 -> root transitions to rStop (RunEnded -> killAllHeadless).
+		// Keep n2's CLI live too until DrainEndedHeadless so we verify neither n1 nor n2 is killed after settling!
+		if _, err := e.Failed(run, n2.Name, "fatal node failure"); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, stopsN1, _ := p.counts(pids[n1.Child]); stopsN1 != 0 {
+			t.Fatalf("settled backoff child n1 was prematurely stopped by cancelTree/killAllHeadless (stops=%d, want 0)", stopsN1)
+		}
+		if _, stopsN2, _ := p.counts(pids[n2.Child]); stopsN2 != 0 {
+			t.Fatalf("settled failed child n2 was prematurely stopped by killAllHeadless (stops=%d, want 0)", stopsN2)
+		}
+		if _, stopsN3, _ := p.counts(pids[n3.Child]); stopsN3 == 0 {
+			t.Fatalf("live active sibling n3 was not stopped by cancelTree")
+		}
+
+		// n1 and n2 now flush their closing result events and exit cleanly.
+		resN1 := `{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.10,"usage":{"input_tokens":400,"output_tokens":80}}` + "\n"
+		resN2 := `{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.20,"usage":{"input_tokens":500,"output_tokens":100}}` + "\n"
+		if err := os.WriteFile(p.outPath(pids[n1.Child]), []byte(resN1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p.outPath(pids[n2.Child]), []byte(resN2), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p.setState(pids[n1.Child], HeadlessExited, nil)
+		p.setState(pids[n2.Child], HeadlessExited, nil)
+		e.DrainEndedHeadless(run, time.Second)
+
+		rep, err := e.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row1, ok1 := hdFindUnitRow(rep, n1.Name)
+		row2, ok2 := hdFindUnitRow(rep, n2.Name)
+		row3, ok3 := hdFindUnitRow(rep, n3.Name)
+		if !ok1 || row1.TotalTokens != 480 || row1.Partial || row1.UsageUnavailable {
+			t.Fatalf("n1 row = %+v (ok=%v), want 480 tokens Partial=false", row1, ok1)
+		}
+		if !ok2 || row2.TotalTokens != 600 || row2.Partial || row2.UsageUnavailable {
+			t.Fatalf("n2 row = %+v (ok=%v), want 600 tokens Partial=false", row2, ok2)
+		}
+		if !ok3 || row3.TotalTokens != 360 || !row3.Partial || row3.UsageUnavailable {
+			t.Fatalf("n3 cancelled live row = %+v (ok=%v), want 360 tokens Partial=true UsageUnavailable=false", row3, ok3)
+		}
+	})
+}
+
+func TestDrainEndedHeadlessTimeoutHarvestsPartialAndUnknown(t *testing.T) {
+	type (
+		s1    struct{}
+		ans   struct{ OK bool }
+		doneS struct{}
+		stopS struct{}
+	)
+	mkDef := func(name, family string) *Def {
+		d := New(name).Labels("timeout-suite")
+		a := NewAgent[s1, ans](d).Labels(family + "-worker")
+		done := NewTerminal[doneS](d, Success)
+		stopped := NewTerminal[stopS](d, Stopped)
+		d.OnFailure(Blocked, stopped)
+		d.OnFailure(Unavailable, stopped)
+		a.Spec(PromptText("work"), Retry[s1](Const(1), a.To(stopped, "fail")))
+		toDone := a.To(done, "ok")
+		a.Route(func(ans, Ctx) Edge[s1] { return toDone }, toDone)
+		a.Dispatch(ModelTier(TierTop), OnFamily(FamilyNamed(family)))
+		return d
+	}
+
+	t.Run("Claude partial stream harvested on timeout while still running and sealed monotonically on later exit", func(t *testing.T) {
+		d := mkDef("drain-timeout-claude", "claude")
+		stateDir := t.TempDir()
+		p := newHDMockProc()
+		e := NewEngine(FileJournal(stateDir), NewAdapters(), EngineOptions{
+			Defs:            []*Def{d},
+			RunID:           "r-to-claude",
+			StateRoot:       stateDir,
+			Workspace:       t.TempDir(),
+			Harness:         "codex",
+			HeadlessProcess: p,
+			HeadlessCheck: func(_, _ string, _ *HeadlessConfig, _ string) HarnessCheckedData {
+				return HarnessCheckedData{Available: true}
+			},
+		}).(*Engine)
+
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := Coordinator{Harness: "codex", Session: "coord-to-cl", Program: true}
+		ins, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins) != 1 {
+			t.Fatal(err)
+		}
+		sp, err := e.SpawnWith(run, ins[0].Claim, co, nil, SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Keep launch HeadlessRunning even after p.Stop (simulating async osProcess supervisor).
+		p.setState(sp.Pid, HeadlessRunning, func() HeadlessState { return HeadlessRunning })
+
+		if _, err := e.Done(run, ins[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatal(err)
+		}
+		// Child writes mid-turn assistant usage AFTER Done and BEFORE DrainEndedHeadless times out, but hangs before exiting.
+		midStream := `{"type":"assistant","message":{"id":"msg_1","model":"claude-opus-4-6","usage":{"input_tokens":1200,"cache_read_input_tokens":5000,"output_tokens":300}}}` + "\n"
+		if err := os.WriteFile(p.outPath(sp.Pid), []byte(midStream), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		e.DrainEndedHeadless(run, 100*time.Millisecond)
+		if _, stops, _ := p.counts(sp.Pid); stops != 1 {
+			t.Fatalf("timeout stops = %d, want 1", stops)
+		}
+
+		repMid, err := e.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rowMid, ok := hdFindUnitRow(repMid, ins[0].Name)
+		if !ok || rowMid.TotalTokens != 1500 || rowMid.CacheReadTokens != 5000 || !rowMid.Partial || rowMid.UsageUnavailable {
+			t.Fatalf("post-timeout Claude row = %+v (ok=%v), want 1500 tokens CacheRead=5000 Partial=true UsageUnavailable=false", rowMid, ok)
+		}
+		renderedMid := RenderUsage(repMid)
+		if !strings.Contains(renderedMid, "Note: 1 unit had partial usage (stopped before clean exit)\n") {
+			t.Fatalf("RenderUsage missing partial usage note:\n%s", renderedMid)
+		}
+
+		// Verify HeadlessFinal is still false and a repeat timeout with no new stream bytes emits no duplicate journal record.
+		recs1, err := ReadJournal(stateDir, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.DrainEndedHeadless(run, 60*time.Millisecond)
+		recs2, err := ReadJournal(stateDir, run)
+		if err != nil || len(recs2) != len(recs1) {
+			t.Fatalf("repeat timeout emitted duplicate record: %d -> %d (err=%v)", len(recs1), len(recs2), err)
+		}
+
+		// Async supervisor finishes killing child after it flushes closing result; next DrainEndedHeadless seals HeadlessFinal=true while preserving Partial=true.
+		finalStream := midStream + `{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.44,"usage":{"input_tokens":1400,"cache_read_input_tokens":5000,"output_tokens":350}}` + "\n"
+		if err := os.WriteFile(p.outPath(sp.Pid), []byte(finalStream), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p.setState(sp.Pid, HeadlessExited, nil)
+		e.DrainEndedHeadless(run, time.Second)
+
+		repFinal, err := e.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rowFinal, ok := hdFindUnitRow(repFinal, ins[0].Name)
+		if !ok || rowFinal.TotalTokens != 1750 || !rowFinal.CostReported || math.Abs(rowFinal.CostUSD-0.44) > 1e-6 || !rowFinal.Partial || rowFinal.UsageUnavailable {
+			t.Fatalf("sealed post-exit Claude row = %+v (ok=%v), want 1750 tokens $0.44 Partial=true UsageUnavailable=false", rowFinal, ok)
+		}
+		p.resetCounts(sp.Pid)
+		e.DrainEndedHeadless(run, time.Second)
+		if stCalls, _, _ := p.counts(sp.Pid); stCalls != 0 {
+			t.Fatalf("expected HeadlessFinal=true (0 State calls), got %d", stCalls)
+		}
+	})
+
+	t.Run("Codex without turn.completed on timeout marks Partial and UsageUnavailable and renders dashes", func(t *testing.T) {
+		d := mkDef("drain-timeout-codex", "codex")
+		stateDir := t.TempDir()
+		p := newHDMockProc()
+		e := NewEngine(FileJournal(stateDir), NewAdapters(), EngineOptions{
+			Defs:            []*Def{d},
+			RunID:           "r-to-codex",
+			StateRoot:       stateDir,
+			Workspace:       t.TempDir(),
+			Harness:         "claude",
+			HeadlessProcess: p,
+			HeadlessCheck: func(_, _ string, _ *HeadlessConfig, _ string) HarnessCheckedData {
+				return HarnessCheckedData{Available: true}
+			},
+		}).(*Engine)
+
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := Coordinator{Harness: "claude", Session: "coord-to-cx", Program: true}
+		ins, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins) != 1 {
+			t.Fatal(err)
+		}
+		sp, err := e.SpawnWith(run, ins[0].Claim, co, nil, SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p.outPath(sp.Pid), []byte(`{"type":"thread.started","thread_id":"th-cx-1"}`+"\n"+`{"type":"turn.started"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p.setState(sp.Pid, HeadlessRunning, func() HeadlessState { return HeadlessRunning })
+
+		if _, err := e.Done(run, ins[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatal(err)
+		}
+		e.DrainEndedHeadless(run, 100*time.Millisecond)
+
+		rep, err := e.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row, ok := hdFindUnitRow(rep, ins[0].Name)
+		if !ok || !row.Partial || !row.UsageUnavailable || row.TotalTokens != 0 {
+			t.Fatalf("post-timeout Codex row = %+v (ok=%v), want Partial=true UsageUnavailable=true TotalTokens=0", row, ok)
+		}
+		if rep.Total.UnknownUsageUnits != 1 || rep.Total.PartialUnits != 1 {
+			t.Fatalf("Total = %+v, want UnknownUsageUnits=1 PartialUnits=1", rep.Total)
+		}
+		rendered := RenderUsage(rep)
+		for _, line := range strings.Split(strings.TrimSuffix(rendered, "\n"), "\n") {
+			if strings.HasPrefix(line, "codex-worker ") || strings.HasPrefix(line, "TOTAL ") {
+				fields := strings.Fields(line)
+				if len(fields) != 7 || fields[1] != "1" {
+					t.Fatalf("unexpected fields %v in:\n%s", fields, rendered)
+				}
+				for col := 2; col < 7; col++ {
+					if fields[col] != "--" {
+						t.Fatalf("expected \"--\" in col %d of %q, got %q", col, line, fields[col])
+					}
+				}
+			}
+		}
+		if !strings.Contains(rendered, "Note: 1 unit had unknown usage (no usage emitted before exit or transcript unavailable)\n") {
+			t.Fatalf("RenderUsage missing unknown-usage note:\n%s", rendered)
+		}
+	})
+}

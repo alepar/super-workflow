@@ -149,11 +149,12 @@ opens):
   `first_turn_input_tokens`, `first_turn_cache_read_tokens`,
   `first_turn_cache_write_tokens`, `cache_drop_count`,
   `cache_drop_lost_tokens`, `fork_cache_status`, `fork_parent_context`,
-  `cost_usd`, `cost_reported`, `partial`, and `ended_at`.
+  `cost_usd`, `cost_reported`, `partial`, `usage_unavailable`, and `ended_at`.
 - `usage_by_label` (`PRIMARY KEY (run_id, label)`): inclusive per-label totals
   (`is_total = 0`) plus one deduped `TOTAL` row (`is_total = 1`) with
-  `unit_count`, `unreported_cost_units`, token totals, `cache_drop_count`,
-  `cache_drop_lost_tokens`, `cost_usd`, and `cost_reported`.
+  `unit_count`, `unreported_cost_units`, `unknown_usage_units`, `partial_units`,
+  token totals, `cache_drop_count`, `cache_drop_lost_tokens`, `cost_usd`, and
+  `cost_reported`.
 
 Headless stream readers (`claude`, `codex`, `agy`) also capture turn-1 prompt-cache
 tokens (`FirstTurn*`), final turn context size (`LastTurnContextTokens`), and

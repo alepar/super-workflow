@@ -43,7 +43,7 @@ func (c *cycle) loseUnit(in *instance, cause string, noted bool) error {
 		return err
 	}
 	u = in.Unit
-	c.killHeadless(u) // a lost attempt's headless child must not work on
+	killed := c.killHeadless(u) // a lost attempt's headless child must not work on
 	if !noted {
 		if err := c.emit(in, JournalDegraded, 0, DegradedData{Unit: u.Name, Kind: DegradedLost, Cause: cause, Action: c.lostAction(in, cause)}); err != nil {
 			return err
@@ -62,7 +62,7 @@ func (c *cycle) loseUnit(in *instance, cause string, noted bool) error {
 		return c.emit(in, JournalAttemptLost, 0, AttemptLostData{
 			Name:      name,
 			Cause:     cause,
-			UnitUsage: c.captureUnitUsage(in, u, 0, false),
+			UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, false, killed),
 		})
 	}
 	reason := fmt.Sprintf("lost cap: %s lost %d times while %s (last: %s)", name, count, state, cause)
@@ -70,7 +70,7 @@ func (c *cycle) loseUnit(in *instance, cause string, noted bool) error {
 		Name:      name,
 		Cause:     LostCauseCap,
 		Reason:    reason,
-		UnitUsage: c.captureUnitUsage(in, u, 0, false),
+		UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, false, killed),
 	}); err != nil {
 		return err
 	}

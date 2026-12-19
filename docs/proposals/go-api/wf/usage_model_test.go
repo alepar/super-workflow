@@ -234,6 +234,7 @@ func TestUsageSnapshotsAndReportJSONAndComparability(t *testing.T) {
 		Usage:         harness.Usage{InputTokens: 100, OutputTokens: 50, TotalTokens: 150, CostUSD: 0.12, CostReported: true, Model: "claude-sonnet-4-6", Harness: "claude"},
 		HasUsage:      true,
 		HeadlessFinal: true,
+		Partial:       true,
 	}
 	rawFull, err := json.Marshal(fullUnitSnap)
 	if err != nil {
@@ -245,6 +246,24 @@ func TestUsageSnapshotsAndReportJSONAndComparability(t *testing.T) {
 	}
 	if !reflect.DeepEqual(decodedSnap, fullUnitSnap) {
 		t.Fatalf("round-trip UnitUsageSnapshot =\n%+v\nwant\n%+v", decodedSnap, fullUnitSnap)
+	}
+
+	// Zero-valued UnitUsageRow and LabelUsage omit partial / unknown fields.
+	zeroRow := UnitUsageRow{RunID: "r1", UnitName: "Work#1", State: "Work", Labels: []string{}}
+	rawZeroRow, err := json.Marshal(zeroRow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawZeroRow) != `{"runId":"r1","unitName":"Work#1","state":"Work","labels":[],"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0,"totalTokens":0,"costUSD":0,"costReported":false}` {
+		t.Fatalf("Marshal(zeroRow) = %s", rawZeroRow)
+	}
+	zeroLabel := LabelUsage{Label: "work"}
+	rawZeroLabel, err := json.Marshal(zeroLabel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawZeroLabel) != `{"label":"work","unitCount":0,"reportedCostUnits":0,"unreportedCostUnits":0,"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0,"totalTokens":0,"costUSD":0,"costReported":false}` {
+		t.Fatalf("Marshal(zeroLabel) = %s", rawZeroLabel)
 	}
 
 	rep := UsageReport{
@@ -261,13 +280,22 @@ func TestUsageSnapshotsAndReportJSONAndComparability(t *testing.T) {
 				CostUSD:           0.12,
 				CostReported:      true,
 			},
+			{
+				Label:               "worker",
+				UnitCount:           1,
+				UnreportedCostUnits: 1,
+				UnknownUsageUnits:   1,
+				PartialUnits:        1,
+			},
 		},
 		Total: LabelUsage{
 			Label:               "TOTAL",
 			IsTotal:             true,
-			UnitCount:           2,
+			UnitCount:           3,
 			ReportedCostUnits:   1,
-			UnreportedCostUnits: 1,
+			UnreportedCostUnits: 2,
+			UnknownUsageUnits:   1,
+			PartialUnits:        2,
 			InputTokens:         200,
 			OutputTokens:        75,
 			ReasoningTokens:     10,
@@ -300,6 +328,16 @@ func TestUsageSnapshotsAndReportJSONAndComparability(t *testing.T) {
 				CostUSD:      0.12,
 				CostReported: true,
 				EndedAt:      "2026-12-15T01:59:08Z",
+			},
+			{
+				RunID:            "demo-0123456789ab",
+				UnitName:         "Worker#1",
+				State:            "Worker",
+				Harness:          "codex",
+				Labels:           []string{"worker"},
+				Partial:          true,
+				UsageUnavailable: true,
+				EndedAt:          "2026-12-15T01:59:09Z",
 			},
 		},
 		CoordinatorPartial: true,

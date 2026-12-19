@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"cmp"
 	"sort"
 	"strings"
 	"time"
@@ -435,7 +436,7 @@ func (c *cycle) settledUnits(lastAt map[string]time.Time) []settledUnit {
 				}
 			case *MetadataAttachedData:
 				if !r.At.IsZero() {
-					if d.State == UnitDone.String() || d.State == UnitFailed.String() || d.State == UnitWithdrawn.String() || d.State == "retired" {
+					if d.State == UnitDone.String() || d.State == UnitFailed.String() || d.State == UnitWithdrawn.String() || d.State == UnitHeld.String() || d.State == "retired" {
 						postEndMetaAt[r.Instance] = r.At
 					} else {
 						nonMetaAt[r.Instance] = r.At
@@ -452,6 +453,9 @@ func (c *cycle) settledUnits(lastAt map[string]time.Time) []settledUnit {
 			case *AttemptLostData:
 				if i := byName[d.Name]; i != nil && !i.settled {
 					i.settled, i.end, i.state, i.note = true, r.At, UnitLost, c.lostNote(d.Name)
+					if d.Cause == LostCauseStopped {
+						i.note = cmp.Or(d.Reason, d.Cause, i.note)
+					}
 					if d.Cause == LostCauseCap {
 						i.state = UnitFailed
 					}

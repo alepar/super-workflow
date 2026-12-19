@@ -5701,3 +5701,291 @@ func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
 		t.Fatalf("rewound run ForkDisabled = %+v, want empty", stRew.ForkDisabled)
 	}
 }
+
+func TestUsageSQLitePartialAndUnavailableColumnsAndV5SelfHealUpgrade(t *testing.T) {
+	type (
+		s1    struct{}
+		s2    struct{}
+		s3    struct{}
+		ans   struct{ OK bool }
+		doneS struct{}
+		stopS struct{}
+	)
+	d := New("sq-a2-partial-unknown").Labels("suite")
+	a1 := NewAgent[s1, ans](d).Labels("claude-step")
+	a2 := NewAgent[s2, ans](d).Labels("codex-step")
+	a3 := NewAgent[s3, ans](d).Labels("final-step")
+	done := NewTerminal[doneS](d, Success)
+	stopped := NewTerminal[stopS](d, Stopped)
+	d.OnFailure(Blocked, stopped)
+	d.OnFailure(Unavailable, stopped)
+
+	to2 := a1.To(a2, "next")
+	a1.Spec(PromptText("step 1"), Retry[s1](Const(2), a1.To(stopped, "fail")))
+	a1.Route(func(ans, Ctx) Edge[s1] { return to2 }, to2)
+	a1.Dispatch(ModelTier(TierTop), OnFamily(FamilyNamed("claude")))
+
+	to3 := a2.To(a3, "next")
+	a2.Spec(PromptText("step 2"), Retry[s2](Const(2), a2.To(stopped, "fail")))
+	a2.Route(func(ans, Ctx) Edge[s2] { return to3 }, to3)
+	a2.Dispatch(ModelTier(TierTop), OnFamily(FamilyNamed("codex")))
+
+	toDone := a3.To(done, "ok")
+	a3.Spec(PromptText("step 3"), Retry[s3](Const(1), a3.To(stopped, "fail")))
+	a3.Route(func(ans, Ctx) Edge[s3] { return toDone }, toDone)
+
+	stateDir := t.TempDir()
+	ws := t.TempDir()
+	p := newUsageTestHeadlessProc()
+	mkEngine := func() *Engine {
+		return NewEngine(FileJournal(stateDir), NewAdapters(), EngineOptions{
+			Defs:            []*Def{d},
+			RunID:           "r-sq-a2",
+			StateRoot:       stateDir,
+			Workspace:       ws,
+			Harness:         "generic",
+			HeadlessProcess: p,
+			HeadlessCheck: func(_, _ string, _ *HeadlessConfig, _ string) HarnessCheckedData {
+				return HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r RunID) string { return filepath.Join(stateDir, "runs", string(r)) },
+		}).(*Engine)
+	}
+
+	e := mkEngine()
+	run, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := Coordinator{Harness: "generic", Session: "coord-a2", Program: true}
+
+	// Step 1 (Claude): writes partial mid-turn usage, then is stopped via Engine.Stop -> Partial=true, UsageUnavailable=false.
+	ins1, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(ins1) != 1 {
+		t.Fatalf("HandOutAs 1 = %v, %v", ins1, err)
+	}
+	sp1, err := e.Spawn(run, ins1[0].Claim, co, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.PromptClaim(run, ins1[0].Name, ins1[0].Claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.outPath(sp1.Pid), []byte(`{"type":"assistant","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":500,"output_tokens":100}}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Stop(run, "pause step 1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Resume(run); err != nil {
+		t.Fatal(err)
+	}
+
+	// Complete Step 1 attempt #2 cleanly.
+	ins1b, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(ins1b) != 1 {
+		t.Fatalf("HandOutAs 1b = %v, %v", ins1b, err)
+	}
+	sp1b, err := e.Spawn(run, ins1b[0].Claim, co, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.PromptClaim(run, ins1b[0].Name, ins1b[0].Claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.outPath(sp1b.Pid), []byte(`{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.15,"usage":{"input_tokens":700,"output_tokens":200}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.setExited(sp1b.Pid)
+	if _, err := e.Done(run, ins1b[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 2 (Codex): writes no turn.completed, then is stopped via Engine.Stop -> Partial=true, UsageUnavailable=true.
+	ins2, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(ins2) != 1 {
+		t.Fatalf("HandOutAs 2 = %v, %v", ins2, err)
+	}
+	sp2, err := e.Spawn(run, ins2[0].Claim, co, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.PromptClaim(run, ins2[0].Name, ins2[0].Claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.outPath(sp2.Pid), []byte(`{"type":"turn.started"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Stop(run, "pause step 2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Resume(run); err != nil {
+		t.Fatal(err)
+	}
+
+	// Complete Step 2 attempt #2 cleanly.
+	ins2b, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(ins2b) != 1 {
+		t.Fatalf("HandOutAs 2b = %v, %v", ins2b, err)
+	}
+	sp2b, err := e.Spawn(run, ins2b[0].Claim, co, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.PromptClaim(run, ins2b[0].Name, ins2b[0].Claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.outPath(sp2b.Pid), []byte(`{"type":"turn.completed","usage":{"input_tokens":400,"cached_input_tokens":100,"output_tokens":50}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.setExited(sp2b.Pid)
+	if _, err := e.Done(run, ins2b[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hand out and claim Step 3 (leave open across pre-A2 downgrade so Done triggers a locked state_cache rebuild to v6).
+	ins3, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(ins3) != 1 {
+		t.Fatalf("HandOutAs 3 = %v, %v", ins3, err)
+	}
+	if _, err := e.PromptClaim(run, ins3[0].Name, ins3[0].Claim); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(stateDir, "runs", string(run), "run.db")
+	checkA2Cols := func(wantUnits, wantUnknown, wantPartial int) {
+		t.Helper()
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		var p1, u1, p1b, u1b, p2, u2 int
+		if err := db.QueryRow(`SELECT partial, usage_unavailable FROM usage_units WHERE run_id = ? AND unit_name = ?`, string(run), ins1[0].Name).Scan(&p1, &u1); err != nil {
+			t.Fatalf("query %s: %v", ins1[0].Name, err)
+		}
+		if p1 != 1 || u1 != 0 {
+			t.Fatalf("%s (partial, usage_unavailable) = (%d, %d), want (1, 0)", ins1[0].Name, p1, u1)
+		}
+		if err := db.QueryRow(`SELECT partial, usage_unavailable FROM usage_units WHERE run_id = ? AND unit_name = ?`, string(run), ins1b[0].Name).Scan(&p1b, &u1b); err != nil {
+			t.Fatalf("query %s: %v", ins1b[0].Name, err)
+		}
+		if p1b != 0 || u1b != 0 {
+			t.Fatalf("%s (partial, usage_unavailable) = (%d, %d), want (0, 0)", ins1b[0].Name, p1b, u1b)
+		}
+		if err := db.QueryRow(`SELECT partial, usage_unavailable FROM usage_units WHERE run_id = ? AND unit_name = ?`, string(run), ins2[0].Name).Scan(&p2, &u2); err != nil {
+			t.Fatalf("query %s: %v", ins2[0].Name, err)
+		}
+		if p2 != 1 || u2 != 1 {
+			t.Fatalf("%s (partial, usage_unavailable) = (%d, %d), want (1, 1)", ins2[0].Name, p2, u2)
+		}
+
+		var totUnits, totUnk, totPart int
+		if err := db.QueryRow(`SELECT unit_count, unknown_usage_units, partial_units FROM usage_by_label WHERE run_id = ? AND is_total = 1`, string(run)).
+			Scan(&totUnits, &totUnk, &totPart); err != nil {
+			t.Fatalf("query TOTAL usage_by_label: %v", err)
+		}
+		if totUnits != wantUnits || totUnk != wantUnknown || totPart != wantPartial {
+			t.Fatalf("TOTAL usage_by_label = (units=%d, unknown=%d, partial=%d), want (%d, %d, %d)",
+				totUnits, totUnk, totPart, wantUnits, wantUnknown, wantPartial)
+		}
+	}
+	checkA2Cols(4, 1, 2)
+
+	// Downgrade run.db in place to pre-A2 v0.24.0 schema (cache_schema_version = 5,
+	// usage_units missing usage_unavailable, usage_by_label missing unknown_usage_units & partial_units).
+	{
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`
+			DROP TABLE usage_units;
+			DROP TABLE usage_by_label;
+			CREATE TABLE usage_units (
+				run_id TEXT NOT NULL,
+				unit_name TEXT NOT NULL,
+				ord INTEGER NOT NULL,
+				instance_id TEXT NOT NULL,
+				state TEXT NOT NULL,
+				harness TEXT NOT NULL,
+				model TEXT NOT NULL,
+				labels_json TEXT NOT NULL,
+				input_tokens INTEGER NOT NULL,
+				output_tokens INTEGER NOT NULL,
+				cache_read_tokens INTEGER NOT NULL,
+				cache_write_tokens INTEGER NOT NULL,
+				reasoning_tokens INTEGER NOT NULL,
+				total_tokens INTEGER NOT NULL,
+				first_turn_input_tokens INTEGER NOT NULL DEFAULT 0,
+				first_turn_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+				first_turn_cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+				cache_drop_count INTEGER NOT NULL DEFAULT 0,
+				cache_drop_lost_tokens INTEGER NOT NULL DEFAULT 0,
+				fork_cache_status TEXT NOT NULL DEFAULT '',
+				fork_parent_context INTEGER NOT NULL DEFAULT 0,
+				cost_usd REAL NOT NULL,
+				cost_reported INTEGER NOT NULL,
+				partial INTEGER NOT NULL DEFAULT 0,
+				ended_at TEXT NOT NULL,
+				PRIMARY KEY (run_id, unit_name)
+			);
+			CREATE TABLE usage_by_label (
+				run_id TEXT NOT NULL,
+				label TEXT NOT NULL,
+				is_total INTEGER NOT NULL DEFAULT 0,
+				ord INTEGER NOT NULL,
+				unit_count INTEGER NOT NULL,
+				unreported_cost_units INTEGER NOT NULL,
+				input_tokens INTEGER NOT NULL,
+				output_tokens INTEGER NOT NULL,
+				cache_read_tokens INTEGER NOT NULL,
+				cache_write_tokens INTEGER NOT NULL,
+				reasoning_tokens INTEGER NOT NULL,
+				total_tokens INTEGER NOT NULL,
+				cache_drop_count INTEGER NOT NULL DEFAULT 0,
+				cache_drop_lost_tokens INTEGER NOT NULL DEFAULT 0,
+				cost_usd REAL NOT NULL,
+				cost_reported INTEGER NOT NULL,
+				PRIMARY KEY (run_id, label)
+			);
+			UPDATE store_meta SET cache_schema_version = 5, usage_seq = cached_seq, usage_complete = 1 WHERE id = 1;
+			PRAGMA wal_checkpoint(TRUNCATE);
+		`); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		db.Close()
+	}
+
+	// Reopen fresh Engine: Usage() self-heals usage_units and usage_by_label to include the new columns.
+	eUp := mkEngine()
+	repUp, err := eUp.Usage(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repUp.Total.UnitCount != 4 || repUp.Total.UnknownUsageUnits != 1 || repUp.Total.PartialUnits != 2 {
+		t.Fatalf("upgraded UsageReport.Total = %+v", repUp.Total)
+	}
+	checkA2Cols(4, 1, 2)
+
+	// Finish Step 3 (with no transcript and 0 tokens -> unknown usage) to trigger locked state_cache rebuild to version 6 under foldcheck.
+	if _, err := eUp.Done(run, ins3[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+		t.Fatal(err)
+	}
+	checkA2Cols(5, 2, 2)
+
+	dbCheck, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbCheck.Close()
+	var gotCacheVer int
+	if err := dbCheck.QueryRow(`SELECT cache_schema_version FROM store_meta WHERE id = 1`).Scan(&gotCacheVer); err != nil {
+		t.Fatal(err)
+	}
+	if gotCacheVer != sqliteCacheVersion || sqliteCacheVersion != 6 {
+		t.Fatalf("cache_schema_version = %d, want %d (6)", gotCacheVer, sqliteCacheVersion)
+	}
+}

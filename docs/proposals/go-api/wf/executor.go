@@ -1910,6 +1910,10 @@ const (
 	// in the source run only. It spends no retry, is never failed as an open
 	// refusal, and is not counted toward the lost cap.
 	LostCauseFork = "fork orphan"
+	// LostCauseStopped is a live headless child stopped when the run was
+	// stopped (wf stop). It records partial usage, spends no retry, and is not
+	// counted toward the lost cap.
+	LostCauseStopped = "run stopped"
 )
 
 // WithdrawnData is the payload of withdrawn: a pending or handed unit that left

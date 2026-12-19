@@ -183,13 +183,13 @@ func (c *cycle) cancelTree(parent, ch *instance) error {
 	if _, err := c.checkOpen(ch); err != nil {
 		return err
 	}
-	c.killHeadless(ch.Unit)
+	killed := c.killHeadless(ch.Unit)
 	return c.emitAs(parent.ID, ch.Spawner, ch.Attempt, JournalChildSettled, Rejected, ChildSettledData{
 		ID:        ch.ID,
 		State:     ch.Spawner,
 		Class:     Rejected,
 		Cancelled: true,
-		UnitUsage: c.captureUnitUsage(ch, ch.Unit, 0, true),
+		UnitUsage: c.captureUnitUsageWithPartial(ch, ch.Unit, 0, true, killed),
 	})
 }
 
@@ -534,6 +534,7 @@ func (o mapOps[S, I, K, R]) settleLoser(c *cycle, in, ch *instance, early bool) 
 		})
 	}
 	if early && u != nil && u.State == UnitHanded {
+		c.killHeadless(u)
 		if err := c.emit(ch, JournalWithdrawn, 0, WithdrawnData{Name: u.Name, Reason: "join decided"}); err != nil {
 			return err
 		}
@@ -553,11 +554,11 @@ func (c *cycle) withdrawSettledUnit(in *instance, reason string) error {
 	if u == nil || !u.State.claimed() {
 		return nil
 	}
-	c.killHeadless(u)
+	killed := c.killHeadless(u)
 	return c.emit(in, JournalWithdrawn, 0, WithdrawnData{
 		Name:      u.Name,
 		Reason:    reason,
-		UnitUsage: c.captureUnitUsage(in, u, 0, false),
+		UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, false, killed),
 	})
 }
 
@@ -891,6 +892,7 @@ func (o mapOps[S, I, K, R]) withdraw(c *cycle, in *instance, kids []*instance, i
 		var name string
 		switch {
 		case ch.Unit != nil && ch.Unit.State == UnitHanded:
+			c.killHeadless(ch.Unit)
 			name = ch.Unit.Name
 		case ch.awaitsHandOut():
 			name = c.st.unitName(ch)

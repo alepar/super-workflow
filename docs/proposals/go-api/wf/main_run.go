@@ -481,7 +481,7 @@ var Subcommands = []Subcommand{
 	{
 		Name:    "stop",
 		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--reason r"},
-		Summary: "stop <run>: next offers nothing from now on and running children finish; a person's resume continues it",
+		Summary: "stop <run>: next offers nothing from now on, live headless children are stopped, and native children finish; a person's resume continues it",
 		handle:  (*cli).drive,
 		subject: "run id",
 		define: func(fs *flag.FlagSet, f *flags) {

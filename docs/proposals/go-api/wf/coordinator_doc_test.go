@@ -479,7 +479,7 @@ func TestDocsNextWaitLoopRules(t *testing.T) {
 			"workflow prompt <run> --claim <token> --state-dir <abs>",
 			"pass it verbatim as the child's prompt", "## finishing",
 			"report when `next` prints the ended instruction or asks for a person, and quote it",
-			"workflow stop <run> --reason <r>", "anyone may run it", "children already running finish on their own",
+			"workflow stop <run> --reason <r>", "anyone may run it", "stops any live headless children", "native children already running finish on their own",
 			"a coordinator does not clear its own stop", "degraded `orphan` record", "no coordinator verb is involved",
 			"died --session", "transcript mtime", "the longest a driving call can block", "2 minutes where the harness reads no limit", "a busy run is never a stop",
 			"shell timeout", "detached effects do not block", "with `--json` a count is required", "not started yet: start these too", "you keep no list",

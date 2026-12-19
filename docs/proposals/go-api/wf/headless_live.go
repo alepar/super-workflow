@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -116,17 +117,29 @@ func (c *cycle) loseGoneHeadless() error {
 // its prompt before the engine stops it as hung.
 const headlessFetchBound = 120 * time.Second
 
-// killHeadless asks for u's headless child to be stopped: its attempt is
-// over (lost, given up, or the run ended). Its supervisor does the
-// stopping, of the child or of tool processes it left behind; this verb may
-// not see the child's pids.
-func (c *cycle) killHeadless(u *unit) {
-	if c.headlessInert() {
-		return
+// killHeadless asks for u's headless child to be stopped when u has not yet
+// settled: its attempt is over (lost, given up, stopped, or the run ended). Its
+// supervisor does the stopping, of the child or of tool processes it left
+// behind; this verb may not see the child's pids. It returns true iff a live or
+// unknown child CLI (HeadlessRunning or HeadlessUnknown) was force-stopped.
+func (c *cycle) killHeadless(u *unit) bool {
+	if c.headlessInert() || u == nil || u.State.terminal() {
+		return false
 	}
-	if hs := headlessOf(u); hs != nil {
-		_ = c.e.headlessProcess().Stop(*hs)
+	hs := headlessOf(u)
+	if hs == nil {
+		return false
 	}
+	p := c.e.headlessProcess()
+	st := p.State(*hs)
+	if st == HeadlessExited {
+		return false
+	}
+	_ = p.Stop(*hs)
+	// HeadlessDraining means the child CLI already exited cleanly and only
+	// lingering process-group members remain; HeadlessPending means no
+	// supervisor started the child yet. Neither is a mid-turn force-stop.
+	return st == HeadlessRunning || st == HeadlessUnknown
 }
 
 // pollRetiredHeadlessState queries hs's supervisor state and sends Stop when a
@@ -167,8 +180,139 @@ func (c *cycle) killAllHeadless() {
 		return
 	}
 	for _, in := range c.st.insts {
-		if in != nil {
-			c.killHeadless(in.Unit)
+		if in == nil || in.Unit == nil || in.Unit.State.terminal() {
+			continue
+		}
+		c.killHeadless(in.Unit)
+	}
+	p := c.e.headlessProcess()
+	for name, hs := range c.st.retiredHeadless {
+		if c.st.isHeadlessFinal(name) {
+			continue
+		}
+		if st := p.State(hs); st == HeadlessPending || st == HeadlessDraining {
+			_ = p.Stop(hs)
+		}
+	}
+}
+
+// headlessStopDrainBound bounds how long Engine.Stop waits outside the run lock
+// for stopped headless child CLIs to exit and commit their partial usage.
+const headlessStopDrainBound = 2 * time.Second
+
+// stopLiveHeadlessOnStop terminates live headless children of unsettled and
+// early-settled instances when the run stops, journaling LostCauseStopped (or
+// Withdrawn for early-settled losers) with Partial=killed and returning the
+// retired unit names and unclaimed launches that should be drained post-lock.
+func (c *cycle) stopLiveHeadlessOnStop(reason string) (map[string]bool, []HeadlessStartedData, error) {
+	if c.headlessInert() {
+		return nil, nil, nil
+	}
+	stopReason := cmp.Or(reason, LostCauseStopped)
+	var stoppedUnits map[string]bool
+	var stoppedLaunches []HeadlessStartedData
+	noteStopped := func(name string) {
+		if name == "" {
+			return
+		}
+		if stoppedUnits == nil {
+			stoppedUnits = map[string]bool{}
+		}
+		stoppedUnits[name] = true
+	}
+	for _, id := range slices.Clone(c.st.order) {
+		in := c.st.insts[id]
+		if in == nil || in.Unit == nil || !c.untilUnitAllows(in) {
+			continue
+		}
+		u := in.Unit
+		hsPtr := headlessOf(u)
+		if hsPtr == nil {
+			continue
+		}
+		switch {
+		case u.State.terminal():
+			// Already settled: leave it to drain naturally.
+		case u.State == UnitHanded:
+			hs := *hsPtr
+			hs.SingleShot = true
+			if c.killHeadless(u) && c.e.headlessProcess().State(hs) != HeadlessExited {
+				stoppedLaunches = append(stoppedLaunches, hs)
+			}
+		case u.State == UnitHeld:
+			if c.st.isHeadlessFinal(u.Name) && c.st.hasReadableHeadlessStream(*hsPtr) {
+				continue
+			}
+			killed := c.killHeadless(u)
+			if killed && u.Claim != nil && !u.waveClaim() {
+				if snap := c.captureUnitUsageWithPartial(in, u, 0, false, true); snap != nil {
+					existing, hasExisting := c.st.usageUnits[u.Name]
+					_, hasRetired := c.st.retiredHeadless[u.Name]
+					if !hasExisting ||
+						existing.Partial != snap.Partial ||
+						existing.HasUsage != snap.HasUsage ||
+						existing.Usage != snap.Usage ||
+						existing.HeadlessFinal != snap.HeadlessFinal ||
+						(!snap.HeadlessFinal && !hasRetired) {
+						d := lateAttach(u.Name, UnitHeld.String(), unitClaim{})
+						d.Resolved = true
+						d.UnitUsage = snap
+						if err := c.emit(in, JournalMetadataAttached, 0, d); err != nil {
+							return nil, nil, err
+						}
+					}
+				}
+			}
+			if !c.st.isHeadlessFinal(u.Name) {
+				if _, hasRetired := c.st.retiredHeadless[u.Name]; hasRetired {
+					noteStopped(u.Name)
+				}
+			}
+			hs := *hsPtr
+			hs.SingleShot = true
+			if killed && c.e.headlessProcess().State(hs) != HeadlessExited {
+				stoppedLaunches = append(stoppedLaunches, hs)
+			}
+		case u.State.claimed() && in.Settled:
+			name := u.Name
+			if !c.killHeadless(u) {
+				hs := *hsPtr
+				hs.SingleShot = true
+				if c.e.headlessProcess().State(hs) != HeadlessExited {
+					stoppedLaunches = append(stoppedLaunches, hs)
+				}
+				continue
+			}
+			if err := c.emit(in, JournalWithdrawn, 0, WithdrawnData{
+				Name:      name,
+				Reason:    LostCauseStopped,
+				UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, false, true),
+			}); err != nil {
+				return nil, nil, err
+			}
+			noteStopped(name)
+		case u.State.claimed() && !in.Settled:
+			if u.Recovery != nil {
+				continue
+			}
+			name := u.Name
+			if !c.killHeadless(u) {
+				hs := *hsPtr
+				hs.SingleShot = true
+				if c.e.headlessProcess().State(hs) != HeadlessExited {
+					stoppedLaunches = append(stoppedLaunches, hs)
+				}
+				continue
+			}
+			if err := c.emit(in, JournalAttemptLost, 0, AttemptLostData{
+				Name:      name,
+				Cause:     LostCauseStopped,
+				Reason:    stopReason,
+				UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, false, true),
+			}); err != nil {
+				return nil, nil, err
+			}
+			noteStopped(name)
 		}
 	}
 	p := c.e.headlessProcess()
@@ -180,6 +324,7 @@ func (c *cycle) killAllHeadless() {
 			_ = p.Stop(hs)
 		}
 	}
+	return stoppedUnits, stoppedLaunches, nil
 }
 
 // headlessExitDrainBound bounds how long a terminal caller waits for a retired
@@ -219,8 +364,8 @@ func (c *cycle) harvestableHeadlessInst(name string) (*instance, bool) {
 
 // harvestHeadlessUsage attaches stream usage read from the public stdout stream
 // of each retired headless unit whose child process has reached HeadlessExited
-// and has not yet been finalized.
-func (c *cycle) harvestHeadlessUsage() error {
+// (or was force-stopped on drain timeout) and has not yet been finalized.
+func (c *cycle) harvestHeadlessUsage(forceStopped map[string]bool) error {
 	if c.headlessInert() || !c.canHarvestHeadlessState() || len(c.st.retiredHeadless) == 0 {
 		return nil
 	}
@@ -228,26 +373,45 @@ func (c *cycle) harvestHeadlessUsage() error {
 	var harvestErr error
 	c.st.eachUnfinalizedHeadless(func(name string, hs HeadlessStartedData) bool {
 		in, ok := c.harvestableHeadlessInst(name)
-		if !ok || pollRetiredHeadlessState(p, hs) != HeadlessExited {
+		if !ok {
+			return true
+		}
+		forced := forceStopped[name]
+		exited := pollRetiredHeadlessState(p, hs) == HeadlessExited
+		if !exited && !forced {
 			return true
 		}
 		r := readHeadlessStream(hs.Harness, hs.Out)
-		if r.Usage.IsZero() && r.Tokens <= 0 && r.Session == "" && !headlessStreamPresent(hs) {
+		if !forced && r.Usage.IsZero() && r.Tokens <= 0 && r.Session == "" && !headlessStreamPresent(hs) {
 			return true
 		}
 		end, inEnded := c.st.endedUnits[name]
 		endedState := end.State
 		if !inEnded {
-			endedState = "retired"
+			if _, uLive, ok := c.st.unitByName(name); ok && uLive.State == UnitHeld {
+				endedState = UnitHeld.String()
+			} else {
+				endedState = "retired"
+			}
 		}
 		d := lateAttach(name, endedState, unitClaim{})
 		if inEnded && end.Claim.Agent == "" && r.Session != "" {
 			d.Agent = r.Session
 			d.Resolved = true
 		}
-		snap := c.buildFinalHeadlessSnapshot(name, hs, r)
+		snap := c.buildFinalHeadlessSnapshot(name, hs, r, exited, forced)
 		if inEnded && c.st.unitTokens[name] == 0 && snap.HasUsage && snap.Usage.TotalTokens > 0 {
 			d.Tokens = int(snap.Usage.TotalTokens)
+		}
+		if forced && !exited {
+			if existing, hasExisting := c.st.usageUnits[name]; hasExisting &&
+				existing.Partial &&
+				existing.HasUsage == snap.HasUsage &&
+				existing.Usage == snap.Usage &&
+				d.Agent == "" &&
+				d.Tokens == 0 {
+				return true
+			}
 		}
 		d.UnitUsage = &snap
 		if err := c.emit(in, JournalMetadataAttached, 0, d); err != nil {
@@ -266,6 +430,11 @@ func (e *Engine) DrainEndedHeadless(run RunID, maxWait time.Duration) {
 	e.drainHeadlessUnits(run, nil, maxWait, true)
 }
 
+type pendingHeadless struct {
+	name string
+	hs   HeadlessStartedData
+}
+
 // drainHeadlessUnits waits up to maxWait outside the run lock for unfinalized
 // retired headless child processes (restricted to filter when filter != nil) to
 // reach HeadlessExited, then runs one locked harvestHeadlessUsage pass. When
@@ -276,7 +445,7 @@ func (e *Engine) drainHeadlessUnits(run RunID, filter map[string]bool, maxWait t
 		return
 	}
 	from := time.Now()
-	var pending []HeadlessStartedData
+	var pending []pendingHeadless
 	readyToHarvest := false
 	err := e.withReadOnly(run, func(c *cycle) error {
 		if !c.canHarvestHeadlessState() {
@@ -291,7 +460,7 @@ func (e *Engine) drainHeadlessUnits(run RunID, filter map[string]bool, maxWait t
 				return true
 			}
 			if p.State(hs) != HeadlessExited {
-				pending = append(pending, hs)
+				pending = append(pending, pendingHeadless{name: name, hs: hs})
 			} else {
 				readyToHarvest = true
 			}
@@ -312,18 +481,26 @@ func (e *Engine) drainHeadlessUnits(run RunID, filter map[string]bool, maxWait t
 	pollDeadline := drainPollDeadline(from, by)
 	p := e.headlessProcess()
 	stopped := make([]bool, len(pending))
+	var forceStopped map[string]bool
 	stepPending := func(forceStop bool) bool {
 		allExited := true
-		for i, hs := range pending {
-			st := p.State(hs)
+		for i, item := range pending {
+			st := p.State(item.hs)
 			if !stopped[i] && (st == HeadlessPending || st == HeadlessDraining || (forceStop && st != HeadlessExited)) {
-				_ = p.Stop(hs)
+				if forceStop && st != HeadlessExited && st != HeadlessPending && st != HeadlessDraining {
+					if forceStopped == nil {
+						forceStopped = map[string]bool{}
+					}
+					forceStopped[item.name] = true
+				}
+				_ = p.Stop(item.hs)
 				stopped[i] = true
-				st = p.State(hs)
+				st = p.State(item.hs)
 			}
-			if st == HeadlessExited {
+			if st == HeadlessExited || forceStopped[item.name] {
 				readyToHarvest = true
-			} else {
+			}
+			if st != HeadlessExited {
 				allExited = false
 			}
 		}
@@ -351,8 +528,38 @@ func (e *Engine) drainHeadlessUnits(run RunID, filter map[string]bool, maxWait t
 		return
 	}
 	_ = e.withRunBy(run, by, func(c *cycle) error {
-		return c.harvestHeadlessUsage()
+		return c.harvestHeadlessUsage(forceStopped)
 	})
+}
+
+// waitHeadlessLaunchesExited polls launches outside the run lock up to maxWait
+// (clamped by any journal lock deadline) until every launch reaches HeadlessExited.
+func (e *Engine) waitHeadlessLaunchesExited(launches []HeadlessStartedData, maxWait time.Duration) {
+	if e == nil || e.recordedReplay || len(launches) == 0 || maxWait <= 0 {
+		return
+	}
+	by := time.Now().Add(maxWait)
+	if ld := lockDeadline(e.j); !ld.IsZero() && ld.Before(by) {
+		by = ld
+	}
+	p := e.headlessProcess()
+	for {
+		allExited := true
+		for _, hs := range launches {
+			if p.State(hs) != HeadlessExited {
+				allExited = false
+				break
+			}
+		}
+		if allExited {
+			return
+		}
+		rem := time.Until(by)
+		if rem <= 0 {
+			return
+		}
+		time.Sleep(min(50*time.Millisecond, rem))
+	}
 }
 
 func drainPollDeadline(from, by time.Time) time.Time {

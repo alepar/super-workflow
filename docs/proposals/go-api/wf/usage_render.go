@@ -38,13 +38,13 @@ func RenderUsage(rep UsageReport) string {
 		cells = append(cells,
 			cmp.Or(r.Label, fallbackLabel),
 			formatGroupedInt(int64(r.UnitCount)),
-			formatGroupedInt(r.InputTokens),
-			formatGroupedInt(r.OutputTokens),
-			formatGroupedInt(r.CacheReadTokens),
-			formatGroupedInt(r.CacheWriteTokens),
+			formatUsageTokens(r, r.InputTokens),
+			formatUsageTokens(r, r.OutputTokens),
+			formatUsageTokens(r, r.CacheReadTokens),
+			formatUsageTokens(r, r.CacheWriteTokens),
 		)
 		if showReasoning {
-			cells = append(cells, formatGroupedInt(r.ReasoningTokens))
+			cells = append(cells, formatUsageTokens(r, r.ReasoningTokens))
 		}
 		cells = append(cells, formatUsageCost(r))
 		return cells
@@ -120,6 +120,32 @@ func RenderUsage(rep UsageReport) string {
 	if rep.CoordinatorPartial {
 		b.WriteString("Note: coordinator usage is partial (baseline unavailable, or transcript rotated/compacted)\n")
 	}
+	switch {
+	case rep.Total.UnknownUsageUnits == 1:
+		b.WriteString("Note: 1 unit had unknown usage (no usage emitted before exit or transcript unavailable)\n")
+	case rep.Total.UnknownUsageUnits > 1:
+		fmt.Fprintf(&b, "Note: %d units had unknown usage (no usage emitted before exit or transcript unavailable)\n", rep.Total.UnknownUsageUnits)
+	}
+	partialKnownUnits := 0
+	if len(rep.Units) > 0 {
+		for _, u := range rep.Units {
+			if u.UnitName != "coordinator" && u.Partial && !u.UsageUnavailable {
+				partialKnownUnits++
+			}
+		}
+	} else {
+		coordPartial := 0
+		if rep.CoordinatorPartial {
+			coordPartial = 1
+		}
+		partialKnownUnits = max(0, rep.Total.PartialUnits-coordPartial-rep.Total.UnknownUsageUnits)
+	}
+	switch {
+	case partialKnownUnits == 1:
+		b.WriteString("Note: 1 unit had partial usage (stopped before clean exit)\n")
+	case partialKnownUnits > 1:
+		fmt.Fprintf(&b, "Note: %d units had partial usage (stopped before clean exit)\n", partialKnownUnits)
+	}
 	if rep.Total.CacheDropCount > 0 {
 		dropUnits := 0
 		for _, u := range rep.Units {
@@ -156,6 +182,13 @@ func writeForkDisabledWarnings(b *strings.Builder, list []ForkDisabled) {
 		fmt.Fprintf(b, "Warning: fork cache miss on %s (%s): turn-1 cache_read %s < parent_context/2 (%s); disabled further forking in this run\n",
 			who, target, formatGroupedInt(fd.FirstTurnCacheRead), formatGroupedInt(fd.ParentContext/2))
 	}
+}
+
+func formatUsageTokens(row LabelUsage, n int64) string {
+	if row.UnitCount > 0 && row.UnknownUsageUnits == row.UnitCount {
+		return "--"
+	}
+	return formatGroupedInt(n)
 }
 
 func formatUsageCost(row LabelUsage) string {

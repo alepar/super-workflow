@@ -4,19 +4,47 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 )
 
-// Stop journals paused (wf stop): anyone may run it, a human or a
-// budget watcher. From then on next offers nothing and returns the stopped
-// instruction at once, and the run starts nothing new; children already
-// running finish and run done. A stopped or ended run is not stopped again.
+// Stop journals paused (wf stop) and terminates any live headless children:
+// anyone may run it, a human or a budget watcher. From then on next offers
+// nothing and returns the stopped instruction at once, and the run starts
+// nothing new; stopped headless children are re-queued for resume without
+// spending a retry, while any native children already running finish on their
+// own. Calling Stop on an already-stopped run journals no second paused record
+// and terminates any remaining live headless children.
 func (e *Engine) Stop(run RunID, reason string) error {
-	return e.withRun(run, func(c *cycle) error {
-		if c.st.ended || c.st.paused {
+	var (
+		stoppedUnits    map[string]bool
+		stoppedLaunches []HeadlessStartedData
+	)
+	err := e.withRun(run, func(c *cycle) error {
+		if c.st.ended {
 			return nil
 		}
-		return c.emitAs("", "", 0, JournalPaused, 0, PausedData{Reason: reason})
+		if !c.st.paused {
+			if err := c.emitAs("", "", 0, JournalPaused, 0, PausedData{Reason: reason}); err != nil {
+				return err
+			}
+		}
+		var err error
+		stoppedUnits, stoppedLaunches, err = c.stopLiveHeadlessOnStop(reason)
+		return err
 	})
+	if err != nil {
+		return err
+	}
+	from := time.Now()
+	if len(stoppedUnits) > 0 {
+		e.drainHeadlessUnits(run, stoppedUnits, headlessStopDrainBound, true)
+	}
+	if len(stoppedLaunches) > 0 {
+		if rem := headlessStopDrainBound - time.Since(from); rem > 0 {
+			e.waitHeadlessLaunchesExited(stoppedLaunches, rem)
+		}
+	}
+	return nil
 }
 
 // Resume clears a stop (wf resume: resumed) and drives the run on. With
@@ -199,14 +227,17 @@ func (c *cycle) resumeBudget(rd *ResumedData) error {
 // stoppedInstruction is what next returns while the run is stopped.
 func (c *cycle) stoppedInstruction() Instruction {
 	reason := "The run is stopped (wf stop): start nothing new."
+	children := " Live headless children are stopped; any native children already running finish on their own. "
 	switch b := c.st.breakpoint; {
 	case b != nil:
 		reason = "The run is stopped at a " + b.summary() + ". Start nothing new."
+		children = " Children already running finish on their own. "
 	case c.st.budgetStop != "":
 		reason = "The run is stopped on its run budget (" + c.st.budgetStop + "), not ended. Start nothing new." +
 			" Only the run's operator, another session, raises the budget, with: " + c.budgetResumeLine() + "."
+		children = " Children already running finish on their own. "
 	}
 	return Instruction{Run: c.run, Kind: InstructionStopped, Workspace: c.workspace(), Counts: c.countsLine(), Breakpoint: c.st.breakpoint,
-		Prompt: reason + " Children already running finish on their own. " +
+		Prompt: reason + children +
 			NextStatusStopped.text()}
 }

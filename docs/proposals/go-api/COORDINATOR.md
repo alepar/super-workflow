@@ -1418,9 +1418,11 @@ run to open a fresh segment, then have the coordinator reattach.
 ## 9. Stop, resume and a dead coordinator
 
 `workflow stop <run> --reason <r>` stops a run. Anyone may run it: a human, a
-budget watcher. It journals `paused`. From then on `next` offers nothing
-and returns the `stopped` instruction at once (exit 7); children already
-running finish on their own. The stopped instruction tells the coordinator to
+budget watcher. It journals `paused` and stops any live headless children (each
+is re-queued for the next segment without spending a retry). From then on `next`
+offers nothing and returns the `stopped` instruction at once (exit 7); native
+children already running finish on their own. The stopped instruction tells the
+coordinator to
 report and run nothing further. A coordinator does not clear its own stop: the
 run's operator, another session in any harness or a person's shell, runs
 `workflow resume <run> --operator <name> --reason <why>`, and the next

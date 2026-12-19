@@ -17,6 +17,7 @@ type UnitUsageSnapshot struct {
 	CumulativeUsage   *harness.Usage  `json:"cumulativeUsage,omitempty"`
 	HasUsage          bool            `json:"hasUsage,omitempty"`
 	HeadlessFinal     bool            `json:"headlessFinal,omitempty"`
+	Partial           bool            `json:"partial,omitempty"`
 	ForkCacheStatus   ForkCacheStatus `json:"forkCacheStatus,omitempty"`
 	ForkParentContext int64           `json:"forkParentContext,omitempty"`
 	ForkProgram       string          `json:"forkProgram,omitempty"`
@@ -59,6 +60,7 @@ type UnitUsageRow struct {
 	CostUSD                   float64         `json:"costUSD"`
 	CostReported              bool            `json:"costReported"`
 	Partial                   bool            `json:"partial,omitempty"`
+	UsageUnavailable          bool            `json:"usageUnavailable,omitempty"`
 	EndedAt                   string          `json:"endedAt,omitempty"`
 }
 
@@ -70,6 +72,8 @@ type LabelUsage struct {
 	UnitCount           int     `json:"unitCount"`
 	ReportedCostUnits   int     `json:"reportedCostUnits"`
 	UnreportedCostUnits int     `json:"unreportedCostUnits"`
+	UnknownUsageUnits   int     `json:"unknownUsageUnits,omitempty"`
+	PartialUnits        int     `json:"partialUnits,omitempty"`
 	InputTokens         int64   `json:"inputTokens"`
 	OutputTokens        int64   `json:"outputTokens"`
 	CacheReadTokens     int64   `json:"cacheReadTokens"`

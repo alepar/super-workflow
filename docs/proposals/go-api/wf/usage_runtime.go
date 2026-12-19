@@ -23,6 +23,7 @@ type foldedUnitUsage struct {
 	CumulativeUsage   *harness.Usage `json:",omitempty"`
 	HasUsage          bool
 	HeadlessFinal     bool
+	Partial           bool            `json:",omitempty"`
 	ForkCacheStatus   ForkCacheStatus `json:",omitempty"`
 	ForkParentContext int64           `json:",omitempty"`
 	EndedAt           time.Time
@@ -285,6 +286,13 @@ func headlessStreamPresent(hs HeadlessStartedData) bool {
 // captureUnitUsage harvests transcript or headless stream usage for a claimed
 // (or held) non-wave unit at retirement or hold.
 func (c *cycle) captureUnitUsage(in *instance, u *unit, explicitTokens int, entersEndedUnits bool) *UnitUsageSnapshot {
+	return c.captureUnitUsageWithPartial(in, u, explicitTokens, entersEndedUnits, false)
+}
+
+// captureUnitUsageWithPartial harvests transcript or headless stream usage for
+// a claimed (or held) non-wave unit at retirement or hold, marking Partial when
+// partial is true (a live headless child was force-stopped mid-turn).
+func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitTokens int, entersEndedUnits, partial bool) *UnitUsageSnapshot {
 	if c == nil || c.st == nil || u == nil || u.Name == "" || u.Claim == nil || u.waveClaim() {
 		return nil
 	}
@@ -376,6 +384,7 @@ func (c *cycle) captureUnitUsage(in *instance, u *unit, explicitTokens int, ente
 		CumulativeUsage:   cumulativeUsage,
 		HasUsage:          hasUsage,
 		HeadlessFinal:     headlessFinal,
+		Partial:           partial,
 		ForkCacheStatus:   forkStatus,
 		ForkParentContext: forkParentCtx,
 		ForkProgram:       forkProgram,
@@ -443,9 +452,10 @@ func (c *cycle) captureAttachedTokenUsage(name string, end endedUnit, tokens int
 	}
 }
 
-// buildFinalHeadlessSnapshot builds the post-exit finalized UnitUsageSnapshot
-// for a retired headless launch.
-func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, r harness.HeadlessReading) UnitUsageSnapshot {
+// buildFinalHeadlessSnapshot builds a post-retirement UnitUsageSnapshot for a
+// retired headless launch. final is true when the child reached HeadlessExited;
+// partial is true when a drain timeout force-stopped a still-running launch.
+func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, r harness.HeadlessReading, final, partial bool) UnitUsageSnapshot {
 	existing := c.st.usageUnits[name]
 	instID, stateName, labels := c.st.pinnedUnitIdentity(nil, name, "")
 	defaultHarness := cmp.Or(normalizeHarness(hs.Harness), existing.Usage.Harness)
@@ -458,10 +468,15 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 	if hasUsage {
 		rawCopy := rawUsage
 		cumulativeUsage = &rawCopy
-		forkStatus, forkParentCtx = evalForkCacheParity(hs.ForkOf, hs.ForkCrossModel, hs.ForkBaseline, usage)
-		if forkStatus == ForkCacheMiss {
-			forkProgram = hs.Program
-			forkModel = hs.Model
+		if final {
+			forkStatus, forkParentCtx = evalForkCacheParity(hs.ForkOf, hs.ForkCrossModel, hs.ForkBaseline, usage)
+			if forkStatus == ForkCacheMiss {
+				forkProgram = hs.Program
+				forkModel = hs.Model
+			}
+		} else {
+			forkStatus = existing.ForkCacheStatus
+			forkParentCtx = existing.ForkParentContext
 		}
 	} else {
 		cumulativeUsage = existing.CumulativeUsage
@@ -483,6 +498,7 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 		default:
 			usage = existing.Usage
 			usage.Harness = cmp.Or(usage.Harness, defaultHarness)
+			usage.Model = cmp.Or(usage.Model, defaultModel)
 		}
 	}
 	return UnitUsageSnapshot{
@@ -493,7 +509,8 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 		Usage:             usage,
 		CumulativeUsage:   cumulativeUsage,
 		HasUsage:          hasUsage,
-		HeadlessFinal:     true,
+		HeadlessFinal:     final,
+		Partial:           partial || existing.Partial,
 		ForkCacheStatus:   forkStatus,
 		ForkParentContext: forkParentCtx,
 		ForkProgram:       forkProgram,
@@ -669,6 +686,9 @@ func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preser
 	usage := snap.Usage
 	cum := snap.CumulativeUsage
 	if exists {
+		if !snap.HasUsage && prev.HasUsage {
+			usage = prev.Usage
+		}
 		usage.Harness = cmp.Or(usage.Harness, prev.Usage.Harness)
 		usage.Model = cmp.Or(usage.Model, prev.Usage.Model)
 		if cum == nil {
@@ -690,6 +710,7 @@ func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preser
 	if forkStatus == ForkCacheUnchecked {
 		forkParentCtx = 0
 	}
+	partial := snap.Partial || (exists && prev.Partial)
 	st.usageUnits[snap.Unit] = foldedUnitUsage{
 		Unit:              snap.Unit,
 		Instance:          instID,
@@ -699,6 +720,7 @@ func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preser
 		CumulativeUsage:   cum,
 		HasUsage:          snap.HasUsage || (exists && prev.HasUsage && usage.HasTokens()),
 		HeadlessFinal:     headlessFinal,
+		Partial:           partial,
 		ForkCacheStatus:   forkStatus,
 		ForkParentContext: forkParentCtx,
 		EndedAt:           endedAt,
@@ -1207,9 +1229,11 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 			continue
 		}
 		usage := u.Usage
+		hasUsage := u.HasUsage
 		forkStatus := u.ForkCacheStatus
 		forkParentCtx := u.ForkParentContext
 		if sample, hasLive := liveHeadless[name]; hasLive && !u.HeadlessFinal {
+			hasUsage = true
 			live := sample.usage
 			live.Harness = cmp.Or(live.Harness, usage.Harness)
 			live.Model = cmp.Or(live.Model, usage.Model)
@@ -1264,6 +1288,8 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 			ForkParentContext:         forkParentCtx,
 			CostUSD:                   usage.CostUSD,
 			CostReported:              usage.CostReported,
+			Partial:                   u.Partial,
+			UsageUnavailable:          !hasUsage,
 			EndedAt:                   endedAt,
 		})
 	}
@@ -1387,6 +1413,12 @@ func accumulateUsageRow(dst *LabelUsage, row UnitUsageRow) {
 		dst.ReportedCostUnits++
 	} else {
 		dst.UnreportedCostUnits++
+	}
+	if row.UsageUnavailable {
+		dst.UnknownUsageUnits++
+	}
+	if row.Partial {
+		dst.PartialUnits++
 	}
 	dst.InputTokens += row.InputTokens
 	dst.OutputTokens += row.OutputTokens
