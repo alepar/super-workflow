@@ -1,0 +1,8 @@
+{"type":"system","subtype":"hook_response","hook_event":"SessionStart","stderr":"wf-seed-guard\n","exit_code":0}
+{"type":"system","subtype":"hook_response","hook_event":"SessionStart","stderr":"","exit_code":0}
+{"type":"system","subtype":"init","permissionMode":"dontAsk","claude_code_version":"2.1.335"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"READY"}]}}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"READY"}
+{"type":"system","subtype":"init","permissionMode":"dontAsk","claude_code_version":"2.1.335"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"READY"}]}}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"READY"}
