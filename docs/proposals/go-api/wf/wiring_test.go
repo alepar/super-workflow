@@ -453,6 +453,7 @@ var wiProbes = map[string]wiProbe{
 	"prompt --claim":               {"agent", "prompt w1 {name} --claim T1", "prompt w1 {name}"},
 	"prompt --json":                {"agent", "prompt w1 {name} --json", "prompt w1 {name}"},
 	"done --output":                {"claimed", "done w1 {name} --output {out}", "done w1 {name} --output /unrelated"},
+	"done --stdin":                 {"claimed", "done w1 {name} --stdin --output {out}", "done w1 {name} --output {out}"},
 	"done --usage":                 {"claimed", "done w1 {name} --output {out} --usage tokens=5", "done w1 {name} --output {out}"},
 	"validate --output":            {"claimed", "validate w1 {name} --output {out}", "validate w1 {name} --output /unrelated"},
 	"done --escalated":             {"claimed", "done w1 {name} --output {out} --escalated {esc}", "done w1 {name} --output {out}"},

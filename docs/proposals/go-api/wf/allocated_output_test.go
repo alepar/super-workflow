@@ -157,10 +157,10 @@ func TestAllocatedUnitOutputPath(t *testing.T) {
 		t.Fatalf("placeholder output: %v", err)
 	}
 	firstPrompt := withBody(t, e.must("prompt", string(run), in.Name, "--state-dir", e.state))
-	if !strings.Contains(firstPrompt, "Write your result as JSON to this allocated output file: "+p) {
+	if !strings.Contains(firstPrompt, "(writes "+p+",") {
 		t.Errorf("first prompt lacks allocated output wording: %s", firstPrompt)
 	}
-	if !strings.Contains(firstPrompt, "Then run this exact command:\n") || strings.Contains(firstPrompt, "--output") || strings.Contains(firstPrompt, "outside any other git worktree") {
+	if !strings.Contains(firstPrompt, "--stdin ") || !strings.Contains(firstPrompt, "<<'EOF'\n<JSON>\nEOF") || strings.Contains(firstPrompt, "--output") || strings.Contains(firstPrompt, "outside any other git worktree") {
 		t.Errorf("first prompt has incompatible completion instructions: %s", firstPrompt)
 	}
 	// The fetch above claimed the unit for this environment's harness (A1).

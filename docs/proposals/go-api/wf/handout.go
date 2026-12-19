@@ -909,7 +909,25 @@ func (c *cycle) childRules(name, output, claim string) string {
 	}
 	done, validate := l("done", name, "--output", "<file>"), l("validate", name, "--output", "<file>")
 	if output != "" {
-		done, validate = l("done", name), l("validate", name)
+		doneStdin := l("done", name, "--stdin")
+		return fmt.Sprintf(`## Finishing
+
+You are subagent %[1]s. Each command below is one line; by default run it as printed.
+- Submit your JSON result in one command (writes the allocated output file, validates without spending an attempt on error, and settles; never re-run a command that was accepted):
+  %[2]s <<'EOF'
+  <JSON>
+  EOF
+  Pass --usage tokens=N to done when your harness shows the tokens this task spent; otherwise omit it.
+- If you cannot do the work:
+  %[3]s
+- When a command exits 5 saying your attempt is still open, do what it says and run it again. When one exits 9 (the run was busy, nothing was changed), run the same command again. When done says this attempt is spent, the run has recorded it: do not run failed; tell your coordinator the output and end your task. On any other non-zero exit of done, run the failed command above with --reason saying what blocked you and what you need, so the run can route it; if failed itself exits non-zero, tell your coordinator its output.
+- If the coordinator can present an approval prompt that you cannot, use failed with --class approval and quote the exact command or tool call in --reason. Never work around the refusal.
+- Any other declined tool call or work that needs a missing permission (network in a no-network sandbox) is blocked: never work around it; finish with:
+  %[4]s
+- A command that ran and failed (EROFS on a default cache path, a failing test) is ordinary work: fix it inside your own workspace, for example with a workspace-local cache, and go on.
+- When the sandbox blocks a command the task needs, request escalation, and pass --escalated '<command>: <reason>: <outcome>' to done or failed for each one, the outcome a short phrase without ": " (ran, refused by reviewer). If escalation is refused, that is still blocked unless your coordinator can present the approval prompt you could not access.
+- Run any command expected to take more than a few minutes with your harness's own background-task tool and check on it with that tool, so your transcript keeps moving, rather than a polling or wait loop.`,
+			name, doneStdin, l("failed", name, "--reason", "<text>"), l("failed", name, "--class", "blocked", "--reason", "<cause>"))
 	}
 	return fmt.Sprintf(`## Finishing
 
@@ -940,10 +958,10 @@ func (c *cycle) finishLine(name, output, claim string) string {
 		}
 		return c.verbLine(verb, args...)
 	}
-	done, validate := l("done", name), l("validate", name)
-	if output == "" {
-		done, validate = l("done", name, "--output", "<file>"), l("validate", name, "--output", "<file>")
+	if output != "" {
+		return fmt.Sprintf("Finish: submit your JSON result in one command:\n  %s <<'EOF'\n  <JSON>\n  EOF\nIf you cannot do the work, run:\n  %s", l("done", name, "--stdin"), l("failed", name, "--reason", "<text>"))
 	}
+	done, validate := l("done", name, "--output", "<file>"), l("validate", name, "--output", "<file>")
 	return fmt.Sprintf("Finish: when your result is written, check it until it says ok:\n  %s\nthen run:\n  %s\nIf you cannot do the work, run:\n  %s", validate, done, l("failed", name, "--reason", "<text>"))
 }
 
@@ -968,7 +986,7 @@ func (c *cycle) childPage(name, output, workspace, body, claim string) string {
 	}
 	const check = "  First run it with validate in place of done; fix your result until it says ok (a refused done spends your attempt).\n"
 	if output != "" {
-		fmt.Fprintf(&b, "- Write your result as JSON to %s (schema in the file), then run:\n  %s\n%s", output, l("done", name), check)
+		fmt.Fprintf(&b, "- Submit your JSON result (schema in the file) in one command via stdin (writes %s, validates without spending an attempt on error, and settles):\n  %s <<'EOF'\n  <JSON>\n  EOF\n", output, l("done", name, "--stdin"))
 	} else {
 		fmt.Fprintf(&b, "- Write your result as JSON to a file outside any git worktree (schema in the file), then run:\n  %s\n%s", l("done", name, "--output", "<file>"), check)
 	}

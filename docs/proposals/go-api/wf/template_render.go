@@ -151,7 +151,7 @@ func templateInputsBlock(entry string, schema prompttmpl.Schema, source prompttm
 
 func templateSubmissionBlock(ctx templateRenderContext) string {
 	if ctx.output != "" {
-		return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nWrite your result as JSON to this allocated output file: %s\n\nThen run this exact command:\n\n%s",
+		return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nSubmit your JSON result in one command via stdin (writes %s, validates without spending an attempt on error, and settles):\n\n%s <<'EOF'\n<JSON>\nEOF",
 			ctx.workspace, ctx.output, ctx.submit)
 	}
 	return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nWhen the work is done, write your result as JSON to a file outside %s and outside any other git worktree, for example in a directory made by mktemp -d. A result file left in a worktree stops its removal.\n\nThen run this exact command, with <file> replaced by that file's absolute path:\n\n%s",
@@ -169,7 +169,7 @@ func templateArtifactBlock(artifacts []templateArtifact) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("## Artifacts\n\nWrite each artifact this step produces to its allocated path, exactly as printed; done is refused while a required one is missing.\n\n")
+	b.WriteString("## Artifacts\n\nWrite each artifact this step produces to its allocated path, exactly as printed (each directory already exists); done is refused while a required one is missing.\n\n")
 	for _, artifact := range artifacts {
 		opt := ""
 		if artifact.Optional {

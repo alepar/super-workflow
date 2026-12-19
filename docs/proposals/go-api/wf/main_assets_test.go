@@ -272,7 +272,7 @@ func TestEmittedChildCommandsCarryRecordedAssets(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &fetched); err != nil {
 		t.Fatal(err)
 	}
-	for _, verb := range []string{"wf validate ", "wf done ", "wf failed "} {
+	for _, verb := range []string{"wf done ", "wf failed "} {
 		idx := strings.Index(fetched.Prompt, verb)
 		if idx < 0 {
 			t.Fatalf("prompt lacks %q:\n%s", verb, fetched.Prompt)
@@ -280,6 +280,9 @@ func TestEmittedChildCommandsCarryRecordedAssets(t *testing.T) {
 		line, _, _ := strings.Cut(fetched.Prompt[idx:], "\n")
 		if !strings.Contains(line, "--assets "+repoDir) {
 			t.Fatalf("%q line lacks --assets %s:\n%s", verb, repoDir, line)
+		}
+		if verb == "wf done " && !strings.Contains(line, "--stdin") {
+			t.Fatalf("%q line lacks --stdin:\n%s", verb, line)
 		}
 	}
 

@@ -95,7 +95,7 @@ func TestTemplateAssemblySubmissionGuidance(t *testing.T) {
 		name, output, guidance string
 	}{
 		{"outside worktree", "", worktreeWarning},
-		{"allocated file", "/out/result.json", "Write your result as JSON to this allocated output file: /out/result.json"},
+		{"allocated file", "/out/result.json", "Submit your JSON result in one command via stdin (writes /out/result.json"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := assembleTemplate(n, program, "", templateFixtureSource(nil), templateRenderContext{

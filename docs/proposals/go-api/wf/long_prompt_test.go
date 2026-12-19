@@ -44,7 +44,7 @@ func bodyOf(t *testing.T, page string) (string, string) {
 	if len(page) > 2048 {
 		t.Errorf("wf prompt printed %d bytes, over 2 KB:\n%s", len(page), page)
 	}
-	for _, want := range []string{"You are subagent ", "validate in place of done", "wf done ", "failed in place of done", "--reason <text>", "--class blocked", "file reader"} {
+	for _, want := range []string{"You are subagent ", "validates without spending an attempt", "wf done ", "--stdin", "failed in place of done", "--reason <text>", "--class blocked", "file reader"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("the page lacks %q:\n%s", want, page)
 		}
@@ -67,12 +67,12 @@ func TestPromptIsOnePageAndABodyFile(t *testing.T) {
 	for _, text := range []string{"Say hello.", strings.Repeat("Read the inputs carefully.\n", 2000), strings.Repeat("x", 40000), strings.Repeat("a\n", 300)} {
 		page, ins := promptOf(t, sizedAgentDef("sized", text))
 		body, _ := bodyOf(t, page)
-		if !strings.Contains(body, strings.TrimRight(text, "\n")) || !strings.Contains(body, "Write your result as JSON to this allocated output file: "+ins.Output) {
+		if !strings.Contains(body, strings.TrimRight(text, "\n")) || !strings.Contains(body, "(writes "+ins.Output+",") {
 			t.Errorf("the body lacks the prompt text or its submission block")
 		}
-		// The body ends with the finishing commands again, one per line.
-		_, last, ok := strings.Cut(body, "\nFinish: when your result is written, check it until it says ok:\n")
-		if !ok || strings.Contains(last, "\nFinish: ") || !strings.Contains(last, "wf validate ") || !strings.Contains(last, "wf done ") || !strings.Contains(last, "wf failed ") {
+		// The body ends with the finishing commands again.
+		_, last, ok := strings.Cut(body, "\nFinish: submit your JSON result in one command:\n")
+		if !ok || strings.Contains(last, "\nFinish: ") || !strings.Contains(last, "wf done ") || !strings.Contains(last, "--stdin") || !strings.Contains(last, "wf failed ") {
 			t.Errorf("the body does not end with the finishing commands: %q", last)
 		}
 		if !strings.Contains(page, ins.Output) {
@@ -159,7 +159,7 @@ func TestPromptJSONCarriesFullPromptAndInputs(t *testing.T) {
 	if err := json.Unmarshal([]byte(mustSingle(t, d, "wf", "prompt", ins[0].Name, "--json", "--state-dir", state)), &f); err != nil {
 		t.Fatal(err)
 	}
-	if f.Inputs["WT"] != "/wt/r1" || !strings.Contains(f.Prompt, "Work in /wt/r1.") || !strings.Contains(f.Prompt, "Write your result as JSON") {
+	if f.Inputs["WT"] != "/wt/r1" || !strings.Contains(f.Prompt, "Work in /wt/r1.") || !strings.Contains(f.Prompt, "Submit your JSON result") {
 		t.Errorf("fetch inputs %v, prompt has the bound value %v", f.Inputs, strings.Contains(f.Prompt, "/wt/r1"))
 	}
 	if !bodyLine.MatchString(f.Delivered) || len(f.Delivered) > 2048 {

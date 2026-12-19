@@ -463,7 +463,9 @@ func (c *cycle) artifactsBlock(in *instance, n *node) (string, error) {
 }
 
 // submit takes a submission for the open attempt: journal submitted, then
-// decide it.
+// decide it. When s.keepAttemptOpen is true (done --stdin), validation runs
+// under the same lock before journaling JournalSubmitted so a Refused outcome
+// leaves the attempt open with zero journal writes and no double validation.
 func (o agentOps[S, O]) submit(c *cycle, in *instance, n *node, s Submission) (SubmitResult, error) {
 	arts := map[string]ArtifactRef{}
 	for name, p := range s.Artifacts {
@@ -484,9 +486,21 @@ func (o agentOps[S, O]) submit(c *cycle, in *instance, n *node, s Submission) (S
 	if err != nil {
 		return SubmitResult{}, err
 	}
-	if err := c.emit(in, JournalSubmitted, 0, SubmittedData{Token: s.Token, Output: output, Artifacts: arts, Tokens: s.Tokens, Normalized: s.Normalized, PromptHash: fetched.PromptHash, PromptShapeHash: fetched.PromptShapeHash}); err != nil {
-		return SubmitResult{}, err
+	emitSubmitted := func() error {
+		if s.beforeCommit != nil {
+			if err := s.beforeCommit(); err != nil {
+				return err
+			}
+		}
+		return c.emit(in, JournalSubmitted, 0, SubmittedData{Token: s.Token, Output: output, Artifacts: arts, Tokens: s.Tokens, Normalized: s.Normalized, PromptHash: fetched.PromptHash, PromptShapeHash: fetched.PromptShapeHash})
 	}
+	if !s.keepAttemptOpen {
+		if err := emitSubmitted(); err != nil {
+			return SubmitResult{}, err
+		}
+		return o.decide(c, in, n, s)
+	}
+	s.emitSubmitted = emitSubmitted
 	return o.decide(c, in, n, s)
 }
 
@@ -494,14 +508,84 @@ func (o agentOps[S, O]) submit(c *cycle, in *instance, n *node, s Submission) (S
 // declared observations (journaled), run the checks, then route. A journaled
 // submission with no decision is decided again by it.
 func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (SubmitResult, error) {
+	emitSubmitted := s.emitSubmitted
 	k := o.a.k
+	var pendingObs []ObservedData
+	var savedObs map[string]ObservedData
+	var obsSaved bool
+	snapshotObs := func() {
+		if emitSubmitted == nil || obsSaved {
+			return
+		}
+		obsSaved = true
+		if in.Observed != nil {
+			savedObs = make(map[string]ObservedData, len(in.Observed))
+			for key, val := range in.Observed {
+				savedObs[key] = val
+			}
+		}
+	}
+	restoreObs := func() {
+		if !obsSaved {
+			return
+		}
+		in.Observed = savedObs
+		obsSaved = false
+	}
+	committed := emitSubmitted == nil
+	commit := func() error {
+		if committed {
+			return nil
+		}
+		restoreObs()
+		if err := emitSubmitted(); err != nil {
+			return err
+		}
+		for i := range pendingObs {
+			if err := c.emitObserved(in, &pendingObs[i]); err != nil {
+				return err
+			}
+		}
+		pendingObs = nil
+		committed = true
+		return nil
+	}
+	readCheckObs := func(d ObservationDesc) (ObservedData, error) {
+		if committed {
+			return c.readObs(in, d, "check", true)
+		}
+		od, err := c.readObs(in, d, "check", false)
+		if err != nil {
+			return od, err
+		}
+		snapshotObs()
+		if in.Observed == nil {
+			in.Observed = map[string]ObservedData{}
+		}
+		in.Observed[canonDesc(d)] = od
+		pendingObs = append(pendingObs, od)
+		return od, nil
+	}
+
 	failed := func(class OutcomeClass, reasons []string, fp string) (SubmitResult, error) {
+		if err := commit(); err != nil {
+			return SubmitResult{}, err
+		}
 		return SubmitResult{Class: class, Refusal: reasons}, c.fail(in, n, class, reasons, fp)
 	}
 	failedErr := func(err error) (SubmitResult, error) {
+		if err := commit(); err != nil {
+			return SubmitResult{}, err
+		}
 		return SubmitResult{Class: Blocked, Refusal: []string{err.Error()}}, c.failErr(in, n, err)
 	}
-	refuse := func(reasons []string, fp string) (SubmitResult, error) { return c.refuse(in, n, reasons, fp) }
+	refuse := func(reasons []string, fp string) (SubmitResult, error) {
+		if !committed {
+			restoreObs()
+			return SubmitResult{Class: Refused, Refusal: reasons, AttemptOpen: true}, nil
+		}
+		return c.refuse(in, n, reasons, fp)
+	}
 
 	// A journaled submission (decided again, or replayed) holds its
 	// citations as run-relative references: resolve them for this run.
@@ -552,7 +636,7 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 	reads := make([]ObservedData, 0, len(descs))
 	read := map[string]bool{}
 	for _, d := range descs {
-		od, err := c.readObs(in, d, "check", true)
+		od, err := readCheckObs(d)
 		if err != nil {
 			return SubmitResult{}, err
 		}
@@ -574,7 +658,7 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 		if err != nil {
 			return failedErr(err)
 		}
-		dg, err := c.inputDigest(in, inputDescs, "check")
+		dg, err := c.inputDigestWith(in, inputDescs, readCheckObs)
 		switch {
 		case errors.Is(err, ErrUnavailable):
 			return failed(Unavailable, []string{err.Error()}, "")
@@ -603,7 +687,7 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 			if read[canonDesc(d)] {
 				continue
 			}
-			if _, err := c.readObs(in, d, "check", true); err != nil {
+			if _, err := readCheckObs(d); err != nil {
 				return SubmitResult{}, err
 			}
 			read[canonDesc(d)] = true
@@ -664,7 +748,7 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 	case reject != nil:
 		// The submission is fine; an upstream output it was checked against
 		// is not: accept it and return the work to that output's producer.
-		plan, _, ok, err := c.rejected(in, n, reject, rejectRead, n)
+		plan, _, ok, err := c.rejected(in, n, reject, rejectRead, n, committed)
 		if err != nil {
 			return SubmitResult{}, err
 		}
@@ -672,6 +756,9 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 			return refuse([]string{rejectName + ": " + reject.Error()}, rejectName+"|"+hashBytes(raw)[:16])
 		}
 		if raw, err = c.citationsMarked(raw); err != nil {
+			return SubmitResult{}, err
+		}
+		if err := commit(); err != nil {
 			return SubmitResult{}, err
 		}
 		if err := c.emit(in, JournalAccepted, Accepted, AcceptedData{
@@ -691,6 +778,9 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 	}
 	if msg, bad := n.outOfCases(any(out)); bad {
 		return refuse([]string{msg}, "")
+	}
+	if err := commit(); err != nil {
+		return SubmitResult{}, err
 	}
 	u, ok, err := c.route(in, n, o.routeFn(out), any(out), ctx)
 	if err != nil {
@@ -822,18 +912,21 @@ func (c *cycle) resolveDispatch(in *instance, h DispatchHints, coord string, sm 
 // inputDigest reads already-bound input observations and returns their
 // digest. An unavailable read is ErrUnavailable: an outage is not a change.
 func (c *cycle) inputDigest(in *instance, descs []ObservationDesc, purpose string) (string, error) {
+	return c.inputDigestWith(in, descs, func(d ObservationDesc) (ObservedData, error) {
+		if c.issuing == in && purpose == "issue" {
+			return c.issueRead(in, d, purpose)
+		}
+		return c.readObs(in, d, purpose, true)
+	})
+}
+
+func (c *cycle) inputDigestWith(in *instance, descs []ObservationDesc, readFn func(ObservationDesc) (ObservedData, error)) (string, error) {
 	if len(descs) == 0 {
 		return "", nil
 	}
 	reads := make([]ObservedData, 0, len(descs))
 	for _, d := range descs {
-		var od ObservedData
-		var err error
-		if c.issuing == in && purpose == "issue" {
-			od, err = c.issueRead(in, d, purpose)
-		} else {
-			od, err = c.readObs(in, d, purpose, true)
-		}
+		od, err := readFn(d)
 		if err != nil {
 			return "", err
 		}

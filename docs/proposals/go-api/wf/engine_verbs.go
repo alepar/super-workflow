@@ -438,7 +438,7 @@ func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, forke
 			return refuse(err)
 		}
 		if output != "" {
-			args = []string{name}
+			args = []string{name, "--stdin"}
 		}
 		if claim != "" {
 			args = append([]string{"--claim", claim}, args[1:]...)
@@ -593,28 +593,17 @@ func (e *Engine) DoneEscalated(run RunID, name string, s Submission, escalated [
 		if err := c.childClaimCheck(name, e.opts.childClaim, e.opts.caller); err != nil {
 			return err
 		}
-		if err := c.recordDegraded(name, escalated); err != nil {
-			return err
-		}
 		in, u, err := c.settling("done", name)
 		if err != nil {
 			return err
-		}
-		if e.opts.caller.FromEnv && e.opts.caller.Agent != "" && u != nil && u.State.claimed() && u.Claim != nil && u.Claim.Agent == "" {
-			if err := c.emit(in, JournalMetadataAttached, 0, MetadataAttachedData{
-				Name:     name,
-				Agent:    e.opts.caller.Agent,
-				State:    u.State.String(),
-				Resolved: true,
-				Env:      true,
-			}); err != nil {
-				return err
-			}
 		}
 		if err := c.unitResultPaths(name, s.Output); err != nil {
 			return err
 		}
 		if in.Settled {
+			if err := c.recordDegraded(name, escalated); err != nil {
+				return err
+			}
 			// A seat settled for its join while it ran: its output is a late
 			// vote, and the decision is never reopened.
 			res = SubmitResult{Class: Accepted}
@@ -632,6 +621,36 @@ func (e *Engine) DoneEscalated(run RunID, name string, s Submission, escalated [
 				return nil
 			}
 			return c.drainCleanups()
+		}
+		if s.writeAllocated != "" {
+			if err := os.MkdirAll(filepath.Dir(s.writeAllocated), 0o755); err != nil {
+				return fmt.Errorf("creating output dir: %w", err)
+			}
+			if err := os.WriteFile(s.writeAllocated, s.rawInput, 0o600); err != nil {
+				return fmt.Errorf("writing output file: %w", err)
+			}
+		}
+		emitMeta := func() error {
+			if err := c.recordDegraded(name, escalated); err != nil {
+				return err
+			}
+			if e.opts.caller.FromEnv && e.opts.caller.Agent != "" && u != nil && u.State.claimed() && u.Claim != nil && u.Claim.Agent == "" {
+				if err := c.emit(in, JournalMetadataAttached, 0, MetadataAttachedData{
+					Name:     name,
+					Agent:    e.opts.caller.Agent,
+					State:    u.State.String(),
+					Resolved: true,
+					Env:      true,
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if s.keepAttemptOpen {
+			s.beforeCommit = emitMeta
+		} else if err := emitMeta(); err != nil {
+			return err
 		}
 		tok, _ := c.st.tokenForName(name)
 		s.Token, s.Child = tok, in.ID

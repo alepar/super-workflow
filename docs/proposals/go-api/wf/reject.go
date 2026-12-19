@@ -195,13 +195,16 @@ func (c *cycle) withVisitCap(in *instance, step EdgeStep) (EdgePlan, bool, error
 // Reject, or the work cannot be returned (then the caller fails as before;
 // an unidentified producer is journaled as degraded first). plan returns the
 // work when ok.
-func (c *cycle) rejected(in *instance, n *node, err error, read []*node, except *node) (plan EdgePlan, reasons []string, ok bool, ferr error) {
+func (c *cycle) rejected(in *instance, n *node, err error, read []*node, except *node, emitDegraded ...bool) (plan EdgePlan, reasons []string, ok bool, ferr error) {
 	var rej *RejectError
 	if !errors.As(err, &rej) {
 		return EdgePlan{}, nil, false, nil
 	}
 	producer, why := rejectProducer(n, rej, read, except)
 	if producer == nil {
+		if len(emitDegraded) > 0 && !emitDegraded[0] {
+			return EdgePlan{}, rej.Reasons, false, nil
+		}
 		d := DegradedData{Unit: c.st.qualified(in), Kind: DegradedRejectUnattributed, Cause: why,
 			Action: "failed as before, with no return: " + strings.Join(rej.Reasons, "; ")}
 		return EdgePlan{}, rej.Reasons, false, c.emit(in, JournalDegraded, 0, d)

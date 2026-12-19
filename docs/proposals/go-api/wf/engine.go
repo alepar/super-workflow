@@ -1992,6 +1992,9 @@ func (c *cycle) submit(s Submission) (SubmitResult, error) {
 	if err != nil || in == nil {
 		return res, err
 	}
+	if res.AttemptOpen {
+		return res, nil
+	}
 	if c.e.opts.deferPostSubmit {
 		c.advanceSubmitted(in)
 	} else {

@@ -499,8 +499,8 @@ func TestNextShowsDispatchAndPrompt(t *testing.T) {
 	}
 }
 
-// TestSubmissionBlockCommandParses: the done line the fetched prompt names
-// runs as printed.
+// TestSubmissionBlockCommandParses: the done --stdin heredoc the fetched prompt
+// names runs as printed and settles the unit.
 func TestSubmissionBlockCommandParses(t *testing.T) {
 	e := newCLIEnv(t)
 	run := e.start("agent-cli")
@@ -516,10 +516,29 @@ func TestSubmissionBlockCommandParses(t *testing.T) {
 	if line == "" {
 		t.Fatalf("the prompt carries no done line:\n%s", prompt)
 	}
-	line, _, _ = strings.Cut(line, ",")
-	writeAllocated(t, in.Output, `{"OK":true}`)
-	if code, _, er := e.cli(strings.Fields(line)...); code != 0 {
-		t.Fatalf("done line %q from the prompt: %d %q", line, code, er)
+	cmdLine, hasHeredoc := strings.CutSuffix(line, " <<'EOF'")
+	if !hasHeredoc || !strings.Contains(cmdLine, "--stdin") {
+		t.Fatalf("done line %q from the prompt: want --stdin <<'EOF'", line)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.WriteString(`{"OK":true}`); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	origStdin := os.Stdin
+	os.Stdin = r
+	defer func() {
+		os.Stdin = origStdin
+		_ = r.Close()
+	}()
+	if code, _, er := e.cli(strings.Fields(cmdLine)...); code != 0 {
+		t.Fatalf("done line %q from the prompt: %d %q", cmdLine, code, er)
+	}
+	if raw, err := os.ReadFile(in.Output); err != nil || strings.TrimSpace(string(raw)) != `{"OK":true}` {
+		t.Errorf("allocated output = (%q, %v), want {\"OK\":true}", string(raw), err)
 	}
 	if st := e.status(run); st.Phase != wf.RunEnded {
 		t.Errorf("status = %+v, want ended", st)
@@ -792,18 +811,25 @@ func TestEmittedLinesRunInARealShell(t *testing.T) {
 		t.Fatalf("brief command %q exited %d: %s", cmd, code, er)
 	}
 	prompt = withBody(t, prompt)
-	_, line, found := strings.Cut(prompt, "- Then finish. A refused done spends your attempt; never re-run a command that was accepted:\n  ")
-	line, _, _ = strings.Cut(line, "\n")
-	if !found || !strings.Contains(line, " done ") {
-		t.Fatalf("prompt has no done line:\n%s", prompt)
+	_, rest, found := strings.Cut(prompt, "- Submit your JSON result in one command (writes the allocated output file, validates without spending an attempt on error, and settles; never re-run a command that was accepted):\n  ")
+	if !found {
+		t.Fatalf("prompt has no done --stdin heredoc:\n%s", prompt)
 	}
-	writeAllocated(t, in.Output, `{"OK":true}`)
-	if code, _, er := sh(line, "WF_TEST_CLI=1"); code != 0 {
-		t.Fatalf("done line %q exited %d: %s", line, code, er)
+	heredoc, _, hasEOF := strings.Cut(rest, "\n  EOF")
+	if !hasEOF || !strings.Contains(heredoc, " done ") || !strings.Contains(heredoc, "--stdin ") || !strings.Contains(heredoc, "<<'EOF'") {
+		t.Fatalf("prompt has malformed done --stdin heredoc:\n%s", rest)
+	}
+	// Execute the actual emitted heredoc in /bin/sh with <JSON> filled in.
+	heredoc = strings.Replace(heredoc, "\n  <JSON>", "\n{\"OK\":true}", 1) + "\nEOF"
+	if code, _, er := sh(heredoc, "WF_TEST_CLI=1"); code != 0 {
+		t.Fatalf("done heredoc %q exited %d: %s", heredoc, code, er)
 	}
 	var sub wf.SubmittedData
 	if err := json.Unmarshal(last(run, wf.JournalSubmitted).Data, &sub); err != nil || string(sub.Output) != `{"OK":true}` {
-		t.Errorf("submitted output = %s (%v), want the file's contents", sub.Output, err)
+		t.Errorf("submitted output = %s (%v), want the heredoc's contents", sub.Output, err)
+	}
+	if raw, err := os.ReadFile(in.Output); err != nil || strings.TrimSpace(string(raw)) != `{"OK":true}` {
+		t.Errorf("allocated output file = (%q, %v), want {\"OK\":true}", string(raw), err)
 	}
 
 	// answer: <value> is a value holding a space and an apostrophe.
@@ -812,7 +838,7 @@ func TestEmittedLinesRunInARealShell(t *testing.T) {
 	if gin.Kind != wf.InstructionStopped || gin.Question == "" {
 		t.Fatalf("instruction = %+v, want a human gate", gin)
 	}
-	line = strings.Replace(gin.Submit, "<value>", quoteForSh("a b'c"), 1)
+	line := strings.Replace(gin.Submit, "<value>", quoteForSh("a b'c"), 1)
 	if code, _, er := sh(line, "WF_TEST_CLI=1"); code != 0 {
 		t.Fatalf("answer line %q exited %d: %s", line, code, er)
 	}
@@ -955,7 +981,7 @@ usage: workflow <subcommand> [args]
   stop     --state-dir dir --assets dir --workspace dir --reason r stop <run>: next offers nothing from now on and running children finish; a person's resume continues it
   resume   --state-dir dir --assets dir --workspace dir --operator name --reason r --adopt --model-map key=model[,key=model] --budget turns=N,tokens=N,wall=D clear a stop of <run> as its operator (--operator, --reason: journaled; the run's own coordinator session is refused); --adopt carries it onto a changed definition whose live states are unchanged; --model-map sets the models from this resume on; --budget raises the run budget (a budget stop needs it)
   prompt   --state-dir dir --assets dir --workspace dir --claim token --page N --json claim a handed unit by --claim token and print its prompt; in a paged run, each call prints the next page (--json: full prompt and inputs)
-  done     --state-dir dir --claim token --assets dir --workspace dir --output allocated-file --usage tokens=N --escalated 'command: reason: outcome' read a claimed unit's allocated result
+  done     --state-dir dir --claim token --assets dir --workspace dir --stdin --output allocated-file --usage tokens=N --escalated 'command: reason: outcome' submit a claimed unit's result (use --stdin to write, validate, and settle in one command)
   validate --state-dir dir --claim token --assets dir --workspace dir --output allocated-file check a claimed unit's allocated result as done would, recording nothing
   failed   --state-dir dir --claim token --assets dir --workspace dir --reason r --class transient|blocked|approval --escalated 'command: reason: outcome' abandon a claimed unit's attempt
   answer   --state-dir dir --assets dir --workspace dir --gate state --value choice --number INT --child id --visit n answer a human gate (optional --number overrides its integer proposal)
@@ -1127,7 +1153,7 @@ func TestPagedVerbsExitCodes(t *testing.T) {
 
 	code, o, er = verb("prompt", string(run), name)
 	o = withBody(t, o)
-	if code != 0 || !strings.Contains(o, "Say hello.") || !strings.Contains(o, " done "+string(run)+" "+name+" --state-dir "+e.state) {
+	if code != 0 || !strings.Contains(o, "Say hello.") || !strings.Contains(o, " done "+string(run)+" "+name+" --stdin --state-dir "+e.state) {
 		t.Fatalf("prompt = %d %q %s, want the prompt text and the done line", code, o, er)
 	}
 

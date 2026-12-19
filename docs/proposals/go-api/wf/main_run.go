@@ -585,18 +585,22 @@ var Subcommands = []Subcommand{
 	},
 	{
 		Name:    "done",
-		Flags:   []string{"--state-dir dir", "--claim token", "--assets dir", "--workspace dir", "--output allocated-file", "--usage tokens=N", "--escalated 'command: reason: outcome'"},
-		Summary: "read a claimed unit's allocated result",
+		Flags:   []string{"--state-dir dir", "--claim token", "--assets dir", "--workspace dir", "--stdin", "--output allocated-file", "--usage tokens=N", "--escalated 'command: reason: outcome'"},
+		Summary: "submit a claimed unit's result (use --stdin to write, validate, and settle in one command)",
 		handle:  (*cli).drive,
 		subject: "run id",
 		Args:    []string{"name?"},
 		define: func(fs *flag.FlagSet, f *flags) {
 			fs.StringVar(&f.claim, "claim", "", "the claim token in your task text")
+			fs.BoolVar(&f.stdin, "stdin", false, "read JSON output from stdin, write the allocated output file, validate, and settle in one command")
 			fs.StringVar(&f.output, "output", "", "the allocated output JSON file (optional)")
 			fs.StringVar(&f.usage, "usage", "", "tokens=N spent by the attempt")
 			fs.Var(&f.escalated, "escalated", escalatedHelp)
 		},
 		act: func(c *cli, row Subcommand, stateDir string, run RunID, f *flags) int {
+			if f.stdin && f.output != "" {
+				return c.failf(exitUsage, "done: --stdin and --output cannot be combined")
+			}
 			ds, code := c.escalations(row.Name, f)
 			if code != exitOK {
 				return code
@@ -622,25 +626,41 @@ var Subcommands = []Subcommand{
 				if output == "" {
 					return c.failf(exitUsage, "done: no allocated output for this run")
 				}
-				if _, err := os.Stat(output); errors.Is(err, os.ErrNotExist) {
-					// Nothing at the allocated path, whatever --output named: the
-					// output was never written there. The first such done of an
-					// attempt is refused with the attempt open: the child writes
-					// it and runs done again. A second spends the attempt. Its
-					// escalations share its lock.
-					res, err := x.(*Engine).refuseMissingOutput(run, f.args[0], output, ds)
-					return c.result(row.Name, res, err)
-				}
-				if f.output != "" {
-					abs, err := filepath.Abs(f.output)
-					if err != nil || f.output == "-" || abs != output {
-						return c.failf(exitUsage, "done: --output must name allocated output %s", output)
+				var s Submission
+				var code int
+				if f.stdin {
+					raw, err := io.ReadAll(os.Stdin)
+					if err != nil {
+						return c.failf(exitUsage, "done: reading stdin: %v", err)
 					}
-				}
-				f.output = output
-				s, code := c.submission(row.Name, f)
-				if code != exitOK {
-					return code
+					s, code = c.submissionFromBytes(row.Name, f, raw)
+					if code != exitOK {
+						return code
+					}
+					s.keepAttemptOpen = true
+					s.writeAllocated = output
+					s.rawInput = raw
+				} else {
+					if _, err := os.Stat(output); errors.Is(err, os.ErrNotExist) {
+						// Nothing at the allocated path, whatever --output named: the
+						// output was never written there. The first such done of an
+						// attempt is refused with the attempt open: the child writes
+						// it and runs done again. A second spends the attempt. Its
+						// escalations share its lock.
+						res, err := x.(*Engine).refuseMissingOutput(run, f.args[0], output, ds)
+						return c.result(row.Name, res, err)
+					}
+					if f.output != "" {
+						abs, err := filepath.Abs(f.output)
+						if err != nil || f.output == "-" || abs != output {
+							return c.failf(exitUsage, "done: --output must name allocated output %s", output)
+						}
+					}
+					f.output = output
+					s, code = c.submission(row.Name, f)
+					if code != exitOK {
+						return code
+					}
 				}
 				if err := x.(*Engine).withDryRun(run, func(c *cycle) error { return c.unitResultPaths(f.args[0], s.Output) }); err != nil {
 					return c.fromError(row.Name, err)
@@ -1542,6 +1562,7 @@ type flags struct {
 	exit                                               int
 	stdoutFile, to, observe, operator, evidence        string
 	sameKey                                            bool
+	stdin                                              bool
 	applied, notApplied, json, stop, wait, adopt, full bool
 	params, delegates, escalated                       multiFlag
 	visit                                              int
@@ -2007,6 +2028,10 @@ func (c *cli) submission(cmd string, f *flags) (Submission, int) {
 	if err != nil {
 		return Submission{}, c.failf(exitUsage, "%s: reading the output: %v", cmd, err)
 	}
+	return c.submissionFromBytes(cmd, f, raw)
+}
+
+func (c *cli) submissionFromBytes(cmd string, f *flags, raw []byte) (Submission, int) {
 	tokens := 0
 	if f.usage != "" {
 		n, ok := parseUsage(f.usage)
@@ -2081,6 +2106,11 @@ func (c *cli) result(cmd string, res SubmitResult, err error) int {
 		return exitRejected
 	case Refused:
 		fmt.Fprintf(c.stderr, "%s: refused: %s\n", cmd, strings.Join(res.Refusal, "; "))
+		if res.AttemptOpen {
+			fmt.Fprintf(c.stderr, "%s: %s fix the output and run %s again\n", cmd, attemptStillOpen, cmd)
+			c.refusalFixable()
+			return exitRefused
+		}
 		fmt.Fprintf(c.stderr, "%s: this attempt is spent\n", cmd)
 		c.refusalSpent()
 		return exitRefused

@@ -96,6 +96,11 @@ func (r *cmdRecorder) check(t *testing.T, where, text string, exempt ...string) 
 			t.Errorf("%s: a line names the binary but is not \"cd <run root> && <command>\" alone: %q", where, raw)
 			continue
 		}
+		// A single-turn done --stdin command may carry the exact heredoc opener
+		// " <<'EOF'" at the end of its line, and nothing else.
+		if trimmed, isHeredoc := strings.CutSuffix(cmd, " <<'EOF'"); isHeredoc && strings.Contains(trimmed, " --stdin") {
+			cmd = trimmed
+		}
 		_ = prefix
 		r.mu.Lock()
 		whole := r.built[cmd] || r.built[gateValue.ReplaceAllString(gateVisit.ReplaceAllString(cmd, ""), "--value <value>")]

@@ -240,14 +240,25 @@ func fakeHeadlessMain() int {
 func must2(s string, _ error) string { return s }
 
 // fakeSingleShot is the fake child of a single-shot spawn: its stdin is the
-// whole prompt, kept in <name>.stdin. It fetches nothing: it writes the
-// result where the prompt says and runs the done command the prompt prints.
+// whole prompt, kept in <name>.stdin. It fetches nothing: it runs the done
+// command the prompt prints (piping JSON to --stdin when the prompt emits the
+// single-turn heredoc, else writing the allocated output file first).
 func fakeSingleShot(name, dir string) int {
 	b, _ := io.ReadAll(os.Stdin)
 	text := string(b)
 	_ = os.WriteFile(filepath.Join(dir, name+".stdin"), b, 0o600)
 	if s := os.Getenv("WF_TEST_FAKE_STREAM"); s != "" {
 		fmt.Print(s)
+	}
+	if m := regexp.MustCompile(`(?m)(\S+) (done r1 --claim [0-9a-f]+ --stdin --state-dir \S+) <<'EOF'`).FindStringSubmatch(text); m != nil {
+		cmd := exec.Command(m[1], strings.Fields(strings.Trim(m[2], "`'\".,"))...)
+		cmd.Stdin = strings.NewReader(`{"OK":true}`)
+		cmd.Env = append(os.Environ(), "WF_TEST_CLI=1", "WF_TEST_FAMILY=1", "WF_TEST_FAKE_HEADLESS=0")
+		if o, err := cmd.CombinedOutput(); err != nil {
+			fmt.Fprintln(os.Stderr, "fake: done --stdin:", err, string(o))
+			return 6
+		}
+		return 0
 	}
 	out := strings.Trim(regexp.MustCompile(`\S+/out/\S+`).FindString(text), "`'\".,")
 	m := regexp.MustCompile(`(?m)(\S+) (done r1 --claim [0-9a-f]+ --state-dir \S+)`).FindStringSubmatch(text)

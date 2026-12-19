@@ -478,10 +478,14 @@ expansion or `bash -c`. No rule a child must obey is only in the body.
 The engine tells the child to read the whole body first and trusts its `done`:
 it does not look in the child's transcript for a read, and nothing about the
 read gates `validate` or `done`.
-Before `done` the child runs `wf validate <run> <name>`: it checks the result
-exactly as `done` would (schema, artifacts, checks, route), prints the same
-refusals and records nothing, so the child fixes its output and validates
-again until it says ok. A refused `done` spends the attempt. A refusal that
+By default the prompt instructs the child to finish in one command with
+`wf done <run> --claim <token> --stdin <<'EOF'`: it creates any missing parent
+directory, writes stdin to the allocated output file, validates it (exiting 5
+with the attempt still open on any schema, artifact, or check refusal so the
+child can fix and re-run), and settles the unit if valid. `wf validate <run> <name>`
+and file-based `wf done` remain available when writing the allocated output file
+separately: `validate` checks the result without recording anything, whereas a
+refused file-based `done` spends the attempt. A refusal that
 says the attempt is still open (the first `done` of an attempt with no file at
 the allocated output, or a result path error) tells the child what to
 do: it does it and runs the command again, and never re-runs a command that was

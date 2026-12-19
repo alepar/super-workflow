@@ -102,8 +102,11 @@ func TestCLIPrintsCommandsForTheCallingHarness(t *testing.T) {
 				}
 				feed += page
 			}
-			for _, verb := range []string{"prompt", "validate", "done", "failed"} {
-				check(feed, verb)
+			for _, verb := range []string{"prompt", "done", "failed"} {
+				line := check(feed, verb)
+				if verb == "done" && !strings.Contains(line, "--stdin") {
+					t.Fatalf("done command lacks --stdin: %s", line)
+				}
 			}
 			alias := filepath.Join(dir, "another client name")
 			if err := os.Link(bin, alias); err != nil {

@@ -106,8 +106,18 @@ content it just read, and offload mechanical work to `Command`/`Compute`.
   writable worker waves unless the target harness supports writable forks, or the explorer
   is pure unamortized overhead.
 
+- **Turn-count reduction (KV-cache rent):** Even warm sessions pay `0.1x` cache-read rent
+  on the entire accumulated context on every turn. Minimize round-trips by offloading
+  deterministic prep (diff hunks, changed-file/symbol/test inventories, targeted file slices,
+  report assembly) to `wf.NewCompute` / `wf.NewCommand` before agents start, and telling
+  agents in prompt guidance to batch independent read-only shell checks (e.g. multiple
+  `nl -ba` / `rg` calls) into one command rather than one file per turn. The engine's
+  `done --stdin` command handles writing the allocated output file, validating, and settling
+  in one turn automatically.
+
 | Use this | Avoid this |
 | --- | --- |
+| Batching independent read/search calls into one shell command and offloading deterministic prep (diff hunks, file slices, test inventories, report assembly) to `wf.NewCommand` / `wf.NewCompute` | One-file-per-turn read loops (`nl -ba` / `rg` across 10 separate turns) or making an agent assemble deterministic inputs |
 | `wf.ForkFrom` + `wf.Forked()` on broad-context waves (scouts) or compact spec waves, reading in the format downstream consumers cite (e.g. `nl -ba` when reviewers cite line numbers) | Forking a large explorer tail into localized 10+-turn workers (`0.1x`/turn prefix rent), reading raw files that downstream reviewers re-read for line numbers, or requiring a fork hit for correctness |
 | Matching explorer and child effort/model where possible (or keeping the explorer tail compact before a cross-effort/cross-model bridge), and checking writable-fork support before writable waves | Changing effort (`high -> medium`) after a large explorer without accounting for `1x` bridge prefill, or adding a pre-explorer before writable `wf.Writable()` waves on harnesses that fall back to fresh launches |
 | `Command` and `Compute` for deterministic work (tests, rebases, key dedupe, joins, report tables), routing to an `Agent` only on failure | Using an `Agent` to count rows, transcribe logs, restate inputs, or rebuild tables |

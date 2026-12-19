@@ -309,18 +309,33 @@ type Submission struct {
 	// textWrapped marks an Output the CLI wrapped as a JSON string because
 	// the result file was not JSON.
 	textWrapped bool
+	// keepAttemptOpen, when set (done --stdin), keeps a validation refusal
+	// fixable under the same settlement lock without journaling or spending
+	// the attempt.
+	keepAttemptOpen bool
+	// writeAllocated and rawInput, when set (done --stdin), write rawInput to
+	// the unit's allocated output file only under the settlement lock after
+	// confirming the claim is valid and the unit is still open.
+	writeAllocated string
+	rawInput       []byte
+	beforeCommit   func() error
+	emitSubmitted  func() error
 }
 
 // SubmitResult is how a submission was classified and where the run goes next.
 //
 // A Refused result is a validation refusal of the output, and the CLI exits 5
-// for it. From done it spends the attempt (C5): the engine issues a fresh
-// attempt while retry remains, else the state takes its failure route. From
-// validate nothing is recorded and the child fixes its output.
+// for it. From file-based done it spends the attempt (C5): the engine issues a
+// fresh attempt while retry remains, else the state takes its failure route.
+// From validate or done --stdin (AttemptOpen=true) nothing is recorded and the
+// child fixes its output.
 type SubmitResult struct {
 	Class   OutcomeClass
 	Refusal []string // check refusals shown to the agent
 	Next    string   // name of the instance's next state
+	// AttemptOpen is true when a Refused result recorded nothing and left the
+	// attempt open for the child to fix and re-submit (done --stdin).
+	AttemptOpen bool `json:",omitempty"`
 	// Failure is set when an accepted Failed/Fail says what happens next; the
 	// CLI renders its text and exit code from it alone.
 	Failure *FailureOutcome `json:",omitempty"`

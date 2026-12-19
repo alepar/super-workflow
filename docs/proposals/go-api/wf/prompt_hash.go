@@ -72,7 +72,7 @@ func (c *cycle) promptShapeHash(in *instance, body string) string {
 			verb string
 			args []string
 		}{
-			{"done", []string{name}}, {"done", []string{name, "--output", "<file>"}},
+			{"done", []string{name}}, {"done", []string{name, "--stdin"}}, {"done", []string{name, "--output", "<file>"}},
 			{"validate", []string{name}}, {"validate", []string{name, "--output", "<file>"}},
 			{"failed", []string{name, "--reason", "<text>"}},
 			{"failed", []string{name, "--class", "blocked", "--reason", "<cause>"}},

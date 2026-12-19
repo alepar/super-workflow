@@ -302,6 +302,8 @@ func (c *cycle) buildPromptPacket(in *instance, u *unit, claim string, who harne
 	framing = env.Bytes - room.Bytes
 	if output == "" {
 		args = append(args, "--output", "<file>")
+	} else {
+		args = append(args, "--stdin")
 	}
 
 	commandPrefix := c.e.pagedCommandPrefix()

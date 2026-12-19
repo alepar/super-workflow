@@ -176,7 +176,7 @@ func TestPiUnitEndToEnd(t *testing.T) {
 	if err := json.Unmarshal([]byte(e.must(child, "prompt", "e2e-run", "--claim", claim[0], "--json")), &fetched); err != nil {
 		t.Fatal(err)
 	}
-	m := regexp.MustCompile(`allocated output file: (\S+)`).FindStringSubmatch(fetched.Prompt)
+	m := regexp.MustCompile(`\(writes ([^,]+),`).FindStringSubmatch(fetched.Prompt)
 	if m == nil {
 		t.Fatalf("the prompt names no allocated output:\n%s", fetched.Prompt)
 	}
@@ -217,7 +217,7 @@ func TestPiUnitEndToEnd(t *testing.T) {
 	if err := json.Unmarshal([]byte(e.must(other, "prompt", "e2e-run", "--claim", claim[1], "--json")), &fetched); err != nil {
 		t.Fatal(err)
 	}
-	if m = regexp.MustCompile(`allocated output file: (\S+)`).FindStringSubmatch(fetched.Prompt); m == nil {
+	if m = regexp.MustCompile(`\(writes ([^,]+),`).FindStringSubmatch(fetched.Prompt); m == nil {
 		t.Fatalf("the prompt names no allocated output:\n%s", fetched.Prompt)
 	}
 	if err := os.WriteFile(m[1], []byte(`{"OK":true}`), 0o644); err != nil {
@@ -274,7 +274,7 @@ func TestPiChildrenFinishAfterAResumeMovedTheRecords(t *testing.T) {
 		if err := json.Unmarshal([]byte(e.must(child, "prompt", "e2e-run", "--claim", claim, "--json")), &fetched); err != nil {
 			t.Fatal(err)
 		}
-		m := regexp.MustCompile(`allocated output file: (\S+)`).FindStringSubmatch(fetched.Prompt)
+		m := regexp.MustCompile(`\(writes ([^,]+),`).FindStringSubmatch(fetched.Prompt)
 		if m == nil {
 			t.Fatalf("the prompt names no allocated output:\n%s", fetched.Prompt)
 		}

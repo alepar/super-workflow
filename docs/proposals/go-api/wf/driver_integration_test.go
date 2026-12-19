@@ -168,8 +168,8 @@ func TestPagedRunEndToEnd(t *testing.T) {
 		t.Fatalf("next 1 --wait after two dones =\n%s\nwant one spawn line for the third unit", waited)
 	}
 	prompt := withBody(t, d.must("prompt", "--claim", claimToken(t, wf.Instruction{Brief: waited})))
-	_, output, _ := strings.Cut(prompt, "allocated output file: ")
-	output, _, _ = strings.Cut(output, "\n")
+	_, output, _ := strings.Cut(prompt, "(writes ")
+	output, _, _ = strings.Cut(output, ",")
 	d.must("dev", "started", name, "--session", "s1", "--agent", "a3")
 	d.must("done", name, "--output", writeAllocated(t, strings.TrimSpace(output), `{"OK":true}`))
 
