@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.20.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.20.0`. GitHub installs use `plugin-v0.20.0`.
+
+### What changed
+
+- Codex headless forks now support writable agents, including upstream trajectory reuse and verifier-driven retry forks. The writable fork launches in the workspace with the state directory added to its accessible paths. Existing session compatibility and cache fallback checks still apply.
+
 ## v0.19.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
