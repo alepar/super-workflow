@@ -55,12 +55,12 @@ func recoveryOf(t *testing.T, h *harness, run wf.RunID) wf.Instruction {
 // A blocked failure at a state with no Blocked route does not halt the run
 // for a person: the unit is offered to the coordinator as a recovery, with
 // the cause as the child stated it. Restart queues a fresh attempt whose
-// prompt shows the cause; give-up takes the state's exhausted edge.
+// prompt shows the cause; give-up halts the unit with the cause for a person
+// (never falling through to an unrelated retry exhausted edge).
 func TestBlockedFailureWithNoRouteIsOfferedToTheCoordinator(t *testing.T) {
 	for _, opts := range []any{nil, autonomous} {
 		d := blockedDef("fc-blocked", true)
 		h := newHarness(t, d, nil)
-		h.manualRecovery = true // the test answers the offers itself
 		h.manualRecovery = true // the tests answer the offers themselves
 		run, err := h.e.Run(d, nil, opts)
 		if err != nil {
@@ -87,11 +87,11 @@ func TestBlockedFailureWithNoRouteIsOfferedToTheCoordinator(t *testing.T) {
 		}
 		offer := recoveryOf(t, h, run)
 		v := offer.Recovery
-		if v.Unit != unit.Name || v.Cause != "blocked: "+blockedCause || v.Restarts != wf.RecoveryRestarts || !strings.Contains(v.GiveUp, "gave up") ||
+		if v.Unit != unit.Name || v.Cause != "blocked: "+blockedCause || v.Restarts != wf.RecoveryRestarts || v.GiveUp != "halts the unit with this cause for a person to decide" ||
 			v.Commands[wf.RecoveryRestart] == "" || v.Commands[wf.RecoveryGiveUp] == "" || v.Commands[wf.RecoveryResume] != "" {
-			t.Fatalf("offer = %+v, want the cause verbatim, restart and give-up (its fallback edge)", v)
+			t.Fatalf("offer = %+v, want the cause verbatim, restart and give-up (halt for a person)", v)
 		}
-		for _, want := range []string{blockedCause, "Restart starts a fresh attempt that is shown this cause", "give up takes the state's fallback edge (gave up)", v.Commands[wf.RecoveryRestart], v.Commands[wf.RecoveryGiveUp]} {
+		for _, want := range []string{blockedCause, "Restart starts a fresh attempt that is shown this cause", "give up halts the unit with this cause for a person to decide", v.Commands[wf.RecoveryRestart], v.Commands[wf.RecoveryGiveUp]} {
 			if !strings.Contains(offer.Prompt, want) {
 				t.Fatalf("the offer does not say %q:\n%s", want, offer.Prompt)
 			}
@@ -114,8 +114,8 @@ func TestBlockedFailureWithNoRouteIsOfferedToTheCoordinator(t *testing.T) {
 			t.Fatalf("after restart: %+v, want a fresh attempt 2 whose prompt shows the cause:\n%s", second, prompt)
 		}
 
-		// It blocked again: offered again, one restart left. Give up takes
-		// the exhausted edge.
+		// It blocked again: offered again, one restart left. Give up halts
+		// the unit with its cause for a person rather than taking clGaveUp.
 		offer = recoveryOf(t, h, run)
 		if offer.Recovery.Restarts != wf.RecoveryRestarts-1 {
 			t.Fatalf("second offer = %+v, want one restart left", offer.Recovery)
@@ -123,7 +123,14 @@ func TestBlockedFailureWithNoRouteIsOfferedToTheCoordinator(t *testing.T) {
 		if err := h.e.Recover(run, second.Name, wf.RecoveryGiveUp); err != nil {
 			t.Fatalf("give-up: %v", err)
 		}
-		statusOf(t, h.status(run), wf.RunEnded, "clGaveUp")
+		st = h.status(run)
+		if st.Phase != wf.RunBlocked || len(st.Recoveries) != 0 {
+			t.Fatalf("status after give-up = %s recoveries %+v, want blocked halt", st.Phase, st.Recoveries)
+		}
+		nr, err = h.e.(*wf.Engine).NextWait(run, 1, wf.Coordinator{}, 20*time.Millisecond)
+		if err != nil || nr.Blocked == nil || nr.Blocked.Reason != "blocked: "+blockedCause+"; the coordinator gave up" {
+			t.Fatalf("next after give-up = %+v, %v; want blocked halt with cause", nr, err)
+		}
 		var answers []string
 		for _, r := range h.kind(run, wf.JournalDegraded) {
 			var dd wf.DegradedData
@@ -131,7 +138,7 @@ func TestBlockedFailureWithNoRouteIsOfferedToTheCoordinator(t *testing.T) {
 				answers = append(answers, dd.Action)
 			}
 		}
-		if len(answers) != 2 || !strings.HasPrefix(answers[0], "restart:") || answers[1] != "give up: gave up" {
+		if len(answers) != 2 || !strings.HasPrefix(answers[0], "restart:") || answers[1] != "give up: halted with its cause" {
 			t.Fatalf("recovery answers journaled = %q", answers)
 		}
 	}
@@ -739,5 +746,156 @@ func TestUnplannableClassRouteOffersRecoveryAndRejectsGiveUpCleanly(t *testing.T
 		second, _ := startedUnit(t, h, run, "b")
 		done(t, h, run, second.Name, `{"OK":true}`)
 		statusOf(t, h.status(run), wf.RunEnded, "upDone")
+	})
+}
+
+// TestBlockedGiveUpNeverTakesSuccessExhaustedEdge verifies Bug #9: when an
+// agent state declares a best-effort Retry(..., a.To(done, "best effort"))
+// targeting Success and has no Blocked route, giving up on a Blocked failure
+// halts for a person instead of taking the unrelated best-effort Success edge.
+func TestBlockedGiveUpNeverTakesSuccessExhaustedEdge(t *testing.T) {
+	t.Run("root agent state halts for a person and preserves cause on human retry", func(t *testing.T) {
+		d := wf.New("fc-blocked-best-effort")
+		a := wf.NewAgent[clAsk, clAnswer](d)
+		doneTerm := wf.NewTerminal[clDone](d, wf.Success)
+		bestEffort := a.To(doneTerm, "best effort")
+		a.Spec(wf.PromptText("Optional polish."), wf.Retry[clAsk](wf.Const(2), bestEffort))
+		okEdge := a.To(doneTerm, "ok")
+		a.Route(func(clAnswer, wf.Ctx) wf.Edge[clAsk] { return okEdge }, okEdge)
+
+		h := newHarness(t, d, nil)
+		h.manualRecovery = true
+		run := h.run(d, nil)
+		unit, _, res := failBlocked(t, h, run)
+		if f := res.Failure; f == nil || f.Disposition != wf.DispositionRecovery {
+			t.Fatalf("Failure = %+v, want DispositionRecovery", f)
+		}
+		offer := recoveryOf(t, h, run)
+		if offer.Recovery.GiveUp != "halts the unit with this cause for a person to decide" {
+			t.Fatalf("GiveUp = %q, want halt description", offer.Recovery.GiveUp)
+		}
+		if err := h.e.Recover(run, unit.Name, wf.RecoveryGiveUp); err != nil {
+			t.Fatalf("give-up: %v", err)
+		}
+		st := h.status(run)
+		if st.Phase != wf.RunBlocked || st.Terminal != "" {
+			t.Fatalf("status = %s terminal=%q, want RunBlocked (must never take best-effort Success edge)", st.Phase, st.Terminal)
+		}
+		if err := h.e.Retry(run, "", false); err != nil {
+			t.Fatalf("human retry: %v", err)
+		}
+		second, prompt := startedUnit(t, h, run, "b")
+		if !strings.Contains(prompt, "The attempt before yours ended blocked: "+blockedCause) {
+			t.Fatalf("human retry prompt missing blocked cause:\n%s", prompt)
+		}
+		done(t, h, run, second.Name, `{"OK":true}`)
+		statusOf(t, h.status(run), wf.RunEnded, "clDone")
+	})
+
+	t.Run("Map child settles as Blocked instead of succeeding via retry exhausted edge", func(t *testing.T) {
+		cd := wf.New("c-best-effort")
+		w := wf.NewAgent[chWork, chOut](cd)
+		ok := wf.NewTerminal[chOK](cd, wf.Success)
+		best := w.To(ok, "best effort")
+		w.Spec(wf.PromptText("do {{item}}", wf.ChildInput()), wf.Retry[chWork](wf.Const(2), best))
+		toOK := w.To(ok, "ok")
+		w.Route(func(chOut, wf.Ctx) wf.Edge[chWork] { return toOK }, toOK)
+		wf.Yield(ok, func(wf.Ctx) chRes { return chRes{} })
+
+		d := wf.New("fc-blocked-map-best-effort")
+		m := wf.NewMap[chFan, chItem, string, chRes](d, chItems(1), func(chItem) string { return "1" }, wf.Typed[chItem, chRes](cd))
+		merged := wf.NewTerminal[chMerged](d, wf.Success)
+		partial := wf.NewTerminal[chPartial](d, wf.Stopped)
+		m.Parallel(1).Join(wf.AllOK(), m.To(merged, "met"), m.To(partial, "partial"))
+
+		h := newHarness(t, d, nil)
+		h.manualRecovery = true
+		run := h.run(d, nil)
+		unit, _, _ := failBlocked(t, h, run)
+		if err := h.e.Recover(run, unit.Name, wf.RecoveryGiveUp); err != nil {
+			t.Fatalf("give-up: %v", err)
+		}
+		statusOf(t, h.status(run), wf.RunEnded, "chPartial")
+		settled := h.kind(run, wf.JournalChildSettled)
+		var sd wf.ChildSettledData
+		if len(settled) != 1 || json.Unmarshal(settled[0].Data, &sd) != nil || sd.Class != wf.Blocked {
+			t.Fatalf("child_settled = %+v, want Class=Blocked (must not succeed via best-effort exhausted edge)", sd)
+		}
+	})
+}
+
+// TestGiveUpClassOverrideWithoutMatchingRouteRejected verifies that an explicit
+// --class override on give-up when the state has no route for that class rejects
+// with ErrRejected and zero journal mutation on both fault offers and exhaustion offers.
+func TestGiveUpClassOverrideWithoutMatchingRouteRejected(t *testing.T) {
+	type coAsk struct{}
+	type coDone struct{}
+	type coBlocked struct{}
+	type coExhausted struct{}
+
+	buildDef := func(name string, maxAttempts int) *wf.Def {
+		d := wf.New(name)
+		a := wf.NewAgent[coAsk, clAnswer](d)
+		doneTerm := wf.NewTerminal[coDone](d, wf.Success)
+		blkTerm := wf.NewTerminal[coBlocked](d, wf.Stopped)
+		exhTerm := wf.NewTerminal[coExhausted](d, wf.Stopped)
+		a.Spec(
+			wf.PromptText("Go."),
+			wf.Retry[coAsk](wf.Const(maxAttempts), a.To(exhTerm, "exhausted")).
+				OnClass(wf.Blocked, a.To(blkTerm, "blocked route")),
+		)
+		next := a.To(doneTerm, "ok")
+		a.Route(func(clAnswer, wf.Ctx) wf.Edge[coAsk] { return next }, next)
+		return d
+	}
+
+	t.Run("fault offer rejects missing class override without journal mutation", func(t *testing.T) {
+		d := buildDef("co-fault-missing-class", 2)
+		h := newHarness(t, d, nil)
+		h.manualRecovery = true
+		run := h.run(d, nil)
+		unit, _, _ := failBlocked(t, h, run)
+		before := len(h.records(run))
+
+		err := h.e.(*wf.Engine).RecoverWith(run, unit.Name, wf.RecoveryGiveUp, wf.RecoverOptions{Class: "unavailable"})
+		if !errors.Is(err, wf.ErrRejected) || !strings.Contains(err.Error(), "has no unavailable route") {
+			t.Fatalf("give-up --class unavailable = %v, want ErrRejected naming missing unavailable route", err)
+		}
+		if got := len(h.records(run)); got != before {
+			t.Fatalf("journal grew from %d to %d records on rejected --class override", before, got)
+		}
+
+		// Plain give-up still takes the declared Blocked route cleanly.
+		if err := h.e.Recover(run, unit.Name, wf.RecoveryGiveUp); err != nil {
+			t.Fatalf("plain give-up: %v", err)
+		}
+		statusOf(t, h.status(run), wf.RunEnded, "coBlocked")
+	})
+
+	t.Run("exhaustion offer rejects missing class override instead of falling through to exhausted edge", func(t *testing.T) {
+		d := buildDef("co-exhausted-missing-class", 1)
+		h := newHarness(t, d, nil)
+		h.manualRecovery = true
+		run := h.run(d, nil)
+		unit, _ := startedUnit(t, h, run, "a")
+		if _, err := h.e.Failed(run, unit.Name, "transient"); err != nil {
+			t.Fatal(err)
+		}
+		recoveryOf(t, h, run)
+		before := len(h.records(run))
+
+		err := h.e.(*wf.Engine).RecoverWith(run, unit.Name, wf.RecoveryGiveUp, wf.RecoverOptions{Class: "unavailable"})
+		if !errors.Is(err, wf.ErrRejected) || !strings.Contains(err.Error(), "has no unavailable route") {
+			t.Fatalf("give-up --class unavailable on exhaustion = %v, want ErrRejected naming missing unavailable route", err)
+		}
+		if got := len(h.records(run)); got != before {
+			t.Fatalf("journal grew from %d to %d records on rejected --class override", before, got)
+		}
+
+		// Plain give-up on exhaustion still takes the exhausted edge.
+		if err := h.e.Recover(run, unit.Name, wf.RecoveryGiveUp); err != nil {
+			t.Fatalf("plain give-up on exhaustion: %v", err)
+		}
+		statusOf(t, h.status(run), wf.RunEnded, "coExhausted")
 	})
 }

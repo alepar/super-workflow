@@ -1031,7 +1031,7 @@ type RecoveryView struct {
 	Result      string            `json:"result,omitempty"`   // the allocated result file: written or missing
 	Restarts    int               `json:"restarts,omitempty"` // restarts left for this unit in the run (an exhaustion offer)
 	Resume      string            `json:"resume,omitempty"`   // the harness call that continues the child with the fixer text
-	GiveUp      string            `json:"giveUp,omitempty"`   // what give-up does, on the offer of a failure with no route: the fallback edge it takes, or a halt for a person
+	GiveUp      string            `json:"giveUp,omitempty"`   // what give-up does, on a non-exhaustion fault offer: the class route it takes, or a halt for a person
 	Commands    map[string]string `json:"commands"`
 }
 

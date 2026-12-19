@@ -777,14 +777,36 @@ func TestClaudeBridgePromptAndBridgeOK(t *testing.T) {
 	if !fork.BridgeOK(stream(t, hookGuard, initLine, readyMsg, resOK)) {
 		t.Error("valid 1-turn guarded claude bridge stream was rejected")
 	}
+	if !fork.BridgeOK(stream(t, "[wrapper] activating toolbox", hookGuard, "direnv: loading .envrc", initLine, readyMsg, resOK, "[wrapper] exit 0")) {
+		t.Error("valid 1-turn guarded claude bridge stream with stray non-JSON wrapper stdout lines was rejected")
+	}
+	if fork.BridgeOK(stream(t, "[wrapper] activating toolbox", "not json at all")) {
+		t.Error("stray-only non-JSON stdout stream must be rejected")
+	}
 	if fork.BridgeOK("testdata/seed/claude-ready.jsonl") {
 		t.Error("2-turn seed stream must be rejected by 1-turn BridgeOK")
 	}
-	if fork.BridgeOK(stream(t, hookGuard, initLine, toolMsg, resOK)) {
+	if fork.BridgeOK(stream(t, "[wrapper] banner", hookGuard, initLine, toolMsg, resOK)) {
 		t.Error("bridge stream with tool_use must be rejected")
 	}
-	if fork.BridgeOK(stream(t, initLine, readyMsg, resOK)) {
+	if fork.BridgeOK(stream(t, "[wrapper] banner", initLine, readyMsg, resOK)) {
 		t.Error("bridge stream without SessionStart guard hook must be rejected")
+	}
+	for name, badEvent := range map[string]string{
+		"truncated tool_use object":      `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]`,
+		"indented malformed json object": `  {"type":"assistant","message":`,
+		"type-mismatched message field":  `{"type":"assistant","message":"not-an-object"}`,
+	} {
+		if fork.BridgeOK(stream(t, "[wrapper] entering container", hookGuard, initLine, badEvent, readyMsg, resOK)) {
+			t.Errorf("claude BridgeOK accepted %s", name)
+		}
+	}
+	trunc := filepath.Join(t.TempDir(), "claude-trunc.jsonl")
+	if err := os.WriteFile(trunc, []byte(strings.Join([]string{hookGuard, initLine, readyMsg, resOK}, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if fork.BridgeOK(trunc) {
+		t.Error("unterminated trailing line without newline must be rejected by claude BridgeOK")
 	}
 }
 
@@ -818,19 +840,26 @@ func TestCodexBridgeVerification(t *testing.T) {
 	if !fork.BridgeOK(stream(t, started, turnStart, msg, turnDone)) {
 		t.Fatal("valid 1-turn codex bridge stream was rejected")
 	}
+	if !fork.BridgeOK(stream(t, "[wrapper] entering container", started, "nvm: using node v22", turnStart, reason, msg, turnDone, "[wrapper] done")) {
+		t.Fatal("valid 1-turn codex bridge stream with stray non-JSON wrapper stdout lines was rejected")
+	}
 
 	rejects := map[string][]string{
-		"missing thread_id":        {noID, turnStart, msg, turnDone},
-		"missing thread.started":   {turnStart, msg, turnDone},
-		"command_execution item":   {started, turnStart, cmd, turnDone},
-		"mcp_tool_call item":       {started, turnStart, mcp, turnDone},
-		"file_change item":         {started, turnStart, fileChg, turnDone},
-		"web_search item":          {started, turnStart, webSearch, turnDone},
-		"turn.failed":              {started, turnStart, msg, turnFail},
-		"top-level error":          {started, turnStart, msg, topErr},
-		"zero turn.completed":      {started, turnStart, msg},
-		"two turn.completed":       {started, turnStart, msg, turnDone, turnStart, msg, turnDone},
-		"duplicate thread.started": {started, started, turnStart, msg, turnDone},
+		"stray non-JSON only":             {"[wrapper] banner", "still not json"},
+		"truncated command_execution obj": {"[wrapper] entering container", started, turnStart, `{"type":"item.completed","item":{"type":"command_execution","command":"ls"}`, msg, turnDone},
+		"indented malformed json object":  {"[wrapper] entering container", started, turnStart, `  {"type":"item.completed"`, msg, turnDone},
+		"type-mismatched item field":      {"[wrapper] entering container", started, turnStart, `{"type":"item.completed","item":"not-an-object"}`, msg, turnDone},
+		"missing thread_id":               {noID, turnStart, msg, turnDone},
+		"missing thread.started":          {turnStart, msg, turnDone},
+		"command_execution item":          {started, turnStart, cmd, turnDone},
+		"mcp_tool_call item":              {started, turnStart, mcp, turnDone},
+		"file_change item":                {started, turnStart, fileChg, turnDone},
+		"web_search item":                 {started, turnStart, webSearch, turnDone},
+		"turn.failed":                     {started, turnStart, msg, turnFail},
+		"top-level error":                 {started, turnStart, msg, topErr},
+		"zero turn.completed":             {started, turnStart, msg},
+		"two turn.completed":              {started, turnStart, msg, turnDone, turnStart, msg, turnDone},
+		"duplicate thread.started":        {started, started, turnStart, msg, turnDone},
 	}
 	for name, lines := range rejects {
 		if fork.BridgeOK(stream(t, lines...)) {

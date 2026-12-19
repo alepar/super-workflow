@@ -889,8 +889,8 @@ claim. Unknown and inherited models use the `#otherwise` arms.
 | Family | Light | Standard | Strong | Top |
 | --- | --- | --- | --- | --- |
 | `claude` | `claude-haiku-5-5`, `haiku` | `claude-sonnet-5-5`, `sonnet` | `claude-opus-5-5`, `opus` | `fable` |
-| `gpt` | `gpt-6-luna` | `gpt-6.1-terra` | `gpt-6.2-sol` | `gpt-6.2-astra` |
-| `gemini` | `flash_lite` | `gemini-3.8-flash-low`, `gemini-3.8-flash-high`, `flash` | `carbon` | `neon` |
+| `gpt` | `gpt-6-luna` | `gpt-6.2-sol` | `gpt-6.1-terra` | `gpt-6.2-astra` |
+| `gemini` | `flash_lite` | `gemini-3.8-flash-low`, `gemini-3.8-flash-high`, `flash` | `pro`, `carbon` | `neon` |
 | `open` | `openrouter/deepseek/deepseek-v4.1-flash-1017` | | `openrouter/z-ai/glm-5.3-flash` | |
 
 The short aliases in the Claude and Gemini rows apply only to the `claude`

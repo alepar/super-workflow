@@ -876,7 +876,7 @@ func (c *cycle) resolveDynamicNodeTier(in *instance, d DispatchHints, coord stri
 	modelMap := sm.ModelMap
 	if d.Family != "" {
 		target = string(d.Family)
-		modelMap = keysFor(sm.ModelMap, target)
+		modelMap = keysForTarget(sm.ModelMap, target, c.headless())
 	}
 	if target == "" {
 		return d

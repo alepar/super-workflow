@@ -351,6 +351,32 @@ func ownKeys(modelMap map[string]string) map[string]string {
 	return out
 }
 
+// headlessAll returns the normalized HeadlessConfig.All target harness, or "".
+func headlessAll(cfg *HeadlessConfig) string {
+	if cfg == nil {
+		return ""
+	}
+	return normalizeHarness(cfg.All)
+}
+
+func isBareTierKey(k string) bool {
+	for _, t := range dispatchTiers {
+		if k == string(t) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBareTierEffortKey(k string) bool {
+	for _, t := range dispatchTiers {
+		if k == string(t)+effortKeySuffix {
+			return true
+		}
+	}
+	return false
+}
+
 // keysFor is modelMap's keys qualified with harness h, unqualified: the map
 // a child harness resolves with ("codex.strong=x" is "strong=x" for codex).
 func keysFor(modelMap map[string]string, h string) map[string]string {
@@ -363,9 +389,44 @@ func keysFor(modelMap map[string]string, h string) map[string]string {
 	return out
 }
 
+// keysForTarget returns the unqualified --model-map entries that apply to
+// headless child harness target. Normally only keys qualified with target
+// ("codex.strong=...") apply; under HeadlessConfig.All, bare keys apply as
+// fallback to the run's default headless harness All, with target-qualified
+// keys (including <target>.all and <target>.all.effort) taking precedence.
+func keysForTarget(modelMap map[string]string, target string, cfg *HeadlessConfig) map[string]string {
+	target = normalizeHarness(target)
+	qual := keysFor(modelMap, target)
+	all := headlessAll(cfg)
+	if all == "" || target != all {
+		return qual
+	}
+	bare := ownKeys(modelMap)
+	if len(bare) == 0 {
+		return qual
+	}
+	_, qualHasAll := qual[allTiersKey]
+	_, qualHasAllEffort := qual[allTiersKey+effortKeySuffix]
+	out := map[string]string{}
+	for k, v := range bare {
+		if qualHasAll && isBareTierKey(k) {
+			continue
+		}
+		if qualHasAllEffort && isBareTierEffortKey(k) {
+			continue
+		}
+		out[k] = v
+	}
+	for k, v := range qual {
+		out[k] = v
+	}
+	return out
+}
+
 // childTables resolves, for a coordinator of harness coord, every child
 // harness def's family hints reach: its tier table under the map's keys
-// qualified with it. A value the child harness refuses is errBadModelMap.
+// for that target (keysForTarget). A value the child harness refuses is
+// errBadModelMap.
 func childTables(def *Def, coord string, modelMap map[string]string, cfg *HeadlessConfig) (map[string]SegmentModels, error) {
 	targets := childTargets(def, coord, cfg)
 	if len(targets) == 0 {
@@ -373,7 +434,7 @@ func childTables(def *Def, coord string, modelMap map[string]string, cfg *Headle
 	}
 	out := map[string]SegmentModels{}
 	for t, tiers := range targets {
-		own := keysFor(modelMap, t)
+		own := keysForTarget(modelMap, t, cfg)
 		resolved, _, err := resolveTiersFor(t, tiers, own, true)
 		if err != nil {
 			return nil, fmt.Errorf("%s children: %w", t, err)

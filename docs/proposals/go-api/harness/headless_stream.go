@@ -718,8 +718,9 @@ func claudeSeedStreamOK(stdout string, wantResults int) bool {
 		if err != nil {
 			return false // not wholly read
 		}
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			continue // skip blank lines and plain-text wrapper stdout chatter
 		}
 		var e struct {
 			Type    string `json:"type"`
@@ -736,8 +737,8 @@ func claudeSeedStreamOK(stdout string, wantResults int) bool {
 			Stderr         string `json:"stderr"`
 			ExitCode       *int   `json:"exit_code"`
 		}
-		if json.Unmarshal(line, &e) != nil {
-			return false
+		if json.Unmarshal(trimmed, &e) != nil {
+			return false // fail closed on malformed or type-mismatched structured JSONL events
 		}
 		for _, c := range e.Message.Content {
 			if c.Type == "tool_use" || c.Type == "tool_result" {
@@ -768,11 +769,12 @@ const codexBridgeTurn = "Reply with exactly `READY` and nothing else. Do not cal
 
 func codexBridgePrompt() string { return codexBridgeTurn }
 
-// codexBridgeOK verifies a 1-turn Codex bridge JSONL stream: every
-// non-blank line is valid newline-terminated JSON, thread.started carried a
-// non-empty thread_id, no error or turn.failed event appeared, no item
-// outside agent_message or reasoning was emitted, and exactly one
-// turn.completed event closed the stream.
+// codexBridgeOK verifies a 1-turn Codex bridge JSONL stream: plain-text wrapper
+// stdout lines are skipped while malformed or type-mismatched JSON object lines
+// fail closed, any unterminated trailing line at EOF is rejected,
+// thread.started carried a non-empty thread_id, no error or turn.failed event
+// appeared, no item outside agent_message or reasoning was emitted, and
+// exactly one turn.completed event closed the stream.
 func codexBridgeOK(stdout string) bool {
 	file, err := os.Open(stdout)
 	if err != nil {
@@ -789,8 +791,9 @@ func codexBridgeOK(stdout string) bool {
 		if err != nil {
 			return false
 		}
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			continue // skip blank lines and plain-text wrapper stdout chatter
 		}
 		var e struct {
 			Type     string `json:"type"`
@@ -799,8 +802,8 @@ func codexBridgeOK(stdout string) bool {
 				Type string `json:"type"`
 			} `json:"item"`
 		}
-		if json.Unmarshal(line, &e) != nil {
-			return false
+		if json.Unmarshal(trimmed, &e) != nil {
+			return false // fail closed on malformed or type-mismatched structured JSONL events
 		}
 		switch e.Type {
 		case "thread.started":

@@ -426,6 +426,28 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				l.data.Detail = reading.Detail
 				okStream := l.fork.BridgeOK != nil && l.fork.BridgeOK(l.data.Out)
 				l.data.OK = l.data.Session != "" && okStream
+				if !l.data.OK && (l.data.Detail == "" || reading.End == harness.HeadlessEndTurn) {
+					exitCode, exitedNonZero := 0, false
+					if st, err := readHeadlessStatus(l.proc.Status); err == nil && st.Exited && st.Code != 0 {
+						exitCode, exitedNonZero = st.Code, true
+					}
+					switch {
+					case l.data.Session == "":
+						if exitedNonZero {
+							l.data.Detail = fmt.Sprintf("bridge exited with status %d without reporting a session id", exitCode)
+						} else {
+							l.data.Detail = "bridge stream reported no session id"
+						}
+					case l.fork.BridgeOK == nil:
+						l.data.Detail = "harness has no bridge verifier"
+					case !okStream:
+						if exitedNonZero {
+							l.data.Detail = fmt.Sprintf("bridge exited with status %d and failed stream verification", exitCode)
+						} else {
+							l.data.Detail = "bridge stream failed verification"
+						}
+					}
+				}
 			}
 		}
 	}

@@ -336,6 +336,9 @@ func missingTiers(names []string) []Tier {
 }
 
 func (c *cycle) segmentModelsNote(h string, sm SegmentModels) error {
+	if headlessAll(c.headless()) != "" {
+		return nil
+	}
 	ownTiers := coordinatorTiers(c.st.def, h, c.headless())
 	var missing []string
 	for _, t := range ownTiers {

@@ -261,12 +261,16 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 }
 
 type seedOKProcess struct {
-	onStart func(argv []string, stdout string)
+	onStart       func(argv []string, stdout string)
+	onStartStatus func(argv []string, stdout, status string)
 }
 
-func (p *seedOKProcess) Start(argv, _ []string, _, _, stdout, _, _ string) (int, uint64, error) {
+func (p *seedOKProcess) Start(argv, _ []string, _, _, stdout, _, status string) (int, uint64, error) {
 	if p.onStart != nil {
 		p.onStart(argv, stdout)
+	}
+	if p.onStartStatus != nil {
+		p.onStartStatus(argv, stdout, status)
 	}
 	return 5151, 1, nil
 }
@@ -401,4 +405,173 @@ func TestHeadlessAgyInternalGuards(t *testing.T) {
 	if err != nil || mInteractive["strong"].Model != "flash" {
 		t.Errorf("resolveTiers(agy, interactive, flash) = (%v, %v)", mInteractive, err)
 	}
+}
+
+func TestSeedSharedWrapperNoiseAndFailureDetail(t *testing.T) {
+	buildBridgeDef := func(name, childHarness string) *Def {
+		type scoutStep struct{}
+		d := New(name)
+		scout := NewAgent[scoutStep, ssAnswer](d)
+		a := NewAgent[ssAsk, ssAnswer](d)
+		done := NewTerminal[ssDone](d, Success)
+		gaveUp := NewTerminal[ssGaveUp](d, Stopped)
+		d.OnFailure(Blocked, gaveUp)
+		d.OnFailure(Unavailable, gaveUp)
+		scout.Spec(PromptText("Explore."), Retry[scoutStep](Const(1), scout.To(gaveUp, "x")))
+		scout.Dispatch(OnFamily(FamilyNamed(childHarness)), ModelTier(TierTop))
+		scout.Then(scout.To(a, "next"))
+		a.Spec(PromptText("Work."), Retry[ssAsk](Const(1), a.To(gaveUp, "x")))
+		a.Dispatch(OnFamily(FamilyNamed(childHarness)), ModelTier(TierLight), ForkFrom(scout))
+		a.Then(a.To(done, "ok"))
+		return d
+	}
+
+	runBridgeCase := func(t *testing.T, childHarness, coordHarness, scoutStream, bridgeStream string, bridgeExitCode int) ([]string, HeadlessSeedData) {
+		t.Helper()
+		binDir := t.TempDir()
+		binPath := filepath.Join(binDir, childHarness)
+		if err := os.WriteFile(binPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		d := buildBridgeDef("bridge-"+childHarness, childHarness)
+		launches := 0
+		proc := &seedOKProcess{onStartStatus: func(_ []string, stdout, status string) {
+			launches++
+			if launches == 1 {
+				_ = os.WriteFile(stdout, []byte(scoutStream), 0o600)
+				_ = os.WriteFile(status, []byte(`{"exited":true,"code":0}`), 0o600)
+				return
+			}
+			_ = os.WriteFile(stdout, []byte(bridgeStream), 0o600)
+			if status != "" {
+				stBytes, _ := json.Marshal(headlessStatus{Exited: true, Code: bridgeExitCode})
+				_ = os.WriteFile(status, stBytes, 0o600)
+			}
+		}}
+		root := t.TempDir()
+		j := MemJournal()
+		e := NewEngine(j, NewAdapters(), EngineOptions{
+			Defs:            []*Def{d},
+			RunID:           "r-seed",
+			Clock:           func() time.Time { return time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC) },
+			StateRoot:       root,
+			RunDir:          func(id RunID) string { return filepath.Join(root, "runs", string(id)) },
+			Harness:         coordHarness,
+			Headless:        &HeadlessConfig{Bins: map[string]string{childHarness: binPath}},
+			HeadlessProcess: proc,
+		}).(*Engine)
+		id, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := Coordinator{Harness: coordHarness, Session: "s1"}
+		env := []string{"PATH=" + binDir}
+		scoutIns, err := e.HandOutAs(id, 1, co)
+		if err != nil || len(scoutIns) != 1 {
+			t.Fatalf("scout handout: %v %+v", err, scoutIns)
+		}
+		if _, err := e.SpawnWith(id, scoutIns[0].Claim, co, env, SpawnOptions{SingleShot: true}); err != nil {
+			t.Fatalf("scout spawn: %v", err)
+		}
+		if _, err := e.Done(id, scoutIns[0].Name, Submission{Output: json.RawMessage(`{"ok":true}`)}); err != nil {
+			t.Fatalf("scout done: %v", err)
+		}
+		ins, err := e.HandOutAs(id, 1, co)
+		if err != nil || len(ins) != 1 {
+			t.Fatalf("child handout: %v %+v", err, ins)
+		}
+		seeds, err := e.SeedShared(id, []string{ins[0].Claim}, 1, co, env)
+		if err != nil {
+			t.Fatalf("SeedShared: %v", err)
+		}
+		unlock, err := j.Lock(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recs, err := j.Records(id)
+		unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var final *HeadlessSeedData
+		for _, rec := range recs {
+			if rec.Kind != JournalHeadlessSeeded {
+				continue
+			}
+			var sd HeadlessSeedData
+			if err := json.Unmarshal(rec.Data, &sd); err != nil {
+				t.Fatal(err)
+			}
+			if !sd.Reserved {
+				final = &sd
+			}
+		}
+		if final == nil {
+			t.Fatal("missing final (Reserved=false) JournalHeadlessSeeded record")
+		}
+		return seeds, *final
+	}
+
+	const (
+		claudeScout = `{"type":"system","subtype":"init","session_id":"scout-c"}` + "\n" +
+			`{"type":"result","subtype":"success","is_error":false}` + "\n"
+		claudeGuard = `{"type":"system","subtype":"hook_response","hook_event":"SessionStart","stderr":"wf-seed-guard\n","exit_code":0}` + "\n"
+		claudeInit  = `{"type":"system","subtype":"init","permissionMode":"dontAsk"}` + "\n"
+		claudeReady = `{"type":"assistant","message":{"content":[{"type":"text","text":"READY"}]}}` + "\n"
+		claudeTool  = `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}` + "\n"
+		claudeOK    = `{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1}` + "\n"
+
+		codexScout = `{"type":"thread.started","thread_id":"019d-scout"}` + "\n" +
+			`{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2}}` + "\n"
+		codexBridgeValid = `{"type":"thread.started","thread_id":"019d-bridge"}` + "\n" +
+			`{"type":"turn.started"}` + "\n" +
+			`{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"READY"}}` + "\n" +
+			`{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":10,"output_tokens":3}}` + "\n"
+	)
+
+	t.Run("stray wrapper non-JSON stdout lines preserve bridge seeding for Claude and Codex", func(t *testing.T) {
+		noisyClaude := "[wrapper] entering toolbox\n" + claudeGuard + "direnv: export +FOO\n" + claudeInit + claudeReady + claudeOK + "[wrapper] done\n"
+		seedsC, finalC := runBridgeCase(t, "claude", "codex", claudeScout, noisyClaude, 0)
+		if len(seedsC) != 1 || !finalC.OK || finalC.Detail != "success completed" {
+			t.Fatalf("Claude bridge with wrapper stdout: seeds=%v final=%+v, want 1 ready seed with OK=true", seedsC, finalC)
+		}
+
+		noisyCodex := "[wrapper] entering toolbox\n" + codexBridgeValid + "[wrapper] done\n"
+		seedsX, finalX := runBridgeCase(t, "codex", "claude", codexScout, noisyCodex, 0)
+		if len(seedsX) != 1 || !finalX.OK || finalX.Detail != "" || seedsX[0] != "019d-bridge" {
+			t.Fatalf("Codex bridge with wrapper stdout: seeds=%v final=%+v, want [019d-bridge] with OK=true", seedsX, finalX)
+		}
+	})
+
+	t.Run("failed bridge seeds always record non-empty Detail", func(t *testing.T) {
+		// 1. Claude bridge emitted tool_use on an otherwise successful turn.
+		seeds1, final1 := runBridgeCase(t, "claude", "codex", claudeScout, claudeGuard+claudeInit+claudeTool+claudeOK, 0)
+		if len(seeds1) != 0 || final1.OK || final1.Detail != "bridge stream failed verification" {
+			t.Fatalf("Claude tool_use failure: seeds=%v final=%+v, want Detail=%q", seeds1, final1, "bridge stream failed verification")
+		}
+
+		// 2. Claude bridge failed stream verification with non-zero exit status.
+		seeds2, final2 := runBridgeCase(t, "claude", "codex", claudeScout, claudeInit+claudeReady+claudeOK, 7)
+		if len(seeds2) != 0 || final2.OK || final2.Detail != "bridge exited with status 7 and failed stream verification" {
+			t.Fatalf("Claude non-zero exit failure: seeds=%v final=%+v", seeds2, final2)
+		}
+
+		// 3. Claude bridge produced empty stream (reading.Detail == "", pre-assigned session).
+		seeds2b, final2b := runBridgeCase(t, "claude", "codex", claudeScout, "", 0)
+		if len(seeds2b) != 0 || final2b.OK || final2b.Detail != "bridge stream failed verification" {
+			t.Fatalf("Claude empty stream failure: seeds=%v final=%+v", seeds2b, final2b)
+		}
+
+		// 4. Codex bridge produced no thread.started (no session id, exit 0).
+		seeds3, final3 := runBridgeCase(t, "codex", "claude", codexScout, "[wrapper] banner only\n", 0)
+		if len(seeds3) != 0 || final3.OK || final3.Detail != "bridge stream reported no session id" {
+			t.Fatalf("Codex missing session failure: seeds=%v final=%+v", seeds3, final3)
+		}
+
+		// 5. Codex bridge exited non-zero without reporting a session id.
+		seeds4, final4 := runBridgeCase(t, "codex", "claude", codexScout, "", 2)
+		if len(seeds4) != 0 || final4.OK || final4.Detail != "bridge exited with status 2 without reporting a session id" {
+			t.Fatalf("Codex non-zero exit without session: seeds=%v final=%+v", seeds4, final4)
+		}
+	})
 }

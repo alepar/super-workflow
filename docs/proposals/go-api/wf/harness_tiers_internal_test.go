@@ -1,10 +1,13 @@
 package wf
 
 import (
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
 func TestHarnessTiersRows(t *testing.T) {
@@ -279,4 +282,336 @@ func TestModelMapChecksSplit(t *testing.T) {
 	if err != nil || m["light"].Model != "flash" || m["top"].Model != "inherit" {
 		t.Fatalf("resolve flash: %v %v", m, err)
 	}
+}
+
+func TestHeadlessAllBareModelMapKeysAndPrecedence(t *testing.T) {
+	type (
+		hmOwn   struct{}
+		hmOther struct{}
+		hmPin   struct{}
+		hmDone  struct{}
+		hmOut   struct{ OK bool }
+	)
+	buildMixedDef := func(name string) *Def {
+		d := New(name)
+		own := NewAgent[hmOwn, hmOut](d)
+		other := NewAgent[hmOther, hmOut](d)
+		pin := NewAgent[hmPin, hmOut](d)
+		done := NewTerminal[hmDone](d, Success)
+		d.OnFailure(Blocked, done)
+		own.Spec(PromptText("own"), Retry[hmOwn](Const(1), own.To(done, "x")))
+		own.Dispatch(ModelTier(TierStrong))
+		own.Then(own.To(other, "next"))
+		other.Spec(PromptText("other"), Retry[hmOther](Const(1), other.To(done, "x")))
+		other.Dispatch(OnFamily(FamilyOther), ModelTier(TierStrong))
+		other.Then(other.To(pin, "next"))
+		pin.Spec(PromptText("pin"), Retry[hmPin](Const(1), pin.To(done, "x")))
+		pin.Dispatch(Model("opus"))
+		pin.Then(pin.To(done, "done"))
+		return d
+	}
+
+	t.Run("bare keys reach default headless target without leaking to FamilyOther", func(t *testing.T) {
+		d := buildMixedDef("hm-bare-no-leak")
+		cfg := &HeadlessConfig{All: "claude"}
+		tables, err := childTables(d, "codex", map[string]string{"strong": "sonnet"}, cfg)
+		if err != nil {
+			t.Fatalf("childTables: %v", err)
+		}
+		if tables["claude"].Models["strong"] != "sonnet" || tables["claude"].From != ModelsFromMap {
+			t.Fatalf("claude child table = %+v, want strong=sonnet from map", tables["claude"])
+		}
+		if tables["codex"].Models["strong"] != "gpt-6.2-astra" || tables["codex"].From != ModelsFromDefaults {
+			t.Fatalf("codex child table = %+v, want untouched codex defaults (no leak)", tables["codex"])
+		}
+
+		// Non-headless mixed run: bare strong=opus on claude coordinator must NOT leak to codex child.
+		nonHeadless, err := childTables(d, "claude", map[string]string{"strong": "opus"}, nil)
+		if err != nil {
+			t.Fatalf("non-headless childTables: %v", err)
+		}
+		if nonHeadless["codex"].Models["strong"] != "gpt-6.2-astra" || nonHeadless["codex"].From != ModelsFromDefaults {
+			t.Fatalf("non-headless codex child table = %+v, want untouched codex defaults", nonHeadless["codex"])
+		}
+	})
+
+	t.Run("precedence between qualified and bare tier, all, effort, and model keys", func(t *testing.T) {
+		d := New("hm-precedence")
+		agentWithTier(d, TierLight)
+		agentWithTier(d, TierStrong)
+		cfg := &HeadlessConfig{All: "claude"}
+
+		cases := []struct {
+			name       string
+			modelMap   map[string]string
+			wantLight  string
+			wantStrong string
+			wantEffort string
+		}{
+			{
+				name:       "qualified tier beats bare tier",
+				modelMap:   map[string]string{"strong": "sonnet", "claude.strong": "haiku"},
+				wantLight:  "haiku",
+				wantStrong: "haiku",
+				wantEffort: "high",
+			},
+			{
+				name:       "qualified all beats bare tier",
+				modelMap:   map[string]string{"strong": "haiku", "claude.all": "sonnet"},
+				wantLight:  "sonnet",
+				wantStrong: "sonnet",
+				wantEffort: "high",
+			},
+			{
+				name:       "qualified tier beats qualified all and bare tier",
+				modelMap:   map[string]string{"strong": "haiku", "claude.all": "sonnet", "claude.strong": "opus"},
+				wantLight:  "sonnet",
+				wantStrong: "opus",
+				wantEffort: "high",
+			},
+			{
+				name:       "bare all applies with qualified tier override",
+				modelMap:   map[string]string{"all": "sonnet", "claude.strong": "haiku"},
+				wantLight:  "sonnet",
+				wantStrong: "haiku",
+				wantEffort: "high",
+			},
+			{
+				name:       "qualified all.effort beats bare tier.effort",
+				modelMap:   map[string]string{"strong.effort": "low", "claude.all.effort": "medium"},
+				wantLight:  "haiku",
+				wantStrong: "opus",
+				wantEffort: "medium",
+			},
+			{
+				name:       "bare model key remaps tiered table model",
+				modelMap:   map[string]string{"opus": "sonnet"},
+				wantLight:  "haiku",
+				wantStrong: "sonnet",
+				wantEffort: "high",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tables, err := childTables(d, "claude", tc.modelMap, cfg)
+				if err != nil {
+					t.Fatalf("childTables: %v", err)
+				}
+				cm := tables["claude"]
+				if cm.Models["light"] != tc.wantLight || cm.Models["strong"] != tc.wantStrong || cm.Efforts["strong"] != tc.wantEffort {
+					t.Fatalf("claude table = %+v, want light=%s strong=%s effort=%s", cm, tc.wantLight, tc.wantStrong, tc.wantEffort)
+				}
+			})
+		}
+	})
+
+	t.Run("bare model key remaps untiered wf.Model state and resume updates headless child table", func(t *testing.T) {
+		d := buildMixedDef("hm-run-resume")
+		j := MemJournal()
+		cfg := &HeadlessConfig{All: "claude"}
+		e := NewEngine(j, NewAdapters(), EngineOptions{
+			Defs:     []*Def{d},
+			RunID:    "r-hm",
+			Harness:  "codex",
+			ModelMap: map[string]string{"strong": "sonnet", "opus": "haiku"},
+			Headless: cfg,
+		}).(*Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		co := Coordinator{Harness: "codex", Session: "c1"}
+		ins, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins) != 1 || ins[0].Dispatch.Model != "sonnet" || ins[0].Dispatch.Family != "claude" {
+			t.Fatalf("first offer = %+v (%v), want claude headless child with sonnet", ins, err)
+		}
+		// Advance through hmOwn and hmOther to reach untiered hmPin(wf.Model("opus")).
+		if _, err := e.PromptFetchWhole(run, "", ins[0].Claim, harness.Caller{Harness: "claude", Session: "c1", Agent: "a1"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Done(run, ins[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatal(err)
+		}
+		ins2, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins2) != 1 || ins2[0].Dispatch.Model != "gpt-6.2-astra" || ins2[0].Dispatch.Family != "codex" {
+			t.Fatalf("FamilyOther offer = %+v (%v), want codex child with gpt-6.2-astra", ins2, err)
+		}
+		if _, err := e.PromptFetchWhole(run, "", ins2[0].Claim, harness.Caller{Harness: "codex", Session: "c1", Agent: "a2"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Done(run, ins2[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatal(err)
+		}
+		ins3, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins3) != 1 || ins3[0].Dispatch.Model != "haiku" || ins3[0].Dispatch.Family != "claude" {
+			t.Fatalf("untiered wf.Model(\"opus\") offer = %+v (%v), want remapped to haiku", ins3, err)
+		}
+
+		// Stop and resume with a new bare BoundaryModelMap updates the headless child table.
+		if err := e.Stop(run, "switch bare model map"); err != nil {
+			t.Fatal(err)
+		}
+		e2 := NewEngine(j, NewAdapters(), EngineOptions{
+			Defs:             []*Def{d},
+			Harness:          "codex",
+			BoundaryModelMap: map[string]string{"opus": "sonnet"},
+		}).(*Engine)
+		if err := e2.Resume(run); err != nil {
+			t.Fatalf("Resume: %v", err)
+		}
+		insResumed, err := e2.HandOutAs(run, 1, co)
+		if err != nil || len(insResumed) != 1 || insResumed[0].Dispatch.Model != "sonnet" {
+			t.Fatalf("resumed offer = %+v (%v), want remapped to sonnet", insResumed, err)
+		}
+	})
+
+	t.Run("headless agy validates bare keys against headless agy rules and replays cleanly", func(t *testing.T) {
+		d := New("hm-agy-headless")
+		type agyStep struct{}
+		type agyDone struct{}
+		a := NewAgent[agyStep, hmOut](d)
+		done := NewTerminal[agyDone](d, Success)
+		d.OnFailure(Blocked, done)
+		a.Spec(PromptText("work"), Retry[agyStep](Const(1), a.To(done, "x")))
+		a.Dispatch(ModelTier(TierTop))
+		a.Then(a.To(done, "ok"))
+
+		check := modelTiersCheck(d)
+		cfg := &HeadlessConfig{All: "agy"}
+		goodMap := map[string]string{"top": "gemini-4-neon-medium"}
+		if r := check.Run(PreflightContext{Harness: "agy", ModelMap: goodMap, Headless: cfg}); r != nil {
+			t.Fatalf("preflight refused valid headless agy bare key: %+v", r)
+		}
+		badMap := map[string]string{"top": "flash_lite"}
+		if r := check.Run(PreflightContext{Harness: "agy", ModelMap: badMap, Headless: cfg}); r == nil || !strings.Contains(r.Cause, "flash_lite") {
+			t.Fatalf("preflight accepted interactive alias under --headless agy: %+v", r)
+		}
+
+		eBad := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
+			Defs: []*Def{d}, Harness: "agy", ModelMap: badMap, Headless: cfg,
+		}).(*Engine)
+		if _, err := eBad.Run(d, nil, nil); !errors.Is(err, errBadModelMap) {
+			t.Fatalf("Engine.Run(--headless agy, top=flash_lite) = %v, want errBadModelMap", err)
+		}
+
+		j := MemJournal()
+		eGood := NewEngine(j, NewAdapters(), EngineOptions{
+			Defs: []*Def{d}, RunID: "r-agy-hl", Harness: "agy", ModelMap: goodMap, Headless: cfg,
+		}).(*Engine)
+		run, err := eGood.Run(d, nil, nil)
+		if err != nil {
+			t.Fatalf("Engine.Run(--headless agy, top=gemini-4-neon-medium): %v", err)
+		}
+		co := Coordinator{Harness: "agy", Session: "agy-coord"}
+		ins, err := eGood.HandOutAs(run, 1, co)
+		if err != nil || len(ins) != 1 || ins[0].Dispatch.Model != "gemini-4-neon-medium" {
+			t.Fatalf("offer = %+v (%v), want gemini-4-neon-medium", ins, err)
+		}
+		if _, err := eGood.PromptFetchWhole(run, "", ins[0].Claim, harness.Caller{Harness: "agy", Session: "agy-coord", Agent: "agy-kid"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eGood.Done(run, ins[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatal(err)
+		}
+		unlock, err := j.Lock(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recs, err := j.Records(run)
+		unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep, err := Replay(recs, d, ""); err != nil || len(rep.Differences) != 0 || rep.Stop.Kind != "ended" {
+			t.Fatalf("Replay(--headless agy from agy coordinator) = %+v, %v", rep, err)
+		}
+	})
+
+	t.Run("opencode coordinator with --headless claude emits zero DegradedTiers records", func(t *testing.T) {
+		d := New("hm-opencode-coord")
+		type ocStep struct{}
+		type ocDone struct{}
+		a := NewAgent[ocStep, hmOut](d)
+		done := NewTerminal[ocDone](d, Success)
+		d.OnFailure(Blocked, done)
+		a.Spec(PromptText("work"), Retry[ocStep](Const(1), a.To(done, "x")))
+		a.Dispatch(ModelTier(TierStrong))
+		a.Then(a.To(done, "ok"))
+
+		j := MemJournal()
+		e := NewEngine(j, NewAdapters(), EngineOptions{
+			Defs:     []*Def{d},
+			RunID:    "r-oc-hl",
+			Harness:  "opencode",
+			ModelMap: map[string]string{"strong": "sonnet"},
+			Headless: &HeadlessConfig{All: "claude"},
+		}).(*Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatalf("Engine.Run: %v", err)
+		}
+		ins, err := e.HandOutAs(run, 1, Coordinator{Harness: "opencode", Session: "oc-1"})
+		if err != nil || len(ins) != 1 || ins[0].Dispatch.Model != "sonnet" {
+			t.Fatalf("offer = %+v (%v), want sonnet", ins, err)
+		}
+		unlock, err := j.Lock(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recs, err := j.Records(run)
+		unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range recs {
+			if r.Kind == JournalDegraded {
+				var dd DegradedData
+				if json.Unmarshal(r.Data, &dd) == nil && dd.Kind == DegradedTiers {
+					t.Fatalf("unexpected DegradedTiers record under --headless claude: %+v", dd)
+				}
+			}
+		}
+	})
+
+	t.Run("dynamic SpawnGraph node tier resolves bare --model-map key under --headless claude", func(t *testing.T) {
+		type (
+			sgGraph struct{}
+			sgWork  struct{}
+			sgOK    struct{}
+			sgDone  struct{}
+		)
+		child := New("hm-sg-child")
+		w := NewAgent[sgWork, hmOut](child)
+		okT := NewTerminal[sgOK](child, Success)
+		child.OnFailure(Blocked, okT)
+		w.Spec(PromptText("task {{in}}", As("in", ChildInput())), Retry[sgWork](Const(1), w.To(okT, "x")))
+		w.Then(w.To(okT, "ok"))
+		Yield(okT, func(Ctx) hmOut { return hmOut{OK: true} })
+
+		d := New("hm-sg-parent")
+		g := NewSpawnGraph[sgGraph](d, func(Ctx) (GraphSpec, error) {
+			return GraphSpec{
+				Nodes: []NodeSpec{{ID: "n1", Template: "work", Input: "item", Tier: TierStrong}},
+			}, nil
+		})
+		g.Template("work", Typed[string, hmOut](child).Def()).Bounds(GraphBounds{MaxNodes: 2, MaxDepth: 1})
+		doneT := NewTerminal[sgDone](d, Success)
+		g.Join(AllSettled(), g.To(doneT, "done"), g.To(doneT, "partial"))
+
+		e := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
+			Defs:     []*Def{d},
+			RunID:    "r-sg-hl",
+			Harness:  "codex",
+			ModelMap: map[string]string{"strong": "sonnet"},
+			Headless: &HeadlessConfig{All: "claude"},
+		}).(*Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatalf("Engine.Run: %v", err)
+		}
+		ins, err := e.HandOutAs(run, 1, Coordinator{Harness: "codex", Session: "c1"})
+		if err != nil || len(ins) != 1 || ins[0].Dispatch.Model != "sonnet" || ins[0].Dispatch.Family != "claude" {
+			t.Fatalf("dynamic SpawnGraph node offer = %+v (%v), want claude sonnet", ins, err)
+		}
+	})
 }

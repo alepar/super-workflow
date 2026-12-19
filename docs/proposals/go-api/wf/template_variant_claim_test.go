@@ -267,7 +267,7 @@ func TestTemplateVariantFollowsReofferAfterResume(t *testing.T) {
 		t.Fatalf("hand-outs = %+v, want two offers from different segments", hands)
 	}
 	checkClaimVariant(t, issued.Prompt, "claude", "light")
-	checkClaimVariant(t, fetchClaimVariant(t, resumed, run, latest.Claim, segChild("codex", "coord", "kid"), false), "gpt", "strong")
+	checkClaimVariant(t, fetchClaimVariant(t, resumed, run, latest.Claim, segChild("codex", "coord", "kid"), false), "gpt", "standard")
 }
 
 type claimVariantProcess struct {

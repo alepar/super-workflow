@@ -1269,38 +1269,51 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		}
 	}
 	headlessCfg := e.opts.Headless
-	if err := headlessCfg.problem(); err != nil {
-		return "", nil, err
-	}
 	harness := resolveHarness(e.opts.Harness)
-	resolved, unresolved, err := resolveTiers(harness, coordinatorTiers(d, harness, headlessCfg), modelMap)
-	if err != nil {
-		return "", nil, err
-	}
-	models, efforts := map[string]string{}, map[string]string{}
-	for t, tm := range resolved {
-		models[t] = tm.Model
-		efforts[t] = tm.Effort
-		if tm.Effort == "" {
-			efforts[t] = EffortHarnessDefault
-		}
-	}
-	childModels, err := childTables(d, harness, modelMap, headlessCfg)
-	if err != nil {
-		return "", nil, err
-	}
+	var (
+		models, efforts map[string]string
+		childModels     map[string]SegmentModels
+		tiersNote       *DegradedData
+	)
 	if e.recordedReplay && e.replayStarted != nil {
 		// Replay never consults the live tier table for what the run
 		// recorded: its start models are the recorded ones.
 		models, efforts = maps.Clone(e.replayStarted.Models), maps.Clone(e.replayStarted.Efforts)
 		childModels, headlessCfg = e.replayStarted.ChildModels, e.replayStarted.Headless
-		unresolved = nil
-	}
-	// Model tiers are hints (A3c): a harness with no model for a tier runs
-	// those children on the session's own model, and the run says so.
-	var tiersNote *DegradedData
-	if !(e.recordedReplay && e.replayStarted != nil) {
-		tiersNote = unresolvedTiersNote(harness, unresolved, len(ownKeys(modelMap)) > 0)
+	} else {
+		if err := headlessCfg.problem(); err != nil {
+			return "", nil, err
+		}
+		var resolved map[string]TierModel
+		var unresolved []Tier
+		if all := headlessAll(headlessCfg); all != "" {
+			if err := checkEfforts(modelMap); err != nil {
+				return "", nil, err
+			}
+			if err := checkModelValues(all, ownKeys(modelMap), true); err != nil {
+				return "", nil, err
+			}
+		} else {
+			resolved, unresolved, err = resolveTiers(harness, coordinatorTiers(d, harness, headlessCfg), modelMap)
+			if err != nil {
+				return "", nil, err
+			}
+			// Model tiers are hints (A3c): a harness with no model for a tier runs
+			// those children on the session's own model, and the run says so.
+			tiersNote = unresolvedTiersNote(harness, unresolved, len(ownKeys(modelMap)) > 0)
+		}
+		models, efforts = map[string]string{}, map[string]string{}
+		for t, tm := range resolved {
+			models[t] = tm.Model
+			efforts[t] = tm.Effort
+			if tm.Effort == "" {
+				efforts[t] = EffortHarnessDefault
+			}
+		}
+		childModels, err = childTables(d, harness, modelMap, headlessCfg)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 	runDir := ""
 	if e.opts.RunDir != nil {
@@ -3006,16 +3019,22 @@ func (c *cycle) stopTarget(in *instance) (u edgeUse, blockedCause string, isClas
 // in.LastFail):
 //   - Effective class is in.LastFail, overridden by classOverride when set.
 //   - For a fault offer (in.Exhausted == "") or an explicit --class override
-//     (classOverride != ""), classRoute(n, class) is checked first; when
-//     class is Blocked or aliased as Blocked, blockedCause carries in.LastBlocked.
-//   - Otherwise falls back to resolveExhausted(in, n, r, in.Exhausted).
+//     (classOverride != ""), classRoute(n, class) is checked; when class is
+//     Blocked or aliased as Blocked, blockedCause carries in.LastBlocked.
+//     An explicit --class override with no matching route returns an error;
+//     a fault offer with no matching route returns no edge (u.e == nil), never
+//     falling through to resolveExhausted.
+//   - Otherwise (an exhaustion offer with no --class override), resolves via
+//     resolveExhausted(in, n, r, in.Exhausted).
 func (c *cycle) stopTargetWith(in *instance, classOverride string) (u edgeUse, blockedCause string, isClassRoute bool, err error) {
 	n := in.node()
 	class := in.LastFail
 	if classOverride != "" {
-		if parsed, parseErr := parseRecoveryOutcomeClass(classOverride); parseErr == nil {
-			class = parsed
+		parsed, parseErr := parseRecoveryOutcomeClass(classOverride)
+		if parseErr != nil {
+			return edgeUse{}, "", false, parseErr
 		}
+		class = parsed
 	}
 	if in.Exhausted == "" || classOverride != "" {
 		if cu, ok := classRoute(n, class); ok {
@@ -3025,6 +3044,10 @@ func (c *cycle) stopTargetWith(in *instance, classOverride string) (u edgeUse, b
 			}
 			return cu, cause, true, nil
 		}
+		if classOverride != "" {
+			return edgeUse{}, "", false, fmt.Errorf("state %s has no %s route", in.Cur, class)
+		}
+		return edgeUse{}, "", false, nil
 	}
 	r := retryOf(n)
 	if r == nil {

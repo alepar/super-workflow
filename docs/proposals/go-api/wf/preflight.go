@@ -32,6 +32,7 @@ type PreflightContext struct {
 	WorkspaceImplicit bool
 	Harness           string            // resolved harness
 	ModelMap          map[string]string // the run's --model-map
+	Headless          *HeadlessConfig   // the run's headless child configuration, if any
 	// Params are the run params resolved before preflight: those given with
 	// --param and those derived (e.g. base), as the run will journal them.
 	// Checks must not modify it.
@@ -57,9 +58,16 @@ func modelTiersCheck(def *Def) PreflightCheck {
 	return PreflightCheck{Name: "model-tiers", Run: func(c PreflightContext) *Refusal {
 		err := checkModelMap(def, c.ModelMap)
 		if err == nil {
-			// The start harness is the one that binds the first segment, so
-			// resolveTiers (the call run creation makes) checks its values.
-			_, _, err = resolveTiers(c.Harness, collectTiers(def), c.ModelMap)
+			if all := headlessAll(c.Headless); all != "" {
+				err = checkModelValues(all, ownKeys(c.ModelMap), true)
+			} else {
+				// The start harness is the one that binds the first segment, so
+				// resolveTiers (the call run creation makes) checks its values.
+				_, _, err = resolveTiers(c.Harness, collectTiers(def), c.ModelMap)
+			}
+		}
+		if err == nil && def != nil {
+			_, err = childTables(def, c.Harness, c.ModelMap, c.Headless)
 		}
 		if err != nil {
 			return &Refusal{Cause: strings.TrimPrefix(err.Error(), errBadModelMap.Error()+": "), Remedy: "fix --model-map: keys are a tier (light, standard, strong, top), all, <tier>.effort or all.effort, or a model the refusal lists; a value the harness takes (agy: its tier names)"}

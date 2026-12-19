@@ -3,6 +3,7 @@ package wf
 import (
 	"testing"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 )
 
@@ -20,8 +21,8 @@ func TestTemplateTargetUsesConcreteModelAndScopedAliases(t *testing.T) {
 		{"claude-sonnet-5-5", "", "claude", "standard"},
 		{"claude-opus-5-5", "", "claude", "strong"},
 		{"gpt-6-luna", "codex", "gpt", "light"},
-		{"gpt-6.1-terra", "codex", "gpt", "standard"},
-		{"gpt-6.2-sol", "codex", "gpt", "strong"},
+		{"gpt-6.2-sol", "codex", "gpt", "standard"},
+		{"gpt-6.1-terra", "codex", "gpt", "strong"},
 		{"gpt-6.2-astra", "generic", "gpt", "top"},
 		{"gpt-6.2-astra", "opencode", "", ""},
 		{"gpt-6.2-astra-future", "codex", "", ""},
@@ -30,6 +31,8 @@ func TestTemplateTargetUsesConcreteModelAndScopedAliases(t *testing.T) {
 		{"flash", "generic", "", ""},
 		{"gemini-3.8-flash-low", "", "gemini", "standard"},
 		{"gemini-3.8-flash-high", "", "gemini", "standard"},
+		{"pro", "agy", "gemini", "strong"},
+		{"pro", "codex", "", ""},
 		{"carbon", "agy", "gemini", "strong"},
 		{"neon", "agy", "gemini", "top"},
 		{"openrouter/deepseek/deepseek-v4.1-flash-1017", "pi", "open", "light"},
@@ -41,6 +44,12 @@ func TestTemplateTargetUsesConcreteModelAndScopedAliases(t *testing.T) {
 			want := prompttmpl.Target{Family: test.family, Class: test.class}
 			if got := templateTarget(test.model, test.harness); got != want {
 				t.Errorf("target = %+v, want %+v", got, want)
+			}
+			if test.class != "" {
+				wantCls := harness.ModelClassForTemplateClass(test.class)
+				if gotCls := resolveModelClass(test.model, test.harness); gotCls != wantCls {
+					t.Errorf("resolveModelClass(%q, %q) = %q, want %q", test.model, test.harness, gotCls, wantCls)
+				}
 			}
 		})
 	}

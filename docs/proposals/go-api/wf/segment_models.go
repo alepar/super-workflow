@@ -88,9 +88,20 @@ func (st *runState) segmentHarness(i int) string {
 // journal: keys and efforts were refused where the map was given.
 func (c *cycle) resolveSegment(h string, modelMap map[string]string, from string) (SegmentModels, error) {
 	sm := SegmentModels{ModelMap: maps.Clone(modelMap), From: from, Harness: h}
-	resolved, _, err := resolveTiers(h, coordinatorTiers(c.st.def, h, c.headless()), modelMap)
-	if err != nil {
-		return SegmentModels{}, err
+	var resolved map[string]TierModel
+	var err error
+	if all := headlessAll(c.headless()); all != "" {
+		if err = checkEfforts(modelMap); err != nil {
+			return SegmentModels{}, err
+		}
+		if err = checkModelValues(all, ownKeys(modelMap), true); err != nil {
+			return SegmentModels{}, err
+		}
+	} else {
+		resolved, _, err = resolveTiers(h, coordinatorTiers(c.st.def, h, c.headless()), modelMap)
+		if err != nil {
+			return SegmentModels{}, err
+		}
 	}
 	if sm.Children, err = childTables(c.st.def, h, modelMap, c.headless()); err != nil {
 		return SegmentModels{}, err

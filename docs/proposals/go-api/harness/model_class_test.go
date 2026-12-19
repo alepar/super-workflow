@@ -77,24 +77,41 @@ func TestClassifyModel(t *testing.T) {
 		{"codex", "gpt-6-luna", harness.ModelClassCompact},
 		{"codex", "gpt-5.4-mini", harness.ModelClassCompact},
 		{"codex", "gpt-5.4-nano", harness.ModelClassCompact},
+		{"codex", "gpt-5-mini", harness.ModelClassCompact},
+		{"codex", "o3-mini", harness.ModelClassCompact},
+		{"codex", "o4-mini", harness.ModelClassCompact},
 		{"codex", "gpt-6.1-sol", harness.ModelClassStandard},
 		{"codex", "gpt-6.2-sol", harness.ModelClassStandard},
 		{"codex", "gpt-6-astra", harness.ModelClassFrontier},
 		{"codex", "gpt-6.2-astra", harness.ModelClassFrontier},
 		{"codex", "gpt-6.1-terra", harness.ModelClassFrontier},
+		{"codex", "gpt-5", harness.ModelClassFrontier},
+		{"codex", "gpt-5.4", harness.ModelClassFrontier},
+		{"codex", "gpt-5.3-codex", harness.ModelClassFrontier},
+		{"codex", "gpt-5-pro", harness.ModelClassFrontier},
+		{"codex", "o3", harness.ModelClassFrontier},
+		{"codex", "o3-pro", harness.ModelClassFrontier},
+		{"codex", "gpt-50", harness.ModelClassUnknown},
+		{"codex", "o30", harness.ModelClassUnknown},
+		{"codex", "foo3", harness.ModelClassUnknown},
+		{"codex", "fable", harness.ModelClassUnknown},
 		{"codex", "gpt-custom", harness.ModelClassUnknown},
 		{"codex", "", harness.ModelClassUnknown},
 
 		// agy
 		{"agy", "flash_lite", harness.ModelClassCompact},
 		{"agy", "flash", harness.ModelClassStandard},
+		{"agy", "gemini-3.8-flash-low", harness.ModelClassStandard},
+		{"agy", "gemini-3.8-flash-high", harness.ModelClassStandard},
 		{"agy", "pro", harness.ModelClassFrontier},
+		{"agy", "carbon", harness.ModelClassFrontier},
+		{"agy", "neon", harness.ModelClassFrontier},
 		{"agy", "inherit", harness.ModelClassUnknown},
 		{"agy", "", harness.ModelClassUnknown},
 
 		// pi / Generic / opencode / hermes
 		{"pi", "openrouter/deepseek/deepseek-v4.1-flash-1017", harness.ModelClassCompact},
-		{"pi", "openrouter/z-ai/glm-5.3-flash", harness.ModelClassCompact},
+		{"pi", "openrouter/z-ai/glm-5.3-flash", harness.ModelClassFrontier},
 		{"pi", "deepseek-v4.1-flash", harness.ModelClassCompact},
 		{"pi", "gpt-5-mini", harness.ModelClassCompact},
 		{"pi", "claude-haiku-5-5", harness.ModelClassCompact},
@@ -121,6 +138,12 @@ func TestClassifyModel(t *testing.T) {
 		{"hermes", "flash", harness.ModelClassUnknown},
 
 		// token boundary guards (no false positives)
+		{"generic", "gemini-3.8-flash-low", harness.ModelClassStandard},
+		{"generic", "gemini-3.8-flash-high", harness.ModelClassStandard},
+		{"generic", "gpt-5.4", harness.ModelClassFrontier},
+		{"generic", "o3", harness.ModelClassFrontier},
+		{"generic", "gpt-50", harness.ModelClassUnknown},
+		{"generic", "o30", harness.ModelClassUnknown},
 		{"generic", "provider/custom-v1", harness.ModelClassUnknown},
 		{"generic", "console/custom-v1", harness.ModelClassUnknown},
 		{"generic", "custom-model", harness.ModelClassUnknown},
@@ -170,5 +193,118 @@ func TestClassifyModelOptionalCapabilityAndUnwrap(t *testing.T) {
 	cycA.next = cycB
 	if got := harness.ClassifyModel(cycA, "claude-haiku-5-5"); got != harness.ModelClassUnknown {
 		t.Errorf("ClassifyModel(cyclic, ...) = %q, want %q", got, harness.ModelClassUnknown)
+	}
+	if got := harness.LookupModelTarget(cycA, "flash"); got != (harness.ModelTarget{}) {
+		t.Errorf("LookupModelTarget(cyclic, flash) = %+v, want empty", got)
+	}
+}
+
+func TestTierModelClassConsistency(t *testing.T) {
+	classRank := map[string]int{
+		harness.ModelClassCompact:  1,
+		harness.ModelClassStandard: 2,
+		harness.ModelClassFrontier: 3,
+	}
+	for _, h := range harness.Names() {
+		a := harness.For(h)
+		tiers := a.Tiers()
+		if len(tiers) == 0 {
+			continue
+		}
+		for tier, tm := range tiers {
+			if tm.Model == "" || tm.Model == "inherit" {
+				if got := harness.ClassifyModel(a, tm.Model); got != harness.ModelClassUnknown {
+					t.Errorf("%s tier %s (%q): ClassifyModel = %q, want unknown", h, tier, tm.Model, got)
+				}
+				if got := harness.LookupModelTarget(a, tm.Model); got != (harness.ModelTarget{}) {
+					t.Errorf("%s tier %s (%q): LookupModelTarget = %+v, want empty", h, tier, tm.Model, got)
+				}
+				continue
+			}
+			target := harness.LookupModelTarget(a, tm.Model)
+			if target.Family == "" || target.Class == "" {
+				t.Errorf("%s tier %s (%q): LookupModelTarget = %+v, want catalogued target", h, tier, tm.Model, target)
+			}
+			gotClass := harness.ClassifyModel(a, tm.Model)
+			wantClass := harness.ModelClassForTemplateClass(target.Class)
+			if gotClass != wantClass || gotClass == harness.ModelClassUnknown {
+				t.Errorf("%s tier %s (%q): ClassifyModel = %q, ModelClassForTemplateClass(%q) = %q", h, tier, tm.Model, gotClass, target.Class, wantClass)
+			}
+			switch tier {
+			case "light":
+				if gotClass != harness.ModelClassCompact {
+					t.Errorf("%s light (%q) classified as %q, want compact", h, tm.Model, gotClass)
+				}
+			case "standard":
+				if light, ok := tiers["light"]; ok && tm.Model != light.Model && gotClass != harness.ModelClassStandard {
+					t.Errorf("%s standard (%q) classified as %q, want standard", h, tm.Model, gotClass)
+				}
+				if light, ok := tiers["light"]; ok && classRank[gotClass] < classRank[harness.ClassifyModel(a, light.Model)] {
+					t.Errorf("%s standard (%q) ranked below light (%q)", h, tm.Model, light.Model)
+				}
+				if strong, ok := tiers["strong"]; ok && classRank[gotClass] > classRank[harness.ClassifyModel(a, strong.Model)] {
+					t.Errorf("%s standard (%q) ranked above strong (%q)", h, tm.Model, strong.Model)
+				}
+			case "strong", "top":
+				if gotClass != harness.ModelClassFrontier {
+					t.Errorf("%s %s (%q) classified as %q, want frontier", h, tier, tm.Model, gotClass)
+				}
+			}
+		}
+	}
+}
+
+func TestCatalogAndAliasModelClassAgreement(t *testing.T) {
+	concrete := map[string]harness.ModelTarget{
+		"claude-haiku-5-5":      {Family: "claude", Class: "light"},
+		"claude-sonnet-5-5":     {Family: "claude", Class: "standard"},
+		"claude-opus-5-5":       {Family: "claude", Class: "strong"},
+		"gpt-6-luna":            {Family: "gpt", Class: "light"},
+		"gpt-6.2-sol":           {Family: "gpt", Class: "standard"},
+		"gpt-6.1-terra":         {Family: "gpt", Class: "strong"},
+		"gpt-6.2-astra":         {Family: "gpt", Class: "top"},
+		"gemini-3.8-flash-low":  {Family: "gemini", Class: "standard"},
+		"gemini-3.8-flash-high": {Family: "gemini", Class: "standard"},
+		"openrouter/deepseek/deepseek-v4.1-flash-1017": {Family: "open", Class: "light"},
+		"openrouter/z-ai/glm-5.3-flash":                {Family: "open", Class: "strong"},
+	}
+	for _, h := range []string{"claude", "codex", "agy", "pi", "opencode", "hermes", "generic"} {
+		a := harness.For(h)
+		for model, want := range concrete {
+			if got := harness.LookupModelTarget(a, model); got != want {
+				t.Errorf("LookupModelTarget(%s, %q) = %+v, want %+v", h, model, got, want)
+			}
+			wantCls := harness.ModelClassForTemplateClass(want.Class)
+			if gotCls := harness.ClassifyModel(a, model); gotCls != wantCls {
+				t.Errorf("ClassifyModel(%s, %q) = %q, want %q", h, model, gotCls, wantCls)
+			}
+		}
+	}
+
+	aliases := []struct {
+		harness string
+		alias   string
+		want    harness.ModelTarget
+	}{
+		{"claude", "haiku", harness.ModelTarget{Family: "claude", Class: "light"}},
+		{"claude", "sonnet", harness.ModelTarget{Family: "claude", Class: "standard"}},
+		{"claude", "opus", harness.ModelTarget{Family: "claude", Class: "strong"}},
+		{"claude", "fable", harness.ModelTarget{Family: "claude", Class: "top"}},
+		{"agy", "flash_lite", harness.ModelTarget{Family: "gemini", Class: "light"}},
+		{"agy", "flash", harness.ModelTarget{Family: "gemini", Class: "standard"}},
+		{"agy", "pro", harness.ModelTarget{Family: "gemini", Class: "strong"}},
+		{"agy", "carbon", harness.ModelTarget{Family: "gemini", Class: "strong"}},
+		{"agy", "neon", harness.ModelTarget{Family: "gemini", Class: "top"}},
+	}
+	for _, tc := range aliases {
+		for _, a := range []harness.Adapter{harness.For(tc.harness), wrappedAdapter{Adapter: harness.For(tc.harness)}} {
+			if got := harness.LookupModelTarget(a, tc.alias); got != tc.want {
+				t.Errorf("LookupModelTarget(%s, %q) = %+v, want %+v", tc.harness, tc.alias, got, tc.want)
+			}
+			wantCls := harness.ModelClassForTemplateClass(tc.want.Class)
+			if gotCls := harness.ClassifyModel(a, tc.alias); gotCls != wantCls {
+				t.Errorf("ClassifyModel(%s, %q) = %q, want %q", tc.harness, tc.alias, gotCls, wantCls)
+			}
+		}
 	}
 }

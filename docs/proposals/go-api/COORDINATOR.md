@@ -310,7 +310,9 @@ these fields.
 - `dispatch.family`: agent only, present when the unit runs on another harness
   than yours (section 4a): that harness's name. Its `model` and `effort` are
   that harness's, from its own tier table and the `--model-map` keys qualified
-  with its name (`codex.top=...`).
+  with its name (`codex.top=...`); under `--headless <h>`, unqualified
+  `--model-map` keys also apply as fallback to `<h>` children (with `<h>.<key>`
+  taking precedence).
 - `dispatch.writable`: agent only, true when the definition declares that the
   state's units change the workspace. The spawn verb reads it for a headless
   child's launch; for a unit you start as your own subagent it is a fact about
@@ -1297,9 +1299,10 @@ human.
   state with no retry policy): the line carries the cause verbatim, which for
   a child's `failed` is what blocked it and what it said it needs. `restart`
   queues a fresh attempt whose prompt shows that cause (the same two restarts
-  per unit in a run); `give-up` takes the state's exhausted edge when it
-  declares one, and otherwise halts the unit with the cause for a person
-  (`blocked <state>:`, section 7). The line says which. Restart when you can
+  per unit in a run); `give-up` halts the unit with the cause for a person
+  (`blocked <state>:`, section 7), never taking an unrelated retry exhausted
+  edge (on a state that declares a matching failure-class route, `give-up`
+  takes that class route instead). The line says which. Restart when you can
   see the cause was passing or you have supplied what the child needed; give
   up when a fresh child would meet the same thing. An approval hold
   (`failed --class approval`, section 7) is not offered this way: a refused

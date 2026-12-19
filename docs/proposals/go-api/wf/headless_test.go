@@ -1421,4 +1421,24 @@ func TestHeadlessAgyEndToEndAndControls(t *testing.T) {
 			t.Errorf("drive output lacks denied_actions detail:\nout=%s\nerr=%s", out, er)
 		}
 	})
+
+	t.Run("CLI --headless agy accepts bare --model-map canonical id from agy coordinator and rejects bare subagent alias", func(t *testing.T) {
+		e := newHeadlessE2E(t, "")
+		t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "coord-agy-1")
+		t.Setenv("WF_TEST_FAKE_MODE", "single")
+		t.Setenv("WF_TEST_FAKE_STREAM",
+			`{"event":"init","init":{"model":"gemini-4-neon-medium","permission_mode":"request-review"}}`+"\n"+
+				`{"event":"result","result":{"status":"SUCCESS","response":"Done.","num_turns":1}}`+"\n")
+
+		if code, _, er := e.call("run", "family-none", "--run-id", "r-bad-bare", "--workspace", e.ws, "--headless", "agy", "--model-map", "top=flash_lite"); code == 0 || !strings.Contains(er, "flash_lite") {
+			t.Fatalf("want bare top=flash_lite rejected under --headless agy, got code=%d stderr=%q", code, er)
+		}
+
+		e.must("run", "family-none", "--run-id", "r1", "--workspace", e.ws, "--headless", "agy", "--model-map", "top=gemini-4-neon-medium")
+		e.must("drive", "r1", "--poll", "20ms")
+		argv, _ := e.fake("agy")
+		if gotArgv := strings.Join(argv, " "); !strings.Contains(gotArgv, "--model gemini-4-neon-medium") {
+			t.Fatalf("agy headless argv missing bare --model-map model:\n%s", gotArgv)
+		}
+	})
 }

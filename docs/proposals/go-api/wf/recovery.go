@@ -23,14 +23,15 @@ import (
 //     failed. The attempt stays open (recovery_offered); resume continues the
 //     same child with a fixer prompt where the harness can, restart loses the
 //     attempt and offers the unit again, give-up takes the Blocked route.
-//   - a failure with no route: an agent state's attempt failed Blocked (its
-//     child's failed --class blocked, a blocked check) on a state with no
-//     Blocked route, or failed on a state with no retry policy. The halt
-//     carries Recovery and no Exhausted kind (haltOffered), with the cause
-//     as the child stated it. Restart queues a fresh attempt that is shown
-//     the cause (the same RecoveryRestarts); give-up takes the state's
-//     exhausted edge when it declares one, and otherwise halts the instance
-//     with the cause for a person, as every such failure did before.
+//   - a class-routed fault or a failure with no route: an agent state's
+//     attempt hit a class route, failed Blocked (its child's failed --class
+//     blocked, a blocked check) on a state with no Blocked route, or failed on
+//     a state with no retry policy. The halt carries Recovery and no Exhausted
+//     kind (haltOffered), with the cause as the child stated it. Restart queues
+//     a fresh attempt that is shown the cause (the same RecoveryRestarts);
+//     give-up takes the state's class route when it declares one, and otherwise
+//     halts the instance with the cause for a person — never falling through to
+//     an unrelated retry exhausted edge.
 //
 // Every answer is journaled as a degraded record of kind recovery.
 
@@ -64,15 +65,11 @@ func (c *cycle) recoveryInstruction(in *instance) (Instruction, bool) {
 			RecoveryGiveUp:  l("recover", name, RecoveryGiveUp),
 		}}
 		if in.Exhausted == "" {
-			// A failure offered for recovery before routing or halting: what
-			// give-up does depends on the state's class route and fallback edge.
+			// A failure offered for recovery before routing or halting: give-up
+			// takes the state's class route when declared, else halts for a person.
 			v.GiveUp = "halts the unit with this cause for a person to decide"
-			if u, _, isClassRoute, err := c.stopTarget(in); err == nil && u.e != nil {
-				if isClassRoute {
-					v.GiveUp = "takes the state's " + in.LastFail.String() + " route (" + u.e.label + ")"
-				} else {
-					v.GiveUp = "takes the state's fallback edge (" + u.e.label + ")"
-				}
+			if u, _, isClassRoute, err := c.stopTarget(in); err == nil && u.e != nil && isClassRoute {
+				v.GiveUp = "takes the state's " + in.LastFail.String() + " route (" + u.e.label + ")"
 			}
 		}
 	default:
@@ -334,13 +331,15 @@ func (c *cycle) recoverExhausted(in *instance, choice string, opts RecoverOption
 	if choice == RecoveryGiveUp {
 		u, _, _, err := c.stopTargetWith(in, opts.Class)
 		if err != nil {
+			if opts.Class != "" {
+				return fmt.Errorf("%w: %v", ErrRejected, err)
+			}
 			if in.Exhausted != "" {
 				return fmt.Errorf("%w: state %s has no fallback edge to give up to", ErrRejected, in.Cur)
 			}
-			if retryOf(in.node()) != nil {
-				return fmt.Errorf("%w: cannot resolve give-up edge for state %s: %v", ErrRejected, in.Cur, err)
-			}
-		} else if u.e != nil {
+			return fmt.Errorf("%w: cannot resolve give-up edge for state %s: %v", ErrRejected, in.Cur, err)
+		}
+		if u.e != nil {
 			if _, planErr := c.planOf(in, u); planErr != nil {
 				return fmt.Errorf("%w: give-up target %s cannot be planned: %v", ErrRejected, u.e.label, planErr)
 			}

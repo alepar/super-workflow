@@ -138,8 +138,16 @@ func TestTemplateBoundRevisionsRefuseMalformedValuesAtIssue(t *testing.T) {
 				t.Fatalf("issued a prompt with revision %q", tc.value)
 			}
 			refused := h.kind(run, wf.JournalRefused)
-			if len(refused) != 1 || refused[0].Class != wf.Blocked {
-				t.Fatalf("expected Blocked for %q, got %+v", tc.value, refused)
+			if len(refused) == 0 {
+				t.Fatalf("expected Blocked refusal for %q, got none", tc.value)
+			}
+			for _, rec := range refused {
+				if rec.Class != wf.Blocked {
+					t.Fatalf("expected Blocked for %q, got %+v", tc.value, refused)
+				}
+			}
+			if st := h.status(run); st.Phase != wf.RunBlocked {
+				t.Fatalf("expected RunBlocked for %q, got %s (%+v)", tc.value, st.Phase, st)
 			}
 		})
 	}

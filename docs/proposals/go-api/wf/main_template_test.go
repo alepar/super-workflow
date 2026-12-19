@@ -200,7 +200,7 @@ func TestTemplateCLIListsReachableModelFamilies(t *testing.T) {
 func TestTemplateCLIPreviewsConcreteModel(t *testing.T) {
 	root := t.TempDir()
 	templateCLIFile(t, root, "entry.tmpl.md", `{{#match @model}}{{#when gpt}}GPT family{{#otherwise}}Default family{{/match}}
-{{#match @class}}{{#when top}}Top class{{#when strong}}Strong class{{#otherwise}}Default class{{/match}}
+{{#match @class}}{{#when top}}Top class{{#when strong}}Strong class{{#when standard}}Standard class{{#otherwise}}Default class{{/match}}
 `)
 	d, _ := simple("preview", wf.PromptTemplate("{assets}/entry.tmpl.md"))
 	d.Assets(root)
@@ -210,7 +210,8 @@ func TestTemplateCLIPreviewsConcreteModel(t *testing.T) {
 		model, family, class string
 	}{
 		{"gpt-6.2-astra", "GPT family", "Top class"},
-		{"gpt-6.2-sol", "GPT family", "Strong class"},
+		{"gpt-6.1-terra", "GPT family", "Strong class"},
+		{"gpt-6.2-sol", "GPT family", "Standard class"},
 		{"gpt-unlisted", "Default family", "Default class"},
 		{"", "Default family", "Default class"},
 	} {

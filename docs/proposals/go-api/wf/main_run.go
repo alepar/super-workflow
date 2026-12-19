@@ -2828,7 +2828,7 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		if runHarness == "" {
 			runHarness = envHarness(c.env)
 		}
-		if code := runPreflight(reg, PreflightContext{Workspace: workspace, WorkspaceImplicit: implicitWorkspace, Harness: runHarness, ModelMap: modelMap, Params: maps.Clone(params)}, c.stderr); code != exitOK {
+		if code := runPreflight(reg, PreflightContext{Workspace: workspace, WorkspaceImplicit: implicitWorkspace, Harness: runHarness, ModelMap: modelMap, Headless: f.headless.orNil(), Params: maps.Clone(params)}, c.stderr); code != exitOK {
 			return code
 		}
 	}
