@@ -129,6 +129,9 @@ content it just read, and offload mechanical work to `Command`/`Compute`.
 | 2–3 diverse review lenses, follow-up rounds scoped to changed files, and deterministic stop after a dry round | 9–10 default reviewers, re-reviewing unchanged artifacts, or adding an LLM judge just to decide when to stop |
 | Plain tools, free reasoning, and small typed JSON outputs; monitor cache writes and uncached tokens via `wf usage` | Output-compression wrappers, compact JSON substitutes, or trusting a high cache hit rate without checking uncached rewrites |
 
+To audit an existing run's telemetry and transcripts for structural savings, use
+`super-workflow-optimize`, then verify candidates with `super-workflow-eval`.
+
 ## Build a one-off
 
 In a framework checkout, the module is `docs/proposals/go-api`. For an installed Claude Code

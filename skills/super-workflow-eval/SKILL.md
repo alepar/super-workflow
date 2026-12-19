@@ -9,6 +9,8 @@ Use the engine's built-in checkpoint, rewind, adoption, output, and usage primit
 of writing custom journal parsers, manual git-clone fork scripts, or token-log scrapers.
 The engine gives you deterministic slicing and extraction; you supply the hypothesis,
 comparison boundary, semantic grading, and keep/revert judgment.
+To generate data-driven optimization hypotheses from a completed run's usage and
+transcripts first, run `super-workflow-optimize` and bring its ranked candidates here.
 
 Examples below use a **named workflow binary** (`MainConfig.Binary` set, such as `./super`),
 where driver verbs live under `wf` and take `--run-id <id>` (top-level `<bin> next` is the

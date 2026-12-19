@@ -27,8 +27,11 @@ codex plugin marketplace add alepar/super-workflow
 codex plugin add super-workflow@super-workflow-framework
 ```
 
-Open a fresh session and invoke `/super-workflow:super-workflow` in Claude
-Code or `$super-workflow` in Codex.
+Open a fresh session and invoke one of the bundled skills (Claude Code `/super-workflow:<name>`, Codex `$<name>`):
+
+- `super-workflow` — author, verify, build, and drive Go workflow definitions.
+- `super-workflow-optimize` — audit a completed run's usage telemetry and transcripts to identify and rank token, KV-cache, turn-count, and reliability optimizations.
+- `super-workflow-eval` — build checkpoint baselines, run matched-fork sliced A/B tests, and hillclimb workflow quality and spend.
 
 To install from a release instead, unpack the marketplace release and set
 `marketplace` to the absolute path of its `marketplace` directory, which

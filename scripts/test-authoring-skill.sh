@@ -30,13 +30,15 @@ for path in (entry, reference):
         assert path.parent / target in files, f"{path.name}: archive is missing {target}"
 '
 
-git -C "$repo" archive "${1:-HEAD}" skills/super-workflow-eval | python3 -c '
+for skill in super-workflow-eval super-workflow-optimize; do
+git -C "$repo" archive "${1:-HEAD}" "skills/$skill" | python3 -c '
 from pathlib import PurePosixPath
 import re
 import sys
 import tarfile
 
-root = PurePosixPath("skills/super-workflow-eval")
+skill = sys.argv[1]
+root = PurePosixPath("skills") / skill
 entry = root / "SKILL.md"
 metadata = root / "agents/openai.yaml"
 expected = {entry, metadata}
@@ -47,11 +49,12 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
         for member in archive if member.isfile()
     }
 
-assert files.keys() == expected, f"unexpected eval skill payload: {sorted(map(str, files))}"
-assert re.search(r"^name: super-workflow-eval$", files[entry], re.M), "incorrect skill trigger"
+assert files.keys() == expected, f"unexpected {skill} skill payload: {sorted(map(str, files))}"
+assert re.search(rf"^name: {re.escape(skill)}$", files[entry], re.M), "incorrect skill trigger"
 assert re.search(r"^description: Use when .+$", files[entry], re.M), "missing usage description"
-assert re.search(r"\$super-workflow-eval(?![\w-])", files[metadata]), "incorrect Codex invocation"
+assert re.search(rf"\${re.escape(skill)}(?![\w-])", files[metadata]), "incorrect Codex invocation"
 prose = re.sub(r"`[^`\n]+`", "", files[entry])
 for target in re.findall(r"\]\(([^)]+)\)", prose):
     assert entry.parent / target in files, f"{entry.name}: archive is missing {target}"
-'
+' "$skill"
+done
