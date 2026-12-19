@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.16.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.16.0`. GitHub installs use `plugin-v0.16.0`.
+
+### What changed
+
+- `RetryPolicy.GraphRecovery()` declares that the workflow graph handles agent failures without a coordinator recovery offer.
+- The `agent-recovery` lint requires reachable failure routes to lead through a distinct recovery or fallback state capable of delivering an outcome, or a child stop handled by its parent. Composite join rules account for the eligible failure continuations.
+- `NoRecovery()` remains a deprecated compatibility alias with the same definition hash and inspection behavior.
+
+### Upgrading
+
+- Existing `NoRecovery()` declarations are subject to the new lint. Use `GraphRecovery()` with an explicit recovery or fallback state, or retain default coordinator recovery.
+
 ## v0.15.1
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
