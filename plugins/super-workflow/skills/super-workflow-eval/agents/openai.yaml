@@ -1,0 +1,4 @@
+interface:
+  display_name: "Super-workflow Eval"
+  short_description: "A/B test and hillclimb Go workflows from checkpoints"
+  default_prompt: "Use $super-workflow-eval to build baselines, slice-test changes, and hillclimb this workflow."
