@@ -718,6 +718,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			in.Lost[u.State.String()]++
 		}
 		u.Recovery, u.RecoveryAnswer, u.RecoveryRecorded = nil, "", false
+		in.LastRefusedUnit = ""
 		if d.Cause == LostCauseCap {
 			in.CapPending = d.Reason
 			if in.CapPending == "" {
@@ -785,6 +786,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			st.recordUnitUsage(*d.UnitUsage, r.At, false)
 		}
 		u.State, u.Held = UnitHeld, d
+		in.LastRefusedUnit = ""
 	case *LateVoteData:
 		_, u, ok := st.unitByName(d.Name)
 		if !ok || !u.State.claimed() {

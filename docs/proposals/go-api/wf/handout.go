@@ -847,11 +847,11 @@ func (c *cycle) callerDispatch(in *instance) DispatchHints {
 	// name, which handOut refuses (familyUnavailable).
 	hints := c.st.nodeDispatchHints(in, hintsOf(k.dispatch))
 	sm := shown(c.currentModels(h))
-	d, err := c.resolveDispatch(hints, h, sm)
+	d, err := c.resolveDispatch(in, hints, h, sm)
 	if err != nil {
 		return hints
 	}
-	return c.resolveDynamicNodeTier(in, d, h, sm)
+	return d
 }
 
 func (c *cycle) coordinatorDispatchHarness() string {

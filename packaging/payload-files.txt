@@ -171,6 +171,7 @@ docs/proposals/go-api/wf/engine_verbs.go
 docs/proposals/go-api/wf/engine_wait.go
 docs/proposals/go-api/wf/enum_json.go
 docs/proposals/go-api/wf/enum_validation.go
+docs/proposals/go-api/wf/escalate.go
 docs/proposals/go-api/wf/event.go
 docs/proposals/go-api/wf/executor.go
 docs/proposals/go-api/wf/failure_class.go

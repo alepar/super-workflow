@@ -184,7 +184,11 @@ type RetryView struct {
 	ByClass             map[string]string
 	Backoff             map[string][]time.Duration // class name -> retry delays before its edge is taken
 	Fingerprint         string
-	Recovery            bool `json:",omitempty"` // an agent state's exhaustion is offered to the coordinator first (B2)
+	Recovery            bool             `json:",omitempty"` // an agent state's exhaustion is offered to the coordinator first (B2)
+	StartEffort         string           `json:",omitempty"`
+	Escalate            []EscalationStep `json:",omitempty"`
+	NoEscalate          bool             `json:",omitempty"`
+	NoForkRetry         bool             `json:",omitempty"`
 }
 
 // CasesView is a declared case table.

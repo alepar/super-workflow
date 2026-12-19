@@ -238,6 +238,9 @@ type HeadlessProfile struct {
 	// CheckVersion, when set, validates `<bin> --version` stdout and exit
 	// status before login checks or headless child launches.
 	CheckVersion func(out []byte, exit int) error
+	// EffortLadder, when non-nil, overrides the ordered reasoning-effort
+	// levels supported by HeadlessArgv when they differ from Adapter.Tiers().
+	EffortLadder []string
 }
 
 // headlessProfiles are the registered profiles by canonical harness name.
@@ -249,6 +252,7 @@ var headlessProfiles = map[string]HeadlessProfile{
 		ReadTail:          agyHeadlessReadTail,
 		CheckModel:        agyHeadlessCheckModel,
 		CheckVersion:      agyCheckVersion,
+		EffortLadder:      []string{"low", "medium", "high", "xhigh"},
 	},
 	"claude": {
 		Billing: []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"},
@@ -321,6 +325,39 @@ func RegisterHeadlessProfile(name string, p HeadlessProfile) error {
 func HeadlessProfileFor(name string) HeadlessProfile {
 	registryRead.Store(true)
 	return headlessProfiles[Canonical(name)]
+}
+
+var canonicalEfforts = [...]string{"low", "medium", "high", "xhigh", "max"}
+
+// EffortLadder returns the ordered reasoning-effort levels supported by the
+// named harness (for headless launches when headless is true, otherwise for
+// native subagent launches), or nil when the harness declares none.
+func EffortLadder(name string, headless bool) []string {
+	canon := Canonical(name)
+	if headless {
+		if p := HeadlessProfileFor(canon); p.EffortLadder != nil {
+			if len(p.EffortLadder) == 0 {
+				return nil
+			}
+			out := make([]string, len(p.EffortLadder))
+			copy(out, p.EffortLadder)
+			return out
+		}
+	}
+	tiers := For(canon).Tiers()
+	if len(tiers) == 0 {
+		return nil
+	}
+	var out []string
+	for _, e := range canonicalEfforts {
+		for _, tm := range tiers {
+			if tm.Effort == e {
+				out = append(out, e)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // ReadStream is p.Read(stdout), the zero reading when the profile reads none.

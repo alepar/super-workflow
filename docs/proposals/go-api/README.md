@@ -619,8 +619,24 @@ and effort fork directly, and cross-model fan-outs of at least `DefaultForkMin`
 units run a 1-turn read-only bridge fork first), `wf.Forked()` evaluates to
 `true` in the delivered prompt (`FORKED` `Flag` in `PromptTemplate` for
 `{{#if FORKED}}...{{else}}...{{/if}}`) while `PromptHash` stays pinned to the
-`FORKED=false` full prompt and any incompatible or retried launch falls back
-cleanly to a fresh session with `FORKED=false`.
+`FORKED=false` full prompt and any incompatible launch falls back cleanly to a
+fresh session with `FORKED=false`.
+
+Verifier-driven retry escalation and headless retry-forking are enabled by
+default on every run. Attempt 1 always runs at the state's declared `Dispatch`
+unless the retry policy opts into `.StartEffort("low")` or an explicit
+`.Escalate(wf.EscalationStep{Tier, Effort}, ...)` ladder (never silently
+downgrading unchecked scouts, reviewers, or judges). On each submitted
+validation refusal (`wf.Check`/`wf.Checkf`) or `SendBack`/`wf.Reject` return —
+and never on transient aborts, lost leases, `Stale`, `Unavailable`, or `Blocked`
+faults — the engine steps reasoning effort up the target harness's effort ladder
+(`harness.EffortLadder`) or advances along `.Escalate(...)`, clamping at the
+ceiling, and single-shot headless launches fork the prior cleanly-settled
+attempt's session (honoring `HeadlessFork.WritableFork`, subtracting
+`ForkBaseline` usage deltas, setting `wf.Forked()` to `true`, and taking
+precedence over `wf.ForkFrom(upstream)`). Opt out per state with `.NoEscalate()`
+and `.NoForkRetry()` on `RetryPolicy[S]`, or per run with
+`run --escalate-retries=false` and `run --fork-retries=false`.
 
 `wf.HarnessOf(c, state)` reads which harness produced an agent state's
 accepted output, from a route, a check or a compute: the canonical name of

@@ -196,7 +196,7 @@ func (o agentOps[S, O]) renderWithForked(c *cycle, in *instance, n *node, submit
 		reads = append(reads, od)
 	}
 	var b strings.Builder
-	b.WriteString(c.promptPreamble(in, n))
+	b.WriteString(c.promptPreambleWithForked(in, n, forked))
 	b.WriteString(strings.TrimRight(text, "\n"))
 	if blk := inputsBlock(ins, used); blk != "" {
 		b.WriteString("\n\n" + blk)
@@ -226,13 +226,24 @@ func (o agentOps[S, O]) renderWithForked(c *cycle, in *instance, n *node, submit
 	return b.String(), inputs, reads, true, nil
 }
 
+func isRetryOrReturn(in *instance, n *node) bool {
+	return len(previousRefusal(in)) > 0 || (in != nil && n != nil && in.ReturnedTo[n.name] != nil)
+}
+
 func (c *cycle) promptPreamble(in *instance, n *node) string {
+	return c.promptPreambleWithForked(in, n, false)
+}
+
+func (c *cycle) promptPreambleWithForked(in *instance, n *node, forked bool) string {
 	var b strings.Builder
 	// The rules for the run open every agent prompt the engine issues, ahead
 	// of the definition's text, which stays as written: the same template
 	// dispatched outside the engine carries neither the rules nor a
 	// placeholder for them.
 	b.WriteString(c.rulesHead())
+	if forked && isRetryOrReturn(in, n) {
+		b.WriteString("This turn resumes a forked copy of your prior session; revise from your existing context and finish with the new submit command and output path below.\n\n")
+	}
 	if pred := in.Unit; pred != nil && pred.Predecessor != "" && c.fetched(pred.Predecessor) {
 		name := pred.Name
 		if name == "" {
@@ -336,7 +347,7 @@ func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit str
 		return "", "", nil, errPromptNotRendered
 	}
 	delivered := text
-	if forked && bindsForked(o.a.k) {
+	if forked && (bindsForked(o.a.k) || isRetryOrReturn(in, n)) {
 		delivered, _, _, ok, err = o.renderWithForked(c, in, n, submit, target, modelClass, true)
 		if err != nil {
 			return "", "", nil, err
@@ -739,11 +750,10 @@ func (c *cycle) agentDispatch(in *instance, n *node, hints DispatchHints) (Dispa
 func (c *cycle) mapModel(in *instance, h DispatchHints) (DispatchHints, error) {
 	coord := c.segmentHarness(len(c.st.segments) - 1)
 	sm := c.unitModels(in, JournalInstructionIssued)
-	d, err := c.resolveDispatch(h, coord, sm)
+	d, err := c.resolveDispatch(in, h, coord, sm)
 	if err != nil {
 		return DispatchHints{}, err
 	}
-	d = c.resolveDynamicNodeTier(in, d, coord, sm)
 	// Never the coordinator's harness as a fallback: a unit whose harness
 	// is unavailable fails with class Unavailable.
 	if why := c.familyUnavailable(string(d.Family)); d.Family != "" && why != "" {
@@ -782,17 +792,30 @@ func (c *cycle) resolveDynamicNodeTier(in *instance, d DispatchHints, coord stri
 // type (a headless launch has none), and its Family is the resolved
 // harness. A family that resolves to coord is an ordinary subagent. A
 // FamilyOther with no other family for coord is ErrUnavailable.
-func (c *cycle) resolveDispatch(h DispatchHints, coord string, sm SegmentModels) (DispatchHints, error) {
+func (c *cycle) resolveDispatch(in *instance, h DispatchHints, coord string, sm SegmentModels) (DispatchHints, error) {
+	var n *node
+	if in != nil && in.def != nil {
+		n = in.node()
+	}
+	k := escalationIndex(in, n)
+	r := retryOf(n)
+	noEscalateRun := c.st != nil && c.st.started != nil && c.st.started.NoEscalateRetries
+	h = applyEscalationHints(h, r, k, noEscalateRun)
 	target, ok := resolveFamily(h.Family, coord, c.headless())
 	switch {
 	case !ok:
 		return DispatchHints{}, errNoFamily(normalizeHarness(coord))
 	case target == "":
 		h.Family = ""
-		return spawnDispatch(h, coord, sm), nil
+		d := spawnDispatch(h, coord, sm)
+		d = c.resolveDynamicNodeTier(in, d, coord, sm)
+		d = applyDefaultEffortEscalation(d, r, k, coord, false, noEscalateRun)
+		return d, nil
 	}
 	d := spawnDispatch(h, target, c.childModels(sm, coord, target))
 	d.AgentType, d.Family = "", Family(target)
+	d = c.resolveDynamicNodeTier(in, d, coord, sm)
+	d = applyDefaultEffortEscalation(d, r, k, target, true, noEscalateRun)
 	return d, nil
 }
 

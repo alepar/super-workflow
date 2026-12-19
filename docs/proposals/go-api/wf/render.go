@@ -199,6 +199,18 @@ func edgeText(s StateView, e EdgeView) string {
 		if s.Retry.Recovery {
 			ann += ", then recovery offer"
 		}
+		if s.Retry.StartEffort != "" {
+			ann += ", start-effort=" + s.Retry.StartEffort
+		}
+		if len(s.Retry.Escalate) > 0 {
+			ann += ", escalate=" + formatEscalationSteps(s.Retry.Escalate)
+		}
+		if s.Retry.NoEscalate {
+			ann += ", no-escalate"
+		}
+		if s.Retry.NoForkRetry {
+			ann += ", no-fork-retry"
+		}
 		t += " [" + ann + "]"
 	case e.Fallback == "stalled":
 		t += " [stalled]"
@@ -235,4 +247,24 @@ func (r *RetryView) backoffText(class string) string {
 		parts = append(parts, d.String())
 	}
 	return strings.Join(parts, ", ")
+}
+
+func formatEscalationSteps(steps []EscalationStep) string {
+	var b strings.Builder
+	for i, st := range steps {
+		if i > 0 {
+			b.WriteString("→")
+		}
+		switch {
+		case st.Tier != "" && st.Effort != "":
+			b.WriteString(string(st.Tier))
+			b.WriteByte('/')
+			b.WriteString(st.Effort)
+		case st.Tier != "":
+			b.WriteString(string(st.Tier))
+		default:
+			b.WriteString(st.Effort)
+		}
+	}
+	return b.String()
 }

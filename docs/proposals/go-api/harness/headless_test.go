@@ -673,3 +673,41 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 		}
 	})
 }
+
+func TestEffortLadder(t *testing.T) {
+	cases := []struct {
+		name     string
+		headless bool
+		want     []string
+	}{
+		{"claude", false, []string{"low", "medium", "high"}},
+		{"claude", true, []string{"low", "medium", "high"}},
+		{"claude-code", true, []string{"low", "medium", "high"}},
+		{"codex", false, []string{"low", "medium", "high", "xhigh"}},
+		{"codex", true, []string{"low", "medium", "high", "xhigh"}},
+		{"codex-cli", true, []string{"low", "medium", "high", "xhigh"}},
+		{"pi", false, []string{"low", "high"}},
+		{"pi", true, []string{"low", "high"}},
+		{"agy", false, nil},
+		{"agy", true, []string{"low", "medium", "high", "xhigh"}},
+		{" AGY ", true, []string{"low", "medium", "high", "xhigh"}},
+		{"generic", false, nil},
+		{"generic", true, nil},
+		{"opencode", false, nil},
+		{"hermes", false, nil},
+		{"unknown-harness", false, nil},
+	}
+	for _, tc := range cases {
+		got := harness.EffortLadder(tc.name, tc.headless)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("EffortLadder(%q, headless=%v) = %v, want %v", tc.name, tc.headless, got, tc.want)
+		}
+	}
+
+	// Returned slice must be an independent copy so callers cannot mutate profile state.
+	agyLadder := harness.EffortLadder("agy", true)
+	agyLadder[0] = "mutated"
+	if got := harness.EffortLadder("agy", true); got[0] != "low" {
+		t.Fatalf("EffortLadder returned aliased profile slice: %v", got)
+	}
+}

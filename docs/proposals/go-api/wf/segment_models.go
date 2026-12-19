@@ -219,7 +219,7 @@ func recordedEventModels(recs []JournalRecord) *recordedModels {
 			var d RunStartedData
 			if json.Unmarshal(r.Data, &d) == nil {
 				rec, _ := recordedHarness(d)
-				rm.segs = append(rm.segs, &SegmentModels{ModelMap: d.ModelMap, Models: d.Models, Efforts: d.Efforts, From: ModelsFromStart, Harness: rec})
+				rm.segs = append(rm.segs, &SegmentModels{ModelMap: d.ModelMap, Models: d.Models, Efforts: d.Efforts, Children: d.ChildModels, From: ModelsFromStart, Harness: rec})
 				bound = append(bound, false)
 			}
 		case JournalResumed, JournalRewound:

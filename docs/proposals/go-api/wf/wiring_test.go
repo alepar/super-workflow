@@ -375,6 +375,8 @@ var wiProbes = map[string]wiProbe{
 	"run --halt-before":            {"none", "run agent-cli --run-id w1 --halt-before clAsk", "run agent-cli --run-id w1"},
 	"run --halt-before-launch":     {"none", "run agent-cli --run-id w1 --halt-before-launch", "run agent-cli --run-id w1"},
 	"run --paged-prompts":          {"none", "run agent-cli --run-id w1 --paged-prompts", "run agent-cli --run-id w1"},
+	"run --escalate-retries":       {"none", "run agent-cli --run-id w1 --escalate-retries=false", "run agent-cli --run-id w1"},
+	"run --fork-retries":           {"none", "run agent-cli --run-id w1 --fork-retries=false", "run agent-cli --run-id w1"},
 	"prompt --page":                {"paged", "prompt w1 --claim {claim} --page 1", "prompt w1 --claim {claim}"},
 	"next --until-unit":            {"fresh", "next w1 1 --until-unit clAsk#1 --json", "next w1 1 --until-unit missing#1 --json"},
 	"run --snapshots":              {"none", "run agent-cli --run-id w1 --snapshots", "run agent-cli --run-id w1"},

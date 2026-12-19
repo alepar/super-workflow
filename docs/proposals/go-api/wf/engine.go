@@ -47,6 +47,13 @@ type EngineOptions struct {
 	HaltBeforeLaunch bool
 	// Snapshots records adapter-owned world checkpoints before transitions and offers.
 	Snapshots bool
+	// NoEscalateRetries disables retry escalation (explicit Escalate ladders,
+	// StartEffort low-start, and automatic upward effort escalation) on
+	// verifier-driven retries and SendBack/Reject returns.
+	NoEscalateRetries bool
+	// NoForkRetries disables automatic session forking on verifier-driven
+	// retries and SendBack returns.
+	NoForkRetries bool
 	// StateRoot enables relocatable workspace/state-relative journal payloads.
 	StateRoot string
 
@@ -1228,11 +1235,15 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 	modelMap, delegations, workspace := e.opts.ModelMap, e.opts.Delegations, e.opts.Workspace
 	snapshots := e.opts.Snapshots
 	pagedPrompts := e.opts.PagedPrompts
+	noEscalateRetries := e.opts.NoEscalateRetries
+	noForkRetries := e.opts.NoForkRetries
 	var haltBefore []string
 	haltBeforeLaunch := e.opts.HaltBeforeLaunch
 	if e.recordedReplay && e.replayStarted != nil {
 		haltBefore = e.replayStarted.HaltBefore
 		haltBeforeLaunch = e.replayStarted.HaltBeforeLaunch
+		noEscalateRetries = e.replayStarted.NoEscalateRetries
+		noForkRetries = e.replayStarted.NoForkRetries
 	} else {
 		haltBefore, err = resolveBreakpoints(d, e.opts.HaltBefore)
 		if err != nil {
@@ -1242,6 +1253,8 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 	if pred != nil {
 		snapshots = snapshots || pred.Snapshots
 		pagedPrompts = pagedPrompts || pred.PagedPrompts
+		noEscalateRetries = noEscalateRetries || pred.NoEscalateRetries
+		noForkRetries = noForkRetries || pred.NoForkRetries
 		if len(opts) == 0 {
 			opts = pred.Options
 		}
@@ -1346,7 +1359,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 	}
 	build := currentBuild()
 	err = c.emitAs("", "", 0, JournalRunStarted, 0, RunStartedData{
-		PagedPrompts: pagedPrompts, HaltBefore: haltBefore, HaltBeforeLaunch: haltBeforeLaunch, Snapshots: snapshots, Def: d.name, Version: d.version, Params: nilIfEmpty(normalizedParams), ParamPaths: paramPaths, Options: opts,
+		PagedPrompts: pagedPrompts, HaltBefore: haltBefore, HaltBeforeLaunch: haltBeforeLaunch, Snapshots: snapshots, NoEscalateRetries: noEscalateRetries, NoForkRetries: noForkRetries, Def: d.name, Version: d.version, Params: nilIfEmpty(normalizedParams), ParamPaths: paramPaths, Options: opts,
 		Assets: assets, AssetRoots: roots, Worktrees: successorWorktrees(pred),
 		Harness: harness, HarnessFromEnv: e.opts.HarnessFromEnv && harness == e.opts.Harness,
 		Workspace: workspace, ModelMap: modelMap, Models: nilIfEmpty(models), Efforts: nilIfEmpty(efforts), ChildModels: childModels, Headless: headlessCfg, Budget: e.opts.RunBudget,

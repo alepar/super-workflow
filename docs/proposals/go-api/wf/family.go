@@ -256,6 +256,13 @@ func familyStates(def *Def) map[Family][]Tier {
 			if h.Tier != "" {
 				out[h.Family][h.Tier] = true
 			}
+			if k.retry != nil {
+				for _, step := range k.retry.escalate {
+					if step.Tier != "" {
+						out[h.Family][step.Tier] = true
+					}
+				}
+			}
 		}
 		for _, ch := range d.childDefs() {
 			walk(ch)

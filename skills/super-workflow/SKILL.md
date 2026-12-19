@@ -60,13 +60,14 @@ including retries, re-entry, and failed producers.
 | Exhaustive enum verdict | `wf.RouteValue` for the whole output; `RouteCases(wf.Cases(...))` with a selector for a field. |
 | Inline or bounded repair | `wf.Checkf` on submission when evidence exists then; `wf.Reject` / `wf.RejectOf` or `SendBack(target, label, reasons, max, fallback)` for late judgments. Separate `wf.Unavailable` faults from completed negative results. |
 | Bounded recovery & preconditions | `wf.Attempts(n, exhausted)` (includes initial attempt), `wf.Retry`, `wf.RetryRoute(max, fn, candidates...)` for dynamic exhaustion routing, `wf.MaxVisits` for re-entry, and `OnFailures(..., wf.Blocked, wf.Unavailable, wf.Uncertain)` so agents can report `failed --class blocked`. Agent faults (exhaustion, stall, lost cap, and class routes such as `wf.Blocked` or `wf.Unavailable`) offer coordinator recovery by default before taking the failure edge; call `.GraphRecovery()` on the retry policy only when the graph itself handles recovery (`Def.Lint()` rule `agent-recovery` / `wf.RuleAgentRecovery` verifies every reachable failure edge routes to a distinct non-terminal recovery/fallback state that can reach a delivered outcome, or to a parent-handled child stop; `.NoRecovery()` is deprecated and enforces the same rule). Transient aborts (`failed --class transient`) are classed `wf.Aborted`, distinct from check/precondition refusals (`wf.Refused`), so `OnClass(wf.Refused, ...)` and `OnClass(wf.Aborted, ...)` / `OnClassBackoff(wf.Aborted, ...)` route independently. |
+| Verifier-driven retry escalation & retry-forking | On submitted validation refusals (`wf.Check`/`wf.Checkf`) and `SendBack`/`wf.Reject` returns (never on `Aborted`, lost leases, `Stale`, `Unavailable`, or `Blocked` faults), the engine automatically steps effort up the target harness's effort ladder and forks the prior cleanly-settled single-shot headless session where supported (`wf.Forked()` evaluates `true`). On `RetryPolicy[S]`: `.StartEffort("low")` opts a test/oracle-verified worker into low-start escalation; `.Escalate(wf.EscalationStep{Tier, Effort}, ...)` declares an explicit tier/effort ladder (clamping at the last rung); `.NoEscalate()` pins effort; `.NoForkRetry()` forces a fresh session on retry. Size `.NoProgressAfter(n)` at or above the desired ladder length (or omit it on short ladders). Never lower attempt-1 effort on unchecked scouts, reviewers, or judges, or on steps whose `wf.Check` only validates JSON shape. |
 | Bounded dynamic sub-DAG | `wf.NewSpawnGraph[S](d, fn)` with `.Templates(...)`, `.Bounds(wf.GraphBounds{...})`, optional `.OnNodeSettled(...)`, `.Join(wf.AllSettled(), met, partial)`, read via `wf.GraphJoined(c, g)` + `wf.DecodeNodeResult`. |
 | Per-role capability hints | Add `wf.Writable()`, `wf.Network()`, `wf.Shell()`, or `wf.Browser()` to the agent state's `Dispatch(...)` (`wf.Writable()` also requests a writable headless launch). Read-only steps omit `wf.Writable()`. |
 | Optional path parameter | `d.Param("spec").OptionalPath(wf.WorkspaceRelative)` (or `wf.RunRelative`): absent or empty stays unset, non-empty validates/normalizes like `Path(base)`, and `PromptTemplate` binds it as an optional `Path`. |
 | Prior command, retry refusal, or child calibration | `wf.CommandOutputOf(c, cmd)` reads a prior `Command`'s `RunResult`; `wf.LastRefusal()` exposes prior attempt refusal reasons to retry prompts; `wf.ExampleChildResult(sub, val)` supplies a `Sub` child result override in calibration checks. |
 | Per-visit `SpawnGraph` concurrency | Set `wf.GraphSpec.Parallel` in the builder's returned spec. It does not change the definition hash; zero or less uses the builder's limit. |
 | Prompt text every unit of a step shares | `{{#shared}}` ... `{{/shared}}` in the step's typed template, so sibling children can read it from the provider's prompt cache. |
-| Zero-copy trajectory forking from an upstream agent | `wf.ForkFrom(upstream)` on `Agent.Dispatch(...)`, `Map.Dispatch(...)`, or `SpawnGraph.Dispatch(...)` so single-shot headless children fork `upstream`'s session trajectory (falling back to a fresh session when unavailable, mismatched, or retried); pair with `wf.Forked()` (`FORKED` flag in `PromptTemplate` for `{{#if FORKED}}...{{else}}...{{/if}}`) to omit redundant context when forked while keeping a complete fallback prompt. |
+| Zero-copy trajectory forking from an upstream agent | `wf.ForkFrom(upstream)` on `Agent.Dispatch(...)`, `Map.Dispatch(...)`, or `SpawnGraph.Dispatch(...)` so single-shot headless children fork `upstream`'s session trajectory (falling back to a fresh session when unavailable or mismatched; on verifier-driven retries and `SendBack`/`wf.Reject` returns, retry-forking the state's own prior settled session takes precedence); pair with `wf.Forked()` (`FORKED` flag in `PromptTemplate` for `{{#if FORKED}}...{{else}}...{{/if}}`) to omit redundant context when forked while keeping a complete fallback prompt. |
 | Per-model-class prompt guidance | Pass `wf.ModelClass()` to `PromptTemplate` (binds `MODEL_CLASS` as an Enum: `compact`, `standard`, `frontier`, `unknown`) and branch with `{{#if MODEL_CLASS is compact}}...{{/if}}`. |
 | Delivered result with work outstanding | `PartialWhen` on a success terminal; a child ending `Partial` settles `Accepted`. Read readiness at parent via `wf.ChildOutcome` or yielded fields. |
 | Usage attribution by phase or role | Call `.Labels(labels ...string)` on `Agent`, `Sub`, `Map`, `SpawnGraph`, or `Def` (`[a-z0-9][a-z0-9_-]*`; multiple calls accumulate). Units inherit the sorted deduplicated union of their own, their `Def`'s, and every ancestor spawner/definition's labels; the driving coordinator session is labeled `"coordinator"`. Totals print at run end and via `wf usage`. |
@@ -82,30 +83,47 @@ most of the variance. Design around **zero-copy tokens**: never ask an agent to 
 content it just read, and offload mechanical work to `Command`/`Compute`.
 
 - **Zero-copy trajectory forking (`wf.ForkFrom` + `wf.Forked()`):** When a `Map` or
-  `SpawnGraph` fan-out needs agentic exploration of the same code or spec before branching,
-  run one terse, read-only explorer agent that opens only the shared files/diff and submits
-  a minimal done output (never summarizing what it read). Attach `wf.ForkFrom(explorer)` on
+  `SpawnGraph` fan-out needs shared dynamic context (files, diffs, specs) in KV cache, run
+  one terse, read-only explorer agent that opens only the shared inputs and submits a
+  minimal done output (never summarizing what it read). Attach `wf.ForkFrom(explorer)` on
   the downstream `Agent`, `Map`, or `SpawnGraph` so headless siblings fork that trajectory
-  (with an automatic 1-turn target-model bridge fork on cross-model fan-outs at
-  `>= DefaultForkMin` on Claude/Codex, and a clean fresh fallback elsewhere). Pair with
-  `wf.Forked()` (`{{#if FORKED}}...{{else}}...{{/if}}`) so forked children skip redundant
-  reads while fresh fallbacks remain self-contained.
-- **Static shared prefixes (`{{#shared}}` and `Command` bundles):** When the shared context
-  is computable ahead of time (diff, file list, spec), gather it in a `Command` and place
-  it in `{{#shared}}...{{/shared}}` ahead of all per-unit fields rather than spending an
-  explorer turn.
+  (with an automatic 1-turn target-model bridge fork when model or effort changes across
+  `>= DefaultForkMin` siblings on Claude/Codex, and a clean fresh fallback elsewhere). Pair
+  with `wf.Forked()` (`{{#if FORKED}}...{{else}}...{{/if}}`) so forked children skip
+  redundant reads while fresh fallbacks remain self-contained. When downstream reviewers or
+  auditors must cite line numbers (or specific metadata), have the explorer read in that
+  format (e.g. `nl -ba`) so forked siblings do not re-read cached files just to get line
+  numbers.
+- **Prefix-rent crossover, bridge tax, and writable-fork limits:** Every forked child pays
+  `0.1x` cache-read rent on the inherited prefix on *every* turn: fork broad-context waves
+  (e.g. codebase scouts) and compact spec-only waves, while letting localized multi-turn
+  workers (e.g. per-finding verifiers touching 1–2 files over 10+ turns) start fresh rather
+  than carrying a large unrelated explorer tail. Changing effort (e.g. `high -> medium`) can
+  invalidate KV cache past the static system+tools prefix just like a model switch, so the
+  automatic 1-turn bridge pays `1x` tail prefill upfront before amortizing over `N`
+  children—match explorer and child effort where possible, or keep the explorer tail compact
+  before cross-effort/cross-model fan-outs. Because some harnesses disallow forking into
+  writable sandboxes (falling back to fresh launches), do not place a pre-explorer before
+  writable worker waves unless the target harness supports writable forks, or the explorer
+  is pure unamortized overhead.
+- **Static shared prefixes (`{{#shared}}`):** `RenderShared` offloads `UntrustedText`,
+  `AuthorText`, and `{{@json}}` bindings inside `{{#shared}}` to external file pointers, so
+  dynamic `Command` outputs placed in `{{#shared}}` get 0% KV-cache reuse of their contents.
+  Use `{{#shared}}...{{/shared}}` strictly for static prose, instructions, rubrics, and
+  `{{@contract}}` ahead of per-unit fields, and use a terse read-only explorer +
+  `wf.ForkFrom` when siblings need shared dynamic context in KV cache.
 
 | Use this | Avoid this |
 | --- | --- |
-| `{{#shared}}...{{/shared}}` ordered run -> wave -> unit, with unique IDs, timestamps, and lens names **after** it | Putting timestamps, unit IDs, scratch paths, or lens names ahead of shared prompt text |
-| `wf.ForkFrom` + `wf.Forked()` from a terse, read-only explorer scoped to what **every** sibling needs, with a complete fresh fallback | Broad "read everything" explorers (every sibling pays per-turn read rent), forking a writer's state, or requiring a fork hit for correctness |
-| A `Command` file bundle in `{{#shared}}` when the shared read set is computable | Paying an explorer or cross-model bridge to read files you already know, or letting a weak explorer narrate reasoning before strong siblings fork |
+| `{{#shared}}...{{/shared}}` for static prose, instructions, rubrics, and `{{@contract}}`, with unique IDs, timestamps, and lens names **after** it | Putting dynamic `Command` bundles (`UntrustedText`, `AuthorText`, `{{@json}}` offload to file pointers with 0% KV-cache reuse) or per-unit IDs/timestamps inside or ahead of `{{#shared}}` |
+| `wf.ForkFrom` + `wf.Forked()` on broad-context waves (scouts) or compact spec waves, reading in the format downstream consumers cite (e.g. `nl -ba` when reviewers cite line numbers) | Forking a large explorer tail into localized 10+-turn workers (`0.1x`/turn prefix rent), reading raw files that downstream reviewers re-read for line numbers, or requiring a fork hit for correctness |
+| Matching explorer and child effort/model where possible (or keeping the explorer tail compact before a cross-effort/cross-model bridge), and checking writable-fork support before writable waves | Changing effort (`high -> medium`) after a large explorer without accounting for `1x` bridge prefill, or adding a pre-explorer before writable `wf.Writable()` waves on harnesses that fall back to fresh launches |
 | `Command` and `Compute` for deterministic work (tests, rebases, key dedupe, joins, report tables), routing to an `Agent` only on failure | Using an `Agent` to count rows, transcribe logs, restate inputs, or rebuild tables |
 | Typed minimal outputs (IDs, verdicts, artifact/commit refs) and one shared copy of large inputs | Duplicating goals/diffs across nested fields or asking a model to copy or re-emit content it read |
 | Bounded command output that spills large logs (>20K tokens) to a file with a short preview and path | Unbounded stdout in tool output, silent middle-truncation, or mid-step history edits |
 | Splitting long work at step boundaries with typed artifact handoffs | Single mega-units that trigger mid-session compaction (rewrites prefix and drops detail) |
 | Fixed model, effort, tools, and cwd across a session or forked wave | Changing tools, model, or effort mid-session, or mixing tool sets across siblings in one wave |
-| Low effort/tier first with escalation on a real automated check (tests/`wf.Check`); keep scouts and judges at full effort | Lowering effort on unchecked defect search (scouts/judges) or picking tiers by token price instead of cost per verified success |
+| Low effort/tier first (`.StartEffort("low")` or `.Escalate(...)`) on steps backed by a real execution/test oracle (`wf.Check` or test `SendBack`); keep scouts, reviewers, and judges at full effort | Lowering effort on unchecked defect search (scouts/reviewers/judges) or schema-only `wf.Check`s, or picking tiers by token price instead of cost per verified success |
 | 2–3 diverse review lenses, follow-up rounds scoped to changed files, and deterministic stop after a dry round | 9–10 default reviewers, re-reviewing unchanged artifacts, or adding an LLM judge just to decide when to stop |
 | Plain tools, free reasoning, and small typed JSON outputs; monitor cache writes and uncached tokens via `wf usage` | Output-compression wrappers, compact JSON substitutes, or trusting a high cache hit rate without checking uncached rewrites |
 

@@ -107,6 +107,13 @@ func collectTiers(def *Def) []Tier {
 				if t := hintsOf(k.dispatch).Tier; t != "" {
 					used[t] = true
 				}
+				if k.retry != nil {
+					for _, step := range k.retry.escalate {
+						if step.Tier != "" {
+							used[step.Tier] = true
+						}
+					}
+				}
 			}
 		}
 		for _, ch := range d.childDefs() {

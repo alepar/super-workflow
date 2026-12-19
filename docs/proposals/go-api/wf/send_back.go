@@ -125,6 +125,9 @@ func ReturnedOf[S, O any](c Ctx, a *Agent[S, O]) Return { return read[Return](c,
 // Any other arrival clears that state's return.
 func (in *instance) noteReturns(p *pendingEdge, to string) {
 	delete(in.ReturnedTo, to)
+	if len(in.ReturnedTo) == 0 {
+		in.ReturnedTo = nil
+	}
 	if p == nil {
 		return
 	}

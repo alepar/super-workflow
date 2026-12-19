@@ -219,9 +219,11 @@ type instance struct {
 	// budget stop) leaves no refusal open. LastRefusal is the reasons of the last
 	// validation refusal of a submission on this state visit: kept across
 	// reissue, halt and retried, cleared on state entry and acceptance.
-	Refusals    int      `json:",omitempty"`
-	RefusalFP   string   `json:",omitempty"`
-	LastRefusal []string `json:",omitempty"`
+	Refusals          int      `json:",omitempty"`
+	RefusalFP         string   `json:",omitempty"`
+	LastRefusal       []string `json:",omitempty"`
+	SubmittedRefusals int      `json:",omitempty"`
+	LastRefusedUnit   string   `json:",omitempty"`
 	// LastFailure is the reasons of the failure that scheduled the last
 	// backoff on this state visit (an unavailable working directory or
 	// adapter): the wait text and status show it while the instance waits. A
@@ -591,6 +593,7 @@ func (st *runState) apply(r JournalRecord) error {
 		}
 	case *AcceptedData:
 		in.LastRefusal, in.LastFailure, in.LastBlocked = nil, nil, nil
+		in.SubmittedRefusals, in.LastRefusedUnit = 0, ""
 		in.RecoveryNote, in.RecoveryClass = "", ""
 		in.accept(r.State, d.Output, d.Computed)
 		if !d.Computed {
@@ -615,6 +618,7 @@ func (st *runState) apply(r JournalRecord) error {
 		in.endUnit(st, UnitDone)
 		in.chose(d.Plan)
 	case *CompletedByObservationData:
+		in.SubmittedRefusals, in.LastRefusedUnit = 0, ""
 		in.acceptUnit(r.State, "")
 		in.chose(d.Plan)
 	case *RejectedData:
@@ -752,6 +756,7 @@ func (st *runState) apply(r JournalRecord) error {
 		in.Visits[d.To]++
 		in.Attempt, in.Spent, in.FPs = 1, 0, nil
 		in.Refusals, in.RefusalFP, in.LastRefusal, in.LastFailure = 0, "", nil, nil
+		in.SubmittedRefusals, in.LastRefusedUnit = 0, ""
 		in.LastBlocked = nil
 		in.RecoveryNote, in.RecoveryClass = "", ""
 		in.Exhausted, in.Reissued = "", false
@@ -766,8 +771,10 @@ func (st *runState) apply(r JournalRecord) error {
 		}
 	case *LeaseExpiredData:
 		in.Lease = nil
+		in.LastRefusedUnit = ""
 		in.reissue()
 	case *BackoffScheduledData:
+		in.LastRefusedUnit = ""
 		if u := in.Unit; u != nil && !u.State.terminal() {
 			st.recordRetiredHeadless(u)
 			if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
@@ -1001,6 +1008,7 @@ func (st *runState) apply(r JournalRecord) error {
 		in.Phase, in.Reason, in.BudgetStopped = phaseBudgetStoped, d.Reason, true
 		in.Token, in.Issued, in.Undecided = "", nil, nil
 		in.Refusals, in.RefusalFP = 0, ""
+		in.LastRefusedUnit = ""
 		st.markBudgetStop(in)
 		if in.ID == "" {
 			// The budget stopped the run itself: the run is stopped, and
@@ -1011,6 +1019,7 @@ func (st *runState) apply(r JournalRecord) error {
 		if in.heldUnit() != nil {
 			// A released hold: the held attempt ends failed and the next is queued,
 			// with no retry spent.
+			in.LastRefusedUnit = ""
 			if u := in.Unit; u != nil && !u.State.terminal() {
 				st.recordRetiredHeadless(u)
 				if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
@@ -1522,6 +1531,10 @@ func (in *instance) failed(st *runState, class OutcomeClass, d RefusedData, stat
 	if class == Stale && d.Plan == nil && !d.Halt && !d.Spent {
 		in.Stales++
 	}
+	unitName := ""
+	if in.Unit != nil {
+		unitName = in.Unit.Name
+	}
 	if u := in.Unit; u != nil && !u.State.terminal() {
 		st.recordRetiredHeadless(u)
 		if d.UnitUsage != nil {
@@ -1536,6 +1549,12 @@ func (in *instance) failed(st *runState, class OutcomeClass, d RefusedData, stat
 	in.endUnit(st, UnitFailed)
 	if d.Submitted {
 		in.LastRefusal = d.Reasons
+	}
+	if class == Refused && d.Submitted {
+		in.SubmittedRefusals++
+		in.LastRefusedUnit = unitName
+	} else {
+		in.LastRefusedUnit = ""
 	}
 	if d.Spent {
 		in.Spent++

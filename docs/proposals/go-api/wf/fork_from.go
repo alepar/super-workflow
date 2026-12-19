@@ -205,15 +205,10 @@ func (u forkUpstream) matchesContext(targetHarness, workspace, program, home str
 		u.Home == home
 }
 
-// pendingForkUpstreamUnit returns the retired headless upstream unit name for
-// in when in declares ForkFrom and that upstream unit's headless child has not
-// yet reached HeadlessExited; "" otherwise.
-func (c *cycle) pendingForkUpstreamUnit(in *instance) string {
-	if c == nil || c.e == nil || c.e.recordedReplay {
-		return ""
-	}
-	unitName, ok := forkUpstreamUnitName(c.st, in)
-	if !ok {
+// pendingRetiredHeadlessUnit returns unitName when it names a retired headless
+// child whose process has not yet reached HeadlessExited; "" otherwise.
+func (c *cycle) pendingRetiredHeadlessUnit(unitName string) string {
+	if c == nil || c.e == nil || c.e.recordedReplay || unitName == "" {
 		return ""
 	}
 	p := c.e.headlessProcess()
@@ -228,6 +223,39 @@ func (c *cycle) pendingForkUpstreamUnit(in *instance) string {
 		}
 	}
 	return ""
+}
+
+// pendingForkUpstreamUnit returns the retired headless upstream unit name for
+// in when in declares ForkFrom and that upstream unit's headless child has not
+// yet reached HeadlessExited; "" otherwise.
+func (c *cycle) pendingForkUpstreamUnit(in *instance) string {
+	if c == nil || c.e == nil || c.e.recordedReplay {
+		return ""
+	}
+	unitName, ok := forkUpstreamUnitName(c.st, in)
+	if !ok {
+		return ""
+	}
+	return c.pendingRetiredHeadlessUnit(unitName)
+}
+
+// pendingForkSourceUnit returns the retired headless unit name that SpawnWith
+// should drain before attempting to fork for unit u of in (giving retry-fork
+// precedence over ForkFrom upstream).
+func (c *cycle) pendingForkSourceUnit(in *instance, u *unit, claim string) string {
+	if c == nil || c.e == nil || c.e.recordedReplay || in == nil || u == nil {
+		return ""
+	}
+	if retryUnit := c.retryForkCandidateUnit(in); retryUnit != "" {
+		if !u.firstOfferOfAttempt(claim) {
+			return ""
+		}
+		return c.pendingRetiredHeadlessUnit(retryUnit)
+	}
+	if !u.firstChild(claim) {
+		return ""
+	}
+	return c.pendingForkUpstreamUnit(in)
 }
 
 // resolveForkUpstream resolves in's effective ForkFrom upstream session and
@@ -253,6 +281,28 @@ func (c *cycle) resolveForkUpstreamWith(in *instance, allowStop bool) (forkUpstr
 	if !ok {
 		return forkUpstream{}, false
 	}
+	return c.resolveForkUnitWith(unitName, allowStop)
+}
+
+// resolveForkUnit resolves the named retired unit's headless session and raw
+// cumulative usage baseline once its headless child has exited.
+func (c *cycle) resolveForkUnit(unitName string) (forkUpstream, bool) {
+	if c == nil || c.headlessInert() || unitName == "" {
+		return forkUpstream{}, false
+	}
+	return c.resolveForkUnitWith(unitName, true)
+}
+
+// resolveForkUnitPreview resolves the named retired unit's headless session
+// inside a read-only preview cycle without signalling any process.
+func (c *cycle) resolveForkUnitPreview(unitName string) (forkUpstream, bool) {
+	if c == nil || c.e == nil || c.e.recordedReplay || unitName == "" {
+		return forkUpstream{}, false
+	}
+	return c.resolveForkUnitWith(unitName, false)
+}
+
+func (c *cycle) resolveForkUnitWith(unitName string, allowStop bool) (forkUpstream, bool) {
 	end, ok := c.st.endedUnits[unitName]
 	if !ok || end.Headless == nil {
 		return forkUpstream{}, false

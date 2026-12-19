@@ -1,6 +1,9 @@
 package wf
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // OutcomeClass is the closed outcome vocabulary of a step attempt.
 //
@@ -68,6 +71,12 @@ type retryData struct {
 	byClass           map[OutcomeClass]edgeUse
 	backoff           map[OutcomeClass][]time.Duration
 	graphRecovery     bool // agent states only: graph handles recovery without offering coordinator recovery first
+	startEffort       string
+	startEffortSet    bool
+	escalate          []EscalationStep
+	escalateSet       bool
+	noEscalate        bool
+	noForkRetry       bool
 }
 
 func (r *retryData) exhaustedUses() []edgeUse {
@@ -187,6 +196,91 @@ func (r RetryPolicy[S]) GraphRecovery() RetryPolicy[S] {
 // Deprecated: use GraphRecovery.
 func (r RetryPolicy[S]) NoRecovery() RetryPolicy[S] {
 	return r.GraphRecovery()
+}
+
+// EscalationStep is one rung on an agent state's retry escalation ladder.
+// Index 0 applies on the initial attempt (k=0), index 1 on the first
+// verifier-driven retry or SendBack/Reject return (k=1), clamping at the last
+// rung. Empty Tier keeps the state's declared tier/model; empty Effort uses
+// the resolved tier's effort (or declared effort when Tier is empty).
+type EscalationStep struct {
+	Tier   Tier   `json:"tier,omitempty"`
+	Effort string `json:"effort,omitempty"`
+}
+
+// StartEffort sets the initial attempt's reasoning effort on an agent state,
+// stepping up the target harness's effort ladder on each verifier-driven retry
+// or SendBack/Reject return.
+func (r RetryPolicy[S]) StartEffort(effort string) RetryPolicy[S] {
+	d := *r.d
+	d.startEffort = effort
+	d.startEffortSet = true
+	return RetryPolicy[S]{&d}
+}
+
+// Escalate declares an explicit tier/effort escalation ladder for an agent
+// state. Index 0 applies on the initial attempt, index 1 on the first
+// verifier-driven retry or SendBack/Reject return, clamping at the last rung.
+func (r RetryPolicy[S]) Escalate(steps ...EscalationStep) RetryPolicy[S] {
+	d := *r.d
+	d.escalate = slices.Clone(steps)
+	d.escalateSet = true
+	return RetryPolicy[S]{&d}
+}
+
+// NoEscalate opts an agent state out of automatic upward effort escalation on
+// verifier-driven retries and SendBack/Reject returns.
+func (r RetryPolicy[S]) NoEscalate() RetryPolicy[S] {
+	d := *r.d
+	d.noEscalate = true
+	return RetryPolicy[S]{&d}
+}
+
+// NoForkRetry opts an agent state out of resuming a forked copy of the prior
+// settled headless session on verifier-driven retries and SendBack/Reject
+// returns.
+func (r RetryPolicy[S]) NoForkRetry() RetryPolicy[S] {
+	d := *r.d
+	d.noForkRetry = true
+	return RetryPolicy[S]{&d}
+}
+
+func lintRetryEscalation(n *node, r *retryData, isAgent bool) []Problem {
+	if r == nil {
+		return nil
+	}
+	hasOpts := r.startEffortSet || r.escalateSet || len(r.escalate) > 0 || r.noEscalate || r.noForkRetry
+	if !isAgent {
+		if hasOpts {
+			return []Problem{n.problem(RuleAgentRetry, "%s retry policy does not support StartEffort, Escalate, NoEscalate, or NoForkRetry", n.kind.kindName())}
+		}
+		return nil
+	}
+	var out []Problem
+	if r.startEffortSet && !slices.Contains(dispatchEfforts, r.startEffort) {
+		out = append(out, n.problem(RuleDispatchHint, "start effort %q is not one of low, medium, high, xhigh, max", r.startEffort))
+	}
+	if r.escalateSet && len(r.escalate) == 0 {
+		out = append(out, n.problem(RuleAgentRetry, "Escalate requires at least one escalation step"))
+	}
+	for i, step := range r.escalate {
+		if step.Tier == "" && step.Effort == "" {
+			out = append(out, n.problem(RuleAgentRetry, "escalation step %d specifies neither Tier nor Effort", i))
+		}
+		if step.Tier != "" && !slices.Contains(dispatchTiers, step.Tier) {
+			out = append(out, n.problem(RuleDispatchHint, "escalation step %d tier %q is not one of light, standard, strong, top", i, step.Tier))
+		}
+		if step.Effort != "" && !slices.Contains(dispatchEfforts, step.Effort) {
+			out = append(out, n.problem(RuleDispatchHint, "escalation step %d effort %q is not one of low, medium, high, xhigh, max", i, step.Effort))
+		}
+	}
+	if r.noEscalate && (r.startEffortSet || r.escalateSet || len(r.escalate) > 0) {
+		out = append(out, n.problem(RuleAgentRetry, "NoEscalate cannot be combined with StartEffort or Escalate"))
+	}
+	if r.startEffortSet && (r.escalateSet || len(r.escalate) > 0) {
+		out = append(out, n.problem(RuleAgentRetry, "StartEffort cannot be combined with Escalate"))
+	}
+	return out
 }
 
 // RecoveryRestarts bounds the restarts a coordinator may answer the recovery

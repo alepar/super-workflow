@@ -816,11 +816,13 @@ type RunStartedData struct {
 	// Manufactured marks a run built by wf dev manufacture (MANUFACTURE.md):
 	// its world was scripted, never a model's. A fork keeps run_started, so
 	// every fork of it carries the mark too.
-	Manufactured     *ManufacturedData `json:",omitempty"`
-	PagedPrompts     bool              `json:",omitempty"`
-	HaltBefore       []string          `json:",omitempty"` // canonical state paths selected at run creation
-	HaltBeforeLaunch bool              `json:",omitempty"` // pause before launching any agent child/unit
-	Snapshots        bool              `json:",omitempty"`
+	Manufactured      *ManufacturedData `json:",omitempty"`
+	PagedPrompts      bool              `json:",omitempty"`
+	HaltBefore        []string          `json:",omitempty"` // canonical state paths selected at run creation
+	HaltBeforeLaunch  bool              `json:",omitempty"` // pause before launching any agent child/unit
+	Snapshots         bool              `json:",omitempty"`
+	NoEscalateRetries bool              `json:",omitempty"`
+	NoForkRetries     bool              `json:",omitempty"`
 	// Assets and AssetRoots pin the run's selected filesystem roots.
 	Assets     string            `json:",omitempty"`
 	AssetRoots map[string]string `json:",omitempty"`

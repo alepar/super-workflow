@@ -49,11 +49,17 @@ func (st *runState) seedOf(want HeadlessSeedData) (HeadlessSeedData, bool) {
 	return HeadlessSeedData{}, false
 }
 
+// firstOfferOfAttempt reports whether claim is the unit's sole offer of this
+// attempt, with no retired predecessor unit on this attempt (AttemptLost).
+func (u *unit) firstOfferOfAttempt(claim string) bool {
+	return u.Predecessor == "" && len(u.Offered) == 1 && u.Offered[0] == claim
+}
+
 // firstChild reports whether claim is the unit's one offer of its first
 // attempt, with no retired unit before it: the child started for it is the
 // first anything started for this piece of work.
 func (u *unit) firstChild(claim string) bool {
-	return u.Attempt <= 1 && u.Predecessor == "" && len(u.Offered) == 1 && u.Offered[0] == claim
+	return u.Attempt <= 1 && u.firstOfferOfAttempt(claim)
 }
 
 // forks reports whether a child of harness target can be started as a copy
@@ -128,7 +134,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			}
 			for _, claim := range claims {
 				in, u, ok := c.st.unitByName(c.unitByClaim(claim))
-				if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstChild(claim) {
+				if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstChild(claim) || c.retryForkCandidateUnit(in) != "" {
 					continue
 				}
 				if upUnit := c.pendingForkUpstreamUnit(in); upUnit != "" {
@@ -187,7 +193,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				return nil // each unit's login check and render take time
 			}
 			in, u, ok := c.st.unitByName(c.unitByClaim(claim))
-			if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstChild(claim) || seen[u.Name] {
+			if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstChild(claim) || seen[u.Name] || c.retryForkCandidateUnit(in) != "" {
 				continue
 			}
 			seen[u.Name] = true

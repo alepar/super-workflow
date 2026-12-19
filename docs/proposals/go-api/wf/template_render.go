@@ -336,7 +336,9 @@ func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit string, ta
 			err := fmt.Errorf("live template is missing context for slots %v", delivered.Unresolved)
 			return "", "", nil, nil, false, c.failErr(in, n, err)
 		}
-		deliveredText = preamble + delivered.Prompt
+		deliveredText = c.promptPreambleWithForked(in, n, forked) + delivered.Prompt
+	} else if forked && isRetryOrReturn(in, n) {
+		deliveredText = c.promptPreambleWithForked(in, n, true) + rendered.Prompt
 	}
 	return fullText, deliveredText, originals, reads, true, nil
 }

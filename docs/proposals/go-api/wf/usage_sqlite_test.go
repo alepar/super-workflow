@@ -5508,7 +5508,7 @@ func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
 	checkSQLiteV4Cols()
 
 	// Also hand out s3 before downgrading run.db so a post-upgrade Done() exercises
-	// state_cache save/reload at sqliteCacheVersion = 4 under foldcheck.
+	// state_cache save/reload at sqliteCacheVersion = 5 under foldcheck.
 	ins3, err := e.HandOutAs(run, 1, co)
 	if err != nil || len(ins3) != 1 {
 		t.Fatalf("HandOutAs 3 = %v, %v", ins3, err)
@@ -5576,7 +5576,7 @@ func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
 
 	// Fresh Engine open: Usage() detects missing columns via sqliteUsageTablesHaveCurrentCols,
 	// recreates and repopulates usage_units and usage_by_label cleanly, and Done() rebuilds
-	// state_cache to sqliteCacheVersion = 4 cleanly under foldcheck.
+	// state_cache from v4 to sqliteCacheVersion = 5 cleanly under foldcheck while preserving v4 usage columns.
 	eUpgraded := mkEngine()
 	repUpgraded, err := eUpgraded.Usage(run)
 	if err != nil {
@@ -5587,7 +5587,21 @@ func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
 	}
 	checkSQLiteV4Cols()
 
-	// Finish s3 to trigger a locked write cycle and full state_cache rebuild to version 4.
+	// Also verify upgrading from cache_schema_version = 4 (with v4 usage columns already present) to sqliteCacheVersion = 5.
+	{
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`UPDATE store_meta SET cache_schema_version = 4 WHERE id = 1; PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		db.Close()
+	}
+	eUpgraded = mkEngine()
+
+	// Finish s3 to trigger a locked write cycle and full state_cache rebuild to version 5.
 	if _, err := eUpgraded.Done(run, ins3[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
 		t.Fatal(err)
 	}
@@ -5598,6 +5612,7 @@ func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
 	if len(stUpgraded.ForkDisabled) != 1 || stUpgraded.ForkDisabled[0].Unit != "s2#1" {
 		t.Fatalf("stUpgraded.ForkDisabled = %+v", stUpgraded.ForkDisabled)
 	}
+	checkSQLiteV4Cols()
 	dbCheck, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatal(err)

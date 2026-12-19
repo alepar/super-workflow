@@ -246,21 +246,21 @@ type SpawnOptions struct {
 
 // SpawnWith is Spawn with options.
 func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []string, o SpawnOptions) (SpawnResult, error) {
-	if o.SingleShot && claim != "" && defsHaveForkFrom(e.opts.Defs) {
-		var upUnit string
+	if o.SingleShot && claim != "" {
+		var srcUnit string
 		_ = e.withReadOnly(run, func(c *cycle) error {
 			if c.st.ended || c.st.paused {
 				return nil
 			}
 			in, u, ok := c.st.unitByName(c.unitByClaim(claim))
-			if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstChild(claim) {
+			if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstOfferOfAttempt(claim) {
 				return nil
 			}
-			upUnit = c.pendingForkUpstreamUnit(in)
+			srcUnit = c.pendingForkSourceUnit(in, u, claim)
 			return nil
 		})
-		if upUnit != "" {
-			e.drainHeadlessUnits(run, map[string]bool{upUnit: true}, headlessExitDrainBound, false)
+		if srcUnit != "" {
+			e.drainHeadlessUnits(run, map[string]bool{srcUnit: true}, headlessExitDrainBound, false)
 		}
 	}
 	var res SpawnResult
@@ -357,9 +357,10 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			return fmt.Errorf("spawn: create the child log directory: %w", err)
 		}
 		program := c.resolveHeadlessProgram(target, hl, env, verified)
+		retryCand := c.retryForkCandidateUnit(in)
 		var fork *harness.HeadlessFork
 		if o.SingleShot {
-			if fk := c.forks(target); fk != nil && (effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0) && !c.st.isForkDisabled(target, program, d.Model) && c.forkSupportedForProgram(target, fk, program, env, dir) {
+			if fk := c.forks(target); fk != nil && (retryCand != "" || effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0) && !c.st.isForkDisabled(target, program, d.Model) && c.forkSupportedForProgram(target, fk, program, env, dir) {
 				fork = fk
 			}
 		}
@@ -384,15 +385,27 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		brief := c.brief(claim)
 		systemFile, forkOf := "", ""
 		var forkBaseline *harness.Usage
-		forkedFromUpstream := false
-		if o.SingleShot && u.firstChild(claim) {
-			if fork != nil && (!d.Writable || fork.WritableFork) {
+		forkedSession := false
+		if o.SingleShot && fork != nil && (!d.Writable || fork.WritableFork) {
+			switch {
+			case retryCand != "":
+				if u.firstOfferOfAttempt(claim) {
+					if prev, ok := c.resolveForkUnit(retryCand); ok && prev.matchesContext(target, c.workspace(), program, home) {
+						if (d.Model == prev.Model && d.Effort == prev.Effort) || fork.CrossModel {
+							forkOf = prev.Session
+							forkBaseline = prev.CumulativeUsage
+							started.ForkCrossModel = d.Model != prev.Model || d.Effort != prev.Effort
+							forkedSession = true
+						}
+					}
+				}
+			case u.firstChild(claim):
 				if up, ok := c.resolveForkUpstream(in); ok && up.matchesContext(target, c.workspace(), program, home) {
 					switch {
 					case d.Model == up.Model && d.Effort == up.Effort:
 						forkOf = up.Session
 						forkBaseline = up.CumulativeUsage
-						forkedFromUpstream = true
+						forkedSession = true
 					case fork.CrossModel:
 						wantBridge := HeadlessSeedData{
 							ForkOf:    up.Session,
@@ -407,12 +420,12 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 							forkOf = bridge.Session
 							started.Seed = bridge.Session
 							forkBaseline = bridge.CumulativeUsage
-							forkedFromUpstream = true
+							forkedSession = true
 						} else {
 							forkOf = up.Session
 							forkBaseline = up.CumulativeUsage
 							started.ForkCrossModel = true
-							forkedFromUpstream = true
+							forkedSession = true
 						}
 					}
 				}
@@ -443,7 +456,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			// nor prompt.
 			// Only a unit's first child is one: a child started again
 			// may be so because the copy could not find its seed.
-			if split && fork != nil && !d.Writable && u.firstChild(claim) {
+			if split && fork != nil && !d.Writable && retryCand == "" && u.firstChild(claim) {
 				want := HeadlessSeedData{Shared: started.Shared, Harness: target, Model: d.Model, Effort: d.Effort, Workspace: c.workspace(), Program: program, Home: home}
 				if seed, _ := c.st.seedOf(want); seed.OK && seed.Session != "" && slices.Contains(o.Seeds, seed.Session) {
 					systemFile, forkOf, started.Seed, forkBaseline = "", seed.Session, seed.Session, seed.CumulativeUsage
@@ -455,7 +468,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			}
 		}
 		if o.NoUserTurn && systemFile == "" && forkOf == "" {
-			o.SingleShot, started.Shared, sharedPrefix, sharedData, forkedFromUpstream = false, "", "", nil, false
+			o.SingleShot, started.Shared, sharedPrefix, sharedData, forkedSession = false, "", "", nil, false
 		}
 		if o.SingleShot && forkOf == "" && sharedPrefix == "" && !c.st.started.PagedPrompts {
 			sharedPrefix, _ = c.sharedPromptDigest(in, in.node(), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim))
@@ -485,7 +498,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				return err
 			}
 			var err error
-			if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}, split, forkedFromUpstream); err != nil {
+			if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}, split, forkedSession); err != nil {
 				return c.spawnFailed(in, o, started, err)
 			}
 			if block := sharedDataBlock(sharedData); block != "" {
@@ -501,7 +514,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if err := os.WriteFile(briefFile, []byte(brief), 0o600); err != nil {
 			return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write the brief: %w", err))
 		}
-		ephemeral := forkOf != "" && !isForkTarget(c.st.def, in.node())
+		ephemeral := forkOf != "" && !isForkTarget(c.st.def, in.node()) && !canBeForkedOnRetry(c.st, in, in.node(), d, fork)
 		hs := c.headless().applySpawn(target, harness.HeadlessSpawn{
 			Model:      d.Model,
 			Effort:     d.Effort,
@@ -565,32 +578,30 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 	if !o.SingleShot || len(claims) == 0 {
 		return nil
 	}
-	if defsHaveForkFrom(e.opts.Defs) {
-		var pendingUp map[string]bool
-		_ = e.withReadOnly(run, func(c *cycle) error {
-			if c.st.ended || c.st.paused || c.st.started.PagedPrompts {
-				return nil
-			}
-			for _, claim := range claims {
-				if claim == "" {
-					continue
-				}
-				in, u, ok := c.st.unitByName(c.unitByClaim(claim))
-				if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstChild(claim) {
-					continue
-				}
-				if upUnit := c.pendingForkUpstreamUnit(in); upUnit != "" {
-					if pendingUp == nil {
-						pendingUp = map[string]bool{}
-					}
-					pendingUp[upUnit] = true
-				}
-			}
+	var pendingSrc map[string]bool
+	_ = e.withReadOnly(run, func(c *cycle) error {
+		if c.st.ended || c.st.paused || c.st.started.PagedPrompts {
 			return nil
-		})
-		if len(pendingUp) > 0 {
-			e.drainHeadlessUnits(run, pendingUp, headlessExitDrainBound, false)
 		}
+		for _, claim := range claims {
+			if claim == "" {
+				continue
+			}
+			in, u, ok := c.st.unitByName(c.unitByClaim(claim))
+			if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstOfferOfAttempt(claim) {
+				continue
+			}
+			if srcUnit := c.pendingForkSourceUnit(in, u, claim); srcUnit != "" {
+				if pendingSrc == nil {
+					pendingSrc = map[string]bool{}
+				}
+				pendingSrc[srcUnit] = true
+			}
+		}
+		return nil
+	})
+	if len(pendingSrc) > 0 {
+		e.drainHeadlessUnits(run, pendingSrc, headlessExitDrainBound, false)
 	}
 
 	type targetCtx struct {
@@ -662,7 +673,8 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 			if parent == "" {
 				parent = "wf-" + claim
 			}
-			needForkCtx := effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0
+			retryCand := c.retryForkCandidateUnit(in)
+			needForkCtx := retryCand != "" || effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0
 			var fork *harness.HeadlessFork
 			var program, home string
 			if needForkCtx {
@@ -678,26 +690,37 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 
 			c.commandHarness = target
 			forkOf, seeded := "", false
-			if u.firstChild(claim) && fork != nil && (!d.Writable || fork.WritableFork) {
-				if up, ok := c.resolveForkUpstreamPreview(in); ok && up.matchesContext(target, c.workspace(), program, home) {
-					switch {
-					case d.Model == up.Model && d.Effort == up.Effort:
-						forkOf = up.Session
-					case fork.CrossModel:
-						wantBridge := HeadlessSeedData{
-							ForkOf:    up.Session,
-							Harness:   target,
-							Model:     d.Model,
-							Effort:    d.Effort,
-							Workspace: c.workspace(),
-							Program:   program,
-							Home:      home,
+			if fork != nil && (!d.Writable || fork.WritableFork) {
+				switch {
+				case retryCand != "":
+					if u.firstOfferOfAttempt(claim) {
+						if prev, ok := c.resolveForkUnitPreview(retryCand); ok && prev.matchesContext(target, c.workspace(), program, home) {
+							if (d.Model == prev.Model && d.Effort == prev.Effort) || fork.CrossModel {
+								forkOf = prev.Session
+							}
 						}
-						if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridge.Session != "" && slices.Contains(o.Seeds, bridge.Session) {
-							forkOf = bridge.Session
-							seeded = true
-						} else {
+					}
+				case u.firstChild(claim):
+					if up, ok := c.resolveForkUpstreamPreview(in); ok && up.matchesContext(target, c.workspace(), program, home) {
+						switch {
+						case d.Model == up.Model && d.Effort == up.Effort:
 							forkOf = up.Session
+						case fork.CrossModel:
+							wantBridge := HeadlessSeedData{
+								ForkOf:    up.Session,
+								Harness:   target,
+								Model:     d.Model,
+								Effort:    d.Effort,
+								Workspace: c.workspace(),
+								Program:   program,
+								Home:      home,
+							}
+							if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridge.Session != "" && slices.Contains(o.Seeds, bridge.Session) {
+								forkOf = bridge.Session
+								seeded = true
+							} else {
+								forkOf = up.Session
+							}
 						}
 					}
 				}
@@ -724,7 +747,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 			if !hasShared || digest == "" {
 				continue
 			}
-			if runDirPath != "" && fork != nil && !d.Writable && u.firstChild(claim) && len(o.Seeds) > 0 {
+			if runDirPath != "" && fork != nil && !d.Writable && retryCand == "" && u.firstChild(claim) && len(o.Seeds) > 0 {
 				want := HeadlessSeedData{Shared: digest, Harness: target, Model: d.Model, Effort: d.Effort, Workspace: c.workspace(), Program: program, Home: home}
 				if seed, _ := c.st.seedOf(want); seed.OK && seed.Session != "" && slices.Contains(o.Seeds, seed.Session) {
 					continue

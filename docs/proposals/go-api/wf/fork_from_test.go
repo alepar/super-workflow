@@ -788,8 +788,10 @@ func TestForkFromCrossModelBridgeDirectBelowMinAndRetryFallback(t *testing.T) {
 						t.Fatalf("claude child %d did not fork bridge %s: %q", i, bridgeSession, proc.argvs[i])
 					}
 				} else {
-					if !slices.Contains(proc.argvs[i], bridgeSession) || !slices.Contains(proc.argvs[i], "--ephemeral") {
-						t.Fatalf("codex child %d did not fork bridge %s with --ephemeral: %q", i, bridgeSession, proc.argvs[i])
+					// rev declares Retry(Const(2)), so attempt 1 omits --ephemeral to keep
+					// its rollout available if a submitted refusal triggers retry-forking.
+					if !slices.Contains(proc.argvs[i], bridgeSession) || slices.Contains(proc.argvs[i], "--ephemeral") {
+						t.Fatalf("codex child %d did not fork bridge %s without --ephemeral: %q", i, bridgeSession, proc.argvs[i])
 					}
 				}
 				if !strings.Contains(proc.stdins[i], "FORKED-BODY") {

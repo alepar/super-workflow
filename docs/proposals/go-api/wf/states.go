@@ -1057,6 +1057,10 @@ func (v *StateView) retry(n *node, r *retryData) {
 		Stalled:         useLabel(r.exhausted),
 		Fingerprint:     r.fingerprint,
 		Recovery:        offersRecovery(n),
+		StartEffort:     r.startEffort,
+		Escalate:        slices.Clone(r.escalate),
+		NoEscalate:      r.noEscalate,
+		NoForkRetry:     r.noForkRetry,
 	}
 	v.budgets = append(v.budgets, r.max)
 	if r.hasExhaustedRoute {
@@ -1569,12 +1573,16 @@ func (k *agentKind) lint(n *node) []Problem {
 	if k.retry == nil {
 		out = append(out, n.problem(RuleAgentRetry, "agent has no retry policy (call Spec with a Retry)"))
 	}
+	out = append(out, lintRetryEscalation(n, k.retry, true)...)
 	out = append(out, lintPromptFor(n, k.prompt)...)
 	out = append(out, lintDispatch(n, k.dispatch)...)
 	return append(out, lintCases(n)...)
 }
 
-func (k *commandKind) lint(n *node) []Problem { return lintCases(n) }
+func (k *commandKind) lint(n *node) []Problem {
+	out := lintRetryEscalation(n, k.retry, false)
+	return append(out, lintCases(n)...)
+}
 
 func (k *computeKind) lint(n *node) []Problem {
 	var out []Problem
@@ -1583,6 +1591,7 @@ func (k *computeKind) lint(n *node) []Problem {
 			"compute observes %s but declares no unavailable route (Retry, OnClass or OnClassBackoff)",
 			obsString(k.observes[0])))
 	}
+	out = append(out, lintRetryEscalation(n, k.retry, false)...)
 	return append(out, lintCases(n)...)
 }
 
@@ -1614,6 +1623,7 @@ func (k *subKind) lint(n *node) []Problem {
 			"sub observes %s but declares no unavailable route (Retry, OnClass or OnClassBackoff)",
 			obsString(k.observes[0])))
 	}
+	out = append(out, lintRetryEscalation(n, k.retry, false)...)
 	if k.child == nil {
 		return out
 	}

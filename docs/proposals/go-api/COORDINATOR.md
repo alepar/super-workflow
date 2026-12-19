@@ -108,7 +108,12 @@ refused map opened is still unbound, though the run is not stopped), or
 over the options the run would otherwise use (the registration's defaults for
 a fresh run, the predecessor's for a successor, the journaled ones for a
 resume), so it need name only the fields it changes. `run` prints the
-effective options on stderr as `run <id> options: <json>`.
+effective options on stderr as `run <id> options: <json>`. By default, a run
+escalates reasoning effort along the target harness's effort ladder and forks
+the prior settled single-shot headless session on submitted validation refusals
+and `SendBack`/`Reject` returns (never on transient aborts, lost leases, or
+recovery restarts); pass `workflow run <def> --escalate-retries=false` or
+`workflow run <def> --fork-retries=false` to turn either off for the run.
 
 The harness is read from the environment. `run --harness <h>` names it
 explicitly; a value the environment positively contradicts (it shows another
@@ -628,7 +633,7 @@ children's harness can copy a session (Claude, and Codex when the installed CLI 
 hand-out share a part, drive first starts one seed session that is sent the part in its opening user turn (rather than `--append-system-prompt-file`, because Claude's `--resume <seed> --fork-session` and Codex's `codex exec fork` copy persisted conversation turns rather than per-invocation CLI flags) — on Claude followed by one short
 message more, replying one word to each (a copy reads from cache what the
 second request stored, not the first), and on Codex in one read-only turn whose `thread_id` is read from stdout — then starts each such child as a copy of it: the copies read the
-part from cache whenever they start, so there is no wait. When a state declares `ForkFrom` of an earlier agent state whose headless child ran in the same workspace, program, and login home, a single-shot first attempt forks that upstream session directly when model and effort match, or runs one 1-turn read-only bridge fork first when model or effort changes across at least `--fork-min` sibling units (falling back to a direct cross-model fork below `--fork-min`, or to a fresh session on harness/context mismatch, unsupported CLI version, or retry). Units are counted
+part from cache whenever they start, so there is no wait. When a state declares `ForkFrom` of an earlier agent state whose headless child ran in the same workspace, program, and login home, a single-shot first attempt forks that upstream session directly when model and effort match, or runs one 1-turn read-only bridge fork first when model or effort changes across at least `--fork-min` sibling units (falling back to a direct cross-model fork below `--fork-min`, or to a fresh session on harness/context mismatch or unsupported CLI version). On a verifier-driven retry or `SendBack`/`Reject` return, a single-shot launch instead forks the state's own prior cleanly-settled headless session directly with the escalated model or effort when compatible and `WritableFork` permits (taking precedence over `ForkFrom` and falling back cleanly to a fresh session if any check fails, if re-offered after a crash, or when disabled by `NoForkRetry` or `--fork-retries=false`). Units are counted
 together only when their children are launched alike: same part, harness,
 model, effort, workspace, program and login home. A unit whose child may
 change the workspace is never counted, and only a unit's first child is a
