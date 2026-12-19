@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,15 +27,17 @@ const exitPaused = 10
 // DefaultDrivePoll is how often drive asks the run for what is next.
 const DefaultDrivePoll = 2 * time.Second
 
-// DefaultDriveStagger is how long drive waits after it starts the first
-// child with a given shared prompt part before it starts another child: a
-// provider's prompt cache serves the part to the siblings only once the
-// first request is under way, and siblings started together would each pay
-// to write it.
-const DefaultDriveStagger = 4 * time.Second
+// DefaultDriveStagger is the maximum time drive holds sibling children behind
+// the first cold child of a shared cacheable prefix or direct fork while
+// waiting for its first streamed response event (or exit); 0 disables the hold.
+const DefaultDriveStagger = 5 * time.Second
 
-// driveSharedWarm is how long after such a start drive takes the shared
-// part to be cached still, and starts its siblings without waiting.
+// driveWarmPoll is how often the warm-up hold polls the warm-up child's
+// process state and stdout stream.
+const driveWarmPoll = 50 * time.Millisecond
+
+// driveSharedWarm is how long after a prefix is warmed drive takes it to be
+// cached still, and starts its siblings without holding.
 const driveSharedWarm = 4 * time.Minute
 
 // DriveLockRetries is how many steps in a row may find the run's lock held
@@ -128,9 +131,13 @@ type RunDriver struct {
 	JSON bool
 	// Paused holds the structured pause reports collected during the latest Step.
 	Paused []DrivePause
-	// Stagger is the wait after the first child of a shared prompt part,
-	// when the step has more children to start; 0 starts them together.
-	// Sleep does the waiting: nil is time.Sleep.
+	// Ctx, when non-nil, bounds any warm-up hold in Step so cancellation
+	// wakes a hold immediately without waiting out Stagger.
+	Ctx context.Context
+	// Stagger is the maximum time Step holds sibling children behind the
+	// first cold child of a shared cacheable prefix or direct fork while
+	// waiting for its first streamed response event or exit; 0 starts them
+	// together. Sleep does the waiting: nil is time.Sleep.
 	Stagger time.Duration
 	Sleep   func(time.Duration)
 	// ForkMin is how many units of one hand-out must share a prompt part
@@ -145,7 +152,7 @@ type RunDriver struct {
 
 	seeds []string // the seed sessions this driver started
 
-	warm map[string]time.Time // when the first child of each shared part was started
+	warm map[warmKey]warmEntry // warm-up state by cacheable prefix / fork group
 
 	shown   string        // the status view last printed
 	locked  int           // steps in a row that found the run locked
@@ -158,6 +165,11 @@ type RunDriver struct {
 // the run again. After DriveLockRetries such steps in a row the lock's
 // error is returned. Any other error is the engine's.
 func (d *RunDriver) Step(e *Engine) (DriveState, error) {
+	if d.Ctx != nil {
+		if err := d.Ctx.Err(); err != nil {
+			return DriveGoing, err
+		}
+	}
 	out := d.Out
 	co := d.Coordinator
 	co.Program = true
@@ -199,13 +211,34 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 		}
 		return false
 	}
-	// more is how many units this step may still start after the current one.
-	more := 0
-	spawn := func(in Instruction) {
-		more--
+	proc := e.headlessProcess()
+	spawnOpts := func() SpawnOptions {
+		return SpawnOptions{
+			SingleShot:   d.SingleShot,
+			Seeds:        d.seeds,
+			NoSystemFile: d.NoSystemFile,
+			NoUserTurn:   d.NoUserTurn,
+		}
+	}
+	warmKeysFor := func(list []Instruction) map[string]warmKey {
+		if d.Stagger <= 0 {
+			return nil
+		}
+		var claims []string
+		for _, in := range list {
+			if in.Kind == InstructionAgent && in.Spawn != "" {
+				claims = append(claims, in.Claim)
+			}
+		}
+		if len(claims) == 0 || (len(claims) == 1 && len(d.warm) == 0) {
+			return nil
+		}
+		return e.previewWarmKeys(d.Run, claims, co, d.Environ, spawnOpts())
+	}
+	spawn := func(in Instruction, remaining []Instruction, keys map[string]warmKey) {
 		var res SpawnResult
 		ok := act(in, "its child could not be started", func() (err error) {
-			res, err = e.SpawnWith(d.Run, in.Claim, co, d.Environ, SpawnOptions{SingleShot: d.SingleShot, Seeds: d.seeds, NoSystemFile: d.NoSystemFile, NoUserTurn: d.NoUserTurn})
+			res, err = e.SpawnWith(d.Run, in.Claim, co, d.Environ, spawnOpts())
 			return err
 		})
 		switch {
@@ -213,18 +246,33 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 			if !d.JSON {
 				fmt.Fprintf(out, "started %s on %s: pid %d\n", res.Unit, res.Harness, res.Pid)
 			}
-			if res.Seed == "" && res.ForkOf == "" { // a forked child reads the prefix from cache whenever it starts
-				d.stagger(res.Shared, more > 0)
-			}
+			d.warmUp(proc, res, hasWarmSibling(remaining, keys, res))
 		case locked:
 			d.pending = append(d.pending, in) // handed to this driver: not offered again
 		}
 	}
 	waiting := d.pending
 	d.pending = nil
-	more = len(waiting)
-	for _, in := range waiting {
-		spawn(in)
+	if len(waiting) > 0 {
+		waitKeys := warmKeysFor(waiting)
+		for i, in := range waiting {
+			if d.Ctx != nil && d.Ctx.Err() != nil {
+				d.pending = append(d.pending, waiting[i:]...)
+				return DriveGoing, d.Ctx.Err()
+			}
+			if key, ok := waitKeys[in.Claim]; ok {
+				if !d.awaitWarm(proc, key) {
+					d.pending = append(d.pending, waiting[i:]...)
+					return DriveGoing, d.Ctx.Err()
+				}
+			}
+			spawn(in, waiting[i+1:], waitKeys)
+		}
+	}
+	if d.Ctx != nil {
+		if err := d.Ctx.Err(); err != nil {
+			return DriveGoing, err
+		}
 	}
 	ins, err := e.HandOutAs(d.Run, NextAuto, co)
 	switch {
@@ -233,11 +281,9 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 	case err != nil:
 		return DriveGoing, err
 	}
-	more = 0
 	var claims []string
 	for _, in := range ins {
 		if in.Kind == InstructionAgent && in.Spawn != "" {
-			more++
 			claims = append(claims, in.Claim)
 		}
 	}
@@ -257,14 +303,32 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 			}
 		}
 	}
-	for _, in := range ins {
+	insKeys := warmKeysFor(ins)
+	savePending := func(rest []Instruction) {
+		for _, rem := range rest {
+			if rem.Kind == InstructionAgent && rem.Spawn != "" {
+				d.pending = append(d.pending, rem)
+			}
+		}
+	}
+	for i, in := range ins {
+		if d.Ctx != nil && d.Ctx.Err() != nil {
+			savePending(ins[i:])
+			return DriveGoing, d.Ctx.Err()
+		}
 		switch in.Kind {
 		case InstructionAgent:
 			if in.Spawn == "" {
 				pause(in, "the unit is a subagent of the coordinator's own harness, which a driver does not have; start the run with --headless <harness>")
 				continue
 			}
-			spawn(in)
+			if key, ok := insKeys[in.Claim]; ok {
+				if !d.awaitWarm(proc, key) {
+					savePending(ins[i:])
+					return DriveGoing, d.Ctx.Err()
+				}
+			}
+			spawn(in, ins[i+1:], insKeys)
 		case InstructionRecovery:
 			v := *in.Recovery
 			choice, why := driveChoice(v)
@@ -331,29 +395,206 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 	return DriveGoing, nil
 }
 
-// stagger waits after the start of the first child whose prompt has the
-// shared part shared, when more children follow in this step: its siblings
-// then find the part cached. A part started within driveSharedWarm is
-// taken to be cached still.
-func (d *RunDriver) stagger(shared string, more bool) {
-	if shared == "" || d.Stagger <= 0 {
+type warmKind uint8
+
+const (
+	warmNone   warmKind = iota
+	warmShared          // #shared prompt prefix (system-file or inline SingleShot)
+	warmFork            // direct ForkFrom upstream session without a completed bridge
+)
+
+type warmKey struct {
+	Harness  string
+	Model    string
+	Effort   string
+	Writable bool
+	Kind     warmKind
+	ID       string // "sha256:..." digest or ForkOf parent session ID
+}
+
+type warmEntry struct {
+	harness string
+	stream  string
+	proc    HeadlessStartedData
+	at      time.Time
+	ready   bool
+}
+
+func warmKeyOf(res SpawnResult) (warmKey, bool) {
+	if res.Seed != "" {
+		return warmKey{}, false
+	}
+	var kind warmKind
+	var id string
+	switch {
+	case res.ForkOf != "":
+		kind, id = warmFork, res.ForkOf
+	case res.Shared != "":
+		kind, id = warmShared, res.Shared
+	case res.SharedPrefix != "":
+		kind, id = warmShared, res.SharedPrefix
+	default:
+		return warmKey{}, false
+	}
+	return warmKey{
+		Harness:  normalizeHarness(res.Harness),
+		Model:    res.Model,
+		Effort:   res.Effort,
+		Writable: res.Writable,
+		Kind:     kind,
+		ID:       id,
+	}, true
+}
+
+func hasWarmSibling(remaining []Instruction, keys map[string]warmKey, res SpawnResult) bool {
+	if len(remaining) == 0 || len(keys) == 0 {
+		return false
+	}
+	want, ok := warmKeyOf(res)
+	if !ok {
+		return false
+	}
+	for _, in := range remaining {
+		if in.Kind != InstructionAgent || in.Spawn == "" {
+			continue
+		}
+		if k, has := keys[in.Claim]; has && k == want {
+			return true
+		}
+	}
+	return false
+}
+
+// awaitWarm waits for an already-started unready warm child of key (from an
+// earlier cancelled Step or earlier singleton Step) before starting another
+// sibling of key. It returns false only when d.Ctx is cancelled while waiting.
+func (d *RunDriver) awaitWarm(p HeadlessProcess, key warmKey) bool {
+	if d.Ctx != nil && d.Ctx.Err() != nil {
+		return false
+	}
+	if d.Stagger <= 0 {
+		return true
+	}
+	prev, hasPrev := d.warm[key]
+	if !hasPrev || prev.ready || time.Since(prev.at) >= driveSharedWarm {
+		return true
+	}
+	responded, exited, ok := d.pollWarmEntry(p, prev)
+	if !ok {
+		return false
+	}
+	if exited && !responded {
+		// The prior warm-up child exited without emitting a response event,
+		// so it wrote nothing to cache; let the next sibling warm the group.
+		delete(d.warm, key)
+		return true
+	}
+	prev.ready = true
+	prev.at = time.Now()
+	d.warm[key] = prev
+	return true
+}
+
+func (d *RunDriver) pollWarmEntry(p HeadlessProcess, entry warmEntry) (responded, exited, ok bool) {
+	start := time.Now()
+	var waited time.Duration
+	for {
+		if d.Ctx != nil && d.Ctx.Err() != nil {
+			return false, false, false
+		}
+		if entry.stream != "" && harness.HeadlessProfileFor(entry.harness).ReadTailStream(entry.stream).HasResponse() {
+			return true, false, true
+		}
+		if p != nil && entry.proc.Status != "" {
+			if st := p.State(entry.proc); st == HeadlessExited || st == HeadlessDraining {
+				return false, true, true
+			}
+		}
+		elapsed := waited
+		if d.Sleep == nil {
+			if wall := time.Since(start); wall > elapsed {
+				elapsed = wall
+			}
+		}
+		rem := d.Stagger - elapsed
+		if rem <= 0 {
+			return false, false, true
+		}
+		step := min(driveWarmPoll, rem)
+		if !d.sleepStep(step) {
+			return false, false, false
+		}
+		waited += step
+	}
+}
+
+// warmUp holds sibling launches behind the first cold child of a shared
+// cacheable prefix or direct fork until that child emits its first streamed
+// response event or exits, bounded by d.Stagger. A prefix warmed within
+// driveSharedWarm is taken to be cached still.
+func (d *RunDriver) warmUp(p HeadlessProcess, res SpawnResult, hasSibling bool) {
+	if d.Stagger <= 0 {
 		return
 	}
-	if at, ok := d.warm[shared]; ok && time.Since(at) < driveSharedWarm {
+	key, ok := warmKeyOf(res)
+	if !ok {
+		return
+	}
+	if prev, hasPrev := d.warm[key]; hasPrev && prev.ready && time.Since(prev.at) < driveSharedWarm {
 		return
 	}
 	if d.warm == nil {
-		d.warm = map[string]time.Time{}
+		d.warm = map[warmKey]warmEntry{}
 	}
-	d.warm[shared] = time.Now()
-	if !more {
+	if !d.awaitWarm(p, key) {
 		return
 	}
+	if prev, hasPrev := d.warm[key]; hasPrev && prev.ready && time.Since(prev.at) < driveSharedWarm {
+		return
+	}
+	cur := warmEntry{
+		harness: res.Harness,
+		stream:  res.Stream,
+		proc: HeadlessStartedData{
+			Harness:    res.Harness,
+			Pid:        res.Pid,
+			Start:      res.Start,
+			Status:     res.Status,
+			Out:        res.Stream,
+			SingleShot: res.SingleShot,
+		},
+		at: time.Now(),
+	}
+	if !hasSibling {
+		d.warm[key] = cur
+		return
+	}
+	if _, _, ok := d.pollWarmEntry(p, cur); !ok {
+		d.warm[key] = cur
+		return
+	}
+	cur.ready = true
+	cur.at = time.Now()
+	d.warm[key] = cur
+}
+
+func (d *RunDriver) sleepStep(step time.Duration) bool {
 	if d.Sleep != nil {
-		d.Sleep(d.Stagger)
-		return
+		d.Sleep(step)
+		return d.Ctx == nil || d.Ctx.Err() == nil
 	}
-	time.Sleep(d.Stagger)
+	if d.Ctx != nil {
+		t := time.NewTimer(step)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			return d.Ctx.Err() == nil
+		case <-d.Ctx.Done():
+			return false
+		}
+	}
+	time.Sleep(step)
+	return true
 }
 
 // driveRun is the drive verb: a RunDriver stepped every --poll until the

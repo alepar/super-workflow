@@ -24,14 +24,22 @@ var PerCommandSandboxInit = []string{"bwrap", "codex-linux-sandbox", "codex"}
 
 // SpawnResult is what the spawn verb started.
 type SpawnResult struct {
-	Unit    string
-	Harness string
-	Pid     int
-	Session string // the session id the launch named, "" when the CLI picks its own
-	ErrLog  string
-	Shared  string // HeadlessStartedData.Shared
-	Seed    string // HeadlessStartedData.Seed
-	ForkOf  string // HeadlessStartedData.ForkOf
+	Unit         string
+	Harness      string
+	Pid          int
+	Start        uint64 // HeadlessStartedData.Start
+	Session      string // the session id the launch named, "" when the CLI picks its own
+	ErrLog       string
+	Stream       string // HeadlessStartedData.Out
+	Status       string // HeadlessStartedData.Status
+	SingleShot   bool   // HeadlessStartedData.SingleShot
+	Model        string // HeadlessStartedData.Model
+	Effort       string // HeadlessStartedData.Effort
+	Writable     bool   // dispatch Writable flag
+	Shared       string // HeadlessStartedData.Shared
+	SharedPrefix string // #shared content digest for any SingleShot non-forked launch
+	Seed         string // HeadlessStartedData.Seed
+	ForkOf       string // HeadlessStartedData.ForkOf
 }
 
 // HeadlessProcess starts and checks the processes of headless children.
@@ -417,6 +425,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		// rendered or written is left in the prompt, whose own rendering
 		// reports what is wrong with the template.
 		split := false
+		sharedPrefix := ""
 		var sharedData []sharedDataFile
 		canSplit := (!o.NoSystemFile && c.splitsPrompt(target)) || (fork != nil && len(o.Seeds) > 0)
 		if runDir := c.e.opts.RunDir; forkOf == "" && o.SingleShot && canSplit && runDir != nil && runDir(c.run) != "" {
@@ -424,6 +433,9 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			systemFile, started.Shared, sharedData, split, err = c.sharedPrompt(in, in.node(), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim), runDir(c.run), filepath.Join(runDir(c.run), "prompt", "shared"))
 			if err != nil {
 				systemFile, started.Shared, sharedData, split = "", "", nil, false
+			}
+			if split {
+				sharedPrefix = started.Shared
 			}
 			// A seed session that holds the part: the child is started
 			// as a copy of it, and is given the part by neither file
@@ -434,6 +446,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				want := HeadlessSeedData{Shared: started.Shared, Harness: target, Model: d.Model, Effort: d.Effort, Workspace: c.workspace(), Program: program, Home: home}
 				if seed, _ := c.st.seedOf(want); seed.OK && seed.Session != "" && slices.Contains(o.Seeds, seed.Session) {
 					systemFile, forkOf, started.Seed, forkBaseline = "", seed.Session, seed.Session, seed.CumulativeUsage
+					sharedPrefix = ""
 				}
 			}
 			if forkOf == "" && (o.NoSystemFile || !c.splitsPrompt(target)) {
@@ -441,7 +454,10 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			}
 		}
 		if o.NoUserTurn && systemFile == "" && forkOf == "" {
-			o.SingleShot, started.Shared, sharedData, forkedFromUpstream = false, "", nil, false
+			o.SingleShot, started.Shared, sharedPrefix, sharedData, forkedFromUpstream = false, "", "", nil, false
+		}
+		if o.SingleShot && forkOf == "" && sharedPrefix == "" && !c.st.started.PagedPrompts {
+			sharedPrefix, _ = c.sharedPromptDigest(in, in.node(), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim))
 		}
 		started.SingleShot = o.SingleShot
 		started.ForkOf = forkOf
@@ -516,10 +532,219 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			}
 			return c.spawnFailed(in, o, started, err)
 		}
-		res = SpawnResult{Unit: u.Name, Harness: target, Pid: pid, Session: session, ErrLog: errLog, Shared: started.Shared, Seed: started.Seed, ForkOf: started.ForkOf}
+		res = SpawnResult{
+			Unit:         u.Name,
+			Harness:      target,
+			Pid:          pid,
+			Start:        start,
+			Session:      session,
+			ErrLog:       errLog,
+			Stream:       outFile,
+			Status:       statusFile,
+			SingleShot:   started.SingleShot,
+			Model:        started.Model,
+			Effort:       started.Effort,
+			Writable:     d.Writable,
+			Shared:       started.Shared,
+			SharedPrefix: sharedPrefix,
+			Seed:         started.Seed,
+			ForkOf:       started.ForkOf,
+		}
 		return nil
 	})
 	return res, err
+}
+
+// previewWarmKeys resolves the cacheable warmKey (if any) that SpawnWith would
+// produce for each handed-out claim in claims under options o, without writing
+// files or mutating the run. Seeded or bridged launches (where SpawnWith sets
+// SpawnResult.Seed != "") and non-SingleShot brief fetches have no warmKey and
+// are omitted from the returned map.
+func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, environ []string, o SpawnOptions) map[string]warmKey {
+	if !o.SingleShot || len(claims) == 0 {
+		return nil
+	}
+	if defsHaveForkFrom(e.opts.Defs) {
+		var pendingUp map[string]bool
+		_ = e.withReadOnly(run, func(c *cycle) error {
+			if c.st.ended || c.st.paused || c.st.started.PagedPrompts {
+				return nil
+			}
+			for _, claim := range claims {
+				if claim == "" {
+					continue
+				}
+				in, u, ok := c.st.unitByName(c.unitByClaim(claim))
+				if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstChild(claim) {
+					continue
+				}
+				if upUnit := c.pendingForkUpstreamUnit(in); upUnit != "" {
+					if pendingUp == nil {
+						pendingUp = map[string]bool{}
+					}
+					pendingUp[upUnit] = true
+				}
+			}
+			return nil
+		})
+		if len(pendingUp) > 0 {
+			e.drainHeadlessUnits(run, pendingUp, headlessExitDrainBound, false)
+		}
+	}
+
+	type targetCtx struct {
+		ok      bool
+		program string
+		home    string
+		fork    *harness.HeadlessFork
+	}
+	var out map[string]warmKey
+	_ = e.withReadOnly(run, func(c *cycle) error {
+		if c.st.ended || c.st.paused || c.st.started.PagedPrompts {
+			return nil
+		}
+		if c.headless().problem() != nil {
+			return nil
+		}
+		dir := c.workspace()
+		if dir == "" {
+			dir = c.e.opts.StateRoot
+		}
+		runDirPath := ""
+		if c.e.opts.RunDir != nil {
+			runDirPath = c.e.opts.RunDir(c.run)
+		}
+		byTarget := map[string]*targetCtx{}
+		resolveTarget := func(target string, hl harness.Headless, parent, claim string) *targetCtx {
+			if tc, ok := byTarget[target]; ok {
+				return tc
+			}
+			tc := &targetCtx{}
+			byTarget[target] = tc
+			env := append(childEnv(environ, c.headless(), target, hl, ""), harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent, harness.ClaimVar+"="+claim)
+			verifiedVer, err := versionLaunch(c.headless(), target, hl, env, dir, c.e.opts.HeadlessProcess != nil)
+			if err != nil {
+				return tc
+			}
+			verified, err := subscriptionLaunch(c.headless(), target, hl, env, dir)
+			if err != nil {
+				return tc
+			}
+			if verified == "" {
+				verified = verifiedVer
+			}
+			tc.program = c.resolveHeadlessProgram(target, hl, env, verified)
+			tc.home = envValue(env, hl.HeadlessHome())
+			if fk := c.forks(target); fk != nil && c.forkSupportedForProgram(target, fk, tc.program, env, dir) {
+				tc.fork = fk
+			}
+			tc.ok = true
+			return tc
+		}
+
+		defer func() { c.commandHarness = "" }()
+		for _, claim := range claims {
+			if claim == "" {
+				continue
+			}
+			in, u, ok := c.st.unitByName(c.unitByClaim(claim))
+			if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || len(u.Offered) == 0 || u.Offered[len(u.Offered)-1] != claim {
+				continue
+			}
+			target := u.ChildHarness
+			hl := harness.HeadlessFor(target)
+			if hl == nil {
+				continue
+			}
+			d := c.dispatchForOffer(in, u, claim)
+			parent := u.HandSession
+			if parent == "" {
+				parent = "wf-" + claim
+			}
+			needForkCtx := effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0
+			var fork *harness.HeadlessFork
+			var program, home string
+			if needForkCtx {
+				tc := resolveTarget(target, hl, parent, claim)
+				if !tc.ok {
+					continue
+				}
+				fork, program, home = tc.fork, tc.program, tc.home
+			}
+
+			c.commandHarness = target
+			forkOf, seeded := "", false
+			if u.firstChild(claim) && fork != nil && (!d.Writable || fork.WritableFork) {
+				if up, ok := c.resolveForkUpstreamPreview(in); ok && up.matchesContext(target, c.workspace(), program, home) {
+					switch {
+					case d.Model == up.Model && d.Effort == up.Effort:
+						forkOf = up.Session
+					case fork.CrossModel:
+						wantBridge := HeadlessSeedData{
+							ForkOf:    up.Session,
+							Harness:   target,
+							Model:     d.Model,
+							Effort:    d.Effort,
+							Workspace: c.workspace(),
+							Program:   program,
+							Home:      home,
+						}
+						if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridge.Session != "" && slices.Contains(o.Seeds, bridge.Session) {
+							forkOf = bridge.Session
+							seeded = true
+						} else {
+							forkOf = up.Session
+						}
+					}
+				}
+			}
+			if seeded {
+				continue
+			}
+			if forkOf != "" {
+				if out == nil {
+					out = make(map[string]warmKey, len(claims))
+				}
+				out[claim] = warmKey{
+					Harness:  normalizeHarness(target),
+					Model:    d.Model,
+					Effort:   d.Effort,
+					Writable: d.Writable,
+					Kind:     warmFork,
+					ID:       forkOf,
+				}
+				continue
+			}
+
+			digest, hasShared := c.sharedPromptDigest(in, in.node(), fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim))
+			if !hasShared || digest == "" {
+				continue
+			}
+			if runDirPath != "" && fork != nil && !d.Writable && u.firstChild(claim) && len(o.Seeds) > 0 {
+				want := HeadlessSeedData{Shared: digest, Harness: target, Model: d.Model, Effort: d.Effort, Workspace: c.workspace(), Program: program, Home: home}
+				if seed, _ := c.st.seedOf(want); seed.OK && seed.Session != "" && slices.Contains(o.Seeds, seed.Session) {
+					continue
+				}
+			}
+			canSystemFile := !o.NoSystemFile && c.splitsPrompt(target) && runDirPath != ""
+			if o.NoUserTurn && !canSystemFile {
+				continue
+			}
+			if out == nil {
+				out = make(map[string]warmKey, len(claims))
+			}
+			out[claim] = warmKey{
+				Harness:  normalizeHarness(target),
+				Model:    d.Model,
+				Effort:   d.Effort,
+				Writable: d.Writable,
+				Kind:     warmShared,
+				ID:       digest,
+			}
+		}
+		return nil
+	})
+	return out
 }
 
 // singleShotPrompt is the whole prompt of the unit handed out with claim, as

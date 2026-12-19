@@ -83,7 +83,7 @@ func TestHeadlessArgvAsksForNativeProtections(t *testing.T) {
 	}
 	s.Model, s.Effort, s.Session = "fable", "high", "u-1"
 	got = strings.Join(harness.HeadlessFor("claude").HeadlessArgv(s), " ")
-	want = `claude -p --model fable --effort high --session-id u-1 --permission-mode dontAsk --add-dir /s --output-format stream-json --verbose --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**)`
+	want = `claude -p --model fable --effort high --session-id u-1 --permission-mode dontAsk --add-dir /s --output-format stream-json --verbose --include-partial-messages --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**)`
 	if got != want {
 		t.Errorf("claude argv\n got %s\nwant %s", got, want)
 	}
@@ -104,7 +104,7 @@ func TestHeadlessArgvAsksForNativeProtections(t *testing.T) {
 		t.Errorf("writable codex argv\n got %s\nwant %s", got, want)
 	}
 	got = strings.Join(harness.HeadlessFor("claude").HeadlessArgv(w), " ")
-	want = `claude -p --model fable --effort high --session-id u-1 --permission-mode auto --add-dir /s --output-format stream-json --verbose --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**) Write(//w/**) Edit(//w/**)`
+	want = `claude -p --model fable --effort high --session-id u-1 --permission-mode auto --add-dir /s --output-format stream-json --verbose --include-partial-messages --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**) Write(//w/**) Edit(//w/**)`
 	if got != want {
 		t.Errorf("writable claude argv\n got %s\nwant %s", got, want)
 	}
@@ -408,6 +408,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 			"/opt/bin/claude -p",
 			"--strict-mcp-config --mcp-config /etc/mcp.json",
 			"--disallowedTools WebFetch NotebookEdit --permission-mode dontAsk",
+			"--output-format stream-json --verbose --include-partial-messages --allowedTools",
 			"Edit(//s/**) Bash(git *) WebSearch",
 		} {
 			if !strings.Contains(got, want) {
@@ -415,7 +416,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 			}
 		}
 		// Seed launch keeps Bin, MCP policy, and DisallowedTools for cache prefix
-		// parity, but never grants ExtraAllowedTools.
+		// parity, but never grants ExtraAllowedTools or partial-message streaming.
 		seed := s
 		seed.Seed = true
 		gotSeed := strings.Join(cl.HeadlessArgv(seed), " ")
@@ -428,7 +429,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 				t.Errorf("claude seed argv lacks %q:\n%s", want, gotSeed)
 			}
 		}
-		for _, forbid := range []string{"Bash(git *)", "WebSearch"} {
+		for _, forbid := range []string{"Bash(git *)", "WebSearch", "--include-partial-messages"} {
 			if strings.Contains(gotSeed, forbid) {
 				t.Errorf("claude seed argv must not include ExtraAllowedTools %q:\n%s", forbid, gotSeed)
 			}

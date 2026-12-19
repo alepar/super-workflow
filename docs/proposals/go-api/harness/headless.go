@@ -616,7 +616,7 @@ func (claude) HeadlessArgv(s HeadlessSpawn) []string {
 			"--permission-mode", "dontAsk", "--add-dir", s.StateDir, "--output-format", "stream-json", "--verbose",
 			"--allowedTools", "Grep("+claudeSeedNowhere+")", "Glob("+claudeSeedNowhere+")")
 	}
-	argv = append(argv, "--permission-mode", mode, "--add-dir", s.StateDir, "--output-format", "stream-json", "--verbose", "--allowedTools")
+	argv = append(argv, "--permission-mode", mode, "--add-dir", s.StateDir, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--allowedTools")
 	if s.WF != "" {
 		argv = append(argv, "Bash("+s.WF+" *)")
 	}

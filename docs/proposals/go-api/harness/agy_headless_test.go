@@ -365,10 +365,11 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 		"normal SUCCESS turn with step 0 tool, deltas, result override and usage": {
 			lines: []string{agyInit, agyTool0Active, agyTool0DoneNull, agyMsg1DeltaA, agyMsg1DeltaB, agySuccess},
 			want: harness.HeadlessReading{
-				End:         harness.HeadlessEndTurn,
-				LastTool:    `run_command {"CommandLine":"go test ./..."}`,
-				LastMessage: "Final authoritative response. Done.",
-				Tokens:      200,
+				End:             harness.HeadlessEndTurn,
+				LastTool:        `run_command {"CommandLine":"go test ./..."}`,
+				LastMessage:     "Final authoritative response. Done.",
+				Tokens:          200,
+				ResponseStarted: true,
 				Usage: harness.Usage{
 					InputTokens:     150,
 					OutputTokens:    50,
@@ -384,11 +385,12 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 		"SUCCESS with single denied_actions entry maps to HeadlessEndError": {
 			lines: []string{agyInitObjModel, agyTool0Active, agyDeniedOne},
 			want: harness.HeadlessReading{
-				End:         harness.HeadlessEndError,
-				Detail:      "denied: write_file(/w/main.go)",
-				LastTool:    `run_command {"CommandLine":"go test ./..."}`,
-				LastMessage: "I could not write.",
-				Tokens:      105,
+				End:             harness.HeadlessEndError,
+				Detail:          "denied: write_file(/w/main.go)",
+				LastTool:        `run_command {"CommandLine":"go test ./..."}`,
+				LastMessage:     "I could not write.",
+				Tokens:          105,
+				ResponseStarted: true,
 				Usage: harness.Usage{
 					InputTokens:     80,
 					OutputTokens:    25,
@@ -403,17 +405,19 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 		"SUCCESS with multiple denied_actions formats count without strings.Join": {
 			lines: []string{agyInit, agyDeniedMany},
 			want: harness.HeadlessReading{
-				End:    harness.HeadlessEndError,
-				Detail: "denied: run_command (+2 more)",
+				End:             harness.HeadlessEndError,
+				Detail:          "denied: run_command (+2 more)",
+				ResponseStarted: true,
 			},
 		},
 		"ERROR result uses error text and preserves step usage": {
 			lines: []string{agyInit, agyMsg1DeltaA, agyMsg1DeltaB, agyErrMsg},
 			want: harness.HeadlessReading{
-				End:         harness.HeadlessEndError,
-				Detail:      "rate limit exceeded try later",
-				LastMessage: "Tests passed. All green.",
-				Tokens:      70,
+				End:             harness.HeadlessEndError,
+				Detail:          "rate limit exceeded try later",
+				LastMessage:     "Tests passed. All green.",
+				Tokens:          70,
+				ResponseStarted: true,
 				Usage: harness.Usage{
 					InputTokens:     50,
 					OutputTokens:    20,
@@ -429,15 +433,17 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 		"ERROR result falls back to finished_reason": {
 			lines: []string{agyInit, agyErrReasonOnly},
 			want: harness.HeadlessReading{
-				End:    harness.HeadlessEndError,
-				Detail: "print_timeout",
+				End:             harness.HeadlessEndError,
+				Detail:          "print_timeout",
+				ResponseStarted: true,
 			},
 		},
 		"unknown result status fails closed": {
 			lines: []string{agyInit, agyUnknownStatus},
 			want: harness.HeadlessReading{
-				End:    harness.HeadlessEndError,
-				Detail: "ABORTED",
+				End:             harness.HeadlessEndError,
+				Detail:          "ABORTED",
+				ResponseStarted: true,
 			},
 		},
 		"mid-turn crash deduplicates step_index usage across ACTIVE and DONE": {
@@ -451,10 +457,11 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 				`{"event":"step_update"`,
 			},
 			want: harness.HeadlessReading{
-				End:         harness.HeadlessEndNone,
-				LastTool:    "run_command",
-				LastMessage: "Tests passed. All green.",
-				Tokens:      200,
+				End:             harness.HeadlessEndNone,
+				LastTool:        "run_command",
+				LastMessage:     "Tests passed. All green.",
+				Tokens:          200,
+				ResponseStarted: true,
 				Usage: harness.Usage{
 					InputTokens:     150,
 					OutputTokens:    50,
@@ -476,11 +483,12 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 				t.Errorf("ReadStream:\n got %+v\nwant %+v", got, tc.want)
 			}
 			wantTail := harness.HeadlessReading{
-				End:         tc.want.End,
-				Detail:      tc.want.Detail,
-				ResetsAt:    tc.want.ResetsAt,
-				LastTool:    tc.want.LastTool,
-				LastMessage: tc.want.LastMessage,
+				End:             tc.want.End,
+				Detail:          tc.want.Detail,
+				ResetsAt:        tc.want.ResetsAt,
+				LastTool:        tc.want.LastTool,
+				LastMessage:     tc.want.LastMessage,
+				ResponseStarted: tc.want.ResponseStarted,
 			}
 			if gotTail := readTail(p); gotTail != wantTail {
 				t.Errorf("ReadTailStream:\n got %+v\nwant %+v", gotTail, wantTail)
@@ -522,7 +530,7 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 		}
 		p512K := build(120)
 		p4M := build(960)
-		wantTail := harness.HeadlessReading{LastTool: `run_command {"CommandLine":"go test ./..."}`}
+		wantTail := harness.HeadlessReading{LastTool: `run_command {"CommandLine":"go test ./..."}`, ResponseStarted: true}
 		if got := readTail(p4M); got != wantTail {
 			t.Fatalf("4MiB ReadTailStream = %+v, want %+v", got, wantTail)
 		}
@@ -542,6 +550,41 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 		// Ensure unused os import is kept clean if needed
 		if _, err := os.Stat(p4M); err != nil {
 			t.Fatal(err)
+		}
+	})
+
+	t.Run("ResponseStarted and HasResponse", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			raw  string
+			want bool
+		}{
+			{"empty", "", false},
+			{"init only", agyInit + "\n", false},
+			{"step_update nil payload", agyInit + "\n" + `{"event":"step_update"}` + "\n", false},
+			{"partial truncated step_update", agyInit + "\n" + `{"event":"step_update","step_update":{"step_type":"thinking"`, false},
+			{"step_update tool", agyInit + "\n" + agyTool0Active + "\n", true},
+			{"step_update tool empty name", agyInit + "\n" + `{"event":"step_update","step_update":{"step_index":0,"state":"ACTIVE","step_type":"tool"}}` + "\n", true},
+			{"step_update agent_response", agyInit + "\n" + agyMsg1DeltaA + "\n", true},
+			{"step_update thinking", agyInit + "\n" + `{"event":"step_update","step_update":{"step_index":0,"state":"ACTIVE","step_type":"thinking"}}` + "\n", true},
+			{"step_update thought", agyInit + "\n" + `{"event":"step_update","step_update":{"step_index":0,"state":"ACTIVE","step_type":"thought"}}` + "\n", true},
+			{"step_update unknown with text_delta", agyInit + "\n" + `{"event":"step_update","step_update":{"step_type":"other","text_delta":"hi"}}` + "\n", true},
+			{"step_update unknown with usage", agyInit + "\n" + `{"event":"step_update","step_update":{"step_type":"other","usage":{"input_tokens":10}}}` + "\n", true},
+			{"result nil payload", agyInit + "\n" + `{"event":"result"}` + "\n", false},
+			{"result event", agyInit + "\n" + agySuccess + "\n", true},
+		} {
+			p := filepath.Join(t.TempDir(), "agy.stdout")
+			if err := os.WriteFile(p, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			full := read(p)
+			tail := readTail(p)
+			if full.ResponseStarted != tc.want || full.HasResponse() != tc.want {
+				t.Errorf("%s (ReadStream): ResponseStarted=%v HasResponse=%v, want %v", tc.name, full.ResponseStarted, full.HasResponse(), tc.want)
+			}
+			if tail.ResponseStarted != tc.want || tail.HasResponse() != tc.want {
+				t.Errorf("%s (ReadTailStream): ResponseStarted=%v HasResponse=%v, want %v", tc.name, tail.ResponseStarted, tail.HasResponse(), tc.want)
+			}
 		}
 	})
 }

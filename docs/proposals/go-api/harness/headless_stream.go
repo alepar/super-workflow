@@ -59,6 +59,18 @@ type HeadlessReading struct {
 	// model_usage_since_last_result is absent) that includes parent lineage
 	// cost on forked sessions.
 	CumulativeCost bool
+	// ResponseStarted reports whether the stdout stream contains any event
+	// emitted by the model or API after prompt ingestion (e.g. an assistant
+	// message, thinking/tool step, or terminal result/error), indicating that
+	// any prompt cache write for the turn has been committed.
+	ResponseStarted bool
+}
+
+// HasResponse reports whether the stream shows the model has begun responding
+// or ended its turn. Falls back to LastTool/LastMessage/End for custom
+// HeadlessProfile readers that do not set ResponseStarted explicitly.
+func (r HeadlessReading) HasResponse() bool {
+	return r.ResponseStarted || r.LastTool != "" || r.LastMessage != "" || r.End != HeadlessEndNone
 }
 
 func decodeClaudeSinceLastCost(raw json.RawMessage) (present bool, usd float64, ok bool) {
@@ -125,6 +137,8 @@ func applyClaudeHeadlessContent(r *HeadlessReading, content []claudeHeadlessCont
 
 func applyClaudeHeadlessTail(r *HeadlessReading, limited *bool, resets *time.Time, e *claudeHeadlessTailFields) {
 	switch e.Type {
+	case "stream_event":
+		r.ResponseStarted = true
 	case "system":
 		if e.Subtype == "task_progress" && strings.TrimSpace(e.LastToolName) != "" {
 			r.LastTool = oneLineCut(strings.TrimSpace(e.LastToolName + " " + e.Description))
@@ -135,11 +149,13 @@ func applyClaudeHeadlessTail(r *HeadlessReading, limited *bool, resets *time.Tim
 			*resets = time.Unix(e.RateLimit.ResetsAt, 0).UTC()
 		}
 	case "error":
+		r.ResponseStarted = true
 		r.End = HeadlessEndError
 		if e.Error != nil && strings.TrimSpace(e.Error.Message) != "" {
 			r.Detail = oneLineCut(e.Error.Message)
 		}
 	case "result":
+		r.ResponseStarted = true
 		r.Detail = oneLineCut(strings.TrimSpace(e.Subtype + " " + e.TerminalReason))
 		if r.Detail == "" && len(e.Errors) > 0 {
 			r.Detail = oneLineCut(e.Errors[0])
@@ -176,6 +192,7 @@ func claudeHeadlessReadTail(stdout string) HeadlessReading {
 			return
 		}
 		if e.Type == "assistant" {
+			r.ResponseStarted = true
 			var msg struct {
 				Content []claudeHeadlessContent `json:"content"`
 			}
@@ -241,6 +258,7 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 		}
 		switch e.Type {
 		case "assistant":
+			r.ResponseStarted = true
 			var msg struct {
 				ID       string                  `json:"id"`
 				RawModel json.RawMessage         `json:"model"`
@@ -410,6 +428,7 @@ type codexHeadlessTailEvent struct {
 func applyCodexHeadlessTail(r *HeadlessReading, e *codexHeadlessTailEvent) {
 	switch e.Type {
 	case "item.started", "item.updated", "item.completed":
+		r.ResponseStarted = true
 		switch e.Item.Type {
 		case "agent_message", "reasoning":
 			if strings.TrimSpace(e.Item.Text) != "" {
@@ -451,10 +470,13 @@ func applyCodexHeadlessTail(r *HeadlessReading, e *codexHeadlessTailEvent) {
 	case "turn.started":
 		r.End, r.Detail = HeadlessEndNone, ""
 	case "turn.completed":
+		r.ResponseStarted = true
 		r.End, r.Detail = HeadlessEndTurn, ""
 	case "turn.failed":
+		r.ResponseStarted = true
 		r.End, r.Detail = HeadlessEndError, oneLineCut(e.Error.Message)
 	case "error":
+		r.ResponseStarted = true
 		r.End, r.Detail = HeadlessEndError, oneLineCut(e.Message)
 	}
 }

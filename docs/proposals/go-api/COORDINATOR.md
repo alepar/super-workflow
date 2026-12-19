@@ -615,10 +615,8 @@ on one thing only: the final event of the child's own event stream, parsed,
 says its CLI ended the turn normally. A reported limit, a failed turn, a
 stream that is missing, empty or cut short, a launch of your own
 (`--headless-cmd`) and every other recovery offer are left to a person. A
-spawn of a run that was stopped or has ended is refused. When a child's prompt has a shared part delivered apart (a template's
-`#shared` block, on a harness that takes system-prompt text), drive waits
-`--stagger` (default 4s, 0 for none) after starting the first such child
-before it starts the siblings in the same poll, so they find the part cached.
+spawn of a run that was stopped or has ended is refused. When a cold wave shares a cacheable prefix (a template's
+`#shared` block, whether delivered in a file apart or inline on stdin) or forks an upstream session directly (`ForkFrom` without a completed bridge) without a completed seed session, drive starts the first child and holds matching siblings until that child's stream emits its first response event or the child exits, capped at `--stagger` (default 5s, 0 for none), so siblings read the prefix from cache.
 Drive gives each child its prompt by the first of three ways its harness has:
 as a copy of a seed session that holds the shared part, with the shared part
 in a file apart, or whole on stdin. All three are on, and each is turned off by
@@ -678,7 +676,7 @@ and its recovery offer comes when they are gone. `--single-shot` works on Linux
 and macOS, where the supervisor can list the child's process group; on any
 other system `spawn --single-shot` is refused before it claims anything, and
 the same command without the flag starts the child. A claude child's stdout log is its event stream,
-one JSON object a line (`--output-format stream-json --verbose`).
+one JSON object a line (`--output-format stream-json --verbose --include-partial-messages`).
 
 At each segment's binding the engine checks every harness its definition can
 reach (a `harness_checked` record): the CLI is on PATH, `--version`, its own

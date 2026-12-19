@@ -236,6 +236,19 @@ func (c *cycle) resolveForkUpstream(in *instance) (forkUpstream, bool) {
 	if c == nil || c.headlessInert() {
 		return forkUpstream{}, false
 	}
+	return c.resolveForkUpstreamWith(in, true)
+}
+
+// resolveForkUpstreamPreview resolves in's effective ForkFrom upstream session
+// inside a read-only preview cycle without signalling any process.
+func (c *cycle) resolveForkUpstreamPreview(in *instance) (forkUpstream, bool) {
+	if c == nil || c.e == nil || c.e.recordedReplay {
+		return forkUpstream{}, false
+	}
+	return c.resolveForkUpstreamWith(in, false)
+}
+
+func (c *cycle) resolveForkUpstreamWith(in *instance, allowStop bool) (forkUpstream, bool) {
 	unitName, ok := forkUpstreamUnitName(c.st, in)
 	if !ok {
 		return forkUpstream{}, false
@@ -245,7 +258,13 @@ func (c *cycle) resolveForkUpstream(in *instance) (forkUpstream, bool) {
 		return forkUpstream{}, false
 	}
 	hs := *end.Headless
-	if pollRetiredHeadlessState(c.e.headlessProcess(), hs) != HeadlessExited {
+	var state HeadlessState
+	if allowStop {
+		state = pollRetiredHeadlessState(c.e.headlessProcess(), hs)
+	} else {
+		state = c.e.headlessProcess().State(hs)
+	}
+	if state != HeadlessExited {
 		return forkUpstream{}, false
 	}
 	var reading harness.HeadlessReading

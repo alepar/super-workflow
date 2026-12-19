@@ -34,30 +34,53 @@ type sharedDataFile struct {
 // prompt body supplies the per-run path. Every file is named by its
 // content, so siblings rendering the same part get the same bytes, and
 // none is rewritten while a child reads it.
-func (c *cycle) sharedPrompt(in *instance, n *node, target prompttmpl.Target, modelClass, root, dir string) (file, hash string, data []sharedDataFile, ok bool, err error) {
+// renderSharedPrompt evaluates and renders the static #shared text and parts
+// of in's prompt template in memory without writing any files. ok is false for
+// a prompt with no #shared block.
+func (c *cycle) renderSharedPrompt(in *instance, n *node, target prompttmpl.Target, modelClass string) (text string, parts []prompttmpl.SharedPart, ok bool, err error) {
 	k, isAgent := n.kind.(*agentKind)
 	if !isAgent || k.prompt.template == nil {
-		return "", "", nil, false, nil
+		return "", nil, false, nil
 	}
 	t, err := c.checkedTemplate(in, n)
 	if err != nil {
-		return "", "", nil, false, err
+		return "", nil, false, err
 	}
 	section, err := c.templateSection(in, k.prompt)
 	if err != nil {
-		return "", "", nil, false, err
+		return "", nil, false, err
 	}
 	program := t.programs[section]
 	if program == nil || !program.HasShared() {
-		return "", "", nil, false, nil
+		return "", nil, false, nil
 	}
 	sc := c.scopeWithModelClass(in, modelClass)
-	parts, err := program.RenderShared(func(name string) (json.RawMessage, bool, error) { return sc.templateInput(n, name) }, target)
+	parts, err = program.RenderShared(func(name string) (json.RawMessage, bool, error) { return sc.templateInput(n, name) }, target)
 	if err != nil {
-		return "", "", nil, false, err
+		return "", nil, false, err
 	}
-	text, _, err := renderSharedParts(n, parts)
+	text, _, err = renderSharedParts(n, parts)
 	if err != nil {
+		return "", nil, false, err
+	}
+	return text, parts, true, nil
+}
+
+// sharedPromptDigest returns the sha256 digest ("sha256:...") of in's #shared
+// prompt block without writing files to disk, or ("", false) when the template
+// has no #shared block or fails to render.
+func (c *cycle) sharedPromptDigest(in *instance, n *node, target prompttmpl.Target, modelClass string) (string, bool) {
+	text, _, ok, err := c.renderSharedPrompt(in, n, target, modelClass)
+	if err != nil || !ok {
+		return "", false
+	}
+	h := sha256.Sum256([]byte(text))
+	return "sha256:" + hex.EncodeToString(h[:]), true
+}
+
+func (c *cycle) sharedPrompt(in *instance, n *node, target prompttmpl.Target, modelClass, root, dir string) (file, hash string, data []sharedDataFile, ok bool, err error) {
+	text, parts, ok, err := c.renderSharedPrompt(in, n, target, modelClass)
+	if err != nil || !ok {
 		return "", "", nil, false, err
 	}
 	seen := map[sharedDataFile]bool{}

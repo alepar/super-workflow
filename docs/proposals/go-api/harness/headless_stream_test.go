@@ -51,29 +51,30 @@ func TestClaudeHeadlessRead(t *testing.T) {
 		want  harness.HeadlessReading
 	}{
 		"a turn that ended normally": {[]string{claudeInit, claudeTool, claudeAllowed, claudeText, claudeSuccess},
-			harness.HeadlessReading{End: harness.HeadlessEndTurn, Detail: "success completed", LastTool: `Bash {"command":"go test ./..."}`, LastMessage: "All done.", Session: "s"}},
+			harness.HeadlessReading{End: harness.HeadlessEndTurn, Detail: "success completed", LastTool: `Bash {"command":"go test ./..."}`, LastMessage: "All done.", Session: "s", ResponseStarted: true}},
 		"killed mid-turn: no final event": {[]string{claudeInit, claudeTool, claudeAllowed},
-			harness.HeadlessReading{LastTool: `Bash {"command":"go test ./..."}`, LastMessage: "I will run the tests.", Session: "s"}},
+			harness.HeadlessReading{LastTool: `Bash {"command":"go test ./..."}`, LastMessage: "I will run the tests.", Session: "s", ResponseStarted: true}},
 		"a failed turn": {[]string{claudeInit, claudeTool, claudeMaxTurns},
-			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "error_max_turns max_turns", LastTool: `Bash {"command":"go test ./..."}`, LastMessage: "I will run the tests.", Session: "s"}},
+			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "error_max_turns max_turns", LastTool: `Bash {"command":"go test ./..."}`, LastMessage: "I will run the tests.", Session: "s", ResponseStarted: true}},
 		"refused by the usage limit": {[]string{claudeInit, claudeRejected, claudeRefused},
-			harness.HeadlessReading{End: harness.HeadlessEndLimit, Detail: "success api_error", ResetsAt: resets, Session: "s"}},
+			harness.HeadlessReading{End: harness.HeadlessEndLimit, Detail: "success api_error", ResetsAt: resets, Session: "s", ResponseStarted: true}},
 		"a 429 with no limit event": {[]string{claudeInit, claudeHTTP429},
-			harness.HeadlessReading{End: harness.HeadlessEndLimit, Detail: "error_during_execution api_error", Session: "s"}},
+			harness.HeadlessReading{End: harness.HeadlessEndLimit, Detail: "error_during_execution api_error", Session: "s", ResponseStarted: true}},
 		"another API error under an allowed limit": {[]string{claudeInit, claudeAllowed, claudeHTTPError},
-			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "error_during_execution api_error", Session: "s"}},
+			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "error_during_execution api_error", Session: "s", ResponseStarted: true}},
 		"a limit that was lifted before the end": {[]string{claudeRejected, claudeAllowed, claudeSuccess},
-			harness.HeadlessReading{End: harness.HeadlessEndTurn, Detail: "success completed"}},
+			harness.HeadlessReading{End: harness.HeadlessEndTurn, Detail: "success completed", ResponseStarted: true}},
 		"lines that are not events": {[]string{"warning: something", `{"type":`, claudeSuccess},
-			harness.HeadlessReading{End: harness.HeadlessEndTurn, Detail: "success completed"}},
+			harness.HeadlessReading{End: harness.HeadlessEndTurn, Detail: "success completed", ResponseStarted: true}},
 		"result usage excludes cache reads and falls back to result text": {[]string{claudeInit, claudeTool, claudeWithUsage},
 			harness.HeadlessReading{
-				End:         harness.HeadlessEndTurn,
-				Detail:      "success completed",
-				LastTool:    `Bash {"command":"go test ./..."}`,
-				LastMessage: "I will run the tests.",
-				Tokens:      245,
-				Session:     "s",
+				End:             harness.HeadlessEndTurn,
+				Detail:          "success completed",
+				LastTool:        `Bash {"command":"go test ./..."}`,
+				LastMessage:     "I will run the tests.",
+				Tokens:          245,
+				Session:         "s",
+				ResponseStarted: true,
 				Usage: harness.Usage{
 					InputTokens:      120,
 					OutputTokens:     45,
@@ -87,11 +88,12 @@ func TestClaudeHeadlessRead(t *testing.T) {
 			}},
 		"result text fills empty last message": {[]string{claudeInit, claudeWithUsage},
 			harness.HeadlessReading{
-				End:         harness.HeadlessEndTurn,
-				Detail:      "success completed",
-				LastMessage: "Final summary.",
-				Tokens:      245,
-				Session:     "s",
+				End:             harness.HeadlessEndTurn,
+				Detail:          "success completed",
+				LastMessage:     "Final summary.",
+				Tokens:          245,
+				Session:         "s",
+				ResponseStarted: true,
 				Usage: harness.Usage{
 					InputTokens:      120,
 					OutputTokens:     45,
@@ -104,24 +106,25 @@ func TestClaudeHeadlessRead(t *testing.T) {
 				},
 			}},
 		"server_tool_use and task_progress": {[]string{claudeInit, claudeServerUse, claudeTaskProg},
-			harness.HeadlessReading{LastTool: "Grep searching tests", Session: "s"}},
+			harness.HeadlessReading{LastTool: "Grep searching tests", Session: "s", ResponseStarted: true}},
 		"server_tool_use alone": {[]string{claudeInit, claudeServerUse},
-			harness.HeadlessReading{LastTool: `web_search {"query":"go 1.26"}`, Session: "s"}},
+			harness.HeadlessReading{LastTool: `web_search {"query":"go 1.26"}`, Session: "s", ResponseStarted: true}},
 		"top-level error event": {[]string{claudeInit, claudeTopError},
-			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "overloaded_error", Session: "s"}},
+			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "overloaded_error", Session: "s", ResponseStarted: true}},
 		"result errors fallback": {[]string{claudeInit, claudeErrList},
-			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "budget exceeded", Session: "s"}},
+			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "budget exceeded", Session: "s", ResponseStarted: true}},
 	} {
 		p := stream(t, c.lines...)
 		if got := read(p); got != c.want {
 			t.Errorf("%s:\n got %+v\nwant %+v", name, got, c.want)
 		}
 		wantTail := harness.HeadlessReading{
-			End:         c.want.End,
-			Detail:      c.want.Detail,
-			ResetsAt:    c.want.ResetsAt,
-			LastTool:    c.want.LastTool,
-			LastMessage: c.want.LastMessage,
+			End:             c.want.End,
+			Detail:          c.want.Detail,
+			ResetsAt:        c.want.ResetsAt,
+			LastTool:        c.want.LastTool,
+			LastMessage:     c.want.LastMessage,
+			ResponseStarted: c.want.ResponseStarted,
 		}
 		if gotTail := readTail(p); gotTail != wantTail {
 			t.Errorf("%s (ReadTailStream):\n got %+v\nwant %+v", name, gotTail, wantTail)
@@ -164,11 +167,12 @@ func TestCodexHeadlessRead(t *testing.T) {
 	}{
 		"a turn that ended normally": {[]string{started, turn, cmd, msg, completed},
 			harness.HeadlessReading{
-				End:         harness.HeadlessEndTurn,
-				LastTool:    "bash -lc 'go test ./...'",
-				LastMessage: "Tests pass. Done.",
-				Tokens:      8,
-				Session:     "t",
+				End:             harness.HeadlessEndTurn,
+				LastTool:        "bash -lc 'go test ./...'",
+				LastMessage:     "Tests pass. Done.",
+				Tokens:          8,
+				Session:         "t",
+				ResponseStarted: true,
 				Usage: harness.Usage{
 					InputTokens:     6,
 					OutputTokens:    2,
@@ -180,11 +184,12 @@ func TestCodexHeadlessRead(t *testing.T) {
 			}},
 		"multiple turns accumulate usage": {[]string{started, turn, cmd, completed, turn, fileChg, msg, completed2},
 			harness.HeadlessReading{
-				End:         harness.HeadlessEndTurn,
-				LastTool:    "file_change update wf/engine.go",
-				LastMessage: "Tests pass. Done.",
-				Tokens:      103,
-				Session:     "t",
+				End:             harness.HeadlessEndTurn,
+				LastTool:        "file_change update wf/engine.go",
+				LastMessage:     "Tests pass. Done.",
+				Tokens:          103,
+				Session:         "t",
+				ResponseStarted: true,
 				Usage: harness.Usage{
 					InputTokens:     76,
 					OutputTokens:    27,
@@ -196,9 +201,10 @@ func TestCodexHeadlessRead(t *testing.T) {
 			}},
 		"cached exceeding input is clamped to zero": {[]string{started, turn, overCached},
 			harness.HeadlessReading{
-				End:     harness.HeadlessEndTurn,
-				Tokens:  7,
-				Session: "t",
+				End:             harness.HeadlessEndTurn,
+				Tokens:          7,
+				Session:         "t",
+				ResponseStarted: true,
 				Usage: harness.Usage{
 					InputTokens:     0,
 					OutputTokens:    7,
@@ -209,27 +215,28 @@ func TestCodexHeadlessRead(t *testing.T) {
 				},
 			}},
 		"web_search and reasoning items": {[]string{started, turn, webSearch, reasoning},
-			harness.HeadlessReading{LastTool: "web_search codex jsonl", LastMessage: "Checking edge cases.", Session: "t"}},
+			harness.HeadlessReading{LastTool: "web_search codex jsonl", LastMessage: "Checking edge cases.", Session: "t", ResponseStarted: true}},
 		"error item updates last message": {[]string{started, turn, itemErr},
-			harness.HeadlessReading{LastMessage: "tool timed out", Session: "t"}},
+			harness.HeadlessReading{LastMessage: "tool timed out", Session: "t", ResponseStarted: true}},
 		"killed mid-turn": {[]string{started, turn, cmd},
-			harness.HeadlessReading{LastTool: "bash -lc 'go test ./...'", Session: "t"}},
+			harness.HeadlessReading{LastTool: "bash -lc 'go test ./...'", Session: "t", ResponseStarted: true}},
 		"a failed turn": {[]string{started, turn, cmd, failed},
-			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "stream disconnected", LastTool: "bash -lc 'go test ./...'", Session: "t"}},
+			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "stream disconnected", LastTool: "bash -lc 'go test ./...'", Session: "t", ResponseStarted: true}},
 		// Codex types no limit: its message is for people, and stays one.
 		"an error event": {[]string{started, turn, errEvent},
-			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "usage limit reached", Session: "t"}},
+			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "usage limit reached", Session: "t", ResponseStarted: true}},
 	} {
 		p := stream(t, c.lines...)
 		if got := read(p); got != c.want {
 			t.Errorf("%s:\n got %+v\nwant %+v", name, got, c.want)
 		}
 		wantTail := harness.HeadlessReading{
-			End:         c.want.End,
-			Detail:      c.want.Detail,
-			ResetsAt:    c.want.ResetsAt,
-			LastTool:    c.want.LastTool,
-			LastMessage: c.want.LastMessage,
+			End:             c.want.End,
+			Detail:          c.want.Detail,
+			ResetsAt:        c.want.ResetsAt,
+			LastTool:        c.want.LastTool,
+			LastMessage:     c.want.LastMessage,
+			ResponseStarted: c.want.ResponseStarted,
 		}
 		if gotTail := readTail(p); gotTail != wantTail {
 			t.Errorf("%s (ReadTailStream):\n got %+v\nwant %+v", name, gotTail, wantTail)
@@ -250,12 +257,13 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 		p := stream(t, claudeInit, claudeTool, toolResult, claudeWithUsage)
 		got := harness.HeadlessProfileFor("claude").ReadStream(p)
 		want := harness.HeadlessReading{
-			End:         harness.HeadlessEndTurn,
-			Detail:      "success completed",
-			LastTool:    `Bash {"command":"go test ./..."}`,
-			LastMessage: "I will run the tests.",
-			Tokens:      245,
-			Session:     "s",
+			End:             harness.HeadlessEndTurn,
+			Detail:          "success completed",
+			LastTool:        `Bash {"command":"go test ./..."}`,
+			LastMessage:     "I will run the tests.",
+			Tokens:          245,
+			Session:         "s",
+			ResponseStarted: true,
 			Usage: harness.Usage{
 				InputTokens:      120,
 				OutputTokens:     45,
@@ -271,18 +279,20 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 			t.Fatalf("claude with >256KiB tool_result:\n got %+v\nwant %+v", got, want)
 		}
 		wantTail := harness.HeadlessReading{
-			End:         want.End,
-			Detail:      want.Detail,
-			LastTool:    want.LastTool,
-			LastMessage: want.LastMessage,
+			End:             want.End,
+			Detail:          want.Detail,
+			LastTool:        want.LastTool,
+			LastMessage:     want.LastMessage,
+			ResponseStarted: true,
 		}
 		if gotTail := harness.HeadlessProfileFor("claude").ReadTailStream(p); gotTail != wantTail {
 			t.Fatalf("claude ReadTailStream with >256KiB tool_result:\n got %+v\nwant %+v", gotTail, wantTail)
 		}
 		midTurn := stream(t, claudeInit, claudeTool, toolResult)
 		wantMidTail := harness.HeadlessReading{
-			LastTool:    want.LastTool,
-			LastMessage: want.LastMessage,
+			LastTool:        want.LastTool,
+			LastMessage:     want.LastMessage,
+			ResponseStarted: true,
 		}
 		if gotTail := harness.HeadlessProfileFor("claude").ReadTailStream(midTurn); gotTail != wantMidTail {
 			t.Fatalf("claude ReadTailStream mid-turn with >256KiB tool_result:\n got %+v\nwant %+v", gotTail, wantMidTail)
@@ -306,11 +316,12 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 		)
 		got := harness.HeadlessProfileFor("codex").ReadStream(p)
 		want := harness.HeadlessReading{
-			End:         harness.HeadlessEndTurn,
-			LastTool:    "cat big.log",
-			LastMessage: "Before huge output.",
-			Tokens:      45 + 75,
-			Session:     "t",
+			End:             harness.HeadlessEndTurn,
+			LastTool:        "cat big.log",
+			LastMessage:     "Before huge output.",
+			Tokens:          45 + 75,
+			Session:         "t",
+			ResponseStarted: true,
 			Usage: harness.Usage{
 				InputTokens:     100,
 				OutputTokens:    20,
@@ -324,9 +335,10 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 			t.Fatalf("codex with >256KiB output:\n got %+v\nwant %+v", got, want)
 		}
 		wantTail := harness.HeadlessReading{
-			End:         want.End,
-			LastTool:    want.LastTool,
-			LastMessage: want.LastMessage,
+			End:             want.End,
+			LastTool:        want.LastTool,
+			LastMessage:     want.LastMessage,
+			ResponseStarted: true,
 		}
 		if gotTail := harness.HeadlessProfileFor("codex").ReadTailStream(p); gotTail != wantTail {
 			t.Fatalf("codex ReadTailStream with >256KiB command_execution:\n got %+v\nwant %+v", gotTail, wantTail)
@@ -338,8 +350,9 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 			hugeCmd,
 		)
 		wantMidTail := harness.HeadlessReading{
-			LastTool:    want.LastTool,
-			LastMessage: want.LastMessage,
+			LastTool:        want.LastTool,
+			LastMessage:     want.LastMessage,
+			ResponseStarted: true,
 		}
 		if gotTail := harness.HeadlessProfileFor("codex").ReadTailStream(midTurn); gotTail != wantMidTail {
 			t.Fatalf("codex ReadTailStream mid-turn with >256KiB command_execution:\n got %+v\nwant %+v", gotTail, wantMidTail)
@@ -426,10 +439,11 @@ func TestClaudeHeadlessUsageAndCostR1R2(t *testing.T) {
 		)
 		got := read(p)
 		want := harness.HeadlessReading{
-			End:         harness.HeadlessEndNone,
-			LastTool:    `Bash {"command":"go test"}`,
-			LastMessage: "Running tests.",
-			Tokens:      250,
+			End:             harness.HeadlessEndNone,
+			LastTool:        `Bash {"command":"go test"}`,
+			LastMessage:     "Running tests.",
+			Tokens:          250,
+			ResponseStarted: true,
 			Usage: harness.Usage{
 				InputTokens:      160,
 				OutputTokens:     40,
@@ -484,9 +498,10 @@ func TestCodexHeadlessUsageAndHugeMidTurnR2(t *testing.T) {
 		)
 		got := read(p)
 		want := harness.HeadlessReading{
-			End:     harness.HeadlessEndTurn,
-			Tokens:  500,
-			Session: "t1",
+			End:             harness.HeadlessEndTurn,
+			Tokens:          500,
+			Session:         "t1",
+			ResponseStarted: true,
 			Usage: harness.Usage{
 				InputTokens:      350,
 				OutputTokens:     150,
@@ -518,11 +533,12 @@ func TestCodexHeadlessUsageAndHugeMidTurnR2(t *testing.T) {
 		)
 		got := read(p)
 		want := harness.HeadlessReading{
-			End:         harness.HeadlessEndNone,
-			LastTool:    "cat huge.log",
-			LastMessage: "Still working on turn 2.",
-			Tokens:      180,
-			Session:     "t2",
+			End:             harness.HeadlessEndNone,
+			LastTool:        "cat huge.log",
+			LastMessage:     "Still working on turn 2.",
+			Tokens:          180,
+			Session:         "t2",
+			ResponseStarted: true,
 			Usage: harness.Usage{
 				InputTokens:      150,
 				OutputTokens:     30,
@@ -569,7 +585,8 @@ func TestHeadlessReadTailStreamWindowAndBoundedAllocs(t *testing.T) {
 
 		gotTail := prof.ReadTailStream(p4M)
 		wantTail := harness.HeadlessReading{
-			LastTool: `Bash {"command":"go test ./..."}`,
+			LastTool:        `Bash {"command":"go test ./..."}`,
+			ResponseStarted: true,
 		}
 		if gotTail != wantTail {
 			t.Fatalf("claude ReadTailStream on 4MiB tool-only tail:\n got %+v\nwant %+v", gotTail, wantTail)
@@ -624,7 +641,8 @@ func TestHeadlessReadTailStreamWindowAndBoundedAllocs(t *testing.T) {
 
 		gotTail := prof.ReadTailStream(p4M)
 		wantTail := harness.HeadlessReading{
-			LastTool: "go vet ./...",
+			LastTool:        "go vet ./...",
+			ResponseStarted: true,
 		}
 		if gotTail != wantTail {
 			t.Fatalf("codex ReadTailStream on 4MiB tool-only tail:\n got %+v\nwant %+v", gotTail, wantTail)
@@ -835,4 +853,164 @@ func TestCodexSeedAndBridgeVerification(t *testing.T) {
 	if fork.SeedOK(trunc) {
 		t.Error("truncated trailing line without newline was accepted by codexSeedOK")
 	}
+}
+
+func TestHeadlessReadingResponseStartedAndHasResponse(t *testing.T) {
+	t.Parallel()
+
+	// Custom HeadlessProfile fallback via HasResponse().
+	if (harness.HeadlessReading{}).HasResponse() {
+		t.Fatal("zero HeadlessReading reported HasResponse")
+	}
+	for _, custom := range []harness.HeadlessReading{
+		{ResponseStarted: true},
+		{LastMessage: "hi"},
+		{LastTool: "ls"},
+		{End: harness.HeadlessEndTurn},
+		{End: harness.HeadlessEndError},
+	} {
+		if !custom.HasResponse() {
+			t.Errorf("custom HeadlessReading %+v: HasResponse() = false, want true", custom)
+		}
+	}
+
+	writeRaw := func(t *testing.T, raw string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "raw.stdout")
+		if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("claude", func(t *testing.T) {
+		prof := harness.HeadlessProfileFor("claude")
+		for _, tc := range []struct {
+			name string
+			raw  string
+			want bool
+			has  bool
+		}{
+			{"empty", "", false, false},
+			{"init only", claudeInit + "\n", false, false},
+			{"init and hook events", claudeInit + "\n" + `{"type":"system","subtype":"hook_started"}` + "\n" + `{"type":"system","subtype":"hook_response","exit_code":0}` + "\n", false, false},
+			{"init and user", claudeInit + "\n" + `{"type":"user","message":{"role":"user","content":"hi"}}` + "\n", false, false},
+			{"init and rate_limit_event", claudeInit + "\n" + claudeAllowed + "\n", false, false},
+			{"init and partial truncated assistant json", claudeInit + "\n" + `{"type":"assistant","message":{"content":[`, false, false},
+			{"task_progress sets LastTool without ResponseStarted", claudeInit + "\n" + claudeTaskProg + "\n", false, true},
+			{"assistant thinking-only", claudeInit + "\n" + `{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"}]}}` + "\n", true, true},
+			{"assistant empty content", claudeInit + "\n" + `{"type":"assistant","message":{"role":"assistant","content":[]}}` + "\n", true, true},
+			{"stream_event", claudeInit + "\n" + `{"type":"stream_event","event":{"type":"message_start"}}` + "\n", true, true},
+			{"assistant text", claudeInit + "\n" + claudeText + "\n", true, true},
+			{"result event", claudeInit + "\n" + claudeSuccess + "\n", true, true},
+			{"error event", claudeInit + "\n" + claudeTopError + "\n", true, true},
+		} {
+			p := writeRaw(t, tc.raw)
+			full := prof.ReadStream(p)
+			tail := prof.ReadTailStream(p)
+			if full.ResponseStarted != tc.want || full.HasResponse() != tc.has {
+				t.Errorf("%s (ReadStream): ResponseStarted=%v HasResponse=%v, want (%v, %v)", tc.name, full.ResponseStarted, full.HasResponse(), tc.want, tc.has)
+			}
+			if tail.ResponseStarted != tc.want || tail.HasResponse() != tc.has {
+				t.Errorf("%s (ReadTailStream): ResponseStarted=%v HasResponse=%v, want (%v, %v)", tc.name, tail.ResponseStarted, tail.HasResponse(), tc.want, tc.has)
+			}
+		}
+
+		// Interleaved --include-partial-messages stream_event chunks (carrying
+		// message_start and message_delta usage) must set ResponseStarted on the
+		// initial message_start without double-counting tokens/cost or altering
+		// End/LastTool/LastMessage on completed or mid-turn killed streams.
+		partialChunks := []string{
+			`{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":40,"cache_creation_input_tokens":10,"cache_read_input_tokens":8000,"output_tokens":1}}}}`,
+			`{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}`,
+			`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}}`,
+			`{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}`,
+			`{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Done."}}}`,
+			`{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":25}}}`,
+			`{"type":"stream_event","event":{"type":"message_stop"}}`,
+		}
+		pCompleted := stream(t, append(append([]string{
+			`{"type":"system","subtype":"init","session_id":"s-part","model":"claude-sonnet-4-6"}`,
+		}, partialChunks...),
+			`{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":40,"cache_creation_input_tokens":10,"cache_read_input_tokens":8000,"output_tokens":25},"content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}},{"type":"text","text":"Done."}]}}`,
+			`{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","total_cost_usd":0.05,"usage":{"input_tokens":40,"cache_creation_input_tokens":10,"cache_read_input_tokens":8000,"output_tokens":25},"model_usage_since_last_result":{"claude-sonnet-4-6":{"costUSD":0.05}}}`,
+		)...)
+		gotCompleted := prof.ReadStream(pCompleted)
+		wantCompleted := harness.HeadlessReading{
+			End:             harness.HeadlessEndTurn,
+			Detail:          "success completed",
+			LastTool:        `Bash {"command":"ls"}`,
+			LastMessage:     "Done.",
+			Tokens:          75,
+			Session:         "s-part",
+			ResponseStarted: true,
+			Usage: harness.Usage{
+				InputTokens:      40,
+				OutputTokens:     25,
+				CacheReadTokens:  8000,
+				CacheWriteTokens: 10,
+				TotalTokens:      75,
+				CostUSD:          0.05,
+				CostReported:     true,
+				Model:            "claude-sonnet-4-6",
+				Harness:          "claude",
+			},
+		}
+		if gotCompleted != wantCompleted {
+			t.Fatalf("claude ReadStream with partial stream_event chunks:\n got %+v\nwant %+v", gotCompleted, wantCompleted)
+		}
+		gotCompletedTail := prof.ReadTailStream(pCompleted)
+		wantCompletedTail := harness.HeadlessReading{
+			End:             wantCompleted.End,
+			Detail:          wantCompleted.Detail,
+			LastTool:        wantCompleted.LastTool,
+			LastMessage:     wantCompleted.LastMessage,
+			ResponseStarted: true,
+		}
+		if gotCompletedTail != wantCompletedTail {
+			t.Fatalf("claude ReadTailStream with partial stream_event chunks:\n got %+v\nwant %+v", gotCompletedTail, wantCompletedTail)
+		}
+
+		// Mid-turn killed stream after turn 1 assistant + turn 2 partial chunks:
+		// folds only deduplicated assistant usage (no double count, End == None).
+		pMid := stream(t, append([]string{
+			`{"type":"system","subtype":"init","session_id":"s-mid","model":"claude-sonnet-4-6"}`,
+			`{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":40,"cache_creation_input_tokens":10,"cache_read_input_tokens":8000,"output_tokens":25},"content":[{"type":"text","text":"Step 1."}]}}`,
+		}, partialChunks...)...)
+		gotMid := prof.ReadStream(pMid)
+		if gotMid.End != harness.HeadlessEndNone || !gotMid.ResponseStarted || gotMid.Tokens != 75 || gotMid.Usage.TotalTokens != 75 || gotMid.LastMessage != "Step 1." {
+			t.Fatalf("claude mid-turn ReadStream with partial stream_event chunks = %+v", gotMid)
+		}
+	})
+
+	t.Run("codex", func(t *testing.T) {
+		prof := harness.HeadlessProfileFor("codex")
+		const started = `{"type":"thread.started","thread_id":"t"}`
+		const turn = `{"type":"turn.started"}`
+		for _, tc := range []struct {
+			name string
+			raw  string
+			want bool
+		}{
+			{"empty", "", false},
+			{"thread.started + turn.started only", started + "\n" + turn + "\n", false},
+			{"partial truncated item.started line", started + "\n" + turn + "\n" + `{"type":"item.started","item":{"type":"reasoning"`, false},
+			{"item.started reasoning empty text", started + "\n" + turn + "\n" + `{"type":"item.started","item":{"id":"i0","type":"reasoning","text":""}}` + "\n", true},
+			{"item.updated", started + "\n" + turn + "\n" + `{"type":"item.updated","item":{"id":"i0","type":"reasoning","text":"..."}}` + "\n", true},
+			{"item.completed", started + "\n" + turn + "\n" + `{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"ok"}}` + "\n", true},
+			{"turn.completed", started + "\n" + turn + "\n" + `{"type":"turn.completed"}` + "\n", true},
+			{"turn.failed", started + "\n" + turn + "\n" + `{"type":"turn.failed","error":{"message":"err"}}` + "\n", true},
+			{"error", started + "\n" + turn + "\n" + `{"type":"error","message":"err"}` + "\n", true},
+		} {
+			p := writeRaw(t, tc.raw)
+			full := prof.ReadStream(p)
+			tail := prof.ReadTailStream(p)
+			if full.ResponseStarted != tc.want || full.HasResponse() != tc.want {
+				t.Errorf("%s (ReadStream): ResponseStarted=%v HasResponse=%v, want %v", tc.name, full.ResponseStarted, full.HasResponse(), tc.want)
+			}
+			if tail.ResponseStarted != tc.want || tail.HasResponse() != tc.want {
+				t.Errorf("%s (ReadTailStream): ResponseStarted=%v HasResponse=%v, want %v", tc.name, tail.ResponseStarted, tail.HasResponse(), tc.want)
+			}
+		}
+	})
 }

@@ -372,6 +372,14 @@ func applyAgyHeadlessTail(r *HeadlessReading, st *agyTailState, e *agyStreamEven
 			return
 		}
 		switch su.StepType {
+		case "agent_response", "tool", "thinking", "thought":
+			r.ResponseStarted = true
+		default:
+			if su.TextDelta != "" || su.Usage != nil {
+				r.ResponseStarted = true
+			}
+		}
+		switch su.StepType {
 		case "tool":
 			var infoName string
 			var rawParams json.RawMessage
@@ -417,6 +425,7 @@ func applyAgyHeadlessTail(r *HeadlessReading, st *agyTailState, e *agyStreamEven
 		if res == nil {
 			return
 		}
+		r.ResponseStarted = true
 		if strings.TrimSpace(res.Response) != "" {
 			r.LastMessage = oneLineCut(res.Response)
 		}
