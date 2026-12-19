@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.18.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.18.0`. GitHub installs use `plugin-v0.18.0`.
+
+### What changed
+
+- Headless usage records include first-turn input and cache tokens and flag comparable mid-session cache drops above 5,000 tokens. The usage report includes per-unit metrics and warnings.
+- Same-model forks are checked against the parent context when comparable telemetry is available. A confirmed miss disables additional seeding and forking for the affected harness, executable and model in the run, using the existing full-prompt fallback.
+- Codex multi-call aggregates and invalid cumulative samples are excluded from parity decisions when evidence is insufficient.
+
+### Upgrading
+
+- The SQLite fold cache schema is rebuilt automatically to store the new usage fields.
+
 ## v0.17.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
