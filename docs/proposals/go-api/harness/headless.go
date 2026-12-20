@@ -132,6 +132,11 @@ type HeadlessSpawn struct {
 	// Profile selects a named CLI configuration profile where supported
 	// (Codex's -p / --profile).
 	Profile string
+	// Ephemeral, when set on a non-seed, non-resumed forked launch whose own
+	// session will not be forked downstream, tells CLIs that need it (Codex's
+	// --ephemeral) not to persist a rollout file so they preserve the parent
+	// session's prompt_cache_key. Ignored on fresh, Seed, and ResumeOf launches.
+	Ephemeral bool
 }
 
 // HeadlessFork is how a CLI starts sibling children as copies of one seed,
@@ -170,6 +175,13 @@ type HeadlessFork struct {
 	// Checked before launching a forked child or cross-model bridge so a missing
 	// parent session falls back to a fresh launch (FORKED=false).
 	SessionExists func(env Env, workspace, sessionID string) bool
+	// EphemeralLeafForks reports whether the engine should mark leaf forked
+	// launches (forked children that are neither downstream ForkFrom targets
+	// nor retry-forkable) with HeadlessSpawn.Ephemeral by default so the CLI
+	// preserves the parent's prompt-cache routing key (Codex's --ephemeral).
+	// Harnesses whose persisted forks already preserve the parent's prompt
+	// cache (Claude) leave this false so leaf forks remain resumable.
+	EphemeralLeafForks bool
 }
 
 // HeadlessResume describes how a headless CLI resumes an existing session
@@ -188,11 +200,12 @@ type HeadlessResume struct {
 	// reported CostUSD (when HeadlessReading.CumulativeCost is true) includes
 	// cost accumulated by earlier invocations of the same session.
 	CumulativeResumeCost bool
-	// EphemeralUnresumable is retained strictly for backward-compatible
-	// recovery of historical pre-v0.30 journals whose HeadlessStartedData.Ephemeral
-	// was recorded as true: harnesses where that flag persisted no session state
-	// on disk (Codex's --ephemeral) cannot resume those historical launches,
-	// whereas harnesses that ignored it (Claude) still can.
+	// EphemeralUnresumable reports whether a launch started with
+	// HeadlessSpawn.Ephemeral (including current ephemeral leaf forks via
+	// HeadlessFork.EphemeralLeafForks and historical journals where
+	// HeadlessStartedData.Ephemeral is true) persisted no session state on
+	// disk and therefore cannot be resumed in place (Codex's --ephemeral).
+	// Harnesses that ignore Ephemeral (Claude) leave this false.
 	EphemeralUnresumable bool
 }
 
@@ -338,6 +351,7 @@ var headlessProfiles = map[string]HeadlessProfile{
 			CumulativeForkTokens: true,
 			CumulativeForkCost:   false,
 			SessionExists:        codexSessionExists,
+			EphemeralLeafForks:   true,
 		},
 		Resume: &HeadlessResume{
 			ProbeArgs:              []string{"exec", "resume", "--help"},
@@ -592,6 +606,9 @@ func (codex) HeadlessArgv(s HeadlessSpawn) []string {
 		}
 		if s.Effort != "" {
 			argv = append(argv, "-c", "model_reasoning_effort="+s.Effort)
+		}
+		if !s.Seed && s.Ephemeral {
+			argv = append(argv, "--ephemeral")
 		}
 		return append(argv, "--json", s.ForkOf, "-")
 	}

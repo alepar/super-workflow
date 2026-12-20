@@ -933,7 +933,7 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 			t.Fatalf("attempt 2 stdin missing FORKED=true or continuation note:\n%s", proc.stdins[1])
 		}
 
-		// Attempt 2 also fails verifier -> Attempt 3 forks cx-att-2 at effort=high WITHOUT --ephemeral.
+		// Attempt 2 also fails verifier -> Attempt 3 forks cx-att-2 at effort=high WITH --ephemeral (final attempt, no SendBack/Reject!).
 		if res, err := e.Done(run, "escWork#2", wf.Submission{Output: json.RawMessage(`{"answer":"bad2","pass":false}`)}); err != nil || res.Class != wf.Refused {
 			t.Fatalf("attempt 2 Done = %+v, %v", res, err)
 		}
@@ -941,8 +941,8 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 			t.Fatalf("attempt 3 Step = %v, %v", st, err)
 		}
 		argv3 := proc.argvs[2]
-		if !slices.Contains(argv3, "fork") || !slices.Contains(argv3, "cx-att-2") || !slices.Contains(argv3, "model_reasoning_effort=high") || slices.Contains(argv3, "--ephemeral") {
-			t.Fatalf("attempt 3 argv = %q, want fork cx-att-2 at high WITHOUT --ephemeral", argv3)
+		if !slices.Contains(argv3, "fork") || !slices.Contains(argv3, "cx-att-2") || !slices.Contains(argv3, "model_reasoning_effort=high") || !slices.Contains(argv3, "--ephemeral") {
+			t.Fatalf("attempt 3 argv = %q, want fork cx-att-2 at high WITH --ephemeral", argv3)
 		}
 
 		if _, err := e.Done(run, "escWork#3", wf.Submission{Output: json.RawMessage(`{"answer":"good","pass":true}`)}); err != nil {
@@ -1045,12 +1045,12 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// 3. Work visit 2 forks t-work-v1 (NOT t-scout!) at escalated effort=high WITHOUT --ephemeral.
+		// 3. Work visit 2 forks t-work-v1 (NOT t-scout!) at escalated effort=high, WITH --ephemeral (SendBack 1/1 is now spent!).
 		if _, err := drv.Step(e); err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Contains(proc.argvs[2], "t-work-v1") || slices.Contains(proc.argvs[2], "t-scout") || !slices.Contains(proc.argvs[2], "model_reasoning_effort=high") || slices.Contains(proc.argvs[2], "--ephemeral") {
-			t.Fatalf("work visit 2 argv = %q, want fork t-work-v1 at high WITHOUT --ephemeral", proc.argvs[2])
+		if !slices.Contains(proc.argvs[2], "t-work-v1") || slices.Contains(proc.argvs[2], "t-scout") || !slices.Contains(proc.argvs[2], "model_reasoning_effort=high") || !slices.Contains(proc.argvs[2], "--ephemeral") {
+			t.Fatalf("work visit 2 argv = %q, want fork t-work-v1 at high WITH --ephemeral", proc.argvs[2])
 		}
 		if !strings.Contains(proc.stdins[2], "This turn resumes a forked copy of your prior session") {
 			t.Fatalf("work visit 2 stdin missing continuation preamble:\n%s", proc.stdins[2])

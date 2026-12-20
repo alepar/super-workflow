@@ -100,8 +100,10 @@ func (e *Engine) enrichHeadlessReading(harnessName, homeDir, sessionID string, e
 
 func (c *cycle) readEnrichedHeadlessStream(hs HeadlessStartedData, fallbackSession string) harness.HeadlessReading {
 	r := readHeadlessStream(hs.Harness, hs.Out)
-	sid := cmp.Or(hs.Session, fallbackSession, r.Session)
-	c.e.enrichHeadlessReading(hs.Harness, hs.Home, sid, nil, &r)
+	if !hs.Ephemeral {
+		sid := cmp.Or(hs.Session, fallbackSession, r.Session)
+		c.e.enrichHeadlessReading(hs.Harness, hs.Home, sid, nil, &r)
+	}
 	return r
 }
 

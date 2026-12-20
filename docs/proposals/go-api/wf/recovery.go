@@ -283,8 +283,9 @@ func (c *cycle) resumableHeadlessSession(u *unit, hs *HeadlessStartedData, r har
 	if prof.Resume == nil {
 		return ""
 	}
-	// New launches never set Ephemeral; this guards only historical pre-v0.30
-	// journals from harnesses whose ephemeral flag persisted no session state.
+	// Launches started with Ephemeral on harnesses whose ephemeral flag
+	// persists no session state on disk (Codex's --ephemeral, including
+	// historical journals) cannot be resumed in place.
 	if hs.Ephemeral && prof.Resume.EphemeralUnresumable {
 		return ""
 	}

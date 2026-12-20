@@ -90,6 +90,11 @@ type HeadlessConfig struct {
 	// SkipMCPCheck disables the automatic init-event MCP server connection
 	// health check for headless children of this run.
 	SkipMCPCheck bool `json:",omitempty"`
+	// PersistLeafForks disables automatic ephemeral mode on leaf forked launches
+	// for harnesses whose HeadlessFork.EphemeralLeafForks is true (Codex),
+	// persisting leaf rollouts for post-run debugging, per-call rollout telemetry,
+	// and in-place resume at the cost of Call-1 prompt_cache_key preservation.
+	PersistLeafForks bool `json:",omitempty"`
 }
 
 // problem is what makes cfg unusable, nil when nothing does. A nil cfg has
@@ -193,6 +198,10 @@ func (cfg *HeadlessConfig) bin(h string) string {
 		return ""
 	}
 	return cfg.Bins[h]
+}
+
+func (cfg *HeadlessConfig) persistLeafForks() bool {
+	return cfg != nil && cfg.PersistLeafForks
 }
 
 // applySpawn fills base with the run's additive launch controls for harness h

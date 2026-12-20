@@ -137,7 +137,7 @@ func TestForkParityRolloverAndAggregateTelemetryUnchecked(t *testing.T) {
 		t.Fatalf("single-call child after aggregated parent: delta=%+v raw=%+v, want exact LastTurnContextTokens=6100", deltaFromAggParent, rawFromAggParent)
 	}
 
-	// 4. Multi-call aggregated child turn 1 cannot confirm first-request cache reuse -> parity unchecked.
+	// 4. Multi-call aggregated child turn 1 with cumulative cacheRead >= parentCtx/2 cannot confirm first-request cache reuse -> parity unchecked.
 	aggChild := harness.HeadlessReading{
 		LastTurnAggregated: true,
 		Usage: harness.Usage{
@@ -159,6 +159,45 @@ func TestForkParityRolloverAndAggregateTelemetryUnchecked(t *testing.T) {
 	}
 	if status, _ := evalForkCacheParity("parent", false, &base, deltaAggChild); status != ForkCacheUnchecked {
 		t.Fatalf("aggregated child turn 1 produced parity %q, want unchecked", status)
+	}
+
+	// 5. Ephemeral multi-call aggregated child turn 1 against exact parent (!baseline.LastTurnAggregated)
+	// whose cumulative FirstTurnCacheReadTokens * 2 < parentCtx (200 * 2 < 13000) mathematically
+	// proves call_1_cached * 2 < parentCtx -> ForkCacheMiss, parentCtx.
+	aggMissChild := harness.HeadlessReading{
+		LastTurnAggregated: true,
+		Usage: harness.Usage{
+			Harness:                  "codex",
+			Model:                    "test-model",
+			InputTokens:              18000,
+			CacheReadTokens:          8200,
+			TotalTokens:              18200,
+			FirstTurnInputTokens:     18000,
+			FirstTurnCacheReadTokens: 8200,
+			FirstTurnAggregated:      true,
+			LastTurnContextTokens:    18000,
+			LastTurnAggregated:       true,
+		},
+	}
+	deltaAggMiss, _, ok := normalizeForkedHeadlessUsage(aggMissChild, "codex", "test-model", "parent", &base)
+	if !ok {
+		t.Fatal("aggMissChild must be reportable")
+	}
+	if deltaAggMiss.FirstTurnCacheReadTokens != 200 || !deltaAggMiss.FirstTurnAggregated {
+		t.Fatalf("deltaAggMiss = %+v, want FirstTurnCacheReadTokens=200 FirstTurnAggregated=true", deltaAggMiss)
+	}
+	if status, ctx := evalForkCacheParity("parent", false, &base, deltaAggMiss); status != ForkCacheMiss || ctx != 13000 {
+		t.Fatalf("aggregated upper-bound miss produced (%q, %d), want (miss, 13000)", status, ctx)
+	}
+
+	// 6. Aggregated parent (baseline.LastTurnAggregated == true) with aggregated child and small
+	// FirstTurnCacheReadTokens cannot bound parent context -> remains ForkCacheUnchecked, 0.
+	deltaAggBoth, _, ok := normalizeForkedHeadlessUsage(aggMissChild, "codex", "test-model", "parent", &aggParent)
+	if !ok {
+		t.Fatal("aggMissChild from aggParent must be reportable")
+	}
+	if status, ctx := evalForkCacheParity("parent", false, &aggParent, deltaAggBoth); status != ForkCacheUnchecked || ctx != 0 {
+		t.Fatalf("aggregated parent + aggregated child produced (%q, %d), want (unchecked, 0)", status, ctx)
 	}
 }
 

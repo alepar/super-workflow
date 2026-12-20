@@ -1225,56 +1225,107 @@ func TestHeadlessResumeGracefulFallbacks(t *testing.T) {
 		}
 	})
 
-	t.Run("codex forked leaf launch omits --ephemeral and offers Resume", func(t *testing.T) {
-		d := wf.New("hr-fb-ephem")
-		scout := wf.NewAgent[hrScout, hrOut](d)
-		work := wf.NewAgent[hrWork, hrOut](d)
-		done := wf.NewTerminal[hrDone](d, wf.Success)
-		stop := wf.NewTerminal[hrStop](d, wf.Stopped)
-		d.OnFailure(wf.Blocked, stop)
-		d.OnFailure(wf.Unavailable, stop)
-		scout.Spec(wf.PromptText("scout"), wf.Retry[hrScout](wf.Const(1), scout.To(stop, "x")))
-		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
-		scout.Then(scout.To(work, "next"))
-		work.Spec(wf.PromptText("leaf"), wf.Retry[hrWork](wf.Const(1), work.To(stop, "x")))
-		work.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
-		work.Then(work.To(done, "done"))
+	t.Run("codex --ephemeral forked leaf launch omits Resume while PersistLeafForks and Claude leaves offer Resume", func(t *testing.T) {
+		runLeafCase := func(t *testing.T, name, childHarness, coordHarness string, persist bool) ([]string, *wf.RecoveryView) {
+			t.Helper()
+			d := wf.New("hr-fb-ephem-" + name)
+			scout := wf.NewAgent[hrScout, hrOut](d)
+			work := wf.NewAgent[hrWork, hrOut](d)
+			done := wf.NewTerminal[hrDone](d, wf.Success)
+			stop := wf.NewTerminal[hrStop](d, wf.Stopped)
+			d.OnFailure(wf.Blocked, stop)
+			d.OnFailure(wf.Unavailable, stop)
+			scout.Spec(wf.PromptText("scout"), wf.Retry[hrScout](wf.Const(1), scout.To(stop, "x")))
+			scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed(childHarness)))
+			scout.Then(scout.To(work, "next"))
+			work.Spec(wf.PromptText("leaf"), wf.Retry[hrWork](wf.Const(1), work.To(stop, "x")))
+			work.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed(childHarness)), wf.ForkFrom(scout))
+			work.Then(work.To(done, "done"))
 
-		state, ws, bin := t.TempDir(), t.TempDir(), makeHRStubBins(t, true)
-		proc := newHRProc()
-		proc.onStart = func(idx, _ int, _ []string, _ []string, _, stdout, _, _ string) error {
-			_ = os.WriteFile(stdout, []byte(codexTurnStream(fmt.Sprintf("tid-ep-%d", idx), 500, 0, 50)), 0o600)
-			return nil
+			state, ws, bin := t.TempDir(), t.TempDir(), makeHRStubBins(t, true)
+			proc := newHRProc()
+			proc.onStart = func(idx, _ int, _ []string, _ []string, _, stdout, _, _ string) error {
+				if childHarness == "codex" {
+					_ = os.WriteFile(stdout, []byte(codexTurnStream(fmt.Sprintf("tid-ep-%d", idx), 500, 0, 50)), 0o600)
+				} else {
+					_ = os.WriteFile(stdout, []byte(claudeTotalCostStream(fmt.Sprintf("sid-ep-%d", idx), "claude-opus-4-6", 500, 0, 0, 50, 0.05, true, true)), 0o600)
+				}
+				return nil
+			}
+			var hlCfg *wf.HeadlessConfig
+			if persist {
+				hlCfg = &wf.HeadlessConfig{PersistLeafForks: true}
+			}
+			e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+				Defs:            []*wf.Def{d},
+				RunID:           wf.RunID("r-ephem-" + name),
+				StateRoot:       state,
+				Workspace:       ws,
+				Harness:         coordHarness,
+				Headless:        hlCfg,
+				NoForkRetries:   true,
+				HeadlessProcess: proc,
+				HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+					return wf.HarnessCheckedData{Available: true}
+				},
+				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+			}).(*wf.Engine)
+			wf.SkipForkSessionVerify(e)
+			run, err := e.Run(d, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			co := wf.Coordinator{Harness: coordHarness, Session: "c1"}
+			env := []string{"PATH=" + bin}
+			ins, err := e.HandOutAs(run, 1, co)
+			if err != nil || len(ins) != 1 {
+				t.Fatalf("scout HandOutAs = %+v, %v", ins, err)
+			}
+			if _, err := e.SpawnWith(run, ins[0].Claim, co, env, wf.SpawnOptions{SingleShot: true}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.Done(run, "hrScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+				t.Fatal(err)
+			}
+			insW, err := e.HandOutAs(run, 1, co)
+			if err != nil || len(insW) != 1 {
+				t.Fatalf("work HandOutAs = %+v, %v", insW, err)
+			}
+			if _, err := e.SpawnWith(run, insW[0].Claim, co, env, wf.SpawnOptions{SingleShot: true}); err != nil {
+				t.Fatal(err)
+			}
+			recW, err := e.HandOutAs(run, 1, co)
+			if err != nil || len(recW) != 1 || recW[0].Recovery == nil {
+				t.Fatalf("work recovery HandOutAs = %+v, %v", recW, err)
+			}
+			return proc.argvs[1], recW[0].Recovery
 		}
-		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
-			Defs:            []*wf.Def{d},
-			RunID:           "r-ephem",
-			StateRoot:       state,
-			Workspace:       ws,
-			Harness:         "claude",
-			NoForkRetries:   true,
-			HeadlessProcess: proc,
-			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
-				return wf.HarnessCheckedData{Available: true}
-			},
-			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
-		}).(*wf.Engine)
-		wf.SkipForkSessionVerify(e)
-		run, _ := e.Run(d, nil, nil)
-		co := wf.Coordinator{Harness: "claude", Session: "c1"}
-		env := []string{"PATH=" + bin}
-		ins, _ := e.HandOutAs(run, 1, co)
-		_, _ = e.SpawnWith(run, ins[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
-		_, _ = e.Done(run, "hrScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)})
 
-		insW, _ := e.HandOutAs(run, 1, co)
-		_, _ = e.SpawnWith(run, insW[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
-		if slices.Contains(proc.argvs[1], "--ephemeral") {
-			t.Fatalf("leaf Codex fork must NOT pass --ephemeral, got %v", proc.argvs[1])
+		// 1. Default Codex leaf fork: passes --ephemeral and omits Resume.
+		cxDefaultArgv, cxDefaultRec := runLeafCase(t, "cx-default", "codex", "claude", false)
+		if !slices.Contains(cxDefaultArgv, "--ephemeral") {
+			t.Fatalf("default Codex leaf fork must pass --ephemeral, got %v", cxDefaultArgv)
 		}
-		recW, _ := e.HandOutAs(run, 1, co)
-		if len(recW) != 1 || recW[0].Recovery == nil || recW[0].Recovery.Resume == "" || recW[0].Recovery.ResumeSession != "tid-ep-2" {
-			t.Fatalf("leaf Codex fork must offer resume (persisted rollout): %+v", recW)
+		if cxDefaultRec.Resume != "" || cxDefaultRec.ResumeSession != "" {
+			t.Fatalf("ephemeral Codex leaf fork must NOT offer resume: %+v", cxDefaultRec)
+		}
+
+		// 2. Codex leaf fork with PersistLeafForks: omits --ephemeral and offers Resume.
+		cxPersistArgv, cxPersistRec := runLeafCase(t, "cx-persist", "codex", "claude", true)
+		if slices.Contains(cxPersistArgv, "--ephemeral") {
+			t.Fatalf("PersistLeafForks Codex leaf fork must omit --ephemeral, got %v", cxPersistArgv)
+		}
+		if cxPersistRec.Resume == "" || cxPersistRec.ResumeSession != "tid-ep-2" {
+			t.Fatalf("PersistLeafForks Codex leaf fork must offer resume for tid-ep-2: %+v", cxPersistRec)
+		}
+
+		// 3. Default Claude leaf fork: omits --ephemeral and offers Resume.
+		clDefaultArgv, clDefaultRec := runLeafCase(t, "cl-default", "claude", "codex", false)
+		if slices.Contains(clDefaultArgv, "--ephemeral") {
+			t.Fatalf("Claude leaf fork must omit --ephemeral, got %v", clDefaultArgv)
+		}
+		if clDefaultRec.Resume == "" || clDefaultRec.ResumeSession == "" {
+			t.Fatalf("Claude leaf fork must offer resume: %+v", clDefaultRec)
 		}
 	})
 
@@ -2095,6 +2146,7 @@ func TestCodexResumedMultiCallRolloutNoDoubleCountedCacheDrops(t *testing.T) {
 		StateRoot:       state,
 		Workspace:       ws,
 		Harness:         "claude",
+		Headless:        &wf.HeadlessConfig{PersistLeafForks: true},
 		HeadlessProcess: proc,
 		HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
 			return wf.HarnessCheckedData{Available: true}

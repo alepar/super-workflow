@@ -199,6 +199,7 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		f.headless.Profile = v
 		return nil
 	})
+	fs.BoolVar(&f.headless.PersistLeafForks, "headless-persist-leaf-forks", false, "persist session files for leaf forked headless children where the harness defaults to ephemeral leaf forks (e.g. Codex), trading Call-1 cache-key preservation for rollout debugging and resume")
 	fs.Func("headless-cmd", "harness=JSON-argv: the launch of that harness's headless children in place of its default; placeholders "+strings.Join(headlessPlaceholders, " "), func(v string) error {
 		h, argv, err := ParseHeadlessCmd(v)
 		if err != nil {
@@ -217,7 +218,7 @@ func (cfg HeadlessConfig) orNil() *HeadlessConfig {
 	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.Bins) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 &&
 		!cfg.SubscriptionOnly && cfg.All == "" && cfg.HandleEnv == "" &&
 		!cfg.NoMCP && cfg.MCPConfig == "" && len(cfg.ExtraAllowedTools) == 0 && len(cfg.DisallowedTools) == 0 &&
-		len(cfg.RoleTools) == 0 && !cfg.SkipMCPCheck &&
+		len(cfg.RoleTools) == 0 && !cfg.SkipMCPCheck && !cfg.PersistLeafForks &&
 		cfg.Sandbox == "" && cfg.Profile == "" {
 		return nil
 	}

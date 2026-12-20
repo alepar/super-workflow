@@ -556,7 +556,7 @@ FULL-STANDALONE-CONTEXT for {{item}}.
 		t.Fatal(err)
 	}
 
-	// Step 3: Map[3] same-model ForkFrom(Scout) — zero seeds/bridges, all 3 leaf children fork thread-scout WITHOUT --ephemeral!
+	// Step 3: Map[3] same-model ForkFrom(Scout) — zero seeds/bridges, all 3 leaf children fork thread-scout WITH --ephemeral!
 	drvOut.Reset()
 	if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
 		t.Fatalf("Map Step = %v, %v", st, err)
@@ -566,8 +566,8 @@ FULL-STANDALONE-CONTEXT for {{item}}.
 	}
 	for i := 2; i < 5; i++ {
 		argv, stdin := proc.argvs[i], proc.stdins[i]
-		if !slices.Contains(argv, "fork") || !slices.Contains(argv, "thread-scout") || slices.Contains(argv, "--ephemeral") {
-			t.Fatalf("leaf child %d argv = %q, want fork thread-scout without --ephemeral", i, argv)
+		if !slices.Contains(argv, "fork") || !slices.Contains(argv, "thread-scout") || !slices.Contains(argv, "--ephemeral") {
+			t.Fatalf("leaf child %d argv = %q, want fork thread-scout with --ephemeral", i, argv)
 		}
 		if !strings.Contains(stdin, "FORKED-DELTA-CONTEXT") || strings.Contains(stdin, "FULL-STANDALONE-CONTEXT") {
 			t.Fatalf("leaf child %d stdin did not render FORKED=true:\n%s", i, stdin)
@@ -587,6 +587,12 @@ FULL-STANDALONE-CONTEXT for {{item}}.
 		if err := json.Unmarshal(record.Data, &launch); err != nil {
 			t.Fatal(err)
 		}
+		if launch.Name == "ffPreScout#1" || launch.Name == "ffScout#1" {
+			if launch.Ephemeral {
+				t.Fatalf("non-leaf launch %s unexpectedly recorded Ephemeral=true: %+v", launch.Name, launch)
+			}
+			continue
+		}
 		if launch.Name != "ffMap/lane-a/ffReview#1" {
 			continue
 		}
@@ -602,8 +608,8 @@ FULL-STANDALONE-CONTEXT for {{item}}.
 	if pendingFork == nil || pendingFork.ForkOf != startedFork.ForkOf || pendingFork.ForkBaseline == nil || *pendingFork.ForkBaseline != *startedFork.ForkBaseline {
 		t.Fatalf("pre-launch reservation lost fork accounting: pending=%+v started=%+v", pendingFork, startedFork)
 	}
-	if startedFork.Ephemeral || pendingFork.Ephemeral {
-		t.Fatalf("new launches must never set Ephemeral: pending=%+v started=%+v", pendingFork, startedFork)
+	if !startedFork.Ephemeral || !pendingFork.Ephemeral {
+		t.Fatalf("Codex leaf fork must record Ephemeral=true on pending and started: pending=%+v started=%+v", pendingFork, startedFork)
 	}
 	var forkedFetchHash, forkedClaim string
 	for _, r := range recs {
@@ -631,6 +637,238 @@ FULL-STANDALONE-CONTEXT for {{item}}.
 	if forkedFetchHash != nonForkedFetch.PromptHash {
 		t.Fatalf("PromptHash drift: forked single-shot=%q vs non-forked=%q", forkedFetchHash, nonForkedFetch.PromptHash)
 	}
+
+	// Subtest A: PersistLeafForks: true disables automatic --ephemeral on Codex leaf children.
+	t.Run("persist_leaf_forks_opt_in", func(t *testing.T) {
+		pState, pWs := t.TempDir(), t.TempDir()
+		pProc := newFFProc()
+		pProc.onStart = func(idx, _ int, _ []string, out string) {
+			tid := threads[idx-1]
+			_ = os.WriteFile(out, []byte(codexTurnStream(tid, int64(100*idx), 0, int64(10*idx))), 0o600)
+		}
+		pe := wf.NewEngine(wf.FileJournal(pState), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{def},
+			RunID:           "r-same-persist",
+			StateRoot:       pState,
+			Workspace:       pWs,
+			Harness:         "claude",
+			Headless:        &wf.HeadlessConfig{PersistLeafForks: true},
+			HeadlessProcess: pProc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(pState, "runs", string(r)) },
+		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(pe)
+		pRun, err := pe.Run(def, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pDrv := &wf.RunDriver{
+			Run:         pRun,
+			Coordinator: wf.Coordinator{Harness: "claude", Session: "coord-p"},
+			Environ:     []string{"PATH=" + bin, "CODEX_HOME=/home/cx"},
+			SingleShot:  true,
+			ForkMin:     wf.DefaultForkMin,
+			Out:         &bytes.Buffer{},
+		}
+		if _, err := pDrv.Step(pe); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pe.Done(pRun, "ffPreScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"pre"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pDrv.Step(pe); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pe.Done(pRun, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"scout"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pDrv.Step(pe); err != nil {
+			t.Fatal(err)
+		}
+		for i := 2; i < 5; i++ {
+			argv := pProc.argvs[i]
+			if !slices.Contains(argv, "fork") || !slices.Contains(argv, "thread-scout") || slices.Contains(argv, "--ephemeral") {
+				t.Fatalf("PersistLeafForks leaf child %d argv = %q, want fork thread-scout without --ephemeral", i, argv)
+			}
+		}
+		pRecs, err := wf.ReadJournal(pState, pRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range pRecs {
+			if r.Kind != wf.JournalHeadlessStarted {
+				continue
+			}
+			var hs wf.HeadlessStartedData
+			if err := json.Unmarshal(r.Data, &hs); err != nil {
+				t.Fatal(err)
+			}
+			if hs.Ephemeral {
+				t.Fatalf("PersistLeafForks=true recorded Ephemeral=true on %s: %+v", hs.Name, hs)
+			}
+		}
+	})
+
+	// Subtest B: Claude leaf fork never sets Ephemeral or emits --ephemeral even without PersistLeafForks.
+	t.Run("claude_leaf_fork_never_ephemeral", func(t *testing.T) {
+		clDef := wf.New("ff-claude-leaf")
+		clScout := wf.NewAgent[ffScout, ffOut](clDef)
+		clLeaf := wf.NewAgent[ffReview, ffOut](clDef)
+		clDone := wf.NewTerminal[ffDone](clDef, wf.Success)
+		clStop := wf.NewTerminal[ffStop](clDef, wf.Stopped)
+		clDef.OnFailure(wf.Blocked, clStop)
+		clDef.OnFailure(wf.Unavailable, clStop)
+		clScout.Spec(wf.PromptText("claude scout"), wf.Retry[ffScout](wf.Const(1), clScout.To(clStop, "x")))
+		clScout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("claude")))
+		clScout.Then(clScout.To(clLeaf, "next"))
+		clLeaf.Spec(wf.PromptText("claude leaf"), wf.Retry[ffReview](wf.Const(1), clLeaf.To(clStop, "x")))
+		clLeaf.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("claude")), wf.ForkFrom(clScout))
+		clLeaf.Then(clLeaf.To(clDone, "done"))
+
+		cState, cWs := t.TempDir(), t.TempDir()
+		cProc := newFFProc()
+		cProc.onStart = func(_ int, _ int, argv []string, out string) {
+			sid := argAfter(argv, "--session-id")
+			_ = os.WriteFile(out, []byte(claudeAgentTurnStream(sid, "claude-opus-4-6", 500, 0, 0, 50)), 0o600)
+		}
+		ce := wf.NewEngine(wf.FileJournal(cState), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{clDef},
+			RunID:           "r-cl-leaf",
+			StateRoot:       cState,
+			Workspace:       cWs,
+			Harness:         "codex",
+			HeadlessProcess: cProc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(cState, "runs", string(r)) },
+		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(ce)
+		cRun, err := ce.Run(clDef, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cDrv := &wf.RunDriver{
+			Run:         cRun,
+			Coordinator: wf.Coordinator{Harness: "codex", Session: "cx-coord"},
+			Environ:     []string{"PATH=" + bin},
+			SingleShot:  true,
+			Out:         &bytes.Buffer{},
+		}
+		if _, err := cDrv.Step(ce); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ce.Done(cRun, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cDrv.Step(ce); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(cProc.argvs[1], "--fork-session") || slices.Contains(cProc.argvs[1], "--ephemeral") {
+			t.Fatalf("claude leaf argv = %q, want --fork-session without --ephemeral", cProc.argvs[1])
+		}
+		cRecs, err := wf.ReadJournal(cState, cRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range cRecs {
+			if r.Kind != wf.JournalHeadlessStarted {
+				continue
+			}
+			var hs wf.HeadlessStartedData
+			if err := json.Unmarshal(r.Data, &hs); err != nil {
+				t.Fatal(err)
+			}
+			if hs.Ephemeral {
+				t.Fatalf("Claude leaf fork must record Ephemeral=false: %+v", hs)
+			}
+		}
+	})
+
+	// Subtest C: Codex fork reachable by auto-Reject (canReceiveAutoReject) omits --ephemeral
+	// while return budget remains, and enables --ephemeral once that return budget is spent.
+	t.Run("codex_auto_reject_persists_until_return_budget_spent", func(t *testing.T) {
+		type rjCheck struct{ wf.State }
+		rjDef := wf.New("ff-cx-autoreject")
+		rjDef.Returns(wf.Const(1))
+		rjScout := wf.NewAgent[ffScout, ffOut](rjDef)
+		rjWork := wf.NewAgent[ffReview, ffOut](rjDef)
+		rjVerify := wf.NewCompute[rjCheck, string](rjDef, func(c wf.Ctx) (string, error) {
+			if wf.OutputOf(c, rjWork).Summary == "bad" {
+				return "", wf.Reject("bad summary")
+			}
+			return "ok", nil
+		})
+		rjDone := wf.NewTerminal[ffDone](rjDef, wf.Success)
+		rjStop := wf.NewTerminal[ffStop](rjDef, wf.Stopped)
+		rjDef.OnFailure(wf.Blocked, rjStop)
+		rjDef.OnFailure(wf.Unavailable, rjStop)
+		rjScout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), rjScout.To(rjStop, "x")))
+		rjScout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+		rjScout.Then(rjScout.To(rjWork, "next"))
+		wf.MaxVisits(wf.Const(3), rjWork.To(rjStop, "visits").Ends(wf.Stopped, "visits"))
+		rjWork.Spec(wf.PromptText("work"), wf.Retry[ffReview](wf.Const(1), rjWork.To(rjStop, "x")))
+		rjWork.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(rjScout))
+		rjWork.Then(rjWork.To(rjVerify, "check"))
+		rjVerify.Retry(wf.Retry[rjCheck](wf.Const(1), rjVerify.To(rjStop, "unverified").Ends(wf.Stopped, "unverified")))
+		rjVerify.Then(rjVerify.To(rjDone, "done"))
+
+		rState, rWs := t.TempDir(), t.TempDir()
+		rProc := newFFProc()
+		rThreads := []string{"t-rj-scout", "t-rj-w1", "t-rj-w2"}
+		rProc.onStart = func(idx, _ int, _ []string, out string) {
+			_ = os.WriteFile(out, []byte(codexTurnStream(rThreads[idx-1], int64(200*idx), 0, 20)), 0o600)
+		}
+		re := wf.NewEngine(wf.FileJournal(rState), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{rjDef},
+			RunID:           "r-cx-autoreject",
+			StateRoot:       rState,
+			Workspace:       rWs,
+			Harness:         "claude",
+			HeadlessProcess: rProc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(rState, "runs", string(r)) },
+		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(re)
+		rRun, err := re.Run(rjDef, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rDrv := &wf.RunDriver{
+			Run:         rRun,
+			Coordinator: wf.Coordinator{Harness: "claude", Session: "coord-rj"},
+			Environ:     []string{"PATH=" + bin},
+			SingleShot:  true,
+			Out:         &bytes.Buffer{},
+		}
+		if _, err := rDrv.Step(re); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := re.Done(rRun, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		// Visit 1 of rjWork: downstream rjVerify can raise wf.Reject (0 < 1 return spent) -> omits --ephemeral!
+		if _, err := rDrv.Step(re); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(rProc.argvs[1], "t-rj-scout") || slices.Contains(rProc.argvs[1], "--ephemeral") {
+			t.Fatalf("visit 1 argv = %q, want fork t-rj-scout WITHOUT --ephemeral", rProc.argvs[1])
+		}
+		if _, err := re.Done(rRun, "ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"bad"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		// Visit 2 of rjWork (after auto-Reject spent 1/1 return budget): forks t-rj-w1 WITH --ephemeral!
+		if _, err := rDrv.Step(re); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(rProc.argvs[2], "t-rj-w1") || !slices.Contains(rProc.argvs[2], "--ephemeral") {
+			t.Fatalf("visit 2 argv = %q, want fork t-rj-w1 WITH --ephemeral", rProc.argvs[2])
+		}
+	})
 }
 
 func TestForkFromCrossModelBridgeDirectBelowMinAndRetryFallback(t *testing.T) {
@@ -793,7 +1031,8 @@ func TestForkFromCrossModelBridgeDirectBelowMinAndRetryFallback(t *testing.T) {
 						t.Fatalf("claude child %d did not fork bridge %s: %q", i, bridgeSession, proc.argvs[i])
 					}
 				} else {
-					// Codex forked children never pass --ephemeral so rollouts persist for resume and telemetry.
+					// rev declares Retry(Const(2)), so attempt 1 omits --ephemeral to keep
+					// its rollout available if a submitted refusal triggers retry-forking.
 					if !slices.Contains(proc.argvs[i], bridgeSession) || slices.Contains(proc.argvs[i], "--ephemeral") {
 						t.Fatalf("codex child %d did not fork bridge %s without --ephemeral: %q", i, bridgeSession, proc.argvs[i])
 					}
@@ -2867,12 +3106,13 @@ func TestCodexMultiCallRolloutEnrichmentForkParity(t *testing.T) {
 				})
 				_ = os.WriteFile(out, []byte(codexMultiCallToolStream("tid-mc-miss", 54913+73909, 36000+36000, 420+300)), 0o600)
 			default:
-				// Multi-call forked Reviewer "norollout": write a lagging rollout (only Call 1 flushed while stdout
-				// completed 40000 input / 500 cached / 100 out) -> must fall back to ForkCacheUnchecked untouched!
+				// Multi-call forked Reviewer "norollout": write a lagging rollout (only Call 1 flushed with 100 cached,
+				// while stdout completed 40000 input / 20000 cached >= 15456.5) -> lagging rollout must be ignored so
+				// parity falls back to ForkCacheUnchecked rather than a false miss from Call 1's partial rollout!
 				writeSyntheticCodexRollout(t, childCodexHome, "tid-mc-norollout", "gpt-6.2-astra", parentBase, [][3]int64{
 					{15000, 100, 40},
 				})
-				_ = os.WriteFile(out, []byte(codexMultiCallToolStream("tid-mc-norollout", 54913+40000, 36000+500, 420+100)), 0o600)
+				_ = os.WriteFile(out, []byte(codexMultiCallToolStream("tid-mc-norollout", 54913+40000, 36000+20000, 420+100)), 0o600)
 			}
 		case idx == 5:
 			// Wave 2 multi-call child: rollout also contains an extra future call (with a huge 32k cache drop!)
@@ -2898,6 +3138,7 @@ func TestCodexMultiCallRolloutEnrichmentForkParity(t *testing.T) {
 		StateRoot:       state,
 		Workspace:       ws,
 		Harness:         "claude",
+		Headless:        &wf.HeadlessConfig{PersistLeafForks: true},
 		HeadlessProcess: proc,
 		HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
 			return wf.HarnessCheckedData{Available: true}
@@ -3017,4 +3258,113 @@ func TestCodexMultiCallRolloutEnrichmentForkParity(t *testing.T) {
 		strings.Contains(renderedStatus, "disabled further forking") {
 		t.Fatalf("unexpected RenderStatus:\n%s", renderedStatus)
 	}
+
+	// Default ephemeral leaf forks (PersistLeafForks=false):
+	// - pass --ephemeral, skip rollout enrichment (even if a rollout file exists), and
+	// - still prove ForkCacheMiss via the upper-bound check when cumulative delta FirstTurnCacheReadTokens*2 < parentCtx,
+	//   while leaving cumulative delta FirstTurnCacheReadTokens*2 >= parentCtx as ForkCacheUnchecked.
+	t.Run("default_ephemeral_leaves_skip_enrichment_and_detect_upper_bound_miss", func(t *testing.T) {
+		epDef := wf.New("cx-ephem-upper-bound")
+		epScout := wf.NewAgent[ffScout, ffOut](epDef)
+		epMap := wf.NewMap[ffWave1](epDef, wf.FromValues("miss", "high"), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
+		epDone := wf.NewTerminal[ffDone](epDef, wf.Success)
+		epStop := wf.NewTerminal[ffStop](epDef, wf.Stopped)
+		epDef.OnFailure(wf.Blocked, epStop)
+		epDef.OnFailure(wf.Unavailable, epStop)
+		epScout.Spec(wf.PromptText("multi-call scout"), wf.Retry[ffScout](wf.Const(1), epScout.To(epStop, "x")))
+		epScout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+		epScout.Then(epScout.To(epMap, "w1"))
+		epMap.Dispatch(wf.ForkFrom(epScout))
+		epMap.Join(wf.AllSettled(), epMap.To(epDone, "done"), epMap.To(epStop, "stop"))
+		epDef.Assets(assets)
+
+		epState, epWs := t.TempDir(), t.TempDir()
+		epHome := t.TempDir()
+		epProc := newFFProc()
+		epProc.onStart = func(idx, _ int, _ []string, out string) {
+			switch idx {
+			case 1:
+				writeSyntheticCodexRollout(t, epHome, "tid-ep-scout", "gpt-6.2-astra", [3]int64{}, [][3]int64{
+					{24000, 12000, 200},
+					{30913, 24000, 220},
+				})
+				_ = os.WriteFile(out, []byte(codexMultiCallToolStream("tid-ep-scout", 54913, 36000, 420)), 0o600)
+			default:
+				epProc.mu.Lock()
+				stdin := epProc.stdins[idx-1]
+				epProc.mu.Unlock()
+				if strings.Contains(stdin, "ffWave1/miss/") {
+					// Multi-call ephemeral leaf with total delta cacheRead = 500 (< 30913/2) -> upper-bound ForkCacheMiss!
+					_ = os.WriteFile(out, []byte(codexMultiCallToolStream("tid-ep-miss", 54913+40000, 36000+500, 420+100)), 0o600)
+				} else {
+					// Multi-call ephemeral leaf with total delta cacheRead = 30720 (>= 30913/2).
+					// Write a synthetic rollout on disk too: because hs.Ephemeral is true, readEnrichedHeadlessStream
+					// MUST skip rollout enrichment, leaving status as ForkCacheUnchecked rather than ForkCacheHit!
+					writeSyntheticCodexRollout(t, epHome, "tid-ep-high", "gpt-6.2-astra", [3]int64{54913, 36000, 420}, [][3]int64{
+						{35909, 30720, 150},
+						{26000, 20000, 180},
+					})
+					_ = os.WriteFile(out, []byte(codexMultiCallToolStream("tid-ep-high", 54913+61909, 36000+50720, 420+330)), 0o600)
+				}
+			}
+		}
+		epEng := wf.NewEngine(wf.FileJournal(epState), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{epDef},
+			RunID:           "r-cx-ephem-ub",
+			StateRoot:       epState,
+			Workspace:       epWs,
+			Harness:         "claude",
+			HeadlessProcess: epProc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(epState, "runs", string(r)) },
+		}).(*wf.Engine)
+		epRun, err := epEng.Run(epDef, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		epDrv := &wf.RunDriver{
+			Run:         epRun,
+			Coordinator: wf.Coordinator{Harness: "claude", Session: "c-ep"},
+			Environ:     []string{"PATH=" + bin, "CODEX_HOME=" + epHome},
+			SingleShot:  true,
+			ForkMin:     4,
+			Out:         &bytes.Buffer{},
+		}
+		if _, err := epDrv.Step(epEng); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := epEng.Done(epRun, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := epDrv.Step(epEng); err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i <= 2; i++ {
+			if !slices.Contains(epProc.argvs[i], "--ephemeral") {
+				t.Fatalf("ephemeral leaf %d argv missing --ephemeral: %q", i, epProc.argvs[i])
+			}
+		}
+		for _, item := range []string{"miss", "high"} {
+			if _, err := epEng.Done(epRun, "ffWave1/"+item+"/ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		epEng.DrainEndedHeadless(epRun, time.Second)
+		epRep, err := epEng.Usage(epRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		epByUnit := map[string]wf.UnitUsageRow{}
+		for _, u := range epRep.Units {
+			epByUnit[u.UnitName] = u
+		}
+		if u := epByUnit["ffWave1/miss/ffReview#1"]; u.ForkCacheStatus != wf.ForkCacheMiss || u.ForkParentContext != 30913 {
+			t.Fatalf("ephemeral upper-bound miss row = %+v, want (miss, 30913)", u)
+		}
+		if u := epByUnit["ffWave1/high/ffReview#1"]; u.ForkCacheStatus != wf.ForkCacheUnchecked || u.CacheDropCount != 0 {
+			t.Fatalf("ephemeral high row should skip rollout enrichment and remain unchecked: %+v", u)
+		}
+	})
 }

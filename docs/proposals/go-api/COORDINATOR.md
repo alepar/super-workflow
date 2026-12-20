@@ -620,7 +620,11 @@ names taking precedence over label matches, layered over static
 `Agent.Dispatch` options and `SpawnGraph` `NodeSpec.Tools`; setting `noMCP`
 without `mcpConfig` on a higher layer clears any inherited `mcpConfig` so a
 reasoning or judge role loads zero MCP servers, while allow and deny tool rules
-merge additively with deny overriding allow); `run --subscription-only` scrubs the variables that switch a
+merge additively with deny overriding allow); `run --headless-persist-leaf-forks`
+disables default `--ephemeral` leaf forks on harnesses whose
+`HeadlessFork.EphemeralLeafForks` is true (Codex), persisting leaf rollout files
+for post-run debugging, per-call rollout telemetry and in-place resume at the
+cost of Call-1 prompt-cache-key preservation; `run --subscription-only` scrubs the variables that switch a
 child's CLI to metered billing (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
 `ANTHROPIC_PROFILE`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
 `CODEX_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`,
@@ -765,8 +769,8 @@ allocated output path intact and queues the session for relaunch; the next
 hand-out prints a fresh `workflow spawn <run> --claim <token>` command (with
 `resumeSession` set on the instruction), and `workflow drive` spawns the
 resumed process automatically once `resume` is answered. When no resumable
-session exists (for example a custom `--headless-cmd` launch or an uninitialized
-startup failure), the offer omits `resume` and
+session exists (for example a custom `--headless-cmd` launch, an uninitialized
+startup failure, or an ephemeral Codex fork), the offer omits `resume` and
 leaves `restart` or `give-up`. A stale
 heartbeat with no exit recorded (a suspended host, a killed supervisor) is
 not taken for an exit: the unit's lease decides. A child that never fetched

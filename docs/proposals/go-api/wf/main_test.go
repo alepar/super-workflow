@@ -137,6 +137,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv("WF_TEST_FAKE_HEADLESS") == "1" { // a fake codex or claude CLI (headless_test.go)
 		os.Exit(fakeHeadlessMain())
 	}
+	if os.Getenv("WF_LIVE_HELPER") == "1" { // re-entered wf-live helper binary (live_fork_cache_test.go)
+		os.Exit(m.Run())
+	}
 	if os.Getenv("WF_TEST_CLI") == "1" {
 		wf.TrustSessionlessCallers = true // as the suite: it drives from CLAUDECODE alone
 		cfg := clConfig()
@@ -976,7 +979,7 @@ usage: workflow <subcommand> [args]
   mermaid   render the definitions as Mermaid
   hash      print the definition hashes
   version  --json print this binary's build stamp: engine and workflow source, Go toolchain, journal format (--json: the BuildStamp)
-  run      --param k=v --options file --workspace dir --state-dir dir --assets dir --run-id id --snapshots --paged-prompts --escalate-retries --fork-retries --halt-before STATE[,STATE] --halt-before-launch --model-map key=model[,key=model] --budget turns=N,tokens=N,wall=D --delegate gate=value --harness h --continue run --family coord=harness --family-home harness=dir --family-bin harness=path --child-env-drop NAME[*] --child-handle-env NAME --headless harness --subscription-only --headless-no-mcp --headless-mcp-config file --headless-allow-tool rule --headless-disallow-tool rule --headless-role-no-mcp role --headless-role-mcp-config role=file --headless-role-allow-tool role=rule --headless-role-disallow-tool role=rule --headless-skip-mcp-check --headless-sandbox mode --headless-profile name --headless-cmd harness=JSON-argv start or resume a run of <def>; prints the RunID on stdout and the coordinator bootstrap on stderr
+  run      --param k=v --options file --workspace dir --state-dir dir --assets dir --run-id id --snapshots --paged-prompts --escalate-retries --fork-retries --halt-before STATE[,STATE] --halt-before-launch --model-map key=model[,key=model] --budget turns=N,tokens=N,wall=D --delegate gate=value --harness h --continue run --family coord=harness --family-home harness=dir --family-bin harness=path --child-env-drop NAME[*] --child-handle-env NAME --headless harness --subscription-only --headless-no-mcp --headless-mcp-config file --headless-allow-tool rule --headless-disallow-tool rule --headless-role-no-mcp role --headless-role-mcp-config role=file --headless-role-allow-tool role=rule --headless-role-disallow-tool role=rule --headless-skip-mcp-check --headless-sandbox mode --headless-profile name --headless-persist-leaf-forks --headless-cmd harness=JSON-argv start or resume a run of <def>; prints the RunID on stdout and the coordinator bootstrap on stderr
   next     --expected-admission seq --until-unit name --state-dir dir --assets dir --workspace dir --timeout d --children k --adopt --json block until <run> has something for the coordinator, hand out up to n ready units (left out: up to your child cap, --children or the harness's own limit where its adapter reads one, less your children running or starting, else every ready unit) and print one line per item; --json: hand out at once, without blocking, as JSON, for a program
   stop     --state-dir dir --assets dir --workspace dir --reason r stop <run>: next offers nothing from now on, live headless children are stopped, and native children finish; a person's resume continues it
   resume   --state-dir dir --assets dir --workspace dir --operator name --reason r --adopt --model-map key=model[,key=model] --budget turns=N,tokens=N,wall=D clear a stop of <run> as its operator (--operator, --reason: journaled; the run's own coordinator session is refused); --adopt carries it onto a changed definition whose live states are unchanged; --model-map sets the models from this resume on; --budget raises the run budget (a budget stop needs it)

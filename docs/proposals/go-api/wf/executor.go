@@ -1776,8 +1776,8 @@ type HeadlessStartedData struct {
 	// ToolSig is the canonical prompt-prefix MCP/disallowed-tools signature of
 	// the launch, used to verify ForkFrom cache prefix parity.
 	ToolSig string `json:",omitempty"`
-	// Ephemeral is retained for historical journal records from earlier releases
-	// that launched ephemeral forked sessions.
+	// Ephemeral records whether this launch was started with HeadlessSpawn.Ephemeral
+	// (persisting no session file on harnesses where Resume.EphemeralUnresumable is true).
 	Ephemeral bool `json:",omitempty"`
 	// ResumeOf is the existing session ID resumed in place by this launch
 	// (mutually exclusive with ForkOf and Seed).

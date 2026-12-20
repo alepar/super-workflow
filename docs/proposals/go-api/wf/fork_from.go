@@ -105,6 +105,36 @@ func defsHaveForkFrom(defs []*Def) bool {
 	return false
 }
 
+// isForkTarget reports whether any state in root or its child definitions
+// declares wf.ForkFrom(target).
+func isForkTarget(root *Def, target *node) bool {
+	if root == nil || target == nil {
+		return false
+	}
+	seen := map[*Def]bool{}
+	var walk func(d *Def) bool
+	walk = func(d *Def) bool {
+		if d == nil || seen[d] {
+			return false
+		}
+		seen[d] = true
+		for _, n := range d.nodes {
+			for _, o := range n.kind.dispatchOptions() {
+				if o.field == dispatchForkFrom && o.forkFrom == target {
+					return true
+				}
+			}
+			for _, ch := range n.kind.childDefs() {
+				if walk(ch) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(root)
+}
+
 // effectiveForkFromNode returns the upstream target node declared on in's own
 // state or inherited from the nearest enclosing Map or SpawnGraph spawner.
 func effectiveForkFromNode(st *runState, in *instance) *node {
@@ -444,7 +474,7 @@ func evalForkCacheParity(forkOf string, crossModel bool, baseline *harness.Usage
 	if forkOf == "" || crossModel || baseline == nil {
 		return ForkCacheUnchecked, 0
 	}
-	if baseline.LastTurnAggregated || delta.FirstTurnAggregated {
+	if baseline.LastTurnAggregated {
 		return ForkCacheUnchecked, 0
 	}
 	parentCtx := baseline.LastTurnContextTokens
@@ -459,6 +489,9 @@ func evalForkCacheParity(forkOf string, crossModel bool, baseline *harness.Usage
 	}
 	if delta.FirstTurnCacheReadTokens*2 < parentCtx {
 		return ForkCacheMiss, parentCtx
+	}
+	if delta.FirstTurnAggregated {
+		return ForkCacheUnchecked, 0
 	}
 	return ForkCacheHit, parentCtx
 }

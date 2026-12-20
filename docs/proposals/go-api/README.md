@@ -161,22 +161,35 @@ opens):
 Headless stream readers (`claude`, `codex`, `agy`) also capture turn-1 prompt-cache
 tokens (`FirstTurn*`), final turn context size (`LastTurnContextTokens`), and
 mid-session cache drops (`> 5,000` cached tokens lost between consecutive
-comparable per-call turns). For Codex headless launches (which never pass
-`--ephemeral`, so every fresh and forked child persists its rollout JSONL),
-`HeadlessProfile.EnrichUsage` enriches the stdout reading from the session's
-rollout (`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<threadID>.jsonl`
-`event_msg` `token_count` `info.last_token_usage`, bounded to the completed
-stdout usage totals), recovering exact per-API-call turn-1 cache telemetry, final
-context size, model name, and mid-session cache drops on multi-call tool turns
-while falling back gracefully to stdout turn aggregates when the rollout is
-absent or lags behind stdout. On same-model forked launches whose parent
-context is at least `4,096` tokens and where neither parent context nor child
-turn-1 telemetry is a multi-call aggregate or rolled-back cumulative sample,
-harvesting checks turn-1 cache-read parity (`>= 50%` of parent context): hits
-record `ForkCacheHit` (`"hit"`), while a confirmed miss records `ForkCacheMiss`
-(`"miss"`) and surfaces `ForkCacheWarnings` on `UsageReport` and `RunStatus`
-(rendered as `Warning:` lines in `RenderUsage` and `RenderStatus`) without
-disabling further bridging or session forking in the run.
+comparable per-call turns). For Codex headless launches, leaf forked children
+(forked launches that are neither downstream `ForkFrom` targets nor
+retry/`SendBack`/auto-`Reject`-forkable) pass `--ephemeral` by default
+(`HeadlessFork.EphemeralLeafForks`) so Codex preserves the parent session's
+`prompt_cache_key` on Call 1; pass `run --headless-persist-leaf-forks`
+(`HeadlessConfig.PersistLeafForks`) to persist leaf rollouts for post-run
+debugging, per-call rollout telemetry, and in-place resume at the cost of
+Call-1 cache-key preservation. For non-ephemeral Codex launches (fresh
+parents, `SeedShared` bridges, `ForkFrom` targets, retry-forkable states,
+resumes, and persisted leaves), `HeadlessProfile.EnrichUsage` enriches the
+stdout reading from the session's rollout
+(`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<threadID>.jsonl` `event_msg`
+`token_count` `info.last_token_usage`, bounded to the completed stdout usage
+totals), recovering exact per-API-call turn-1 cache telemetry, final context
+size, model name, and mid-session cache drops on multi-call tool turns while
+falling back gracefully to stdout turn aggregates when the rollout is absent or
+lags behind stdout. On same-model forked launches whose parent context is at
+least `4,096` tokens and is not an unenriched multi-call aggregate
+(`!baseline.LastTurnAggregated`), harvesting checks turn-1 cache-read parity
+(`>= 50%` of parent context) on non-rolled-back samples: if cumulative turn-1
+cache-read tokens fall below half the parent context
+(`FirstTurnCacheReadTokens * 2 < parentCtx`), harvesting records a confirmed
+`ForkCacheMiss` (`"miss"`) even on aggregated ephemeral leaf turns (where
+cumulative turn-1 cached tokens upper-bound Call 1) and surfaces
+`ForkCacheWarnings` on `UsageReport` and `RunStatus` (rendered as `Warning:`
+lines in `RenderUsage` and `RenderStatus`) without disabling further bridging or
+session forking in the run; non-aggregated turn-1 reads at or above half the
+parent context record `ForkCacheHit` (`"hit"`), while aggregated turn-1 reads
+at or above half the parent context remain `ForkCacheUnchecked`.
 
 Terminal `wf next` and `wf drive` print the `Usage by label:` table when a run
 ends with recorded usage, and `workflow usage <run> [--since-seq N | --since-rewind] [--json]`
@@ -644,7 +657,11 @@ units run a 1-turn read-only bridge fork first), `wf.Forked()` evaluates to
 `true` in the delivered prompt (`FORKED` `Flag` in `PromptTemplate` for
 `{{#if FORKED}}...{{else}}...{{/if}}`) while `PromptHash` stays pinned to the
 `FORKED=false` full prompt and any incompatible launch falls back cleanly to a
-fresh session with `FORKED=false`.
+fresh session with `FORKED=false`. Harnesses whose `HeadlessFork.EphemeralLeafForks`
+is `true` (Codex) launch leaf forked children with `--ephemeral` by default to
+preserve the parent's prompt-cache routing key (Claude leaves remain persisted
+and resumable); `HeadlessConfig.PersistLeafForks` (`run --headless-persist-leaf-forks`)
+opts a run into persisting leaf rollouts for rollout debugging and resume.
 
 Per-role MCP and tool-permission policies (`wf.ToolPolicy`) layer across four
 sources in precedence order: run-wide `HeadlessConfig` (`--headless-no-mcp`,

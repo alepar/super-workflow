@@ -436,6 +436,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		forkOf := ""
 		var forkBaseline *harness.Usage
 		forkedSession := false
+		ephemeral := false
 		if resuming {
 			pendingResume := *u.PendingResume
 			session = pendingResume.Session
@@ -568,9 +569,16 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			if o.NoUserTurn && forkOf == "" {
 				o.SingleShot, forkedSession = false, false
 			}
+			ephemeral = forkOf != "" &&
+				fork != nil &&
+				fork.EphemeralLeafForks &&
+				!c.headless().persistLeafForks() &&
+				!isForkTarget(c.st.def, in.node()) &&
+				!canBeForkedOnRetry(c.st, in, in.node(), d, fork)
 			started.SingleShot = o.SingleShot
 			started.ForkOf = forkOf
 			started.ForkBaseline = forkBaseline
+			started.Ephemeral = ephemeral
 			if o.SingleShot {
 				// The launch is recorded before the claim, with no process yet:
 				// its status file does not exist, which reads as an exited
@@ -613,11 +621,13 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			Shell:     d.Shell,
 			Browser:   d.Browser,
 			ForkOf:    forkOf,
+			Ephemeral: ephemeral,
 		}
 		if resuming {
 			hsSpawn.ResumeOf = session
 			hsSpawn.Session = ""
 			hsSpawn.ForkOf = ""
+			hsSpawn.Ephemeral = false
 		}
 		hs := c.headless().applySpawnWithPolicy(target, eff, hsSpawn)
 		argv, err := headlessArgv(c.headless(), target, hl, hs, c.run, u.Name)
