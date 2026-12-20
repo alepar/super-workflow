@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"encoding/json"
 	"go/ast"
 	"go/parser"
@@ -162,9 +163,27 @@ func hasUnsupportedFeature(unsup []UnsupportedOption, feature string) bool {
 	return false
 }
 
+func sameLaunchDriver(a, b *LaunchDriver) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	if a == nil {
+		return true
+	}
+	return a.Harness == b.Harness && a.Kind == b.Kind && bytes.Equal(bytes.TrimSpace(a.Config), bytes.TrimSpace(b.Config))
+}
+
+func sameLaunchBehavior(a, b LaunchPlan) bool {
+	return slices.Equal(a.Argv, b.Argv) && slices.Equal(a.Env, b.Env) && sameLaunchDriver(a.Driver, b.Driver)
+}
+
 func TestHeadlessBuildLaunchContract(t *testing.T) {
 	ResetCodexMCPListCache()
-	t.Cleanup(ResetCodexMCPListCache)
+	ResetCodexAppServerProbeCache()
+	t.Cleanup(func() {
+		ResetCodexMCPListCache()
+		ResetCodexAppServerProbeCache()
+	})
 
 	mcpConfigPath := filepath.Join(t.TempDir(), "mcp.json")
 	mcpDoc := map[string]any{
@@ -187,6 +206,9 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 		Dir: t.TempDir(),
 		Env: []string{"CODEX_HOME=" + t.TempDir()},
 		RunCheck: func(argv, _ []string, _ string) ([]byte, int) {
+			if slices.Contains(argv, "app-server") && slices.Contains(argv, "--help") {
+				return []byte("Usage: codex app-server [OPTIONS]\n      --stdio\n"), 0
+			}
 			if slices.Contains(argv, "mcp") && slices.Contains(argv, "list") {
 				return []byte(`[{"name":"alpha","enabled":true},{"name":"beta","enabled":true}]`), 0
 			}
@@ -225,8 +247,8 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 					t.Fatalf("NoMCP BuildLaunch: %v", err)
 				}
 				if caps.NoMCP.Supported() {
-					if slices.Equal(plan.Argv, basePlan.Argv) {
-						t.Errorf("NoMCP supported on %s, but Argv did not change: %v", name, plan.Argv)
+					if sameLaunchBehavior(plan, basePlan) {
+						t.Errorf("NoMCP supported on %s, but LaunchPlan did not change: %+v", name, plan)
 					}
 					if hasUnsupportedFeature(plan.Unsupported, "no-mcp") {
 						t.Errorf("NoMCP with active RunCheck unexpectedly reported unsupported: %+v", plan.Unsupported)
@@ -245,8 +267,8 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 					t.Fatalf("MCPConfig BuildLaunch: %v", err)
 				}
 				if caps.MCPConfig.Supported() {
-					if slices.Equal(plan.Argv, basePlan.Argv) {
-						t.Errorf("MCPConfig supported on %s, but Argv did not change: %v", name, plan.Argv)
+					if sameLaunchBehavior(plan, basePlan) {
+						t.Errorf("MCPConfig supported on %s, but LaunchPlan did not change: %+v", name, plan)
 					}
 					if hasUnsupportedFeature(plan.Unsupported, "mcp-config") {
 						t.Errorf("valid stdio MCPConfig unexpectedly reported unsupported on %s: %+v", name, plan.Unsupported)
@@ -265,8 +287,8 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 					t.Fatalf("AllowedTools(MCP) BuildLaunch: %v", err)
 				}
 				if caps.AllowedTools.Supported() {
-					if slices.Equal(planMCP.Argv, basePlan.Argv) {
-						t.Errorf("AllowedTools(MCP) supported on %s, but Argv did not change", name)
+					if sameLaunchBehavior(planMCP, basePlan) {
+						t.Errorf("AllowedTools(MCP) supported on %s, but LaunchPlan did not change", name)
 					}
 				} else if !hasUnsupportedFeature(planMCP.Unsupported, "allowed-tools") {
 					t.Errorf("AllowedTools unsupported on %s, but LaunchPlan.Unsupported = %+v", name, planMCP.Unsupported)
@@ -280,11 +302,11 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 				}
 				switch caps.AllowedTools.Level {
 				case SupportNative:
-					if slices.Equal(planBuiltin.Argv, basePlan.Argv) {
-						t.Errorf("AllowedTools native on %s, but built-in rule did not change Argv", name)
+					if sameLaunchBehavior(planBuiltin, basePlan) {
+						t.Errorf("AllowedTools native on %s, but built-in rule did not change LaunchPlan", name)
 					}
 				case SupportPartial, SupportUnsupported:
-					if slices.Equal(planBuiltin.Argv, basePlan.Argv) && !hasUnsupportedFeature(planBuiltin.Unsupported, "allowed-tools") {
+					if sameLaunchBehavior(planBuiltin, basePlan) && !hasUnsupportedFeature(planBuiltin.Unsupported, "allowed-tools") {
 						t.Errorf("AllowedTools partial/unsupported on %s dropped built-in rule silently: %+v", name, planBuiltin)
 					}
 				}
@@ -299,8 +321,8 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 					t.Fatalf("DisallowedTools(MCP) BuildLaunch: %v", err)
 				}
 				if caps.DisallowedTools.Supported() {
-					if slices.Equal(planMCP.Argv, basePlan.Argv) {
-						t.Errorf("DisallowedTools(MCP) supported on %s, but Argv did not change", name)
+					if sameLaunchBehavior(planMCP, basePlan) {
+						t.Errorf("DisallowedTools(MCP) supported on %s, but LaunchPlan did not change", name)
 					}
 				} else if !hasUnsupportedFeature(planMCP.Unsupported, "disallowed-tools") {
 					t.Errorf("DisallowedTools unsupported on %s, but LaunchPlan.Unsupported = %+v", name, planMCP.Unsupported)
@@ -314,11 +336,11 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 				}
 				switch caps.DisallowedTools.Level {
 				case SupportNative:
-					if slices.Equal(planBuiltin.Argv, basePlan.Argv) {
-						t.Errorf("DisallowedTools native on %s, but built-in rule did not change Argv", name)
+					if sameLaunchBehavior(planBuiltin, basePlan) {
+						t.Errorf("DisallowedTools native on %s, but built-in rule did not change LaunchPlan", name)
 					}
 				case SupportPartial, SupportUnsupported:
-					if slices.Equal(planBuiltin.Argv, basePlan.Argv) && !hasUnsupportedFeature(planBuiltin.Unsupported, "disallowed-tools") {
+					if sameLaunchBehavior(planBuiltin, basePlan) && !hasUnsupportedFeature(planBuiltin.Unsupported, "disallowed-tools") {
 						t.Errorf("DisallowedTools partial/unsupported on %s dropped built-in rule silently: %+v", name, planBuiltin)
 					}
 				}
@@ -340,8 +362,8 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 					if !hasUnsupportedFeature(plan.Unsupported, "min-mcp-tools") {
 						t.Errorf("%s lacks InitToolList, so MinMCPTools must report min-mcp-tools in Unsupported: %+v", name, plan.Unsupported)
 					}
-					if caps.RequiredMCP.Supported() && slices.Equal(plan.Argv, basePlan.Argv) {
-						t.Errorf("%s supports RequiredMCP, so active server alpha must modify Argv: %v", name, plan.Argv)
+					if caps.RequiredMCP.Supported() && sameLaunchBehavior(plan, basePlan) {
+						t.Errorf("%s supports RequiredMCP, so active server alpha must modify LaunchPlan: %+v", name, plan)
 					}
 				}
 			}
@@ -355,8 +377,8 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 					t.Fatalf("DisabledSkillPaths BuildLaunch: %v", err)
 				}
 				if caps.SkillIsolation.Supported() {
-					if slices.Equal(plan.Argv, basePlan.Argv) {
-						t.Errorf("SkillIsolation supported on %s, but DisabledSkillPaths did not change Argv", name)
+					if sameLaunchBehavior(plan, basePlan) {
+						t.Errorf("SkillIsolation supported on %s, but DisabledSkillPaths did not change LaunchPlan", name)
 					}
 				} else if !hasUnsupportedFeature(plan.Unsupported, "skill-isolation") {
 					t.Errorf("SkillIsolation unsupported on %s, but LaunchPlan.Unsupported = %+v", name, plan.Unsupported)
@@ -378,8 +400,8 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 					t.Fatalf("Sandbox BuildLaunch: %v", err)
 				}
 				if caps.Sandbox.Supported() {
-					if slices.Equal(plan.Argv, wPlan.Argv) {
-						t.Errorf("Sandbox supported on %s, but SandboxReadOnly did not change Writable Argv", name)
+					if sameLaunchBehavior(plan, wPlan) {
+						t.Errorf("Sandbox supported on %s, but SandboxReadOnly did not change Writable LaunchPlan", name)
 					}
 				} else if !hasUnsupportedFeature(plan.Unsupported, "sandbox") {
 					t.Errorf("Sandbox unsupported on %s, but LaunchPlan.Unsupported = %+v", name, plan.Unsupported)
@@ -395,8 +417,8 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 					t.Fatalf("Profile BuildLaunch: %v", err)
 				}
 				if caps.Profile.Supported() {
-					if slices.Equal(plan.Argv, basePlan.Argv) {
-						t.Errorf("Profile supported on %s, but Profile did not change Argv", name)
+					if sameLaunchBehavior(plan, basePlan) {
+						t.Errorf("Profile supported on %s, but Profile did not change LaunchPlan", name)
 					}
 				} else if !hasUnsupportedFeature(plan.Unsupported, "profile") {
 					t.Errorf("Profile unsupported on %s, but LaunchPlan.Unsupported = %+v", name, plan.Unsupported)
@@ -412,8 +434,8 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 					t.Fatalf("CapabilityHints BuildLaunch: %v", err)
 				}
 				if caps.CapabilityHints.Supported() {
-					if slices.Equal(plan.Argv, basePlan.Argv) {
-						t.Errorf("CapabilityHints supported on %s, but Network did not change Argv", name)
+					if sameLaunchBehavior(plan, basePlan) {
+						t.Errorf("CapabilityHints supported on %s, but Network did not change LaunchPlan", name)
 					}
 				} else if !hasUnsupportedFeature(plan.Unsupported, "capability-hints") {
 					t.Errorf("CapabilityHints unsupported on %s, but LaunchPlan.Unsupported = %+v", name, plan.Unsupported)
@@ -429,8 +451,8 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 					if err != nil {
 						t.Fatalf("SessionFork supported on %s, but BuildLaunch failed: %v", name, err)
 					}
-					if slices.Equal(forkPlan.Argv, basePlan.Argv) {
-						t.Errorf("SessionFork supported on %s, but ForkOf did not change Argv", name)
+					if sameLaunchBehavior(forkPlan, basePlan) {
+						t.Errorf("SessionFork supported on %s, but ForkOf did not change LaunchPlan", name)
 					}
 					ephReq := forkBase
 					ephReq.Ephemeral = true
@@ -439,8 +461,8 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 						t.Fatalf("Ephemeral fork BuildLaunch on %s: %v", name, err)
 					}
 					if caps.EphemeralLeafForks.Supported() {
-						if slices.Equal(ephPlan.Argv, forkPlan.Argv) {
-							t.Errorf("EphemeralLeafForks supported on %s, but Ephemeral did not change fork Argv", name)
+						if sameLaunchBehavior(ephPlan, forkPlan) {
+							t.Errorf("EphemeralLeafForks supported on %s, but Ephemeral did not change fork LaunchPlan", name)
 						}
 					} else if !hasUnsupportedFeature(ephPlan.Unsupported, "ephemeral") {
 						t.Errorf("EphemeralLeafForks unsupported on %s, but LaunchPlan.Unsupported = %+v", name, ephPlan.Unsupported)
@@ -470,8 +492,8 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 					if err != nil {
 						t.Fatalf("SessionResume supported on %s, but BuildLaunch(ResumeOf) failed: %v", name, err)
 					}
-					if slices.Equal(resPlan.Argv, basePlan.Argv) {
-						t.Errorf("SessionResume supported on %s, but ResumeOf did not change Argv", name)
+					if sameLaunchBehavior(resPlan, basePlan) {
+						t.Errorf("SessionResume supported on %s, but ResumeOf did not change LaunchPlan", name)
 					}
 				} else if err == nil {
 					t.Errorf("SessionResume unsupported on %s, but BuildLaunch(ResumeOf) succeeded: %v", name, resPlan.Argv)
@@ -482,4 +504,32 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 	if headlessCount < 3 {
 		t.Fatalf("tested %d headless harnesses, want at least 3", headlessCount)
 	}
+
+	t.Run("codex-exec-fallback", func(t *testing.T) {
+		cx := HeadlessFor("codex")
+		fallbackCtx := LaunchContext{
+			Dir: t.TempDir(),
+			Env: []string{"CODEX_HOME=" + t.TempDir()},
+			RunCheck: func(argv, _ []string, _ string) ([]byte, int) {
+				if slices.Contains(argv, "mcp") && slices.Contains(argv, "list") {
+					return []byte(`[{"name":"alpha","enabled":true}]`), 0
+				}
+				return nil, 1 // app-server --help unavailable
+			},
+		}
+		plan, err := cx.BuildLaunch(fallbackCtx, HeadlessSpawn{
+			Workspace:   "/w",
+			StateDir:    "/s",
+			MinMCPTools: map[string]int{"alpha": 2},
+		})
+		if err != nil {
+			t.Fatalf("fallback BuildLaunch: %v", err)
+		}
+		if plan.Driver != nil || !plan.NoInitEvent {
+			t.Fatalf("fallback LaunchPlan = %+v, want Driver=nil and NoInitEvent=true", plan)
+		}
+		if !slices.Contains(plan.Argv, "exec") || !hasUnsupportedFeature(plan.Unsupported, "min-mcp-tools") {
+			t.Fatalf("fallback LaunchPlan must use codex exec and surface min-mcp-tools warning: %+v", plan)
+		}
+	})
 }

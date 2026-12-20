@@ -423,7 +423,7 @@ func canonicalSortedNonEmpty(in []string) []string {
 // skill controls into Codex `-c` TOML overrides plus secret-carrying child
 // environment bindings (`env_vars` / `env_http_headers` indirection), reporting
 // any unsupported or partially-enforced options in unsupported.
-func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string) (args []string, extraEnv []string, unsupported []UnsupportedOption) {
+func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string, useAppServer bool) (args []string, extraEnv []string, unsupported []UnsupportedOption) {
 	var parsed parsedCodexMCPConfig
 	if req.MCPConfig != "" {
 		parsed = parseCodexMCPConfig(req.MCPConfig)
@@ -743,11 +743,13 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string)
 			if key, err := sink.TOMLKey(srv); err == nil {
 				args = append(args, "-c", "mcp_servers."+key+".required=true")
 			}
-			unsupported = append(unsupported, UnsupportedOption{
-				Feature: "min-mcp-tools",
-				Reason:  fmt.Sprintf("codex enforces startup of %q via mcp_servers.%s.required=true, but codex exec --json does not expose per-server tool counts to verify >= %d tools", srv, srv, minCount),
-			})
-		} else {
+			if !useAppServer {
+				unsupported = append(unsupported, UnsupportedOption{
+					Feature: "min-mcp-tools",
+					Reason:  fmt.Sprintf("codex enforces startup of %q via mcp_servers.%s.required=true, but codex exec --json does not expose per-server tool counts to verify >= %d tools", srv, srv, minCount),
+				})
+			}
+		} else if !useAppServer {
 			unsupported = append(unsupported, UnsupportedOption{
 				Feature: "min-mcp-tools",
 				Reason:  fmt.Sprintf("MCP server %q is not active in codex (required >= %d tools); skipped mcp_servers.%s.required=true", srv, minCount, srv),

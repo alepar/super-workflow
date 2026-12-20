@@ -68,6 +68,7 @@ docs/proposals/go-api/harness/agy_headless.go
 docs/proposals/go-api/harness/agy_identity.go
 docs/proposals/go-api/harness/agy_transcript.go
 docs/proposals/go-api/harness/agytest/agytest.go
+docs/proposals/go-api/harness/codex_app_server.go
 docs/proposals/go-api/harness/codex_mcp.go
 docs/proposals/go-api/harness/codex_preflight.go
 docs/proposals/go-api/harness/exec_claim.go

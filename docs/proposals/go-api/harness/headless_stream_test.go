@@ -1223,10 +1223,16 @@ func TestHeadlessTurnCacheTelemetryAndDropFlagging(t *testing.T) {
 
 func TestClaudeHeadlessReadInit(t *testing.T) {
 	hl := harness.HeadlessFor("claude")
-	if !hl.Capabilities().InitMCPStatus.Supported() || !hl.Capabilities().InitToolList.Supported() {
-		t.Fatal("claude must declare InitMCPStatus and InitToolList supported")
+	for _, h := range []string{"claude", "codex"} {
+		hp := harness.HeadlessFor(h)
+		if !hp.Capabilities().InitMCPStatus.Supported() || !hp.Capabilities().InitToolList.Supported() {
+			t.Fatalf("%s must declare InitMCPStatus and InitToolList supported", h)
+		}
+		if got := hp.ReadInit("/no/such/file"); got.Observed || got.FailedMCP() != nil {
+			t.Errorf("%s ReadInit = %+v, want zero", h, got)
+		}
 	}
-	for _, h := range []string{"codex", "agy"} {
+	for _, h := range []string{"agy"} {
 		hp := harness.HeadlessFor(h)
 		if hp.Capabilities().InitMCPStatus.Supported() || hp.Capabilities().InitToolList.Supported() {
 			t.Errorf("%s unexpectedly claims InitMCPStatus or InitToolList", h)
@@ -1370,6 +1376,107 @@ func TestClaudeHeadlessReadInit(t *testing.T) {
 		diff := childInit.CompareParity(snap)
 		if diff == nil || !slices.Equal(diff.MissingServers, []string{"srv__v2"}) || len(diff.ToolCountDiffs) != 2 || !diff.ToolsDigestDiff {
 			t.Fatalf("CompareParity diff = %+v", diff)
+		}
+	})
+}
+
+func TestCodexHeadlessReadInitAndAppServerStream(t *testing.T) {
+	var _ = (harness.HeadlessReading{} == harness.HeadlessReading{})
+
+	cx := harness.HeadlessFor("codex")
+	t.Run("thread.init byte-0 observation and fallback fast exit", func(t *testing.T) {
+		p := stream(t,
+			`{"type":"thread.started","thread_id":"019b0000-0000-7000-8000-000000000101","model":"gpt-6.3-astra"}`,
+			`{"type":"thread.init","thread_id":"019b0000-0000-7000-8000-000000000101","mcp_servers":[{"name":"github","status":"connected"},{"name":"herdr","status":"failed"},{"name":"off","status":"disabled"}],"tools":["mcp__github__get_issue","mcp__github__list_prs"]}`,
+			`{"type":"turn.started"}`,
+		)
+		got := cx.ReadInit(p)
+		if !got.Observed || !got.ToolsObserved || got.MCPToolCounts["github"] != 2 {
+			t.Fatalf("ReadInit = %+v", got)
+		}
+		wantFailed := []harness.HeadlessMCPServer{{Name: "herdr", Status: "failed"}}
+		if !slices.Equal(got.FailedMCP(), wantFailed) {
+			t.Fatalf("FailedMCP = %+v, want %+v", got.FailedMCP(), wantFailed)
+		}
+		viols := got.MinToolViolations(map[string]int{"github": 2, "herdr": 1})
+		if len(viols) != 1 || viols[0].Server != "herdr" || viols[0].Status != "failed" {
+			t.Fatalf("MinToolViolations = %+v", viols)
+		}
+
+		execStream := stream(t,
+			`{"type":"thread.started","thread_id":"019b0000-0000-7000-8000-000000000102"}`,
+			`{"type":"turn.started"}`,
+			`{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"ok"}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":10}}`,
+		)
+		if execInit := cx.ReadInit(execStream); execInit.Observed {
+			t.Fatalf("fallback codex exec stream unexpectedly observed init: %+v", execInit)
+		}
+	})
+
+	t.Run("per-call token_usage deduplication cache drops model and enrich short-circuit", func(t *testing.T) {
+		tid := "019b0000-0000-7000-8000-000000000103"
+		p := stream(t,
+			`{"type":"thread.started","thread_id":"`+tid+`","model":"gpt-6.3-astra"}`,
+			`{"type":"thread.init","thread_id":"`+tid+`","model":"gpt-6.3-astra","mcp_servers":[],"tools":[]}`,
+			`{"type":"turn.started"}`,
+			`{"type":"token_usage","last":{"input_tokens":14000,"cached_input_tokens":12000,"output_tokens":80,"reasoning_output_tokens":30,"total_tokens":14080},"total":{"input_tokens":64000,"cached_input_tokens":48000,"output_tokens":500,"reasoning_output_tokens":210,"total_tokens":64500},"model_context_window":272000}`,
+			// Consecutive duplicate total frame must be ignored.
+			`{"type":"token_usage","last":{"input_tokens":14000,"cached_input_tokens":12000,"output_tokens":80,"reasoning_output_tokens":30,"total_tokens":14080},"total":{"input_tokens":64000,"cached_input_tokens":48000,"output_tokens":500,"reasoning_output_tokens":210,"total_tokens":64500},"model_context_window":272000}`,
+			`{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"ls"}}`,
+			// Call 2 drops cached tokens from 12000 -> 4000 (lost 8000 > 5000).
+			`{"type":"token_usage","last":{"input_tokens":7000,"cached_input_tokens":4000,"output_tokens":60,"reasoning_output_tokens":20,"total_tokens":7060},"total":{"input_tokens":71000,"cached_input_tokens":52000,"output_tokens":560,"reasoning_output_tokens":230,"total_tokens":71560},"model_context_window":272000}`,
+			`{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"done"}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":71000,"cached_input_tokens":52000,"output_tokens":560,"reasoning_output_tokens":230,"total_tokens":71560}}`,
+		)
+		r := cx.ReadStream(p)
+		if r.Session != tid || r.End != harness.HeadlessEndTurn || !r.PerCallTurnUsage || r.CumulativeCacheDrops || r.LastTurnAggregated {
+			t.Fatalf("ReadStream = %+v", r)
+		}
+		if r.Usage.Model != "gpt-6.3-astra" || r.Usage.FirstTurnInputTokens != 2000 || r.Usage.FirstTurnCacheReadTokens != 12000 ||
+			r.Usage.FirstTurnAggregated || r.Usage.LastTurnContextTokens != 7000 || r.Usage.LastTurnAggregated ||
+			r.Usage.CacheDropCount != 1 || r.Usage.CacheDropLostTokens != 8000 {
+			t.Fatalf("Usage = %+v", r.Usage)
+		}
+		// EnrichUsage must short-circuit without setting CumulativeCacheDrops=true even if a rollout exists.
+		codexHome := t.TempDir()
+		writeCodexRolloutFile(t, codexHome, tid, `{"type":"turn_context","payload":{"model":"other-model"}}`)
+		cx.EnrichUsage(func(k string) string {
+			if k == "CODEX_HOME" {
+				return codexHome
+			}
+			return ""
+		}, tid, &r)
+		if r.CumulativeCacheDrops || r.Usage.Model != "gpt-6.3-astra" {
+			t.Fatalf("EnrichUsage should short-circuit when PerCallTurnUsage is already true: %+v", r)
+		}
+	})
+
+	t.Run("mid-turn killed partial usage and rate-limit classification", func(t *testing.T) {
+		partial := stream(t,
+			`{"type":"thread.started","thread_id":"t-kill","model":"gpt-6.3-astra"}`,
+			`{"type":"thread.init","thread_id":"t-kill","model":"gpt-6.3-astra","mcp_servers":[],"tools":[]}`,
+			`{"type":"turn.started"}`,
+			`{"type":"token_usage","last":{"input_tokens":5000,"cached_input_tokens":4000,"output_tokens":40,"reasoning_output_tokens":10,"total_tokens":5040},"total":{"input_tokens":5000,"cached_input_tokens":4000,"output_tokens":40,"reasoning_output_tokens":10,"total_tokens":5040}}`,
+		)
+		pr := cx.ReadStream(partial)
+		if pr.End != harness.HeadlessEndNone || !pr.PerCallTurnUsage || pr.Usage.InputTokens != 1000 || pr.Usage.CacheReadTokens != 4000 || pr.Usage.OutputTokens != 40 || pr.Usage.UnpricedTurns != 1 {
+			t.Fatalf("partial ReadStream = %+v", pr)
+		}
+
+		for _, code := range []string{"usageLimitExceeded", "rateLimitExceeded", "http_429"} {
+			lim := stream(t,
+				`{"type":"thread.started","thread_id":"t-lim"}`,
+				`{"type":"turn.failed","error":{"message":"quota reached","code":"`+code+`"}}`,
+			)
+			lr := cx.ReadStream(lim)
+			if lr.End != harness.HeadlessEndLimit || lr.Detail != "quota reached" {
+				t.Fatalf("code %s: ReadStream = %+v, want HeadlessEndLimit", code, lr)
+			}
+			tr := cx.ReadTail(lim)
+			if tr.End != harness.HeadlessEndLimit || tr.Detail != "quota reached" {
+				t.Fatalf("code %s: ReadTail = %+v, want HeadlessEndLimit", code, tr)
+			}
 		}
 	})
 }

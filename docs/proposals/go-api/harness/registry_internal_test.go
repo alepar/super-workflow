@@ -1,6 +1,8 @@
 package harness
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"testing"
 )
@@ -217,6 +219,9 @@ func (fakeHeadlessImpl) SessionID(string) string                 { return "" }
 func (fakeHeadlessImpl) ToolPrefixKey(HeadlessToolPolicy) string { return "" }
 func (fakeHeadlessImpl) BuildLaunch(LaunchContext, HeadlessSpawn) (LaunchPlan, error) {
 	return LaunchPlan{Argv: []string{"fake"}}, nil
+}
+func (fakeHeadlessImpl) DriveLaunch(context.Context, HeadlessDriveIO) error {
+	return errors.New("fake does not use a protocol driver")
 }
 func (fakeHeadlessImpl) ReadStream(string) HeadlessReading         { return HeadlessReading{} }
 func (fakeHeadlessImpl) ReadTail(string) HeadlessReading           { return HeadlessReading{} }

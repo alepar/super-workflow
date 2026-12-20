@@ -291,7 +291,8 @@ func TestPerCallTurnUsageForkAndResumeNormalization(t *testing.T) {
 		ResumeAccumulated: &launch1Accum,
 	}
 	launch2Reading := harness.HeadlessReading{
-		PerCallTurnUsage: true,
+		PerCallTurnUsage:     true,
+		CumulativeCacheDrops: true,
 		Usage: harness.Usage{
 			Harness:                  "codex",
 			Model:                    "gpt-6.2-astra",
@@ -322,6 +323,42 @@ func TestPerCallTurnUsageForkAndResumeNormalization(t *testing.T) {
 	}
 	if resDelta.InputTokens != 10000 || resDelta.CacheReadTokens != 26000 || resDelta.OutputTokens != 260 || resDelta.TotalTokens != 10260 {
 		t.Fatalf("resumed cumulative token totals mismatch: delta=%+v", resDelta)
+	}
+
+	// 2b. Resumed Codex app-server launch (PerCallTurnUsage=true, CumulativeCacheDrops=false):
+	// .stdout contains only Launch 2's API calls (1 cache drop / 9000 lost), while
+	// cumulative token totals still include Launch 1's baseline. Launch 2's cache drop
+	// must NOT be swallowed by subtracting Launch 1's 1 baseline drop (total = 1 + 1 = 2).
+	launch2AppServer := harness.HeadlessReading{
+		PerCallTurnUsage:     true,
+		CumulativeCacheDrops: false,
+		Usage: harness.Usage{
+			Harness:                  "codex",
+			Model:                    "gpt-6.2-astra",
+			InputTokens:              10000,
+			CacheReadTokens:          26000,
+			OutputTokens:             260,
+			TotalTokens:              10260,
+			FirstTurnInputTokens:     1500,
+			FirstTurnCacheReadTokens: 11000,
+			LastTurnContextTokens:    6000,
+			CacheDropCount:           1,
+			CacheDropLostTokens:      9000,
+			UnpricedTurns:            1,
+		},
+	}
+	appDelta, appRaw, ok := normalizeHeadlessLaunchUsage(launch2AppServer, hsResumed, "codex", "gpt-6.2-astra")
+	if !ok {
+		t.Fatal("normalizeHeadlessLaunchUsage(resumed app-server) returned !ok")
+	}
+	if appDelta.CacheDropCount != 2 || appDelta.CacheDropLostTokens != 17000 ||
+		appRaw.CacheDropCount != 2 || appRaw.CacheDropLostTokens != 17000 {
+		t.Fatalf("app-server resumed cache drops swallowed or miscounted: delta=(%d,%d) raw=(%d,%d), want (2,17000)",
+			appDelta.CacheDropCount, appDelta.CacheDropLostTokens, appRaw.CacheDropCount, appRaw.CacheDropLostTokens)
+	}
+	if appDelta.FirstTurnInputTokens != 2000 || appDelta.FirstTurnCacheReadTokens != 10000 ||
+		appDelta.LastTurnContextTokens != 6000 || appRaw.LastTurnContextTokens != 6000 {
+		t.Fatalf("app-server resumed turn context mismatch: delta=%+v raw=%+v", appDelta, appRaw)
 	}
 
 	// 3. headlessHomeEnv pins hs.Home even when empty, isolating from operator CODEX_HOME.

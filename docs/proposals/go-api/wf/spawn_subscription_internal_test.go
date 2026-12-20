@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -112,6 +113,9 @@ func (unprovenHeadless) SessionID(string) string                         { retur
 func (unprovenHeadless) ToolPrefixKey(harness.HeadlessToolPolicy) string { return "" }
 func (unprovenHeadless) BuildLaunch(harness.LaunchContext, harness.HeadlessSpawn) (harness.LaunchPlan, error) {
 	return harness.LaunchPlan{Argv: []string{"unproven"}}, nil
+}
+func (unprovenHeadless) DriveLaunch(context.Context, harness.HeadlessDriveIO) error {
+	return errors.New("unproven does not use a protocol driver")
 }
 func (unprovenHeadless) ReadStream(string) harness.HeadlessReading                 { return harness.HeadlessReading{} }
 func (unprovenHeadless) ReadTail(string) harness.HeadlessReading                   { return harness.HeadlessReading{} }

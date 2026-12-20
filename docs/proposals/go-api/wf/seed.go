@@ -317,6 +317,10 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			if err != nil {
 				continue
 			}
+			if plan.NoInitEvent {
+				initPol = supervisorInitPolicy{}
+				l.mcpCheck = false
+			}
 			argv := plan.Argv
 			argv[0] = l.data.Program
 			l.data.Argv = boundHeadlessArgv(argv)
@@ -348,11 +352,21 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			} else if err == nil {
 				_ = os.Remove(headlessInitPolicyPath(base + ".status"))
 			}
+			driverPath := ""
+			if err == nil && plan.Driver != nil {
+				if werr := writeLaunchDriver(base+".status", *plan.Driver); werr != nil {
+					err = werr
+				} else {
+					driverPath = headlessDriverPath(base + ".status")
+				}
+			} else if err == nil {
+				_ = os.Remove(headlessDriverPath(base + ".status"))
+			}
 			if err != nil {
 				l.data.Detail = err.Error()
 				continue
 			}
-			seedProc := e.headlessProcessForPolicy(initPol.Harness, policyPath)
+			seedProc := e.headlessProcessForLaunch(initPol.Harness, policyPath, driverPath)
 			launchEnv := mergeLaunchEnv(l.env, plan.Env)
 			pid, start, err := seedProc.Start(argv, launchEnv, l.dir, base+".brief", l.data.Out, l.data.ErrLog, base+".status")
 			if err != nil {

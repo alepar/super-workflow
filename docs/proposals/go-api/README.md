@@ -161,23 +161,31 @@ opens):
 Headless stream readers (`claude`, `codex`, `agy`) also capture turn-1 prompt-cache
 tokens (`FirstTurn*`), final turn context size (`LastTurnContextTokens`), and
 mid-session cache drops (`> 5,000` cached tokens lost between consecutive
-comparable per-call turns). For Codex headless launches, leaf forked children
-(forked launches that are neither downstream `ForkFrom` targets nor
-retry/`SendBack`/auto-`Reject`-forkable) pass `--ephemeral` by default
-(`ForkMeta.EphemeralLeafForks`) so Codex preserves the parent session's
-`prompt_cache_key` on Call 1; pass `run --headless-persist-leaf-forks`
-(`HeadlessConfig.PersistLeafForks`) to persist leaf rollouts for post-run
-debugging, per-call rollout telemetry, and in-place resume at the cost of
-Call-1 cache-key preservation. For non-ephemeral Codex launches (fresh
-parents, `SeedShared` bridges, `ForkFrom` targets, retry-forkable states,
-resumes, and persisted leaves), `Headless.EnrichUsage` enriches the
-stdout reading from the session's rollout
-(`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<threadID>.jsonl` `event_msg`
-`token_count` `info.last_token_usage`, bounded to the completed stdout usage
-totals), recovering exact per-API-call turn-1 cache telemetry, final context
-size, model name, and mid-session cache drops on multi-call tool turns while
-falling back gracefully to stdout turn aggregates when the rollout is absent or
-lags behind stdout. On same-model forked launches whose parent context is at
+comparable per-call turns). For Codex headless launches, when the resolved
+`codex` binary supports `codex app-server --stdio` and no `--headless-profile`
+is requested (`SUPER_WF_CODEX_TRANSPORT=auto`, the default; set
+`SUPER_WF_CODEX_TRANSPORT=exec` to opt out or `app-server` to require it),
+the child's supervisor drives one isolated `codex app-server --stdio` JSON-RPC
+session (`Headless.DriveLaunch` via `<status>.driver.json`) per launch, streaming
+normalized `thread.started` (with model), byte-0 `thread.init` (live MCP status
+and tool catalog before `turn/start`), per-API-call `token_usage` (`last` and
+cumulative `total`), item events, and structured rate-limit codes
+(`HeadlessEndLimit`) directly to `.stdout`. Leaf forked children (forked launches
+that are neither downstream `ForkFrom` targets nor retry/`SendBack`/auto-`Reject`-forkable)
+run as ephemeral forks (`thread/fork` with `ephemeral: true, excludeTurns: true`,
+or `--ephemeral` on `codex exec` fallback) by default (`ForkMeta.EphemeralLeafForks`)
+so Codex preserves the parent session's `prompt_cache_key` on Call 1 while still
+reporting exact per-API-call `PerCallTurnUsage` and mid-turn partial usage on
+`.stdout` with zero child rollout files written; pass
+`run --headless-persist-leaf-forks` (`HeadlessConfig.PersistLeafForks`) to
+persist leaf rollouts for post-run debugging and in-place resume. When a launch
+falls back to `codex exec --json` (older Codex binaries without `app-server`,
+`--headless-profile` launches, or `SUPER_WF_CODEX_TRANSPORT=exec`), non-ephemeral
+sessions still enrich the stdout reading via `Headless.EnrichUsage` from the
+session's rollout (`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<threadID>.jsonl`
+`event_msg` `token_count` `info.last_token_usage`, bounded to the completed stdout
+usage totals), falling back gracefully to stdout turn aggregates when the rollout
+is absent or lags behind stdout. On same-model forked launches whose parent context is at
 least `4,096` tokens and is not an unenriched multi-call aggregate
 (`!baseline.LastTurnAggregated`), harvesting checks turn-1 cache-read parity
 (`>= 50%` of parent context) on non-rolled-back samples: if cumulative turn-1
@@ -697,7 +705,11 @@ and `-c mcp_servers.<name>.required=true` for configured/injected servers in
 `LaunchPlan.Unsupported`, which `spawn` and `SeedShared` record once per run as
 deduplicated `DegradedHarnessCapability` entries without failing multi-harness
 workflows. On harnesses with byte-0 init stream observation (`InitMCPStatus` /
-`InitToolList`, such as Claude's `system/init` `mcp_servers` and `tools`) when
+`InitToolList`: Claude's `system/init` `mcp_servers` and `tools`, and Codex's
+`app-server --stdio` `thread.init` from `mcpServerStatus/list`, which executes a
+synchronous `OnInit` gate before `turn/start` so failed MCP checks spend zero LLM
+tokens; `LaunchPlan.NoInitEvent` disables init polling automatically on `codex exec`
+fallbacks) when
 `HeadlessConfig.SkipMCPCheck` (`--headless-skip-mcp-check`) is false, the
 supervisor enforces `<status>.init-policy.json` (`--init-policy`) at byte 0 for
 failed MCP servers, `MinMCPTools` per-server tool counts, and fork/resume

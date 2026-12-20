@@ -1384,3 +1384,95 @@ func TestCodexMCPConfigDisabledAndJournalCredentialRedaction(t *testing.T) {
 		t.Fatalf("journaled HeadlessStarted=%d (want 3), reserved HeadlessSeeded=%d (want 1)", sawStarted, sawSeeded)
 	}
 }
+
+func TestCodexSpawnDriverFileHygieneAndNoInitEventFallback(t *testing.T) {
+	const (
+		envSecret = "test_driver_hygiene_env_secret"
+		hdrSecret = "test_driver_hygiene_hdr_secret"
+	)
+	ws := t.TempDir()
+	mcpDir := filepath.Join(ws, ".wf", "mcp")
+	if err := os.MkdirAll(mcpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mcpJSON := `{
+		"mcpServers": {
+			"local_srv": {
+				"command": "/usr/bin/local-mcp",
+				"env": {"SECRET_API_KEY": "` + envSecret + `"}
+			},
+			"remote_srv": {
+				"url": "https://mcp.example.invalid/v1",
+				"headers": {"Authorization": "Bearer ` + hdrSecret + `"}
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(mcpDir, "app.json"), []byte(mcpJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d := buildToolPolicyDef(
+		OnFamily(FamilyNamed("codex")),
+		Model("gpt-6.3-astra"),
+		MCPConfig(".wf/mcp/app.json"),
+		RequireMCPTools("local_srv", 2),
+	)
+
+	runCase := func(t *testing.T, transport string) SpawnResult {
+		t.Helper()
+		root := t.TempDir()
+		proc := &seedOKProcess{}
+		e := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
+			Defs:            []*Def{d},
+			RunID:           RunID("r-drv-" + transport),
+			Workspace:       ws,
+			Clock:           func() time.Time { return time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC) },
+			StateRoot:       root,
+			RunDir:          func(id RunID) string { return filepath.Join(root, "runs", string(id)) },
+			Harness:         "claude",
+			HeadlessProcess: proc,
+		}).(*Engine)
+		runID, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := Coordinator{Harness: "claude", Session: "c1"}
+		ins, err := e.HandOutAs(runID, 1, co)
+		if err != nil || len(ins) != 1 {
+			t.Fatalf("HandOutAs: %v %+v", err, ins)
+		}
+		res, err := e.SpawnWith(runID, ins[0].Claim, co, []string{harness.CodexTransportVar + "=" + transport}, SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatalf("SpawnWith(%s): %v", transport, err)
+		}
+		return res
+	}
+
+	// 1. Model A (app-server): MCPCheck=true, .init-policy.json and .driver.json written without any secrets.
+	appRes := runCase(t, "app-server")
+	if !appRes.MCPCheck {
+		t.Fatalf("expected MCPCheck=true under app-server, got %+v", appRes)
+	}
+	drvBytes, err := os.ReadFile(headlessDriverPath(appRes.Status))
+	if err != nil {
+		t.Fatalf("missing .driver.json under app-server: %v", err)
+	}
+	if strings.Contains(string(drvBytes), envSecret) || strings.Contains(string(drvBytes), hdrSecret) {
+		t.Fatalf(".driver.json leaked credentials:\n%s", drvBytes)
+	}
+	if _, err := os.Stat(headlessInitPolicyPath(appRes.Status)); err != nil {
+		t.Fatalf("missing .init-policy.json under app-server: %v", err)
+	}
+
+	// 2. Fallback (exec): NoInitEvent clears MCPCheck and omits .driver.json and .init-policy.json.
+	execRes := runCase(t, "exec")
+	if execRes.MCPCheck {
+		t.Fatalf("expected MCPCheck=false on exec fallback (NoInitEvent=true), got %+v", execRes)
+	}
+	if _, err := os.Stat(headlessDriverPath(execRes.Status)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("unexpected .driver.json on exec fallback: err=%v", err)
+	}
+	if _, err := os.Stat(headlessInitPolicyPath(execRes.Status)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("unexpected .init-policy.json on exec fallback: err=%v", err)
+	}
+}

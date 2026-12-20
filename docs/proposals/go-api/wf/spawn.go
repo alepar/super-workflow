@@ -112,10 +112,11 @@ const (
 type osProcess struct {
 	mcpHarness     string
 	initPolicyPath string
+	driverPath     string
 }
 
 func (p osProcess) Start(argv, env []string, dir, stdin, stdout, stderr, status string) (int, uint64, error) {
-	return startSupervisedWithPolicy(argv, env, dir, stdin, stdout, stderr, status, p.mcpHarness, p.initPolicyPath)
+	return startSupervisedWithLaunch(argv, env, dir, stdin, stdout, stderr, status, p.mcpHarness, p.initPolicyPath, p.driverPath)
 }
 
 // State reads the supervisor's files. A record from before the supervisor
@@ -206,10 +207,14 @@ func (e *Engine) headlessProcessFor(mcpHarness string) HeadlessProcess {
 }
 
 func (e *Engine) headlessProcessForPolicy(mcpHarness, initPolicyPath string) HeadlessProcess {
+	return e.headlessProcessForLaunch(mcpHarness, initPolicyPath, "")
+}
+
+func (e *Engine) headlessProcessForLaunch(mcpHarness, initPolicyPath, driverPath string) HeadlessProcess {
 	if e.opts.HeadlessProcess != nil {
 		return e.opts.HeadlessProcess
 	}
-	return osProcess{mcpHarness: mcpHarness, initPolicyPath: initPolicyPath}
+	return osProcess{mcpHarness: mcpHarness, initPolicyPath: initPolicyPath, driverPath: driverPath}
 }
 
 func buildInitPolicy(cfg *HeadlessConfig, target string, hl harness.Headless, eff ToolPolicy, expected *harness.InitSnapshot, expectKind string, crossModel bool) supervisorInitPolicy {
@@ -260,6 +265,7 @@ func makeLaunchContext(cfg *HeadlessConfig, target string, hl harness.Headless, 
 		Bin:      bin,
 		Env:      env,
 		Dir:      dir,
+		NoDriver: customProc,
 		RunCheck: runner,
 	}
 }
@@ -761,6 +767,10 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if err != nil {
 			return c.spawnFailed(in, o, started, err)
 		}
+		if plan.NoInitEvent {
+			initPol = supervisorInitPolicy{}
+			started.MCPCheck = false
+		}
 		argv := plan.Argv
 		if verified != "" {
 			// The program whose login was proven is the one started.
@@ -775,7 +785,16 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		} else {
 			_ = os.Remove(headlessInitPolicyPath(statusFile))
 		}
-		p = e.headlessProcessForPolicy(initPol.Harness, policyPath)
+		driverPath := ""
+		if plan.Driver != nil {
+			if err := writeLaunchDriver(statusFile, *plan.Driver); err != nil {
+				return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write launch driver: %w", err))
+			}
+			driverPath = headlessDriverPath(statusFile)
+		} else {
+			_ = os.Remove(headlessDriverPath(statusFile))
+		}
+		p = e.headlessProcessForLaunch(initPol.Harness, policyPath, driverPath)
 		launchEnv := mergeLaunchEnv(env, plan.Env)
 		pid, start, err := p.Start(argv, launchEnv, dir, briefFile, outFile, errLog, statusFile)
 		if err != nil {

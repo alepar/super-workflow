@@ -3,6 +3,7 @@ package harness
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -81,6 +82,12 @@ type HeadlessReading struct {
 	// and resume normalization must not subtract parent/prior lineage totals
 	// from FirstTurn* or LastTurnContextTokens.
 	PerCallTurnUsage bool
+	// CumulativeCacheDrops reports whether Usage.CacheDropCount and
+	// Usage.CacheDropLostTokens come from a full multi-launch session rollout
+	// scan (codexEnrichUsage on a resumed session) rather than the current
+	// launch's stdout stream alone, so resume normalization subtracts the prior
+	// launch's baseline cache drops iff CumulativeCacheDrops is true.
+	CumulativeCacheDrops bool
 }
 
 // HasResponse reports whether the stream shows the model has begun responding
@@ -355,11 +362,53 @@ func (hi HeadlessInit) CompareParityWith(expected InitSnapshot, checkBuiltinTool
 }
 
 const (
-	claudeMCPConnected  = "connected"
-	claudeMCPDisabled   = "disabled"
-	claudeInitScanBytes = 512 << 10
-	claudeInitScanLines = 200
+	claudeMCPConnected       = "connected"
+	claudeMCPDisabled        = "disabled"
+	headlessInitMaxLineBytes = 32 << 20
+	claudeInitScanLines      = 200
 )
+
+func parseHeadlessInitEvent(rawServers []HeadlessMCPServer, rawTools json.RawMessage) HeadlessInit {
+	var servers []HeadlessMCPServer
+	var knownNames []string
+	for _, s := range rawServers {
+		name := strings.TrimSpace(s.Name)
+		status := strings.TrimSpace(s.Status)
+		if name == "" {
+			continue
+		}
+		servers = append(servers, HeadlessMCPServer{Name: name, Status: status})
+		knownNames = append(knownNames, name)
+	}
+	hi := HeadlessInit{Observed: true, MCPServers: servers}
+	trimmedTools := bytes.TrimSpace(rawTools)
+	if len(trimmedTools) > 0 && !bytes.Equal(trimmedTools, []byte("null")) {
+		var rawList []string
+		if json.Unmarshal(trimmedTools, &rawList) == nil {
+			hi.ToolsObserved = true
+			counts := make(map[string]int)
+			for _, s := range servers {
+				if s.Status == claudeMCPConnected {
+					counts[s.Name] = 0
+				}
+			}
+			for _, rawTool := range rawList {
+				t := strings.TrimSpace(rawTool)
+				if t == "" {
+					continue
+				}
+				hi.Tools = append(hi.Tools, t)
+				if srv, toolName, ok := form.ParseMCPToolServer(t, knownNames); ok && toolName != "*" {
+					counts[srv]++
+				}
+			}
+			if len(counts) > 0 {
+				hi.MCPToolCounts = counts
+			}
+		}
+	}
+	return hi
+}
 
 // claudeHeadlessReadInit performs a bounded O(1) head scan of Claude's
 // stream-json stdout for the byte-0 system/init event, its mcp_servers status
@@ -374,9 +423,9 @@ func claudeHeadlessReadInit(stdout string) HeadlessInit {
 		return HeadlessInit{}
 	}
 	defer file.Close()
-	r := bufio.NewReader(io.LimitReader(file, claudeInitScanBytes))
+	r := bufio.NewReaderSize(io.LimitReader(file, headlessInitMaxLineBytes), 64<<10)
 	for lines := 0; lines < claudeInitScanLines; {
-		line, err := r.ReadBytes('\n')
+		line, err := readBoundedJSONRPCLine(r, headlessInitMaxLineBytes)
 		if err != nil {
 			// Wait for a complete newline-terminated JSONL event line.
 			return HeadlessInit{}
@@ -400,46 +449,50 @@ func claudeHeadlessReadInit(stdout string) HeadlessInit {
 			if e.Subtype != "init" {
 				continue
 			}
-			var servers []HeadlessMCPServer
-			var knownNames []string
-			for _, s := range e.MCPServers {
-				name := strings.TrimSpace(s.Name)
-				status := strings.TrimSpace(s.Status)
-				if name == "" {
-					continue
-				}
-				servers = append(servers, HeadlessMCPServer{Name: name, Status: status})
-				knownNames = append(knownNames, name)
-			}
-			hi := HeadlessInit{Observed: true, MCPServers: servers}
-			rawTools := bytes.TrimSpace(e.RawTools)
-			if len(rawTools) > 0 && !bytes.Equal(rawTools, []byte("null")) {
-				var rawList []string
-				if json.Unmarshal(rawTools, &rawList) == nil {
-					hi.ToolsObserved = true
-					counts := make(map[string]int)
-					for _, s := range servers {
-						if s.Status == claudeMCPConnected {
-							counts[s.Name] = 0
-						}
-					}
-					for _, rawTool := range rawList {
-						t := strings.TrimSpace(rawTool)
-						if t == "" {
-							continue
-						}
-						hi.Tools = append(hi.Tools, t)
-						if srv, toolName, ok := form.ParseMCPToolServer(t, knownNames); ok && toolName != "*" {
-							counts[srv]++
-						}
-					}
-					if len(counts) > 0 {
-						hi.MCPToolCounts = counts
-					}
-				}
-			}
-			return hi
+			return parseHeadlessInitEvent(e.MCPServers, e.RawTools)
 		case "assistant", "stream_event", "result", "error":
+			return HeadlessInit{}
+		}
+	}
+	return HeadlessInit{}
+}
+
+// codexHeadlessReadInit performs a bounded O(1) head scan of Codex's JSONL
+// stdout for the byte-0 thread.init event emitted by the app-server driver,
+// stopping immediately once thread.init or the first turn/item/result/error
+// event is observed (fast O(1) exit on fallback codex exec --json streams).
+func codexHeadlessReadInit(stdout string) HeadlessInit {
+	if stdout == "" {
+		return HeadlessInit{}
+	}
+	file, err := os.Open(stdout)
+	if err != nil {
+		return HeadlessInit{}
+	}
+	defer file.Close()
+	r := bufio.NewReaderSize(io.LimitReader(file, headlessInitMaxLineBytes), 64<<10)
+	for lines := 0; lines < claudeInitScanLines; {
+		line, err := readBoundedJSONRPCLine(r, headlessInitMaxLineBytes)
+		if err != nil {
+			return HeadlessInit{}
+		}
+		lines++
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			continue
+		}
+		var e struct {
+			Type       string              `json:"type"`
+			MCPServers []HeadlessMCPServer `json:"mcp_servers"`
+			RawTools   json.RawMessage     `json:"tools"`
+		}
+		if json.Unmarshal(trimmed, &e) != nil {
+			continue
+		}
+		switch e.Type {
+		case "thread.init":
+			return parseHeadlessInitEvent(e.MCPServers, e.RawTools)
+		case "turn.started", "item.started", "item.updated", "item.completed", "turn.completed", "turn.failed", "error":
 			return HeadlessInit{}
 		}
 	}
@@ -875,6 +928,7 @@ const (
 
 type codexHeadlessTailEvent struct {
 	Type string `json:"type"`
+	Code string `json:"code"`
 	Item struct {
 		Type    string `json:"type"`
 		Text    string `json:"text"`
@@ -890,12 +944,26 @@ type codexHeadlessTailEvent struct {
 	} `json:"item"`
 	Error struct {
 		Message string `json:"message"`
+		Code    string `json:"code"`
 	} `json:"error"`
 	Message string `json:"message"`
 }
 
+func isCodexLimitCode(code string) bool {
+	switch strings.TrimSpace(code) {
+	case "usageLimitExceeded", "rateLimitExceeded", "http_429",
+		"apiKeySpendLimitExceeded", "projectSpendLimitExceeded",
+		"organizationSpendLimitExceeded", "gatewaySpendLimitExceeded":
+		return true
+	default:
+		return false
+	}
+}
+
 func applyCodexHeadlessTail(r *HeadlessReading, e *codexHeadlessTailEvent) {
 	switch e.Type {
+	case "token_usage":
+		r.ResponseStarted = true
 	case "item.started", "item.updated", "item.completed":
 		r.ResponseStarted = true
 		switch e.Item.Type {
@@ -943,10 +1011,18 @@ func applyCodexHeadlessTail(r *HeadlessReading, e *codexHeadlessTailEvent) {
 		r.End, r.Detail = HeadlessEndTurn, ""
 	case "turn.failed":
 		r.ResponseStarted = true
-		r.End, r.Detail = HeadlessEndError, oneLineCut(e.Error.Message)
+		endKind := HeadlessEndError
+		if isCodexLimitCode(cmp.Or(e.Error.Code, e.Code)) {
+			endKind = HeadlessEndLimit
+		}
+		r.End, r.Detail = endKind, oneLineCut(e.Error.Message)
 	case "error":
 		r.ResponseStarted = true
-		r.End, r.Detail = HeadlessEndError, oneLineCut(e.Message)
+		endKind := HeadlessEndError
+		if isCodexLimitCode(cmp.Or(e.Code, e.Error.Code)) {
+			endKind = HeadlessEndLimit
+		}
+		r.End, r.Detail = endKind, oneLineCut(cmp.Or(e.Message, e.Error.Message))
 	}
 }
 
@@ -977,21 +1053,31 @@ func codexHeadlessReadTail(stdout string) HeadlessReading {
 	return r
 }
 
-// codex: `codex exec --json`, the ThreadEvent stream. turn.completed ends a
-// turn normally and reports its token usage; turn.failed and error carry a
-// message for people, so a usage limit is not told apart from any other
-// failure here. An item is an agent_message, reasoning, command_execution,
-// mcp_tool_call, file_change, web_search, error, or another kind.
+// codex: `codex app-server --stdio` normalized JSONL stream (and `codex exec --json`
+// fallback ThreadEvent stream). turn.completed ends a turn normally and reports
+// its cumulative token usage; app-server also emits per-API-call token_usage
+// events, byte-0 thread.init MCP/tool observations, thread.started model, and
+// structured rate-limit codes on turn.failed / error.
 func codexHeadlessRead(stdout string) HeadlessReading {
 	var r HeadlessReading
 	var u Usage
+	var streamModel string
 	hasUsage := false
 	var turns []turnCacheSample
+	var perCallTurns []turnCacheSample
+	var prevTotal codexRolloutTokenUsage
+	hasPrevTotal := false
+	var lastTotal codexRolloutTokenUsage
+	hasLastTotal := false
+	var fallbackTotal codexRolloutTokenUsage
 	var sawToolInTurn bool
 	parse := func(line []byte) {
 		var e struct {
 			codexHeadlessTailEvent
-			ThreadID string `json:"thread_id"`
+			ThreadID string                  `json:"thread_id"`
+			RawModel json.RawMessage         `json:"model"`
+			Last     *codexRolloutTokenUsage `json:"last"`
+			Total    *codexRolloutTokenUsage `json:"total"`
 			Usage    *struct {
 				Input      int64 `json:"input_tokens"`
 				Cached     int64 `json:"cached_input_tokens"`
@@ -1003,10 +1089,15 @@ func codexHeadlessRead(stdout string) HeadlessReading {
 		if json.Unmarshal(line, &e) != nil {
 			return
 		}
-		if e.Type == "thread.started" && e.ThreadID != "" {
-			r.Session = e.ThreadID
-		}
 		switch e.Type {
+		case "thread.started":
+			if e.ThreadID != "" {
+				r.Session = e.ThreadID
+			}
+		case "thread.init":
+			if m := decodeModelName(e.RawModel); m != "" {
+				streamModel = m
+			}
 		case "turn.started":
 			sawToolInTurn = false
 		case "item.started", "item.updated", "item.completed":
@@ -1017,6 +1108,35 @@ func codexHeadlessRead(stdout string) HeadlessReading {
 			}
 		}
 		applyCodexHeadlessTail(&r, &e.codexHeadlessTailEvent)
+		if e.Type == "token_usage" && e.Last != nil {
+			if e.Total != nil {
+				tot := *e.Total
+				if hasPrevTotal && tot == prevTotal {
+					return
+				}
+				prevTotal = tot
+				hasPrevTotal = true
+				lastTotal = tot
+				hasLastTotal = true
+			} else {
+				fallbackTotal.Input += e.Last.Input
+				fallbackTotal.Cached += e.Last.Cached
+				fallbackTotal.CacheWrite += e.Last.CacheWrite
+				fallbackTotal.Output += e.Last.Output
+				fallbackTotal.Reasoning += e.Last.Reasoning
+				lastTotal = fallbackTotal
+				hasLastTotal = true
+			}
+			in := max(int64(0), e.Last.Input-e.Last.Cached)
+			cr := max(int64(0), e.Last.Cached)
+			cw := max(int64(0), e.Last.CacheWrite)
+			perCallTurns = append(perCallTurns, turnCacheSample{
+				input:      in,
+				cacheRead:  cr,
+				cacheWrite: cw,
+				aggregated: false,
+			})
+		}
 		if e.Type == "turn.completed" && e.Usage != nil {
 			hasUsage = true
 			in := max(int64(0), e.Usage.Input-e.Usage.Cached)
@@ -1040,12 +1160,32 @@ func codexHeadlessRead(stdout string) HeadlessReading {
 	if !eachLine(stdout, parse) {
 		return HeadlessReading{}
 	}
+	if !hasUsage && hasLastTotal {
+		in := max(int64(0), lastTotal.Input-lastTotal.Cached)
+		u.InputTokens = in
+		u.CacheReadTokens = max(int64(0), lastTotal.Cached)
+		u.CacheWriteTokens = max(int64(0), lastTotal.CacheWrite)
+		u.OutputTokens = max(int64(0), lastTotal.Output)
+		u.ReasoningTokens = max(int64(0), lastTotal.Reasoning)
+		if in != 0 || u.CacheReadTokens != 0 || u.CacheWriteTokens != 0 || u.OutputTokens != 0 || u.ReasoningTokens != 0 {
+			u.UnpricedTurns = 1
+			hasUsage = true
+		}
+	}
 	if hasUsage {
-		applyTurnCacheTelemetry(&u, turns)
-		r.LastTurnAggregated = u.LastTurnAggregated
+		if len(perCallTurns) > 0 {
+			applyTurnCacheTelemetry(&u, perCallTurns)
+			r.PerCallTurnUsage = true
+			r.CumulativeCacheDrops = false
+			r.LastTurnAggregated = false
+		} else {
+			applyTurnCacheTelemetry(&u, turns)
+			r.LastTurnAggregated = u.LastTurnAggregated
+		}
 		u.TotalTokens = u.InputTokens + u.OutputTokens
 		u.CostReported = false
 		u.CostUSD = 0
+		u.Model = cmp.Or(u.Model, streamModel)
 		u.Harness = "codex"
 		r.Usage = u
 		if u.TotalTokens > 0 {
@@ -1091,7 +1231,7 @@ type codexRolloutCall struct {
 }
 
 func codexEnrichUsage(env Env, sessionID string, r *HeadlessReading) {
-	if r == nil || r.Usage.IsZero() || !validSessionID(sessionID) {
+	if r == nil || r.PerCallTurnUsage || r.Usage.IsZero() || !validSessionID(sessionID) {
 		return
 	}
 	root := home(env, "CODEX_HOME", ".codex")
@@ -1212,6 +1352,7 @@ func codexEnrichUsage(env Env, sessionID string, r *HeadlessReading) {
 	applyTurnCacheTelemetry(&r.Usage, calls)
 	r.LastTurnAggregated = false
 	r.PerCallTurnUsage = true
+	r.CumulativeCacheDrops = true
 	if r.Usage.Model == "" && records[endIdx].model != "" {
 		r.Usage.Model = records[endIdx].model
 	}

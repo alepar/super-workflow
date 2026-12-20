@@ -388,7 +388,7 @@ func normalizeHeadlessLaunchUsage(r harness.HeadlessReading, hs HeadlessStartedD
 		}
 		stepDelta.ReasoningTokens = sub(curRaw.ReasoningTokens, base.ReasoningTokens)
 		stepDelta.TotalTokens = sub(curRaw.TotalTokens, base.TotalTokens)
-		if r.PerCallTurnUsage {
+		if r.CumulativeCacheDrops {
 			stepDelta.CacheDropCount = int(sub(int64(curRaw.CacheDropCount), int64(base.CacheDropCount)))
 			stepDelta.CacheDropLostTokens = sub(curRaw.CacheDropLostTokens, base.CacheDropLostTokens)
 		}

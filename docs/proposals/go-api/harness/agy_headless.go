@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -237,6 +238,9 @@ func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan
 	}, nil
 }
 
+func (agyHeadless) DriveLaunch(context.Context, HeadlessDriveIO) error {
+	return errors.New("agy headless does not use a supervisor protocol driver")
+}
 func (agyHeadless) ReadStream(stdout string) HeadlessReading  { return agyHeadlessRead(stdout) }
 func (agyHeadless) ReadTail(stdout string) HeadlessReading    { return agyHeadlessReadTail(stdout) }
 func (agyHeadless) ReadInit(string) HeadlessInit              { return HeadlessInit{} }

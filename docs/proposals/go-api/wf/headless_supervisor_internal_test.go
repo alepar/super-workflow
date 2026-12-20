@@ -1,9 +1,13 @@
 package wf
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -22,6 +26,10 @@ import (
 // then with WF_TEST_HEADLESS_STOP=1 asks for the stop, as a sandboxed
 // coordinator's verbs do.
 func init() {
+	if len(os.Args) > 1 && os.Args[1] == "--wf-test-fake-app-server" {
+		runFakeSupervisorAppServer(os.Args[2:])
+		os.Exit(0)
+	}
 	status := os.Getenv("WF_TEST_HEADLESS_READER")
 	if status == "" {
 		return
@@ -260,6 +268,383 @@ sleep 60`
 		}
 		if len(st.MCPFailed) != 0 {
 			t.Errorf("healthy child recorded MCPFailed: %+v", st.MCPFailed)
+		}
+	})
+}
+
+func runFakeSupervisorAppServer(args []string) {
+	mode := "clean-hang-after-eof"
+	var methodLog string
+	for i := 0; i+1 < len(args); i += 2 {
+		switch args[i] {
+		case "--mode":
+			mode = args[i+1]
+		case "--method-log":
+			methodLog = args[i+1]
+		}
+	}
+
+	sigIntCh := make(chan os.Signal, 1)
+	signal.Notify(sigIntCh, syscall.SIGINT)
+
+	appendMethod := func(m string) {
+		if methodLog == "" || m == "" {
+			return
+		}
+		f, err := os.OpenFile(methodLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return
+		}
+		_, _ = f.WriteString(m + "\n")
+		_ = f.Close()
+	}
+	writeOut := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = os.Stdout.Write(append(b, '\n'))
+	}
+
+	br := bufio.NewReader(os.Stdin)
+	for {
+		line, err := br.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			if err != nil {
+				break
+			}
+			continue
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if json.Unmarshal(trimmed, &req) != nil {
+			continue
+		}
+		appendMethod(req.Method)
+		switch req.Method {
+		case "initialize":
+			writeOut(map[string]any{"id": req.ID, "result": map[string]any{"userAgent": "fake/0.179.0"}})
+		case "thread/start":
+			writeOut(map[string]any{
+				"id":     req.ID,
+				"result": map[string]any{"model": "gpt-6.3-astra", "thread": map[string]any{"id": "019b0000-0000-7000-8000-000000000777"}},
+			})
+		case "mcpServerStatus/list":
+			if mode == "oversized-mcp" {
+				tools := make(map[string]any, 7000)
+				for i := range 7000 {
+					name := fmt.Sprintf("tool_%05d_%s", i, strings.Repeat("x", 90))
+					tools[name] = map[string]any{"name": name}
+				}
+				writeOut(map[string]any{
+					"id": req.ID,
+					"result": map[string]any{
+						"data": []any{
+							map[string]any{
+								"name":          "good_srv",
+								"runtimeStatus": "connected",
+								"tools":         tools,
+							},
+						},
+					},
+				})
+			} else if mode == "bad-mcp" {
+				writeOut(map[string]any{
+					"id": req.ID,
+					"result": map[string]any{
+						"data": []any{
+							map[string]any{
+								"name":          "good_srv",
+								"runtimeStatus": "connected",
+								"tools":         map[string]any{"ping": map[string]any{"name": "ping"}},
+							},
+							map[string]any{
+								"name":          "bad_srv",
+								"runtimeStatus": "failed",
+								"tools":         map[string]any{},
+								"toolsError":    "handshake failed",
+							},
+						},
+					},
+				})
+			} else {
+				writeOut(map[string]any{
+					"id": req.ID,
+					"result": map[string]any{
+						"data": []any{
+							map[string]any{
+								"name":          "good_srv",
+								"runtimeStatus": "connected",
+								"tools": map[string]any{
+									"ping":  map[string]any{"name": "ping"},
+									"query": map[string]any{"name": "query"},
+								},
+							},
+						},
+					},
+				})
+			}
+		case "turn/start":
+			writeOut(map[string]any{"id": req.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-sup-1"}}})
+			writeOut(map[string]any{
+				"method": "thread/tokenUsage/updated",
+				"params": map[string]any{
+					"threadId": "019b0000-0000-7000-8000-000000000777",
+					"turnId":   "turn-sup-1",
+					"tokenUsage": map[string]any{
+						"last":  map[string]any{"inputTokens": 6000, "cachedInputTokens": 5000, "outputTokens": 45, "reasoningOutputTokens": 15, "totalTokens": 6045},
+						"total": map[string]any{"inputTokens": 6000, "cachedInputTokens": 5000, "outputTokens": 45, "reasoningOutputTokens": 15, "totalTokens": 6045},
+					},
+				},
+			})
+			if mode == "block-in-turn" {
+				// Block mid-turn until SIGINT arrives from supervisor stop.
+				<-sigIntCh
+				os.Exit(130)
+			}
+			writeOut(map[string]any{
+				"method": "item/completed",
+				"params": map[string]any{"item": map[string]any{"id": "m1", "type": "agentMessage", "text": "ALL_GREEN"}},
+			})
+			writeOut(map[string]any{
+				"method": "turn/completed",
+				"params": map[string]any{"turn": map[string]any{"id": "turn-sup-1", "status": "completed", "items": []any{}}},
+			})
+		case "thread/unsubscribe":
+			writeOut(map[string]any{"id": req.ID, "result": map[string]any{"status": "unsubscribed"}})
+		}
+		if err != nil {
+			break
+		}
+	}
+
+	if mode == "clean-hang-after-eof" {
+		// Simulate codex 0.179.0's 5s stdin-EOF delay that exits fast on SIGINT.
+		select {
+		case <-sigIntCh:
+			os.Exit(130)
+		case <-time.After(10 * time.Second):
+			os.Exit(0)
+		}
+	}
+}
+
+func TestHeadlessSupervisorDrivenCodexAppServerLifecycle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process sessions are POSIX")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cx := harness.HeadlessFor("codex")
+
+	startDriven := func(t *testing.T, mode string, pol supervisorInitPolicy) (HeadlessStartedData, string) {
+		t.Helper()
+		dir := t.TempDir()
+		base := filepath.Join(dir, "wf-driven")
+		methodLog := filepath.Join(dir, "methods.log")
+		if err := os.WriteFile(base+".brief", []byte("Execute unit work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		statusPath := base + ".status"
+		policyPath := ""
+		if pol.active() {
+			if err := writeInitPolicy(statusPath, pol); err != nil {
+				t.Fatal(err)
+			}
+			policyPath = headlessInitPolicyPath(statusPath)
+		}
+		drv := harness.LaunchDriver{
+			Harness: "codex",
+			Kind:    "codex-app-server-v2",
+			Config:  json.RawMessage(`{"mode":"start","model":"gpt-6.3-astra"}`),
+		}
+		if err := writeLaunchDriver(statusPath, drv); err != nil {
+			t.Fatal(err)
+		}
+		driverPath := headlessDriverPath(statusPath)
+
+		h := HeadlessStartedData{
+			Harness:    "codex",
+			ErrLog:     base + ".stderr",
+			Out:        base + ".stdout",
+			Status:     statusPath,
+			SingleShot: true,
+			MCPCheck:   pol.active(),
+		}
+		argv := []string{exe, "--wf-test-fake-app-server", "--mode", mode, "--method-log", methodLog}
+		p := osProcess{mcpHarness: pol.Harness, initPolicyPath: policyPath, driverPath: driverPath}
+		pid, start, err := p.Start(argv, os.Environ(), dir, base+".brief", h.Out, h.ErrLog, h.Status)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Pid, h.Start = pid, start
+		t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
+		return h, methodLog
+	}
+
+	t.Run("oversized init must not bypass policy", func(t *testing.T) {
+		pol := supervisorInitPolicy{
+			Harness:     "codex",
+			CheckFailed: true,
+			MinMCPTools: map[string]int{"missing_srv": 1},
+		}
+		h, methodLog := startDriven(t, "oversized-mcp", pol)
+		waitState(t, h, HeadlessExited)
+
+		rawMethods, err := os.ReadFile(methodLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(rawMethods), "turn/start") {
+			t.Fatal("OnInit accepted oversized init despite missing required MCP server")
+		}
+		st, err := readHeadlessStatus(h.Status)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Exited || !st.Quiet || st.Code == 0 {
+			t.Fatalf("status = %+v, want Exited=true Quiet=true non-zero Code", st)
+		}
+		if len(st.MCPToolViolations) != 1 || st.MCPToolViolations[0].Server != "missing_srv" {
+			t.Fatalf("MCPToolViolations = %+v, want missing_srv violation", st.MCPToolViolations)
+		}
+		initAfter := cx.ReadInit(h.Out)
+		if !initAfter.Observed || !initAfter.ToolsObserved || initAfter.MCPToolCounts["good_srv"] != 7000 {
+			t.Fatalf("ReadInit on ~700 KB thread.init = (Observed=%v, ToolsObserved=%v, count=%d), want 7000",
+				initAfter.Observed, initAfter.ToolsObserved, initAfter.MCPToolCounts["good_srv"])
+		}
+	})
+
+	t.Run("synchronous OnInit policy fault aborts before turn/start with zero tokens spent", func(t *testing.T) {
+		pol := supervisorInitPolicy{
+			Harness:     "codex",
+			CheckFailed: true,
+			MinMCPTools: map[string]int{"good_srv": 2, "bad_srv": 1},
+		}
+		h, methodLog := startDriven(t, "bad-mcp", pol)
+		waitState(t, h, HeadlessExited)
+
+		st, err := readHeadlessStatus(h.Status)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Exited || !st.Quiet || st.Code == 0 {
+			t.Fatalf("status = %+v, want Exited=true Quiet=true non-zero Code", st)
+		}
+		if !slices.Equal(st.MCPFailed, []harness.HeadlessMCPServer{{Name: "bad_srv", Status: "failed"}}) {
+			t.Fatalf("MCPFailed = %+v", st.MCPFailed)
+		}
+		if len(st.MCPToolViolations) != 2 {
+			t.Fatalf("MCPToolViolations = %+v, want 2 violations (good_srv 1<2 and bad_srv failed)", st.MCPToolViolations)
+		}
+
+		rawMethods, _ := os.ReadFile(methodLog)
+		methods := strings.Split(strings.TrimSpace(string(rawMethods)), "\n")
+		if slices.Contains(methods, "turn/start") {
+			t.Fatalf("turn/start MUST NOT be sent when OnInit fails! methods=%v", methods)
+		}
+	})
+
+	t.Run("clean completion nudges lingering stdin-EOF child with SIGINT and preserves Code 0", func(t *testing.T) {
+		pol := supervisorInitPolicy{
+			Harness:     "codex",
+			CheckFailed: true,
+			MinMCPTools: map[string]int{"good_srv": 2},
+		}
+		startedAt := time.Now()
+		h, methodLog := startDriven(t, "clean-hang-after-eof", pol)
+		waitState(t, h, HeadlessExited)
+		if elapsed := time.Since(startedAt); elapsed > 4*time.Second {
+			t.Errorf("clean driven shutdown took %s, expected fast exit after driverExitGrace SIGINT nudge", elapsed)
+		}
+
+		st, err := readHeadlessStatus(h.Status)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Exited || !st.Quiet || st.Code != 0 || len(st.MCPFailed) != 0 || len(st.MCPToolViolations) != 0 {
+			t.Fatalf("status = %+v, want Exited=true Quiet=true Code=0", st)
+		}
+		reading := cx.ReadStream(h.Out)
+		if reading.End != harness.HeadlessEndTurn || reading.LastMessage != "ALL_GREEN" || !reading.PerCallTurnUsage ||
+			reading.Usage.InputTokens != 1000 || reading.Usage.CacheReadTokens != 5000 || reading.Usage.OutputTokens != 45 {
+			t.Fatalf("ReadStream = %+v", reading)
+		}
+		rawMethods, _ := os.ReadFile(methodLog)
+		if !strings.Contains(string(rawMethods), "thread/unsubscribe") {
+			t.Errorf("expected thread/unsubscribe before shutdown, got:\n%s", rawMethods)
+		}
+	})
+
+	t.Run("external stop file mid-turn terminates process group and flushes partial token_usage", func(t *testing.T) {
+		pol := supervisorInitPolicy{
+			Harness:     "codex",
+			CheckFailed: true,
+		}
+		h, _ := startDriven(t, "block-in-turn", pol)
+		// Wait until Call 1 token_usage is flushed to .stdout while child is still running.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if cx.ReadStream(h.Out).Usage.TotalTokens > 0 {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if err := (osProcess{}).Stop(h); err != nil {
+			t.Fatal(err)
+		}
+		waitState(t, h, HeadlessExited)
+		reading := cx.ReadStream(h.Out)
+		if !reading.PerCallTurnUsage || reading.Usage.InputTokens != 1000 || reading.Usage.CacheReadTokens != 5000 || reading.Usage.OutputTokens != 45 {
+			t.Fatalf("partial usage lost on mid-turn stop: %+v", reading)
+		}
+	})
+}
+
+func TestEvalMandatoryInitPolicyFailsClosedWhenUnobserved(t *testing.T) {
+	unobserved := harness.HeadlessInit{Observed: false}
+
+	t.Run("MinMCPTools fails closed without observed init", func(t *testing.T) {
+		pol := supervisorInitPolicy{
+			Harness:     "codex",
+			MinMCPTools: map[string]int{"required_srv": 2},
+		}
+		res := evalMandatoryInitPolicy(pol, unobserved)
+		if !res.hasFault() || len(res.ToolViolations) != 1 || res.ToolViolations[0].Server != "required_srv" || res.ToolViolations[0].Status != "missing" {
+			t.Fatalf("evalMandatoryInitPolicy(MinMCPTools, unobserved) = %+v, want required_srv missing fault", res)
+		}
+	})
+
+	t.Run("ExpectedInit fork parity fails closed without observed init", func(t *testing.T) {
+		pol := supervisorInitPolicy{
+			Harness:    "codex",
+			ExpectKind: "fork",
+			ExpectedInit: &harness.InitSnapshot{
+				Observed:      true,
+				ConnectedMCP:  []string{"herdr"},
+				ToolsObserved: true,
+				ToolCount:     2,
+				ToolsDigest:   "deadbeef",
+				MCPToolCounts: map[string]int{"herdr": 2},
+			},
+		}
+		res := evalMandatoryInitPolicy(pol, unobserved)
+		if !res.hasFault() || res.ParityMismatch == nil || !slices.Equal(res.ParityMismatch.MissingServers, []string{"herdr"}) {
+			t.Fatalf("evalMandatoryInitPolicy(ExpectedInit, unobserved) = %+v, want MissingServers=[herdr]", res)
+		}
+	})
+
+	t.Run("CheckFailed alone fails closed with synthetic unobserved fault", func(t *testing.T) {
+		pol := supervisorInitPolicy{
+			Harness:     "codex",
+			CheckFailed: true,
+		}
+		res := evalMandatoryInitPolicy(pol, unobserved)
+		want := []harness.HeadlessMCPServer{{Name: "(init)", Status: "unobserved"}}
+		if !res.hasFault() || !slices.Equal(res.Failed, want) {
+			t.Fatalf("evalMandatoryInitPolicy(CheckFailed, unobserved) = %+v, want Failed=%+v", res, want)
 		}
 	})
 }

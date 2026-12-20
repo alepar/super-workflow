@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -38,6 +40,13 @@ var headlessStartWait = 10 * time.Second
 // headlessPoll is how often the supervisor checks for a stop request and the
 // end of the child's group.
 const headlessPoll = 200 * time.Millisecond
+
+// driverExitGrace is how long the supervisor waits for a protocol-driven child
+// process to exit on its own after its driver closes stdin cleanly before
+// nudging it with SIGINT (a var: a test seam).
+var driverExitGrace = 500 * time.Millisecond
+
+var errInitPolicyFailed = errors.New("headless child failed MCP initialization policy")
 
 // headlessStatus is the supervisor's status file: the child's pid and start
 // time once it runs, then its exit. Err is why the child could not start.
@@ -106,6 +115,20 @@ func evalInitPolicy(pol supervisorInitPolicy, init harness.HeadlessInit) initEva
 	}
 	if pol.ExpectedInit != nil && pol.ExpectedInit.Observed {
 		res.ParityMismatch = init.CompareParityWith(*pol.ExpectedInit, !pol.CrossModel)
+	}
+	return res
+}
+
+func evalMandatoryInitPolicy(pol supervisorInitPolicy, init harness.HeadlessInit) initEvalResult {
+	if init.Observed {
+		return evalInitPolicy(pol, init)
+	}
+	if !pol.active() {
+		return initEvalResult{}
+	}
+	res := evalInitPolicy(pol, harness.HeadlessInit{Observed: true})
+	if !res.hasFault() {
+		res.Failed = []harness.HeadlessMCPServer{{Name: "(init)", Status: "unobserved"}}
 	}
 	return res
 }
@@ -252,6 +275,41 @@ func writeInitPolicy(status string, pol supervisorInitPolicy) error {
 	return os.Rename(tmp.Name(), path)
 }
 
+func headlessDriverPath(status string) string { return status + ".driver.json" }
+
+func readLaunchDriver(path string) (harness.LaunchDriver, error) {
+	var drv harness.LaunchDriver
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return drv, err
+	}
+	return drv, json.Unmarshal(b, &drv)
+}
+
+func writeLaunchDriver(status string, drv harness.LaunchDriver) error {
+	b, err := json.Marshal(drv)
+	if err != nil {
+		return err
+	}
+	path := headlessDriverPath(status)
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
+		return err
+	}
+	_, werr := tmp.Write(b)
+	if werr == nil {
+		werr = tmp.Sync()
+	}
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		_ = os.Remove(tmp.Name())
+		return werr
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
 // headlessAlivePath is the supervisor's heartbeat file, beside its status
 // file, so any process that shares the filesystem can judge it in whatever
 // PID namespace it runs.
@@ -272,6 +330,10 @@ func startSupervisedWithMCP(argv, env []string, dir, stdin, stdout, stderr, stat
 }
 
 func startSupervisedWithPolicy(argv, env []string, dir, stdin, stdout, stderr, status, mcpHarness, initPolicyPath string) (int, uint64, error) {
+	return startSupervisedWithLaunch(argv, env, dir, stdin, stdout, stderr, status, mcpHarness, initPolicyPath, "")
+}
+
+func startSupervisedWithLaunch(argv, env []string, dir, stdin, stdout, stderr, status, mcpHarness, initPolicyPath, driverPath string) (int, uint64, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return 0, 0, err
@@ -296,6 +358,9 @@ func startSupervisedWithPolicy(argv, env []string, dir, stdin, stdout, stderr, s
 		args = append(args, "--init-policy", initPolicyPath)
 	} else if mcpHarness != "" {
 		args = append(args, "--check-mcp-harness", mcpHarness)
+	}
+	if driverPath != "" {
+		args = append(args, "--driver", driverPath)
 	}
 	args = append(append(args, "--"), argv...)
 	cmd := exec.Command(exe, args...)
@@ -480,7 +545,7 @@ func RunHeadlessSupervisor(args []string, stderr io.Writer) int {
 }
 
 func runHeadlessSupervisor(args []string, stderr io.Writer) int {
-	var status, dir, stdin, stdout, errPath, mcpHarness, initPolicyPath string
+	var status, dir, stdin, stdout, errPath, mcpHarness, initPolicyPath, driverPath string
 	var argv []string
 	beat := headlessBeat
 	for i := 0; i < len(args); i++ {
@@ -508,6 +573,8 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 			mcpHarness = v
 		case "--init-policy":
 			initPolicyPath = v
+		case "--driver":
+			driverPath = v
 		case "--beat":
 			d, err := time.ParseDuration(v)
 			if err != nil || d <= 0 {
@@ -536,6 +603,21 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 		pol = loaded
 	case mcpHarness != "":
 		pol = supervisorInitPolicy{Harness: mcpHarness, CheckFailed: true}
+	}
+	var drv harness.LaunchDriver
+	var driverHL harness.Headless
+	if driverPath != "" {
+		loaded, err := readLaunchDriver(driverPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "%s: --driver %s: %v\n", HeadlessSupervisorVerb, driverPath, err)
+			return 2
+		}
+		driverHL = harness.HeadlessFor(normalizeHarness(loaded.Harness))
+		if driverHL == nil {
+			fmt.Fprintf(stderr, "%s: --driver %s: unknown headless harness %q\n", HeadlessSupervisorVerb, driverPath, loaded.Harness)
+			return 2
+		}
+		drv = loaded
 	}
 	// The launch is this supervisor's only once it created the status file:
 	// one given up meanwhile, or held by another supervisor, starts nothing.
@@ -569,77 +651,267 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 		return fail(err)
 	}
 	defer errf.Close()
+
+	var inR, inW, outR, outW *os.File
+	var closeStdinOnce sync.Once
+	closeChildStdin := func() {
+		closeStdinOnce.Do(func() {
+			if inW != nil {
+				_ = inW.Close()
+			}
+		})
+	}
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = dir, in, out, errf
+	cmd.Dir = dir
+	cmd.Stderr = errf
+	if driverHL != nil {
+		inR, inW, err = os.Pipe()
+		if err != nil {
+			return fail(err)
+		}
+		outR, outW, err = os.Pipe()
+		if err != nil {
+			_ = inR.Close()
+			closeChildStdin()
+			return fail(err)
+		}
+		cmd.Stdin = inR
+		cmd.Stdout = outW
+	} else {
+		cmd.Stdin = in
+		cmd.Stdout = out
+	}
 	cmd.Env = childenv.InDir(childenv.For(childenv.Command, os.Environ()), dir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
+		if driverHL != nil {
+			_ = inR.Close()
+			closeChildStdin()
+			_ = outR.Close()
+			_ = outW.Close()
+		}
 		return fail(err)
+	}
+	if driverHL != nil {
+		_ = inR.Close()
+		_ = outW.Close()
 	}
 	pid := cmd.Process.Pid
 	running := headlessStatus{Pid: pid, Start: procStart(pid)}
 	_ = touch(headlessAlivePath(status))
 	if err := writeHeadlessStatus(status, running); err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, err)
+		if driverHL != nil {
+			closeChildStdin()
+			_ = outR.Close()
+		}
 		_ = syscall.Kill(-pid, syscall.SIGKILL) // unrecorded, it would run unwatched
 		_ = cmd.Wait()
 		return 2
 	}
 	done := make(chan int, 1)
 	go func() { done <- exitCode(cmd.Wait(), cmd.ProcessState) }()
+
+	type initCheckReq struct {
+		init  harness.HeadlessInit
+		reply chan error
+	}
+	driverCtx, cancelDriver := context.WithCancel(context.Background())
+	defer cancelDriver()
+	initCheckCh := make(chan initCheckReq, 1)
+	var driverDone chan error
+	driverFinished := true
+	if driverHL != nil {
+		driverFinished = false
+		driverDone = make(chan error, 1)
+		syncOnInit := func(hi harness.HeadlessInit) error {
+			reply := make(chan error, 1)
+			select {
+			case initCheckCh <- initCheckReq{init: hi, reply: reply}:
+			case <-driverCtx.Done():
+				return driverCtx.Err()
+			}
+			select {
+			case err := <-reply:
+				return err
+			case <-driverCtx.Done():
+				return driverCtx.Err()
+			}
+		}
+		go func() {
+			defer closeChildStdin()
+			defer outR.Close()
+			driverDone <- driverHL.DriveLaunch(driverCtx, harness.HeadlessDriveIO{
+				Kind:        drv.Kind,
+				Config:      drv.Config,
+				Brief:       in,
+				ChildStdin:  inW,
+				ChildStdout: outR,
+				StreamOut:   out,
+				Log:         errf,
+				OnInit:      syncOnInit,
+			})
+		}()
+	}
+
 	tick := time.NewTicker(headlessPoll)
 	defer tick.Stop()
-	exited, lastBeat := false, time.Now()
+	childExited, exitRecorded, lastBeat := false, false, time.Now()
+	childCode := 0
+	var driverErr error
+	cleanDriverExit := false
+	nudgeSent := false
+	stopRequested := false
+	initFaulted := false
 	initChecked := !pol.active()
 	var end headlessStatus
 	var termAt time.Time
-	checkInit := func() {
-		if initChecked {
+	var graceTimer *time.Timer
+	var graceCh <-chan time.Time
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+
+	stopChild := func() {
+		cancelDriver()
+		closeChildStdin()
+		if !termAt.IsZero() {
 			return
+		}
+		termAt = time.Now()
+		if driverHL != nil && !childExited {
+			_ = syscall.Kill(pid, syscall.SIGINT)
+		}
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+	}
+
+	applyInitEval := func(eval initEvalResult, fromDriverGate bool) bool {
+		if !eval.hasFault() {
+			return false
+		}
+		initFaulted = true
+		running.MCPFailed = eval.Failed
+		running.MCPToolViolations = eval.ToolViolations
+		running.MCPParityMismatch = eval.ParityMismatch
+		_ = writeHeadlessStatus(status, running)
+		if len(eval.Failed) > 0 && len(eval.ToolViolations) == 0 && eval.ParityMismatch == nil {
+			fmt.Fprintf(stderr, "%s: child (pid %d) failed MCP server init: %s\n", HeadlessSupervisorVerb, pid, formatFailedMCP(eval.Failed))
+		} else {
+			fmt.Fprintf(stderr, "%s: child (pid %d) failed MCP init policy: %s\n", HeadlessSupervisorVerb, pid, formatInitEvalFault(pol.ExpectKind, eval))
+		}
+		if !childExited && !fromDriverGate {
+			stopChild()
+		}
+		return true
+	}
+
+	checkDriverInit := func(init harness.HeadlessInit, fromDriverGate bool) bool {
+		if initChecked {
+			return initFaulted
+		}
+		initChecked = true
+		return applyInitEval(evalMandatoryInitPolicy(pol, init), fromDriverGate)
+	}
+
+	checkStreamInit := func() bool {
+		if initChecked {
+			return initFaulted
 		}
 		hl := harness.HeadlessFor(normalizeHarness(pol.Harness))
 		if hl == nil {
 			initChecked = true
-			return
+			return false
 		}
 		init := hl.ReadInit(stdout)
 		if !init.Observed {
-			return
+			return false
 		}
 		initChecked = true
-		eval := evalInitPolicy(pol, init)
-		if eval.hasFault() {
-			running.MCPFailed = eval.Failed
-			running.MCPToolViolations = eval.ToolViolations
-			running.MCPParityMismatch = eval.ParityMismatch
-			_ = writeHeadlessStatus(status, running)
-			if len(eval.Failed) > 0 && len(eval.ToolViolations) == 0 && eval.ParityMismatch == nil {
-				fmt.Fprintf(stderr, "%s: child (pid %d) failed MCP server init: %s\n", HeadlessSupervisorVerb, pid, formatFailedMCP(eval.Failed))
-			} else {
-				fmt.Fprintf(stderr, "%s: child (pid %d) failed MCP init policy: %s\n", HeadlessSupervisorVerb, pid, formatInitEvalFault(pol.ExpectKind, eval))
+		return applyInitEval(evalInitPolicy(pol, init), false)
+	}
+
+	recordExitIfReady := func() {
+		if exitRecorded || !childExited || !driverFinished {
+			return
+		}
+		if graceTimer != nil {
+			graceTimer.Stop()
+			graceCh = nil
+		}
+		if driverHL != nil {
+			if !initChecked && pol.active() && !stopRequested && driverErr == nil {
+				checkDriverInit(driverHL.ReadInit(stdout), false)
+				cleanDriverExit = false
 			}
-			if !exited && termAt.IsZero() {
-				termAt = time.Now()
-				_ = syscall.Kill(-pid, syscall.SIGTERM)
+		} else {
+			checkStreamInit()
+		}
+		finalCode := childCode
+		if driverHL != nil {
+			switch {
+			case cleanDriverExit && nudgeSent && !stopRequested && !initFaulted &&
+				(finalCode == 128+int(syscall.SIGINT) || finalCode == 128+int(syscall.SIGTERM)):
+				finalCode = 0
+			case (driverErr != nil || initFaulted) && finalCode == 0:
+				finalCode = 1
 			}
+		}
+		end = running
+		end.Exited, end.Code, end.At = true, finalCode, time.Now()
+		exitRecorded = true
+		if err := writeHeadlessStatus(status, end); err != nil {
+			fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, err)
 		}
 	}
+
 	for {
 		select {
+		case req := <-initCheckCh:
+			if checkDriverInit(req.init, true) {
+				req.reply <- errInitPolicyFailed
+			} else {
+				req.reply <- nil
+			}
 		case code := <-done:
-			exited = true
-			checkInit()
-			end = running
-			end.Exited, end.Code, end.At = true, code, time.Now()
-			if err := writeHeadlessStatus(status, end); err != nil {
-				fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, err)
+			done = nil
+			childExited = true
+			childCode = code
+			recordExitIfReady()
+		case err := <-driverDone:
+			driverDone = nil
+			driverFinished = true
+			driverErr = err
+			closeChildStdin()
+			if err == nil && !initChecked && pol.active() && !stopRequested {
+				checkDriverInit(driverHL.ReadInit(stdout), true)
+			}
+			if err == nil && !initFaulted && !stopRequested {
+				cleanDriverExit = true
+				if !childExited {
+					graceTimer = time.NewTimer(driverExitGrace)
+					graceCh = graceTimer.C
+				}
+			} else if !childExited {
+				stopChild()
+			}
+			recordExitIfReady()
+		case <-graceCh:
+			graceCh = nil
+			if !childExited {
+				nudgeSent = true
+				_ = syscall.Kill(pid, syscall.SIGINT)
+				if termAt.IsZero() {
+					termAt = time.Now()
+				}
 			}
 		case <-tick.C:
-			if !exited {
-				checkInit()
+			if !childExited && driverHL == nil {
+				checkStreamInit()
 			}
 		}
-		if exited && !groupMembers(pid) {
+		if exitRecorded && !groupMembers(pid) {
 			// The whole group is gone, by an observation that succeeded
 			// (groupMembers is true for a group that could not be
 			// observed): only now is the launch quiet.
@@ -655,8 +927,8 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 		}
 		if termAt.IsZero() {
 			if _, err := os.Stat(headlessStopPath(status)); err == nil {
-				termAt = time.Now()
-				_ = syscall.Kill(-pid, syscall.SIGTERM)
+				stopRequested = true
+				stopChild()
 			}
 		} else if time.Since(termAt) >= killGrace {
 			_ = syscall.Kill(-pid, syscall.SIGKILL)

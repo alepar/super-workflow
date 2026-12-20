@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -139,12 +141,41 @@ type UnsupportedOption struct {
 	Reason  string
 }
 
-// LaunchPlan is the command vector, extra environment bindings, and capability
-// diagnostics built by Headless.BuildLaunch.
+// LaunchDriver carries adapter-owned, non-secret driver configuration attached
+// to a LaunchPlan when the headless child requires a bidirectional protocol
+// session driven by the supervisor. Credentials MUST NEVER appear in Config;
+// pass secrets via LaunchPlan.Env.
+type LaunchDriver struct {
+	Harness string          `json:"harness"`
+	Kind    string          `json:"kind"`
+	Config  json.RawMessage `json:"config,omitempty"`
+}
+
+// LaunchPlan is the command vector, extra environment bindings, optional
+// protocol driver, and capability diagnostics built by Headless.BuildLaunch.
 type LaunchPlan struct {
 	Argv        []string
 	Env         []string
+	Driver      *LaunchDriver
+	NoInitEvent bool // true when a fallback transport will not emit a byte-0 init event
 	Unsupported []UnsupportedOption
+}
+
+// HeadlessDriveIO is the I/O bundle passed by the supervisor to
+// Headless.DriveLaunch when LaunchPlan.Driver is non-nil.
+type HeadlessDriveIO struct {
+	Kind        string
+	Config      json.RawMessage
+	Brief       io.Reader      // prompt/brief file (.brief)
+	ChildStdin  io.WriteCloser // pipe to child's stdin
+	ChildStdout io.Reader      // pipe from child's stdout
+	StreamOut   io.Writer      // normalized JSONL output (.stdout)
+	Log         io.Writer      // diagnostic log (.stderr)
+	// OnInit, when non-nil, is called synchronously by the driver after
+	// emitting the byte-0 init event to StreamOut and before starting the
+	// model turn, passing the observed HeadlessInit reading directly.
+	// Returning a non-nil error aborts before turn/start.
+	OnInit func(HeadlessInit) error
 }
 
 // LaunchContext gives Headless.BuildLaunch access to the resolved executable,
@@ -154,6 +185,7 @@ type LaunchContext struct {
 	Bin      string
 	Env      []string
 	Dir      string
+	NoDriver bool // true when a custom HeadlessProcess cannot run LaunchPlan.Driver
 	RunCheck func(argv, env []string, dir string) ([]byte, int)
 }
 
@@ -265,6 +297,7 @@ type Headless interface {
 	SessionID(claim string) string
 	ToolPrefixKey(p HeadlessToolPolicy) string
 	BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (LaunchPlan, error)
+	DriveLaunch(ctx context.Context, io HeadlessDriveIO) error
 
 	ReadStream(stdout string) HeadlessReading
 	ReadTail(stdout string) HeadlessReading
@@ -568,13 +601,13 @@ func (codexHeadless) Capabilities() HeadlessCapabilities {
 		MCPConfig:          Partial("translates stdio and streamable-HTTP servers from MCP JSON into -c mcp_servers.<name>={...} TOML overrides"),
 		AllowedTools:       Partial("supports MCP rules (mcp__<server>__<tool>) via -c mcp_servers.<server>.enabled_tools; built-in tool rules are unsupported"),
 		DisallowedTools:    Partial("supports MCP rules (mcp__<server>__<tool> / mcp__<server>__*) via -c mcp_servers.<server>.disabled_tools/enabled=false; built-in tool rules are unsupported"),
-		RequiredMCP:        Partial("passes -c mcp_servers.<name>.required=true for active configured/injected servers; cannot verify per-server tool counts"),
+		RequiredMCP:        Native("passes -c mcp_servers.<name>.required=true and verifies per-server tool counts via app-server byte-0 init (codex exec fallback enforces startup only)"),
 		SkillIsolation:     Partial("disables named SKILL.md paths via -c skills.config=[{path=...,enabled=false}]; no blanket disable flag"),
-		Sandbox:            Native("passes -s or -c sandbox_mode=..."),
-		Profile:            Native("passes -p <profile>"),
-		CapabilityHints:    Unsupported("codex exec does not map wf.Network, wf.Shell, or wf.Browser hints to CLI flags"),
-		InitMCPStatus:      Unsupported("codex exec --json and rollout JSONL do not emit live MCP connection status"),
-		InitToolList:       Unsupported("codex exec --json and rollout JSONL do not emit observed tool inventory"),
+		Sandbox:            Native("passes -s or -c sandbox_mode=... (and SandboxPolicy on app-server)"),
+		Profile:            Native("passes -p <profile> via codex exec --json fallback (codex app-server rejects --profile)"),
+		CapabilityHints:    Unsupported("codex headless does not map wf.Network, wf.Shell, or wf.Browser hints to CLI flags"),
+		InitMCPStatus:      Native("codex app-server --stdio emits normalized byte-0 init from mcpServerStatus/list (older binaries or --headless-profile fall back to codex exec --json without init visibility)"),
+		InitToolList:       Native("codex app-server --stdio emits observed MCP tools and per-server tool counts from mcpServerStatus/list (codex exec fallback omits tool inventory)"),
 		SessionFork:        Native("passes codex exec fork <id>"),
 		CrossModelFork:     Native("supports cross-model and cross-effort forks with 1-turn bridge"),
 		EphemeralLeafForks: Native("passes --ephemeral on leaf forks to preserve parent prompt_cache_key"),
@@ -621,10 +654,17 @@ func (codexHeadless) ToolPrefixKey(p HeadlessToolPolicy) string {
 
 func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (LaunchPlan, error) {
 	bin := cmp.Or(req.Bin, "codex")
-	mcpArgs, mcpEnv, unsup := buildCodexMCPAndSkillArgs(ctx, req, bin)
+	useAppServer, err := selectCodexTransport(ctx, req, bin)
+	if err != nil {
+		return LaunchPlan{}, err
+	}
+	mcpArgs, mcpEnv, unsup := buildCodexMCPAndSkillArgs(ctx, req, bin, useAppServer)
 	caps := h.Capabilities()
 	if req.Network || req.Shell || req.Browser {
 		unsup = append(unsup, UnsupportedOption{Feature: "capability-hints", Reason: caps.CapabilityHints.Reason})
+	}
+	if useAppServer {
+		return buildCodexAppServerLaunchPlan(bin, req, mcpArgs, mcpEnv, unsup)
 	}
 
 	if req.ResumeOf != "" {
@@ -653,7 +693,7 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 		if req.Effort != "" {
 			argv = append(argv, "-c", "model_reasoning_effort="+req.Effort)
 		}
-		return LaunchPlan{Argv: append(argv, "--json", req.ResumeOf, "-"), Env: mcpEnv, Unsupported: unsup}, nil
+		return LaunchPlan{Argv: append(argv, "--json", req.ResumeOf, "-"), Env: mcpEnv, NoInitEvent: true, Unsupported: unsup}, nil
 	}
 	if req.ForkOf != "" {
 		argv := []string{bin, "exec"}
@@ -688,7 +728,7 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 		if !req.Seed && req.Ephemeral {
 			argv = append(argv, "--ephemeral")
 		}
-		return LaunchPlan{Argv: append(argv, "--json", req.ForkOf, "-"), Env: mcpEnv, Unsupported: unsup}, nil
+		return LaunchPlan{Argv: append(argv, "--json", req.ForkOf, "-"), Env: mcpEnv, NoInitEvent: true, Unsupported: unsup}, nil
 	}
 	if req.Seed {
 		argv := []string{bin, "exec", "--skip-git-repo-check", "-s", string(SandboxReadOnly)}
@@ -704,7 +744,7 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 		if req.Effort != "" {
 			argv = append(argv, "-c", "model_reasoning_effort="+req.Effort)
 		}
-		return LaunchPlan{Argv: append(argv, "--json", "-"), Env: mcpEnv, Unsupported: unsup}, nil
+		return LaunchPlan{Argv: append(argv, "--json", "-"), Env: mcpEnv, NoInitEvent: true, Unsupported: unsup}, nil
 	}
 	argv := []string{bin, "exec", "--skip-git-repo-check"}
 	switch req.Sandbox {
@@ -730,12 +770,16 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 	if req.Effort != "" {
 		argv = append(argv, "-c", "model_reasoning_effort="+req.Effort)
 	}
-	return LaunchPlan{Argv: append(argv, "--json", "-"), Env: mcpEnv, Unsupported: unsup}, nil
+	return LaunchPlan{Argv: append(argv, "--json", "-"), Env: mcpEnv, NoInitEvent: true, Unsupported: unsup}, nil
+}
+
+func (codexHeadless) DriveLaunch(ctx context.Context, dio HeadlessDriveIO) error {
+	return driveCodexLaunch(ctx, dio)
 }
 
 func (codexHeadless) ReadStream(stdout string) HeadlessReading { return codexHeadlessRead(stdout) }
 func (codexHeadless) ReadTail(stdout string) HeadlessReading   { return codexHeadlessReadTail(stdout) }
-func (codexHeadless) ReadInit(string) HeadlessInit             { return HeadlessInit{} }
+func (codexHeadless) ReadInit(stdout string) HeadlessInit      { return codexHeadlessReadInit(stdout) }
 func (codexHeadless) EnrichUsage(env Env, sessionID string, r *HeadlessReading) {
 	if r == nil || sessionID == "" {
 		return
@@ -996,6 +1040,9 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 	}, nil
 }
 
+func (claudeHeadless) DriveLaunch(context.Context, HeadlessDriveIO) error {
+	return errors.New("claude headless does not use a supervisor protocol driver")
+}
 func (claudeHeadless) ReadStream(stdout string) HeadlessReading { return claudeHeadlessRead(stdout) }
 func (claudeHeadless) ReadTail(stdout string) HeadlessReading   { return claudeHeadlessReadTail(stdout) }
 func (claudeHeadless) ReadInit(stdout string) HeadlessInit      { return claudeHeadlessReadInit(stdout) }

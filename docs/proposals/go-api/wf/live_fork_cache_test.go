@@ -514,10 +514,12 @@ func TestLiveForkCacheFanout(t *testing.T) {
 				if hs.ForkOf != parentSessionID {
 					t.Fatalf("%s ForkOf = %q, want parent session %q (degraded=%+v)", unitName, hs.ForkOf, parentSessionID, rs.Degraded)
 				}
+				usesAppServer := slices.Contains(hs.Argv, "app-server")
 				hasEphemFlag := slices.Contains(hs.Argv, "--ephemeral")
-				if hs.Ephemeral != wantEphemeral || hasEphemFlag != wantEphemeral || (hasPend && pend.Ephemeral != wantEphemeral) {
-					t.Fatalf("%s ephemeral mismatch for %s: started.Ephemeral=%v pending.Ephemeral=%v hasFlag=%v want=%v argv=%q",
-						unitName, harnessName, hs.Ephemeral, pend.Ephemeral, hasEphemFlag, wantEphemeral, hs.Argv)
+				wantEphemFlag := wantEphemeral && !usesAppServer
+				if hs.Ephemeral != wantEphemeral || hasEphemFlag != wantEphemFlag || (hasPend && pend.Ephemeral != wantEphemeral) {
+					t.Fatalf("%s ephemeral mismatch for %s: started.Ephemeral=%v pending.Ephemeral=%v hasFlag=%v want=%v wantFlag=%v argv=%q",
+						unitName, harnessName, hs.Ephemeral, pend.Ephemeral, hasEphemFlag, wantEphemeral, wantEphemFlag, hs.Argv)
 				}
 
 				u, ok := usageByUnit[unitName]
