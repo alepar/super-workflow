@@ -1206,7 +1206,7 @@ func TestUsageNativeEffortOnlyLateAgentBackfillCoordinatorSessionAndSQLiteV5V6V7
 			t.Fatalf("%s Total = %+v", label, repUp.Total)
 		}
 
-		// 2. Write operation triggers locked sqliteInitSchema + state_cache rebuild to sqliteCacheVersion = 8 under foldcheck!
+		// 2. Write operation triggers locked sqliteInitSchema + state_cache rebuild to sqliteCacheVersion = 9 under foldcheck!
 		if err := eRead.withRun(run, func(c *cycle) error {
 			return c.emitAs("", "", 0, JournalNote, 0, NoteData{Text: "upgrade-" + label})
 		}); err != nil {
@@ -1217,8 +1217,8 @@ func TestUsageNativeEffortOnlyLateAgentBackfillCoordinatorSessionAndSQLiteV5V6V7
 			if err := db.QueryRow(`SELECT cache_schema_version FROM store_meta WHERE id = 1`).Scan(&cacheVer); err != nil {
 				return err
 			}
-			if cacheVer != sqliteCacheVersion || sqliteCacheVersion != 8 {
-				t.Fatalf("%s cache_schema_version = %d, want 8", label, cacheVer)
+			if cacheVer != sqliteCacheVersion || sqliteCacheVersion != 9 {
+				t.Fatalf("%s cache_schema_version = %d, want 9", label, cacheVer)
 			}
 			colsOK, err := sqliteUsageTablesHaveCurrentCols(db)
 			if err != nil || !colsOK {

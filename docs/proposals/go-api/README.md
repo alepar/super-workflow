@@ -161,16 +161,22 @@ opens):
 Headless stream readers (`claude`, `codex`, `agy`) also capture turn-1 prompt-cache
 tokens (`FirstTurn*`), final turn context size (`LastTurnContextTokens`), and
 mid-session cache drops (`> 5,000` cached tokens lost between consecutive
-comparable per-call turns; multi-call per-turn aggregates such as Codex tool turns
-are skipped for drop detection). On same-model forked launches whose parent
+comparable per-call turns). For Codex headless launches (which never pass
+`--ephemeral`, so every fresh and forked child persists its rollout JSONL),
+`HeadlessProfile.EnrichUsage` enriches the stdout reading from the session's
+rollout (`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<threadID>.jsonl`
+`event_msg` `token_count` `info.last_token_usage`, bounded to the completed
+stdout usage totals), recovering exact per-API-call turn-1 cache telemetry, final
+context size, model name, and mid-session cache drops on multi-call tool turns
+while falling back gracefully to stdout turn aggregates when the rollout is
+absent or lags behind stdout. On same-model forked launches whose parent
 context is at least `4,096` tokens and where neither parent context nor child
 turn-1 telemetry is a multi-call aggregate or rolled-back cumulative sample,
 harvesting checks turn-1 cache-read parity (`>= 50%` of parent context): hits
 record `ForkCacheHit` (`"hit"`), while a confirmed miss records `ForkCacheMiss`
-(`"miss"`), populates `ForkDisabled` on `UsageReport` and `RunStatus` (warning in
-`RenderUsage` and `RenderStatus`), and automatically disables further seeding,
-bridging, and session forking for that `(harness, program, model)` tuple for the
-remainder of the run (falling back to system-prompt files or fresh launches).
+(`"miss"`) and surfaces `ForkCacheWarnings` on `UsageReport` and `RunStatus`
+(rendered as `Warning:` lines in `RenderUsage` and `RenderStatus`) without
+disabling further bridging or session forking in the run.
 
 Terminal `wf next` and `wf drive` print the `Usage by label:` table when a run
 ends with recorded usage, and `workflow usage <run> [--since-seq N | --since-rewind] [--json]`

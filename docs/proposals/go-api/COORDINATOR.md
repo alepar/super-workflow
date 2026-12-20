@@ -765,8 +765,8 @@ allocated output path intact and queues the session for relaunch; the next
 hand-out prints a fresh `workflow spawn <run> --claim <token>` command (with
 `resumeSession` set on the instruction), and `workflow drive` spawns the
 resumed process automatically once `resume` is answered. When no resumable
-session exists (for example a custom `--headless-cmd` launch, an uninitialized
-startup failure, or an ephemeral Codex fork), the offer omits `resume` and
+session exists (for example a custom `--headless-cmd` launch or an uninitialized
+startup failure), the offer omits `resume` and
 leaves `restart` or `give-up`. A stale
 heartbeat with no exit recorded (a suspended host, a killed supervisor) is
 not taken for an exit: the unit's lease decides. A child that never fetched
@@ -1798,7 +1798,7 @@ coordinator usage is partial (baseline unavailable, or transcript rotated or
 compacted), plus warnings for mid-session prompt-cache drops (>5,000 cached
 tokens lost between consecutive comparable per-call headless turns) and confirmed
 same-model turn-1 fork cache-parity summaries and misses (`--json` prints the `UsageReport`
-with `byLabel`, `total`, per-attempt `units` and any `forkDisabled` entries). Pass `--since-seq N` or
+with `byLabel`, `total`, per-attempt `units` and any `forkCacheWarnings` entries). Pass `--since-seq N` or
 `--since-rewind` (mutually exclusive) to scope the report to work strictly after
 that journal sequence number or the latest `rewound` record. Like `status`, it
 works on live and ended runs and is open to operators, coordinators and children.

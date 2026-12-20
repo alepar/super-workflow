@@ -170,9 +170,9 @@ CLI (`MainConfig.Binary == ""`), drop `wf` and pass `<run>` positionally (for ex
      cumulative fork counters), mark `"n/a (unavailable)"`.
    - **Fork cache parity:** `forkCacheStatus` (`"hit"` vs `"miss"`; empty `""` means
      `unchecked` — e.g., non-forked unit, direct cross-model/effort fork, aggregated turn
-     sample, or `parentContext < 4096`), `forkParentContext`, and top-level `forkDisabled`
-     warnings (a confirmed `"miss"` `< parentContext / 2` disables further forking for that
-     `(harness, program, model)` tuple for the rest of the run).
+     sample, or `parentContext < 4096`), `forkParentContext`, and top-level
+     `forkCacheWarnings` (informational telemetry when turn-1 `cache_read < parentContext / 2`;
+     does not disable subsequent forking in the run).
    - **Mid-session cache drops:** `cacheDropCount > 0` and `cacheDropLostTokens` (`> 5,000`
      cached tokens lost between comparable non-aggregated turns).
    - **Retries, refusals, recoveries, and TTL gaps:** `journal.jsonl` records (within slice
@@ -309,7 +309,7 @@ across all eight optimization patterns:
 
 8. **Cache-health & TTL awareness.**
    - *Signal:* Low non-aggregated Turn-1 cache hit rate on forked waves,
-     `forkCacheStatus == "miss"` or `forkDisabled` warnings, `cacheDropCount > 0` mid-session
+     `forkCacheStatus == "miss"` or `forkCacheWarnings` entries, `cacheDropCount > 0` mid-session
      drops, or sequential `ForkFrom` chains sitting idle across the ~5-minute prompt-cache TTL
      gap.
    - *Fix:* Keep model, effort, tool set, and working directory fixed across each session

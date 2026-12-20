@@ -23,8 +23,6 @@ type UnitUsageSnapshot struct {
 	Partial           bool            `json:"partial,omitempty"`
 	ForkCacheStatus   ForkCacheStatus `json:"forkCacheStatus,omitempty"`
 	ForkParentContext int64           `json:"forkParentContext,omitempty"`
-	ForkProgram       string          `json:"forkProgram,omitempty"`
-	ForkModel         string          `json:"forkModel,omitempty"`
 }
 
 // CoordinatorUsageSnapshot records a baseline or final transcript reading for
@@ -98,13 +96,13 @@ type LabelUsage struct {
 
 // UsageReport is the immutable usage summary of a workflow run.
 type UsageReport struct {
-	Run                RunID          `json:"run"`
-	Phase              string         `json:"phase"`
-	ByLabel            []LabelUsage   `json:"byLabel"`
-	Total              LabelUsage     `json:"total"`
-	Units              []UnitUsageRow `json:"units"`
-	CoordinatorPartial bool           `json:"coordinatorPartial,omitempty"`
-	ForkDisabled       []ForkDisabled `json:"forkDisabled,omitempty"`
+	Run                RunID              `json:"run"`
+	Phase              string             `json:"phase"`
+	ByLabel            []LabelUsage       `json:"byLabel"`
+	Total              LabelUsage         `json:"total"`
+	Units              []UnitUsageRow     `json:"units"`
+	CoordinatorPartial bool               `json:"coordinatorPartial,omitempty"`
+	ForkCacheWarnings  []ForkCacheWarning `json:"forkCacheWarnings,omitempty"`
 }
 
 // canonicalLabels returns a sorted, deduplicated copy of labels, or nil when

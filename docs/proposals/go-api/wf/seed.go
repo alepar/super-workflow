@@ -241,7 +241,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				verified = verifiedVer
 			}
 			program := c.resolveHeadlessProgram(target, hl, env, verified)
-			if program == "" || c.st.isForkDisabled(target, program, d.Model) || !c.forkSupportedForProgram(target, fork, program, env, dir) {
+			if program == "" || !c.forkSupportedForProgram(target, fork, program, env, dir) {
 				continue
 			}
 			home := envValue(env, hl.HeadlessHome())
@@ -454,6 +454,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			if l.data.Session == "" {
 				l.data.Session = reading.Session
 			}
+			e.enrichHeadlessReading(l.data.Harness, l.data.Home, l.data.Session, l.env, &reading)
 			if delta, raw, ok := normalizeForkedHeadlessUsage(reading, l.data.Harness, l.data.Model, l.data.ForkOf, l.data.ForkBaseline); ok {
 				l.data.Usage = &delta
 				l.data.CumulativeUsage = &raw

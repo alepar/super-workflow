@@ -105,36 +105,6 @@ func defsHaveForkFrom(defs []*Def) bool {
 	return false
 }
 
-// isForkTarget reports whether any state in root or its child definitions
-// declares wf.ForkFrom(target).
-func isForkTarget(root *Def, target *node) bool {
-	if root == nil || target == nil {
-		return false
-	}
-	seen := map[*Def]bool{}
-	var walk func(d *Def) bool
-	walk = func(d *Def) bool {
-		if d == nil || seen[d] {
-			return false
-		}
-		seen[d] = true
-		for _, n := range d.nodes {
-			for _, o := range n.kind.dispatchOptions() {
-				if o.field == dispatchForkFrom && o.forkFrom == target {
-					return true
-				}
-			}
-			for _, ch := range n.kind.childDefs() {
-				if walk(ch) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	return walk(root)
-}
-
 // effectiveForkFromNode returns the upstream target node declared on in's own
 // state or inherited from the nearest enclosing Map or SpawnGraph spawner.
 func effectiveForkFromNode(st *runState, in *instance) *node {
@@ -322,7 +292,7 @@ func (c *cycle) resolveForkUnitWith(unitName string, allowStop bool) (forkUpstre
 	var readOnce bool
 	readStream := func() harness.HeadlessReading {
 		if !readOnce && !c.e.recordedReplay && c.st.hasReadableHeadlessStream(hs) {
-			reading = readHeadlessStream(hs.Harness, hs.Out)
+			reading = c.readEnrichedHeadlessStream(hs, end.Claim.Agent)
 			readOnce = true
 		}
 		return reading
@@ -459,14 +429,13 @@ const (
 	ForkCacheMiss      ForkCacheStatus = "miss"
 )
 
-// ForkDisabled records a (harness, program, model) tuple for which further
-// session seeding and forking were disabled in the current run after a
-// confirmed turn-1 fork prompt-cache parity miss.
-type ForkDisabled struct {
-	Harness            string `json:"harness"`
-	Program            string `json:"program"`
-	Model              string `json:"model,omitempty"`
+// ForkCacheWarning records a same-model forked launch whose turn-1 prompt-cache
+// read fell below half its parent session's final context. It is diagnostic
+// telemetry only and does not disable subsequent forking in the run.
+type ForkCacheWarning struct {
 	Unit               string `json:"unit,omitempty"`
+	Harness            string `json:"harness"`
+	Model              string `json:"model,omitempty"`
 	FirstTurnCacheRead int64  `json:"firstTurnCacheRead"`
 	ParentContext      int64  `json:"parentContext"`
 }
@@ -494,31 +463,40 @@ func evalForkCacheParity(forkOf string, crossModel bool, baseline *harness.Usage
 	return ForkCacheHit, parentCtx
 }
 
-func (st *runState) disableFork(fd ForkDisabled) {
-	if st == nil {
-		return
+func (st *runState) forkCacheWarnings() []ForkCacheWarning {
+	if st == nil || len(st.usageOrder) == 0 {
+		return nil
 	}
-	fd.Harness = normalizeHarness(fd.Harness)
-	if fd.Harness == "" {
-		return
-	}
-	for _, cur := range st.forkDisabled {
-		if cur.Harness == fd.Harness && cur.Program == fd.Program && cur.Model == fd.Model {
-			return
+	var out []ForkCacheWarning
+	for _, name := range st.usageOrder {
+		u, ok := st.usageUnits[name]
+		if !ok || u.ForkCacheStatus != ForkCacheMiss {
+			continue
 		}
+		out = append(out, ForkCacheWarning{
+			Unit:               u.Unit,
+			Harness:            normalizeHarness(u.Usage.Harness),
+			Model:              u.Usage.Model,
+			FirstTurnCacheRead: u.Usage.FirstTurnCacheReadTokens,
+			ParentContext:      u.ForkParentContext,
+		})
 	}
-	st.forkDisabled = append(st.forkDisabled, fd)
+	return out
 }
 
-func (st *runState) isForkDisabled(target, program, model string) bool {
-	if st == nil || len(st.forkDisabled) == 0 {
-		return false
-	}
-	h := normalizeHarness(target)
-	for _, cur := range st.forkDisabled {
-		if cur.Harness == h && cur.Program == program && cur.Model == model {
-			return true
+func forkCacheWarningsFromUnits(units []UnitUsageRow) []ForkCacheWarning {
+	var out []ForkCacheWarning
+	for _, u := range units {
+		if u.ForkCacheStatus != ForkCacheMiss {
+			continue
 		}
+		out = append(out, ForkCacheWarning{
+			Unit:               u.UnitName,
+			Harness:            normalizeHarness(u.Harness),
+			Model:              u.Model,
+			FirstTurnCacheRead: u.FirstTurnCacheReadTokens,
+			ParentContext:      u.ForkParentContext,
+		})
 	}
-	return false
+	return out
 }

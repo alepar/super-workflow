@@ -556,7 +556,7 @@ FULL-STANDALONE-CONTEXT for {{item}}.
 		t.Fatal(err)
 	}
 
-	// Step 3: Map[3] same-model ForkFrom(Scout) — zero seeds/bridges, all 3 children fork thread-scout WITH --ephemeral!
+	// Step 3: Map[3] same-model ForkFrom(Scout) — zero seeds/bridges, all 3 leaf children fork thread-scout WITHOUT --ephemeral!
 	drvOut.Reset()
 	if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
 		t.Fatalf("Map Step = %v, %v", st, err)
@@ -566,8 +566,8 @@ FULL-STANDALONE-CONTEXT for {{item}}.
 	}
 	for i := 2; i < 5; i++ {
 		argv, stdin := proc.argvs[i], proc.stdins[i]
-		if !slices.Contains(argv, "fork") || !slices.Contains(argv, "thread-scout") || !slices.Contains(argv, "--ephemeral") {
-			t.Fatalf("leaf child %d argv = %q, want fork thread-scout with --ephemeral", i, argv)
+		if !slices.Contains(argv, "fork") || !slices.Contains(argv, "thread-scout") || slices.Contains(argv, "--ephemeral") {
+			t.Fatalf("leaf child %d argv = %q, want fork thread-scout without --ephemeral", i, argv)
 		}
 		if !strings.Contains(stdin, "FORKED-DELTA-CONTEXT") || strings.Contains(stdin, "FULL-STANDALONE-CONTEXT") {
 			t.Fatalf("leaf child %d stdin did not render FORKED=true:\n%s", i, stdin)
@@ -601,6 +601,9 @@ FULL-STANDALONE-CONTEXT for {{item}}.
 	}
 	if pendingFork == nil || pendingFork.ForkOf != startedFork.ForkOf || pendingFork.ForkBaseline == nil || *pendingFork.ForkBaseline != *startedFork.ForkBaseline {
 		t.Fatalf("pre-launch reservation lost fork accounting: pending=%+v started=%+v", pendingFork, startedFork)
+	}
+	if startedFork.Ephemeral || pendingFork.Ephemeral {
+		t.Fatalf("new launches must never set Ephemeral: pending=%+v started=%+v", pendingFork, startedFork)
 	}
 	var forkedFetchHash, forkedClaim string
 	for _, r := range recs {
@@ -790,8 +793,7 @@ func TestForkFromCrossModelBridgeDirectBelowMinAndRetryFallback(t *testing.T) {
 						t.Fatalf("claude child %d did not fork bridge %s: %q", i, bridgeSession, proc.argvs[i])
 					}
 				} else {
-					// rev declares Retry(Const(2)), so attempt 1 omits --ephemeral to keep
-					// its rollout available if a submitted refusal triggers retry-forking.
+					// Codex forked children never pass --ephemeral so rollouts persist for resume and telemetry.
 					if !slices.Contains(proc.argvs[i], bridgeSession) || slices.Contains(proc.argvs[i], "--ephemeral") {
 						t.Fatalf("codex child %d did not fork bridge %s without --ephemeral: %q", i, bridgeSession, proc.argvs[i])
 					}
@@ -1709,8 +1711,8 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(rep.ForkDisabled) != 0 {
-			t.Fatalf("ForkDisabled = %+v, want empty", rep.ForkDisabled)
+		if len(rep.ForkCacheWarnings) != 0 {
+			t.Fatalf("ForkCacheWarnings = %+v, want empty", rep.ForkCacheWarnings)
 		}
 		rendered := wf.RenderUsage(rep)
 		if !strings.Contains(rendered, "Fork cache parity: 2/2 hit on turn 1\n") || strings.Contains(rendered, "Warning:") {
@@ -1718,7 +1720,7 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("codex_post_subtraction_miss_rollover_guard_fresh_fallback_usage_since_and_rewind", func(t *testing.T) {
+	t.Run("codex_post_subtraction_miss_rollover_guard_warning_only_keeps_forking_and_usage_since", func(t *testing.T) {
 		assets := t.TempDir()
 		if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED-ONLY{{else}}FRESH-FALLBACK{{/if}}\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -1777,8 +1779,9 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 					`{"type":"turn.completed","usage":{"input_tokens":35000,"cached_input_tokens":28000,"output_tokens":90}}` + "\n"
 				_ = os.WriteFile(out, []byte(stream), 0o600)
 			case 5:
-				// Wave 2 fresh fallback launch.
-				_ = os.WriteFile(out, []byte(codexTurnStream("cx-w2", 6000, 0, 80)), 0o600)
+				// Wave 2 STILL forks Scout after Wave 1's ForkCacheMiss (miss is warning-only)!
+				// Scout context=9000 (output=100); Wave 2 cumulative input=18000, cached=9000, output=180 -> delta cacheRead=5000 >= 4500 -> hit!
+				_ = os.WriteFile(out, []byte(codexTurnStream("cx-w2", 18000, 9000, 180)), 0o600)
 			}
 		}
 		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
@@ -1826,11 +1829,11 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 		if _, err := e.Done(run, "ffWave1/c/ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
 			t.Fatal(err)
 		}
-		// After partial-rollover child "a" and multi-call aggregate child "c", forking is NOT disabled.
+		// After partial-rollover child "a" and multi-call aggregate child "c", no fork cache warnings exist.
 		e.DrainEndedHeadless(run, time.Second)
 		stAfterAC, err := e.Status(run)
-		if err != nil || len(stAfterAC.ForkDisabled) != 0 {
-			t.Fatalf("partial-rollover or multi-call aggregate child must not disable forking: %+v (%v)", stAfterAC.ForkDisabled, err)
+		if err != nil || len(stAfterAC.ForkCacheWarnings) != 0 {
+			t.Fatalf("partial-rollover or multi-call aggregate child must not record fork cache warnings: %+v (%v)", stAfterAC.ForkCacheWarnings, err)
 		}
 
 		// Finish single-call child "b" (confirmed miss).
@@ -1838,12 +1841,13 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Wave 2: harvestHeadlessUsage disables forking -> fresh launch with FORKED=false!
+		// Wave 2: ForkCacheMiss is warning-only, so Wave 2 STILL forks Scout with FORKED=true!
 		if _, err := drv.Step(e); err != nil {
 			t.Fatal(err)
 		}
-		if slices.Contains(proc.argvs[4], "fork") || !strings.Contains(proc.stdins[4], "FRESH-FALLBACK") || strings.Contains(proc.stdins[4], "FORKED-ONLY") {
-			t.Fatalf("wave 2 did not fall back to fresh FORKED=false launch: argv=%q stdin=%s", proc.argvs[4], proc.stdins[4])
+		if !slices.Contains(proc.argvs[4], "fork") || !slices.Contains(proc.argvs[4], "cx-scout") ||
+			!strings.Contains(proc.stdins[4], "FORKED-ONLY") || strings.Contains(proc.stdins[4], "FRESH-FALLBACK") {
+			t.Fatalf("wave 2 must remain forked with FORKED=true after wave 1 miss: argv=%q stdin=%s", proc.argvs[4], proc.stdins[4])
 		}
 		recsBeforeW2Done, err := wf.ReadJournal(state, run)
 		if err != nil {
@@ -1860,10 +1864,10 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(repFull.ForkDisabled) != 1 || repFull.ForkDisabled[0].Unit != "ffWave1/b/ffReview#1" || repFull.ForkDisabled[0].ParentContext != 9000 {
-			t.Fatalf("repFull.ForkDisabled = %+v", repFull.ForkDisabled)
+		if len(repFull.ForkCacheWarnings) != 1 || repFull.ForkCacheWarnings[0].Unit != "ffWave1/b/ffReview#1" || repFull.ForkCacheWarnings[0].ParentContext != 9000 {
+			t.Fatalf("repFull.ForkCacheWarnings = %+v", repFull.ForkCacheWarnings)
 		}
-		var statusA, statusB, statusC wf.ForkCacheStatus
+		var statusA, statusB, statusC, statusW2 wf.ForkCacheStatus
 		for _, u := range repFull.Units {
 			switch u.UnitName {
 			case "ffWave1/a/ffReview#1":
@@ -1872,19 +1876,21 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 				statusB = u.ForkCacheStatus
 			case "ffWave1/c/ffReview#1":
 				statusC = u.ForkCacheStatus
+			case "ffWave2#1":
+				statusW2 = u.ForkCacheStatus
 			}
 		}
-		if statusA != wf.ForkCacheUnchecked || statusB != wf.ForkCacheMiss || statusC != wf.ForkCacheUnchecked {
-			t.Fatalf("unit fork statuses = (a=%q, b=%q, c=%q), want (\"\", \"miss\", \"\")", statusA, statusB, statusC)
+		if statusA != wf.ForkCacheUnchecked || statusB != wf.ForkCacheMiss || statusC != wf.ForkCacheUnchecked || statusW2 != wf.ForkCacheHit {
+			t.Fatalf("unit fork statuses = (a=%q, b=%q, c=%q, w2=%q), want (\"\", \"miss\", \"\", \"hit\")", statusA, statusB, statusC, statusW2)
 		}
 
-		// UsageSince after Wave 1 settled excludes Wave 1's ForkDisabled entry.
+		// UsageSince after Wave 1 settled excludes Wave 1's ForkCacheWarnings entry.
 		repSince, err := e.UsageSince(run, seqBeforeW2Done)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(repSince.ForkDisabled) != 0 {
-			t.Fatalf("UsageSince(seqBeforeW2Done).ForkDisabled = %+v, want empty", repSince.ForkDisabled)
+		if len(repSince.ForkCacheWarnings) != 0 {
+			t.Fatalf("UsageSince(seqBeforeW2Done).ForkCacheWarnings = %+v, want empty", repSince.ForkCacheWarnings)
 		}
 	})
 
@@ -1970,8 +1976,8 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(rep.ForkDisabled) != 0 {
-			t.Fatalf("ForkDisabled = %+v, want empty", rep.ForkDisabled)
+		if len(rep.ForkCacheWarnings) != 0 {
+			t.Fatalf("ForkCacheWarnings = %+v, want empty", rep.ForkCacheWarnings)
 		}
 		var stW1, stW2 wf.ForkCacheStatus
 		var ctxW2 int64
@@ -2083,8 +2089,8 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 		}
 		e.DrainEndedHeadless(run, time.Second)
 		stW1, err := e.Status(run)
-		if err != nil || len(stW1.ForkDisabled) != 0 {
-			t.Fatalf("direct cross-model fork must not disable Sonnet forking: %+v (%v)", stW1.ForkDisabled, err)
+		if err != nil || len(stW1.ForkCacheWarnings) != 0 {
+			t.Fatalf("direct cross-model fork must not record fork cache warnings: %+v (%v)", stW1.ForkCacheWarnings, err)
 		}
 
 		// Wave 2: runs 1-turn Sonnet bridge (0 cacheRead -> unchecked!) and 3 Sonnet children forking bridge (0 cacheRead -> miss!).
@@ -2106,8 +2112,8 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(rep.ForkDisabled) != 1 || rep.ForkDisabled[0].ParentContext != 8150 {
-			t.Fatalf("rep.ForkDisabled = %+v, want 1 Sonnet miss against bridge ParentContext=8150", rep.ForkDisabled)
+		if len(rep.ForkCacheWarnings) != 3 || rep.ForkCacheWarnings[0].ParentContext != 8150 {
+			t.Fatalf("rep.ForkCacheWarnings = %+v, want 3 Sonnet misses against bridge ParentContext=8150", rep.ForkCacheWarnings)
 		}
 		for _, u := range rep.Units {
 			switch {
@@ -2736,5 +2742,279 @@ func TestCustomInjectedHeadlessProcessVerifiesSessionExistsByDefault(t *testing.
 	}
 	if !sawMissing {
 		t.Fatalf("expected DegradedForkSessionMissing in Status.Degraded, got %+v", st.Degraded)
+	}
+}
+
+func writeSyntheticCodexRollout(t *testing.T, codexHome, threadID, model string, base [3]int64, calls [][3]int64) string {
+	t.Helper()
+	dir := filepath.Join(codexHome, "sessions", "2026", "12", "20")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	if model != "" {
+		lines = append(lines, `{"type":"turn_context","payload":{"model":"`+model+`"}}`)
+	}
+	lines = append(lines, `{"type":"event_msg","payload":{"type":"token_count","info":null}}`)
+	totIn, totCached, totOut := base[0], base[1], base[2]
+	for _, c := range calls {
+		in, cached, out := c[0], c[1], c[2]
+		totIn += in
+		totCached += cached
+		totOut += out
+		ev := `{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":` + jsonNumber(totIn) +
+			`,"cached_input_tokens":` + jsonNumber(totCached) +
+			`,"output_tokens":` + jsonNumber(totOut) +
+			`,"total_tokens":` + jsonNumber(totIn+totOut) +
+			`},"last_token_usage":{"input_tokens":` + jsonNumber(in) +
+			`,"cached_input_tokens":` + jsonNumber(cached) +
+			`,"output_tokens":` + jsonNumber(out) +
+			`,"total_tokens":` + jsonNumber(in+out) + `}}}}`
+		lines = append(lines, ev)
+	}
+	path := filepath.Join(dir, "rollout-2026-12-20T04-00-00-"+threadID+".jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func codexMultiCallToolStream(threadID string, input, cached, output int64) string {
+	return `{"type":"thread.started","thread_id":"` + threadID + `"}` + "\n" +
+		`{"type":"turn.started"}` + "\n" +
+		`{"type":"item.completed","item":{"id":"cmd1","type":"command_execution","command":"git status"}}` + "\n" +
+		`{"type":"turn.completed","usage":{"input_tokens":` + jsonNumber(input) + `,"cached_input_tokens":` + jsonNumber(cached) + `,"output_tokens":` + jsonNumber(output) + `}}` + "\n"
+}
+
+func TestCodexMultiCallRolloutEnrichmentForkParity(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+	assets := t.TempDir()
+	if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED-ROLLOUT-CHILD{{else}}FRESH-ROLLOUT-CHILD{{/if}}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cd := wf.New("cx-rollout-item")
+	rev := wf.NewAgent[ffReview, ffOut](cd)
+	cok := wf.NewTerminal[ffDone](cd, wf.Success)
+	cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
+	cd.OnFailure(wf.Blocked, cstop)
+	cd.OnFailure(wf.Unavailable, cstop)
+	rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
+	rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+	rev.Then(rev.To(cok, "ok"))
+	wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
+	wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
+	cd.Assets(assets)
+
+	d := wf.New("cx-multi-call-rollout-parity")
+	scout := wf.NewAgent[ffScout, ffOut](d)
+	w1 := wf.NewMap[ffWave1](d, wf.FromValues("hit", "miss", "norollout"), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
+	w2 := wf.NewAgent[ffWave2, ffOut](d)
+	done := wf.NewTerminal[ffDone](d, wf.Success)
+	stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+	d.OnFailure(wf.Blocked, stop)
+	d.OnFailure(wf.Unavailable, stop)
+	scout.Spec(wf.PromptText("multi-call scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+	scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+	scout.Then(scout.To(w1, "w1"))
+	w1.Dispatch(wf.ForkFrom(scout))
+	w1.Join(wf.AllSettled(), w1.To(w2, "w2"), w1.To(stop, "stop"))
+	w2.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffWave2](wf.Const(1), w2.To(stop, "x")))
+	w2.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
+	w2.Then(w2.To(done, "done"))
+	d.Assets(assets)
+
+	state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+	childCodexHome := t.TempDir()
+	// Set an unrelated operator CODEX_HOME in the reader process to confirm enrichment
+	// uses the child launch's recorded hs.Home rather than the operator's env.
+	operatorCodexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", operatorCodexHome)
+
+	proc := newFFProc()
+	var w2Pid int
+	proc.onStart = func(idx, pid int, argv []string, out string) {
+		switch {
+		case idx == 1:
+			// Multi-call Scout with command_execution: 2 rollout calls, final call context = 30913.
+			// Cumulative stdout: input=54913, cached=36000 (uncached=18913), output=420.
+			writeSyntheticCodexRollout(t, childCodexHome, "tid-mc-scout", "gpt-6.2-astra", [3]int64{}, [][3]int64{
+				{24000, 12000, 200},
+				{30913, 24000, 220},
+			})
+			_ = os.WriteFile(out, []byte(codexMultiCallToolStream("tid-mc-scout", 54913, 36000, 420)), 0o600)
+		case idx >= 2 && idx <= 4:
+			proc.mu.Lock()
+			stdin := proc.stdins[idx-1]
+			proc.mu.Unlock()
+			parentBase := [3]int64{54913, 36000, 420}
+			switch {
+			case strings.Contains(stdin, "ffWave1/hit/"):
+				// Multi-call forked Reviewer "hit": Call 1 input=35909, cached=30720 (uncached=5189, cacheRead=30720 >= 15456.5 -> hit!),
+				// Call 2 drops cached from 30720 to 20000 (drop of 10720 > 5000 -> 1 drop!).
+				writeSyntheticCodexRollout(t, childCodexHome, "tid-mc-hit", "gpt-6.2-astra", parentBase, [][3]int64{
+					{35909, 30720, 150},
+					{26000, 20000, 180},
+				})
+				_ = os.WriteFile(out, []byte(codexMultiCallToolStream("tid-mc-hit", 54913+61909, 36000+50720, 420+330)), 0o600)
+			case strings.Contains(stdin, "ffWave1/miss/"):
+				// Multi-call forked Reviewer "miss": Call 1 input=35909, cached=1000 (< 15456.5 -> miss!), Call 2 normal.
+				writeSyntheticCodexRollout(t, childCodexHome, "tid-mc-miss", "gpt-6.2-astra", parentBase, [][3]int64{
+					{35909, 1000, 140},
+					{38000, 35000, 160},
+				})
+				_ = os.WriteFile(out, []byte(codexMultiCallToolStream("tid-mc-miss", 54913+73909, 36000+36000, 420+300)), 0o600)
+			default:
+				// Multi-call forked Reviewer "norollout": write a lagging rollout (only Call 1 flushed while stdout
+				// completed 40000 input / 500 cached / 100 out) -> must fall back to ForkCacheUnchecked untouched!
+				writeSyntheticCodexRollout(t, childCodexHome, "tid-mc-norollout", "gpt-6.2-astra", parentBase, [][3]int64{
+					{15000, 100, 40},
+				})
+				_ = os.WriteFile(out, []byte(codexMultiCallToolStream("tid-mc-norollout", 54913+40000, 36000+500, 420+100)), 0o600)
+			}
+		case idx == 5:
+			// Wave 2 multi-call child: rollout also contains an extra future call (with a huge 32k cache drop!)
+			// beyond completed stdout (54913+73000, 36000+62500, 420+260) -> must bound to Call 2 (0 drops),
+			// and keep running across Done to verify pre-drain == post-drain Usage()!
+			writeSyntheticCodexRollout(t, childCodexHome, "tid-mc-w2", "gpt-6.2-astra", [3]int64{54913, 36000, 420}, [][3]int64{
+				{34000, 29000, 120},
+				{39000, 33500, 140},
+				{45000, 1000, 90},
+			})
+			_ = os.WriteFile(out, []byte(codexMultiCallToolStream("tid-mc-w2", 54913+73000, 36000+62500, 420+260)), 0o600)
+			proc.mu.Lock()
+			w2Pid = pid
+			proc.states[pid] = wf.HeadlessRunning
+			proc.mu.Unlock()
+		}
+		_ = argv
+	}
+
+	e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+		Defs:            []*wf.Def{d},
+		RunID:           "r-cx-mc-rollout",
+		StateRoot:       state,
+		Workspace:       ws,
+		Harness:         "claude",
+		HeadlessProcess: proc,
+		HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+			return wf.HarnessCheckedData{Available: true}
+		},
+		RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+	}).(*wf.Engine)
+	run, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drv := &wf.RunDriver{
+		Run:         run,
+		Coordinator: wf.Coordinator{Harness: "claude", Session: "c-mc"},
+		Environ:     []string{"PATH=" + bin, "CODEX_HOME=" + childCodexHome},
+		SingleShot:  true,
+		ForkMin:     4,
+		Out:         &bytes.Buffer{},
+	}
+
+	// 1. Scout runs and completes.
+	if _, err := drv.Step(e); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Wave 1 forks Scout (SessionExists passes against tid-mc-scout's real synthetic rollout in childCodexHome!).
+	if _, err := drv.Step(e); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		if !slices.Contains(proc.argvs[i], "fork") || !slices.Contains(proc.argvs[i], "tid-mc-scout") || slices.Contains(proc.argvs[i], "--ephemeral") {
+			t.Fatalf("wave 1 child %d argv = %q, want fork tid-mc-scout without --ephemeral", i, proc.argvs[i])
+		}
+	}
+	for _, item := range []string{"hit", "miss", "norollout"} {
+		if _, err := e.Done(run, "ffWave1/"+item+"/ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.DrainEndedHeadless(run, time.Second)
+
+	// 3. Wave 2 runs AFTER Wave 1's ForkCacheMiss and MUST STILL FORK tid-mc-scout!
+	if _, err := drv.Step(e); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(proc.argvs[4], "fork") || !slices.Contains(proc.argvs[4], "tid-mc-scout") ||
+		!strings.Contains(proc.stdins[4], "FORKED-ROLLOUT-CHILD") {
+		t.Fatalf("wave 2 did not remain forked after wave 1 miss: argv=%q stdin=%s", proc.argvs[4], proc.stdins[4])
+	}
+	if _, err := e.Done(run, "ffWave2#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	// Mark Wave 2 exited AFTER Done (before DrainEndedHeadless) to compare pre-drain vs post-drain Usage().
+	proc.mu.Lock()
+	proc.states[w2Pid] = wf.HeadlessExited
+	proc.mu.Unlock()
+
+	repPreDrain, err := e.Usage(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.DrainEndedHeadless(run, time.Second)
+	repPostDrain, err := e.Usage(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wf.RenderUsage(repPreDrain) != wf.RenderUsage(repPostDrain) || !slices.Equal(repPreDrain.ForkCacheWarnings, repPostDrain.ForkCacheWarnings) {
+		t.Fatalf("pre-drain vs post-drain mismatch:\npre:  %+v\npost: %+v", repPreDrain, repPostDrain)
+	}
+
+	byUnit := map[string]wf.UnitUsageRow{}
+	for _, u := range repPostDrain.Units {
+		byUnit[u.UnitName] = u
+	}
+	hitRow := byUnit["ffWave1/hit/ffReview#1"]
+	if hitRow.ForkCacheStatus != wf.ForkCacheHit || hitRow.ForkParentContext != 30913 ||
+		hitRow.FirstTurnInputTokens != 5189 || hitRow.FirstTurnCacheReadTokens != 30720 ||
+		hitRow.CacheDropCount != 1 || hitRow.CacheDropLostTokens != 10720 {
+		t.Fatalf("hitRow = %+v", hitRow)
+	}
+	missRow := byUnit["ffWave1/miss/ffReview#1"]
+	if missRow.ForkCacheStatus != wf.ForkCacheMiss || missRow.ForkParentContext != 30913 ||
+		missRow.FirstTurnInputTokens != 34909 || missRow.FirstTurnCacheReadTokens != 1000 {
+		t.Fatalf("missRow = %+v", missRow)
+	}
+	noRolloutRow := byUnit["ffWave1/norollout/ffReview#1"]
+	if noRolloutRow.ForkCacheStatus != wf.ForkCacheUnchecked || noRolloutRow.ForkParentContext != 0 {
+		t.Fatalf("noRolloutRow = %+v, want ForkCacheUnchecked fallback", noRolloutRow)
+	}
+	w2Row := byUnit["ffWave2#1"]
+	if w2Row.ForkCacheStatus != wf.ForkCacheHit || w2Row.ForkParentContext != 30913 ||
+		w2Row.FirstTurnCacheReadTokens != 29000 || w2Row.CacheDropCount != 0 {
+		t.Fatalf("w2Row = %+v", w2Row)
+	}
+
+	if len(repPostDrain.ForkCacheWarnings) != 1 || repPostDrain.ForkCacheWarnings[0].Unit != "ffWave1/miss/ffReview#1" ||
+		repPostDrain.ForkCacheWarnings[0].FirstTurnCacheRead != 1000 || repPostDrain.ForkCacheWarnings[0].ParentContext != 30913 {
+		t.Fatalf("repPostDrain.ForkCacheWarnings = %+v", repPostDrain.ForkCacheWarnings)
+	}
+	st, err := e.Status(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(st.ForkCacheWarnings, repPostDrain.ForkCacheWarnings) {
+		t.Fatalf("Status.ForkCacheWarnings = %+v, want %+v", st.ForkCacheWarnings, repPostDrain.ForkCacheWarnings)
+	}
+	renderedUsage := wf.RenderUsage(repPostDrain)
+	if !strings.Contains(renderedUsage, "Fork cache parity: 2/3 hit on turn 1\n") ||
+		!strings.Contains(renderedUsage, "Warning: fork cache miss on ffWave1/miss/ffReview#1 (codex") ||
+		strings.Contains(renderedUsage, "disabled further forking") {
+		t.Fatalf("unexpected RenderUsage:\n%s", renderedUsage)
+	}
+	renderedStatus := wf.RenderStatus(st)
+	if !strings.Contains(renderedStatus, "Warning: fork cache miss on ffWave1/miss/ffReview#1 (codex") ||
+		strings.Contains(renderedStatus, "disabled further forking") {
+		t.Fatalf("unexpected RenderStatus:\n%s", renderedStatus)
 	}
 }

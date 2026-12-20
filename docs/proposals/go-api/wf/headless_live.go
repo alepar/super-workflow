@@ -494,22 +494,33 @@ func (c *cycle) harvestHeadlessUsage(forceStopped map[string]bool) error {
 		if !exited && !forced {
 			return true
 		}
-		r := readHeadlessStream(hs.Harness, hs.Out)
-		if !forced && r.Usage.IsZero() && r.Tokens <= 0 && r.Session == "" && !headlessStreamPresent(hs) {
-			return true
-		}
 		existing, hasExisting := c.st.usageUnits[name]
 		end, inEnded := c.st.endedUnits[name]
 		endedState := end.State
-		hasClaimAgent := inEnded && end.Claim.Agent != ""
+		claimAgent := ""
+		if inEnded {
+			claimAgent = end.Claim.Agent
+		}
+		hasClaimAgent := claimAgent != ""
 		if !inEnded {
 			if _, uLive, ok := c.st.unitByName(name); ok && uLive.State == UnitHeld {
 				endedState = UnitHeld.String()
-				hasClaimAgent = uLive.Claim != nil && uLive.Claim.Agent != ""
+				if uLive.Claim != nil {
+					claimAgent = uLive.Claim.Agent
+				}
+				hasClaimAgent = claimAgent != ""
 			} else {
 				endedState = "retired"
 				hasClaimAgent = hasExisting && existing.SessionID != ""
 			}
+		}
+		var existingSession string
+		if hasExisting {
+			existingSession = existing.SessionID
+		}
+		r := c.readEnrichedHeadlessStream(hs, cmp.Or(existingSession, claimAgent))
+		if !forced && r.Usage.IsZero() && r.Tokens <= 0 && r.Session == "" && !headlessStreamPresent(hs) {
+			return true
 		}
 		d := lateAttach(name, endedState, unitClaim{})
 		session := cmp.Or(r.Session, hs.Session)

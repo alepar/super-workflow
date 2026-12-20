@@ -5517,19 +5517,25 @@ func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.DrainEndedHeadless(run, time.Second)
+	recsPostDrain, err := ReadJournal(stateDir, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seqPostDrain := recsPostDrain[len(recsPostDrain)-1].Seq
 	repPostDrain, err := e.Usage(run)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(repPreDrain.ForkDisabled) != 1 || len(repPostDrain.ForkDisabled) != 1 ||
-		repPreDrain.ForkDisabled[0] != repPostDrain.ForkDisabled[0] ||
+	if len(repPreDrain.ForkCacheWarnings) != 1 || len(repPostDrain.ForkCacheWarnings) != 1 ||
+		repPreDrain.ForkCacheWarnings[0] != repPostDrain.ForkCacheWarnings[0] ||
 		RenderUsage(repPreDrain) != RenderUsage(repPostDrain) {
 		t.Fatalf("pre-drain vs post-drain Usage mismatch:\npre:  %+v\npost: %+v", repPreDrain, repPostDrain)
 	}
 	rendered := RenderUsage(repPostDrain)
 	if !strings.Contains(rendered, "Warning: 1 mid-session cache drop(s) across 1 unit(s) (7,000 cached tokens lost)\n") ||
 		!strings.Contains(rendered, "Fork cache parity: 0/1 hit on turn 1\n") ||
-		!strings.Contains(rendered, "Warning: fork cache miss on s2#1 (claude") {
+		!strings.Contains(rendered, "Warning: fork cache miss on s2#1 (claude") ||
+		strings.Contains(rendered, "disabled further forking") {
 		t.Fatalf("unexpected RenderUsage output:\n%s", rendered)
 	}
 
@@ -5649,7 +5655,7 @@ func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(repUpgraded.ForkDisabled) != 1 || repUpgraded.Total.CacheDropCount != 1 {
+	if len(repUpgraded.ForkCacheWarnings) != 1 || repUpgraded.Total.CacheDropCount != 1 {
 		t.Fatalf("repUpgraded = %+v", repUpgraded)
 	}
 	checkSQLiteV4Cols()
@@ -5676,8 +5682,8 @@ func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stUpgraded.ForkDisabled) != 1 || stUpgraded.ForkDisabled[0].Unit != "s2#1" {
-		t.Fatalf("stUpgraded.ForkDisabled = %+v", stUpgraded.ForkDisabled)
+	if len(stUpgraded.ForkCacheWarnings) != 1 || stUpgraded.ForkCacheWarnings[0].Unit != "s2#1" {
+		t.Fatalf("stUpgraded.ForkCacheWarnings = %+v", stUpgraded.ForkCacheWarnings)
 	}
 	checkSQLiteV4Cols()
 	dbCheck, err := sql.Open("sqlite", dbPath)
@@ -5693,8 +5699,9 @@ func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
 		t.Fatalf("cache_schema_version = %d, want %d", gotCacheVer, sqliteCacheVersion)
 	}
 
-	// RewindInto("before:sq-drop-fork-v4/s3") keeps s2#1's miss in the prefix before RewoundData,
-	// and folding RewoundData must clear forkDisabled on the rewound fork.
+	// 1. RewindInto("before:sq-drop-fork-v4/s3") cuts at the checkpoint emitted during s2#1's Done()
+	// BEFORE s2#1 exited and before DrainEndedHeadless attached ForkCacheMiss; clearUnfinalizedCoordOnRewind
+	// drops unfinalized retiredHeadless so stRew.ForkCacheWarnings is empty.
 	rewound, err := eUpgraded.RewindInto(run, "before:sq-drop-fork-v4/s3", filepath.Join(t.TempDir(), "rewind"))
 	if err != nil {
 		t.Fatalf("RewindInto: %v", err)
@@ -5712,8 +5719,57 @@ func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stRew.ForkDisabled) != 0 {
-		t.Fatalf("rewound run ForkDisabled = %+v, want empty", stRew.ForkDisabled)
+	if len(stRew.ForkCacheWarnings) != 0 {
+		t.Fatalf("pre-drain checkpoint rewound run ForkCacheWarnings = %+v, want empty", stRew.ForkCacheWarnings)
+	}
+
+	// 2. RewindInto at the post-drain checkpoint (cps[len(cps)-1].Seq > seqPostDrain, after
+	// DrainEndedHeadless finalized s2#1's ForkCacheMiss) keeps s2#1's miss in the historical
+	// prefix: full-run Status reflects [s2#1] without disabling forking, while
+	// UsageSince(rewindSeq) has empty ForkCacheWarnings.
+	cps, err := eUpgraded.Checkpoints(run)
+	if err != nil || len(cps) == 0 || cps[len(cps)-1].Seq <= seqPostDrain {
+		t.Fatalf("Checkpoints = %+v, err=%v (want last checkpoint > seqPostDrain=%d)", cps, err, seqPostDrain)
+	}
+	rewoundPost, err := eUpgraded.RewindInto(run, strconv.FormatInt(cps[len(cps)-1].Seq, 10), filepath.Join(t.TempDir(), "rewind-post"))
+	if err != nil {
+		t.Fatalf("RewindInto(seqPostDrain): %v", err)
+	}
+	eRewPost := NewEngine(FileJournal(rewoundPost.StateDir), reg, EngineOptions{
+		Defs:            []*Def{d},
+		StateRoot:       rewoundPost.StateDir,
+		Workspace:       rewoundPost.Workspace,
+		Harness:         "codex",
+		Snapshots:       true,
+		HeadlessProcess: newUsageTestHeadlessProc(),
+		RunDir:          func(r RunID) string { return filepath.Join(rewoundPost.StateDir, "runs", string(r)) },
+	}).(*Engine)
+	stRewPost, err := eRewPost.Status(rewoundPost.Run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stRewPost.ForkCacheWarnings) != 1 || stRewPost.ForkCacheWarnings[0].Unit != "s2#1" {
+		t.Fatalf("post-drain rewound run ForkCacheWarnings = %+v, want historical prefix [s2#1]", stRewPost.ForkCacheWarnings)
+	}
+	rewRecs, err := ReadJournal(rewoundPost.StateDir, rewoundPost.Run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rewindSeq int64
+	for _, rr := range rewRecs {
+		if rr.Kind == JournalRewound {
+			rewindSeq = rr.Seq
+		}
+	}
+	if rewindSeq == 0 {
+		t.Fatal("missing JournalRewound record in rewound run")
+	}
+	repRewSince, err := eRewPost.UsageSince(rewoundPost.Run, rewindSeq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repRewSince.ForkCacheWarnings) != 0 {
+		t.Fatalf("UsageSince(rewindSeq).ForkCacheWarnings = %+v, want empty", repRewSince.ForkCacheWarnings)
 	}
 }
 
@@ -6000,7 +6056,7 @@ func TestUsageSQLitePartialAndUnavailableColumnsAndV5SelfHealUpgrade(t *testing.
 	if err := dbCheck.QueryRow(`SELECT cache_schema_version FROM store_meta WHERE id = 1`).Scan(&gotCacheVer); err != nil {
 		t.Fatal(err)
 	}
-	if gotCacheVer != sqliteCacheVersion || sqliteCacheVersion != 8 {
-		t.Fatalf("cache_schema_version = %d, want %d (8)", gotCacheVer, sqliteCacheVersion)
+	if gotCacheVer != sqliteCacheVersion || sqliteCacheVersion != 9 {
+		t.Fatalf("cache_schema_version = %d, want %d (9)", gotCacheVer, sqliteCacheVersion)
 	}
 }

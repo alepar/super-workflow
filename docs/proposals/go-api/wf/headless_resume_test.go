@@ -1225,7 +1225,7 @@ func TestHeadlessResumeGracefulFallbacks(t *testing.T) {
 		}
 	})
 
-	t.Run("codex --ephemeral forked leaf launch omits Resume", func(t *testing.T) {
+	t.Run("codex forked leaf launch omits --ephemeral and offers Resume", func(t *testing.T) {
 		d := wf.New("hr-fb-ephem")
 		scout := wf.NewAgent[hrScout, hrOut](d)
 		work := wf.NewAgent[hrWork, hrOut](d)
@@ -1236,7 +1236,6 @@ func TestHeadlessResumeGracefulFallbacks(t *testing.T) {
 		scout.Spec(wf.PromptText("scout"), wf.Retry[hrScout](wf.Const(1), scout.To(stop, "x")))
 		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
 		scout.Then(scout.To(work, "next"))
-		// retry Const(1) and no downstream ForkFrom(work) -> SpawnWith runs work with --ephemeral!
 		work.Spec(wf.PromptText("leaf"), wf.Retry[hrWork](wf.Const(1), work.To(stop, "x")))
 		work.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
 		work.Then(work.To(done, "done"))
@@ -1253,7 +1252,7 @@ func TestHeadlessResumeGracefulFallbacks(t *testing.T) {
 			StateRoot:       state,
 			Workspace:       ws,
 			Harness:         "claude",
-			NoForkRetries:   true, // leaf cannot be forked on retry either -> Ephemeral=true
+			NoForkRetries:   true,
 			HeadlessProcess: proc,
 			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
 				return wf.HarnessCheckedData{Available: true}
@@ -1270,12 +1269,133 @@ func TestHeadlessResumeGracefulFallbacks(t *testing.T) {
 
 		insW, _ := e.HandOutAs(run, 1, co)
 		_, _ = e.SpawnWith(run, insW[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
-		if !slices.Contains(proc.argvs[1], "--ephemeral") {
-			t.Fatalf("expected --ephemeral on leaf Codex fork, got %v", proc.argvs[1])
+		if slices.Contains(proc.argvs[1], "--ephemeral") {
+			t.Fatalf("leaf Codex fork must NOT pass --ephemeral, got %v", proc.argvs[1])
 		}
 		recW, _ := e.HandOutAs(run, 1, co)
-		if len(recW) != 1 || recW[0].Recovery == nil || recW[0].Recovery.Resume != "" {
-			t.Fatalf("ephemeral Codex fork must NOT offer resume: %+v", recW)
+		if len(recW) != 1 || recW[0].Recovery == nil || recW[0].Recovery.Resume == "" || recW[0].Recovery.ResumeSession != "tid-ep-2" {
+			t.Fatalf("leaf Codex fork must offer resume (persisted rollout): %+v", recW)
+		}
+	})
+
+	t.Run("historical Ephemeral true journal omits Resume on Codex and retains Resume on Claude", func(t *testing.T) {
+		for _, tc := range []struct {
+			childHarness string
+			coordHarness string
+			wantResume   bool
+		}{
+			{childHarness: "codex", coordHarness: "claude", wantResume: false},
+			{childHarness: "claude", coordHarness: "codex", wantResume: true},
+		} {
+			t.Run(tc.childHarness, func(t *testing.T) {
+				def := hrSingleAgentDef("hr-hist-ephem-"+tc.childHarness, tc.childHarness, false)
+				state, ws, bin := t.TempDir(), t.TempDir(), makeHRStubBins(t, true)
+				proc := newHRProc()
+				proc.onStart = func(_, _ int, _ []string, _ []string, _, stdout, _, _ string) error {
+					if tc.childHarness == "codex" {
+						_ = os.WriteFile(stdout, []byte(codexTurnStream("tid-hist-cx", 500, 0, 50)), 0o600)
+					} else {
+						_ = os.WriteFile(stdout, []byte(claudeTotalCostStream("sid-hist-cl", "claude-opus-4-6", 500, 0, 0, 50, 0.05, true, true)), 0o600)
+					}
+					return nil
+				}
+				mkEng := func() *wf.Engine {
+					return wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+						Defs:            []*wf.Def{def},
+						RunID:           wf.RunID("r-hist-" + tc.childHarness),
+						StateRoot:       state,
+						Workspace:       ws,
+						Harness:         tc.coordHarness,
+						HeadlessProcess: proc,
+						HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+							return wf.HarnessCheckedData{Available: true}
+						},
+						RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+					}).(*wf.Engine)
+				}
+				e1 := mkEng()
+				run, err := e1.Run(def, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				co := wf.Coordinator{Harness: tc.coordHarness, Session: "coord-1"}
+				ins, err := e1.HandOutAs(run, 1, co)
+				if err != nil || len(ins) != 1 {
+					st, _ := e1.Status(run)
+					t.Fatalf("HandOutAs = %v, %v (status=%+v)", ins, err, st)
+				}
+				if _, err := e1.SpawnWith(run, ins[0].Claim, co, []string{"PATH=" + bin}, wf.SpawnOptions{SingleShot: true}); err != nil {
+					t.Fatal(err)
+				}
+
+				// Rewrite the pre-v0.30 JournalHeadlessStarted record in run.db with Ephemeral: true
+				// and invalidate cache_schema_version so a fresh Engine folds from events.
+				dbPath := filepath.Join(state, "runs", string(run), "run.db")
+				db, err := sql.Open("sqlite", dbPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rows, err := db.Query(`SELECT seq, data FROM events WHERE kind = ?`, int(wf.JournalHeadlessStarted))
+				if err != nil {
+					db.Close()
+					t.Fatal(err)
+				}
+				type patch struct {
+					seq  int64
+					data []byte
+				}
+				var patches []patch
+				for rows.Next() {
+					var seq int64
+					var raw string
+					if err := rows.Scan(&seq, &raw); err != nil {
+						rows.Close()
+						db.Close()
+						t.Fatal(err)
+					}
+					var hs wf.HeadlessStartedData
+					if err := json.Unmarshal([]byte(raw), &hs); err != nil {
+						rows.Close()
+						db.Close()
+						t.Fatal(err)
+					}
+					hs.Ephemeral = true
+					patched, err := json.Marshal(hs)
+					if err != nil {
+						rows.Close()
+						db.Close()
+						t.Fatal(err)
+					}
+					patches = append(patches, patch{seq: seq, data: patched})
+				}
+				rows.Close()
+				if len(patches) == 0 {
+					db.Close()
+					t.Fatal("found no JournalHeadlessStarted rows to patch")
+				}
+				for _, p := range patches {
+					if _, err := db.Exec(`UPDATE events SET data = ? WHERE seq = ?`, string(p.data), p.seq); err != nil {
+						db.Close()
+						t.Fatal(err)
+					}
+				}
+				if _, err := db.Exec(`UPDATE store_meta SET cache_schema_version = 0 WHERE id = 1; PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+					db.Close()
+					t.Fatal(err)
+				}
+				db.Close()
+
+				e2 := mkEng()
+				rec, err := e2.HandOutAs(run, 1, co)
+				if err != nil || len(rec) != 1 || rec[0].Recovery == nil {
+					t.Fatalf("HandOutAs recovery = %+v, %v", rec, err)
+				}
+				hasResume := rec[0].Recovery.Resume != "" && rec[0].Recovery.ResumeSession != ""
+				if hasResume != tc.wantResume {
+					t.Fatalf("%s historical Ephemeral=true: hasResume=%v (Resume=%q ResumeSession=%q), want %v",
+						tc.childHarness, hasResume, rec[0].Recovery.Resume, rec[0].Recovery.ResumeSession, tc.wantResume)
+				}
+			})
 		}
 	})
 
@@ -1683,7 +1803,7 @@ func TestHeadlessResumeSQLiteCacheAndReplay(t *testing.T) {
 	}
 	e3.DrainEndedHeadless(run, time.Second)
 
-	// Verify run.db is materialized at cache_schema_version 8 and downgrade to 7 transparently rebuilds under foldcheck.
+	// Verify run.db is materialized at cache_schema_version 9 and downgrade to 7 transparently rebuilds under foldcheck.
 	dbPath := filepath.Join(state, "runs", string(run), "run.db")
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
@@ -1694,9 +1814,9 @@ func TestHeadlessResumeSQLiteCacheAndReplay(t *testing.T) {
 		db.Close()
 		t.Fatal(err)
 	}
-	if gotCacheVer != 8 {
+	if gotCacheVer != 9 {
 		db.Close()
-		t.Fatalf("cache_schema_version = %d, want 8", gotCacheVer)
+		t.Fatalf("cache_schema_version = %d, want 9", gotCacheVer)
 	}
 	if _, err := db.Exec(`UPDATE store_meta SET cache_schema_version = 7 WHERE id = 1; PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
 		db.Close()
@@ -1885,5 +2005,176 @@ func TestHeadlessResumeTTLAndArgvIntegration(t *testing.T) {
 	}
 	if !strings.Contains(a2, "--resume sid-ttl-1") || !strings.Contains(a2, "--strict-mcp-config") || !strings.Contains(a2, "--disallowedTools WebFetch") || !strings.Contains(a2, "--model claude-sonnet-4-6") || !strings.Contains(a2, "--effort high") {
 		t.Fatalf("launch 2 journaled argv = %s", a2)
+	}
+}
+
+func TestCodexResumedMultiCallRolloutNoDoubleCountedCacheDrops(t *testing.T) {
+	d := wf.New("hr-cx-resumed-rollout")
+	scout := wf.NewAgent[hrScout, hrOut](d)
+	work := wf.NewAgent[hrWork, hrOut](d)
+	done := wf.NewTerminal[hrDone](d, wf.Success)
+	stop := wf.NewTerminal[hrStop](d, wf.Stopped)
+	d.OnFailure(wf.Blocked, stop)
+	d.OnFailure(wf.Unavailable, stop)
+	scout.Spec(wf.PromptText("resumed multi-call scout"), wf.Retry[hrScout](wf.Const(1), scout.To(stop, "x")))
+	scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+	scout.Then(scout.To(work, "next"))
+	work.Spec(wf.PromptText("forked downstream child"), wf.Retry[hrWork](wf.Const(1), work.To(stop, "x")))
+	work.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
+	work.Then(work.To(done, "done"))
+
+	state, ws, bin := t.TempDir(), t.TempDir(), makeHRStubBins(t, true)
+	codexHome := t.TempDir()
+	rolloutDir := filepath.Join(codexHome, "sessions", "2026", "12", "20")
+	if err := os.MkdirAll(rolloutDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scoutRollout := filepath.Join(rolloutDir, "rollout-2026-12-20T05-00-00-tid-res-mc.jsonl")
+	childRollout := filepath.Join(rolloutDir, "rollout-2026-12-20T05-05-00-tid-res-child.jsonl")
+
+	toolStream := func(tid string, in, cached, out int64) string {
+		return fmt.Sprintf(
+			"{\"type\":\"thread.started\",\"thread_id\":%q}\n{\"type\":\"turn.started\"}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"c1\",\"type\":\"command_execution\",\"command\":\"ls\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":%d,\"cached_input_tokens\":%d,\"output_tokens\":%d}}\n",
+			tid, in, cached, out,
+		)
+	}
+
+	proc := newHRProc()
+	proc.onStart = func(idx, pid int, _ []string, _ []string, _, stdout, _, _ string) error {
+		switch idx {
+		case 1:
+			// Launch 1 of Scout: 2 calls with 1 cache drop (10000 -> 3000 = 7000 lost), then exits without done.
+			// Call 1: in=12000, cached=10000 (uncached=2000, cr=10000)
+			// Call 2: in=5500,  cached=3000  (uncached=2500, cr=3000) -> drop #1 = 7000!
+			l1Lines := strings.Join([]string{
+				`{"type":"turn_context","payload":{"model":"gpt-6.2-astra"}}`,
+				`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12000,"cached_input_tokens":10000,"output_tokens":60,"total_tokens":12060},"last_token_usage":{"input_tokens":12000,"cached_input_tokens":10000,"output_tokens":60,"total_tokens":12060}}}}`,
+				`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":17500,"cached_input_tokens":13000,"output_tokens":120,"total_tokens":17620},"last_token_usage":{"input_tokens":5500,"cached_input_tokens":3000,"output_tokens":60,"total_tokens":5560}}}}`,
+			}, "\n") + "\n"
+			if err := os.WriteFile(scoutRollout, []byte(l1Lines), 0o600); err != nil {
+				return err
+			}
+			_ = os.WriteFile(stdout, []byte(toolStream("tid-res-mc", 17500, 13000, 120)), 0o600)
+			proc.setRunning(pid, false)
+		case 2:
+			// Launch 2 (`codex exec resume tid-res-mc`): appends 2 more calls to scoutRollout with 1 more cache drop
+			// (11000 -> 2000 = 9000 lost; Call 4 context = 6000).
+			l2Append := strings.Join([]string{
+				`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30000,"cached_input_tokens":24000,"output_tokens":190,"total_tokens":30190},"last_token_usage":{"input_tokens":12500,"cached_input_tokens":11000,"output_tokens":70,"total_tokens":12570}}}}`,
+				`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":36000,"cached_input_tokens":26000,"output_tokens":260,"total_tokens":36260},"last_token_usage":{"input_tokens":6000,"cached_input_tokens":2000,"output_tokens":70,"total_tokens":6070}}}}`,
+			}, "\n") + "\n"
+			f, err := os.OpenFile(scoutRollout, os.O_APPEND|os.O_WRONLY, 0o600)
+			if err != nil {
+				return err
+			}
+			_, wErr := f.WriteString(l2Append)
+			_ = f.Close()
+			if wErr != nil {
+				return wErr
+			}
+			_ = os.WriteFile(stdout, []byte(toolStream("tid-res-mc", 36000, 26000, 260)), 0o600)
+			proc.setRunning(pid, true)
+		case 3:
+			// Downstream forked child reads 5000 cached tokens against Scout's Call-4 context (6000) -> ForkCacheHit!
+			cLines := strings.Join([]string{
+				`{"type":"turn_context","payload":{"model":"gpt-6.2-astra"}}`,
+				`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":42500,"cached_input_tokens":31000,"output_tokens":310,"total_tokens":42810},"last_token_usage":{"input_tokens":6500,"cached_input_tokens":5000,"output_tokens":50,"total_tokens":6550}}}}`,
+			}, "\n") + "\n"
+			if err := os.WriteFile(childRollout, []byte(cLines), 0o600); err != nil {
+				return err
+			}
+			_ = os.WriteFile(stdout, []byte(toolStream("tid-res-child", 42500, 31000, 310)), 0o600)
+			proc.setRunning(pid, true)
+		}
+		return nil
+	}
+
+	e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+		Defs:            []*wf.Def{d},
+		RunID:           "r-cx-res-mc",
+		StateRoot:       state,
+		Workspace:       ws,
+		Harness:         "claude",
+		HeadlessProcess: proc,
+		HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+			return wf.HarnessCheckedData{Available: true}
+		},
+		RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+	}).(*wf.Engine)
+	run, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := wf.Coordinator{Harness: "claude", Session: "c-res-mc"}
+	env := []string{"PATH=" + bin, "CODEX_HOME=" + codexHome}
+
+	// Launch 1 of Scout exits without done -> offered for resume -> resumed in Launch 2.
+	ins1, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(ins1) != 1 {
+		t.Fatalf("HandOutAs 1 = %+v, %v", ins1, err)
+	}
+	sp1, err := e.SpawnWith(run, ins1[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recOffer, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(recOffer) != 1 || recOffer[0].Recovery == nil || recOffer[0].Recovery.ResumeSession != "tid-res-mc" {
+		t.Fatalf("expected resume offer for tid-res-mc: %+v, %v", recOffer, err)
+	}
+	if err := e.Recover(run, sp1.Unit, wf.RecoveryResume); err != nil {
+		t.Fatal(err)
+	}
+	ins2, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(ins2) != 1 {
+		t.Fatalf("HandOutAs 2 = %+v, %v", ins2, err)
+	}
+	sp2, err := e.SpawnWith(run, ins2[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc.setRunning(sp2.Pid, false)
+	if _, err := e.Done(run, "hrScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Downstream forked child launches and settles.
+	ins3, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(ins3) != 1 {
+		t.Fatalf("HandOutAs 3 = %+v, %v", ins3, err)
+	}
+	sp3, err := e.SpawnWith(run, ins3[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sp3.ForkOf != "tid-res-mc" {
+		t.Fatalf("sp3.ForkOf = %q, want tid-res-mc", sp3.ForkOf)
+	}
+	proc.setRunning(sp3.Pid, false)
+	if _, err := e.Done(run, "hrWork#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	e.DrainEndedHeadless(run, time.Second)
+
+	rep, err := e.Usage(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byUnit := map[string]wf.UnitUsageRow{}
+	for _, u := range rep.Units {
+		byUnit[u.UnitName] = u
+	}
+	scoutRow := byUnit["hrScout#1"]
+	// Total drops across Launch 1 (1 drop = 7000) + Launch 2 (1 drop = 9000) MUST be 2 (16000), never 3 (23000)!
+	if scoutRow.CacheDropCount != 2 || scoutRow.CacheDropLostTokens != 16000 {
+		t.Fatalf("resumed scout cache drops = (%d, %d), want (2, 16000)", scoutRow.CacheDropCount, scoutRow.CacheDropLostTokens)
+	}
+	// FirstTurn* comes from Call 1 (2000 uncached, 10000 cached).
+	if scoutRow.FirstTurnInputTokens != 2000 || scoutRow.FirstTurnCacheReadTokens != 10000 {
+		t.Fatalf("resumed scout FirstTurn = (in=%d, cr=%d), want (2000, 10000)", scoutRow.FirstTurnInputTokens, scoutRow.FirstTurnCacheReadTokens)
+	}
+	// Forked child confirms Scout's final context came from Call 4 (6000) and evaluated ForkCacheHit!
+	workRow := byUnit["hrWork#1"]
+	if workRow.ForkCacheStatus != wf.ForkCacheHit || workRow.ForkParentContext != 6000 {
+		t.Fatalf("forked child after resumed scout = (status=%q, parentCtx=%d), want (hit, 6000)", workRow.ForkCacheStatus, workRow.ForkParentContext)
 	}
 }

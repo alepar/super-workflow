@@ -69,6 +69,13 @@ type HeadlessReading struct {
 	// where cumulative fork subtraction adds delta uncached input onto parent
 	// LastTurnContextTokens rather than subtracting parent cached tokens.
 	LastTurnAggregated bool
+	// PerCallTurnUsage is true when Usage's per-turn cache telemetry
+	// (FirstTurn*, LastTurnContextTokens, CacheDrop*) was populated from exact
+	// per-API-call records (for example Codex rollout info.last_token_usage)
+	// rather than cumulative session counters from stdout, so cumulative fork
+	// and resume normalization must not subtract parent/prior lineage totals
+	// from FirstTurn* or LastTurnContextTokens.
+	PerCallTurnUsage bool
 }
 
 // HasResponse reports whether the stream shows the model has begun responding
@@ -780,6 +787,168 @@ func codexHeadlessRead(stdout string) HeadlessReading {
 		}
 	}
 	return r
+}
+
+type codexRolloutTokenUsage struct {
+	Input      int64 `json:"input_tokens"`
+	Cached     int64 `json:"cached_input_tokens"`
+	CacheWrite int64 `json:"cache_write_input_tokens"`
+	Output     int64 `json:"output_tokens"`
+	Reasoning  int64 `json:"reasoning_output_tokens"`
+	Total      int64 `json:"total_tokens"`
+}
+
+type codexUsageTotals struct {
+	input      int64
+	cached     int64
+	cacheWrite int64
+	output     int64
+	reasoning  int64
+}
+
+func (got codexUsageTotals) matchesCompletedStdout(u Usage) bool {
+	if got.input != u.InputTokens ||
+		got.cached != u.CacheReadTokens ||
+		got.cacheWrite != u.CacheWriteTokens ||
+		got.output != u.OutputTokens {
+		return false
+	}
+	return u.ReasoningTokens == 0 || got.reasoning == u.ReasoningTokens
+}
+
+type codexRolloutCall struct {
+	sample   turnCacheSample
+	last     codexUsageTotals
+	total    codexUsageTotals
+	hasTotal bool
+	model    string
+}
+
+func codexEnrichUsage(env Env, sessionID string, r *HeadlessReading) {
+	if r == nil || r.Usage.IsZero() || !validSessionID(sessionID) {
+		return
+	}
+	root := home(env, "CODEX_HOME", ".codex")
+	path := (codex{}).CoordinatorTranscript(root, sessionID)
+	if path == "" {
+		return
+	}
+	var records []codexRolloutCall
+	var curModel string
+	var prevTotal codexRolloutTokenUsage
+	hasPrevTotal := false
+	anyTotal := false
+	ok := eachLine(path, func(line []byte) {
+		var e struct {
+			Type    string `json:"type"`
+			Payload struct {
+				Type     string          `json:"type"`
+				RawModel json.RawMessage `json:"model"`
+				Info     *struct {
+					Total *codexRolloutTokenUsage `json:"total_token_usage"`
+					Last  *codexRolloutTokenUsage `json:"last_token_usage"`
+				} `json:"info"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(line, &e) != nil {
+			return
+		}
+		if e.Type == "turn_context" {
+			if m := decodeModelName(e.Payload.RawModel); m != "" {
+				curModel = m
+			}
+			return
+		}
+		if e.Type != "event_msg" || e.Payload.Type != "token_count" || e.Payload.Info == nil || e.Payload.Info.Last == nil {
+			return
+		}
+		var totTotals codexUsageTotals
+		hasTot := false
+		if e.Payload.Info.Total != nil {
+			tot := *e.Payload.Info.Total
+			if hasPrevTotal && tot == prevTotal {
+				return
+			}
+			prevTotal = tot
+			hasPrevTotal = true
+			hasTot = true
+			anyTotal = true
+			totTotals = codexUsageTotals{
+				input:      max(int64(0), tot.Input-tot.Cached),
+				cached:     tot.Cached,
+				cacheWrite: tot.CacheWrite,
+				output:     tot.Output,
+				reasoning:  tot.Reasoning,
+			}
+		}
+		l := e.Payload.Info.Last
+		in := max(int64(0), l.Input-l.Cached)
+		cr := max(int64(0), l.Cached)
+		cw := max(int64(0), l.CacheWrite)
+		records = append(records, codexRolloutCall{
+			sample: turnCacheSample{
+				input:      in,
+				cacheRead:  cr,
+				cacheWrite: cw,
+				aggregated: false,
+			},
+			last: codexUsageTotals{
+				input:      in,
+				cached:     l.Cached,
+				cacheWrite: l.CacheWrite,
+				output:     l.Output,
+				reasoning:  l.Reasoning,
+			},
+			total:    totTotals,
+			hasTotal: hasTot,
+			model:    curModel,
+		})
+	})
+	if !ok || len(records) == 0 {
+		return
+	}
+	endIdx := -1
+	var pref codexUsageTotals
+	for i, rec := range records {
+		pref.input += rec.last.input
+		pref.cached += rec.last.cached
+		pref.cacheWrite += rec.last.cacheWrite
+		pref.output += rec.last.output
+		pref.reasoning += rec.last.reasoning
+		switch {
+		case rec.hasTotal:
+			if rec.total.matchesCompletedStdout(r.Usage) {
+				endIdx = i
+			}
+		case !anyTotal:
+			if pref.matchesCompletedStdout(r.Usage) {
+				endIdx = i
+			}
+		}
+	}
+	if endIdx < 0 {
+		return
+	}
+	calls := make([]turnCacheSample, 0, endIdx+1)
+	for _, rec := range records[:endIdx+1] {
+		s := rec.sample
+		if s.input+s.cacheRead+s.cacheWrite > 0 {
+			calls = append(calls, s)
+		}
+	}
+	if len(calls) == 0 {
+		return
+	}
+	// Reset drop counters before re-running applyTurnCacheTelemetry so any
+	// stdout-derived drops are never double-counted.
+	r.Usage.CacheDropCount = 0
+	r.Usage.CacheDropLostTokens = 0
+	applyTurnCacheTelemetry(&r.Usage, calls)
+	r.LastTurnAggregated = false
+	r.PerCallTurnUsage = true
+	if r.Usage.Model == "" && records[endIdx].model != "" {
+		r.Usage.Model = records[endIdx].model
+	}
 }
 
 const claudeBridgeTurn = "Reply with exactly `READY` and nothing else. Call no tools."

@@ -62,6 +62,49 @@ func readHeadlessStream(harnessName, out string) harness.HeadlessReading {
 	return harness.HeadlessProfileFor(harnessName).ReadStream(out)
 }
 
+// headlessHomeEnv builds a harness.Env pinned to the child launch's recorded
+// HeadlessHome value (even when empty, so an unrelated override in the reader's
+// process environment cannot redirect default $HOME lookups).
+func headlessHomeEnv(harnessName, homeDir string) harness.Env {
+	var homeVar string
+	if hl := harness.HeadlessFor(harnessName); hl != nil {
+		homeVar = hl.HeadlessHome()
+	}
+	return func(k string) string {
+		if homeVar != "" && k == homeVar {
+			return homeDir
+		}
+		return os.Getenv(k)
+	}
+}
+
+func (e *Engine) enrichHeadlessReading(harnessName, homeDir, sessionID string, envOverride []string, r *harness.HeadlessReading) {
+	if e == nil || e.recordedReplay || r == nil || sessionID == "" {
+		return
+	}
+	// Test-double safety: an in-memory HeadlessProcess double without an
+	// explicit isolated login home (hs.Home == "") must never glob the host's
+	// real $HOME/.codex directory. Production runs (HeadlessProcess == nil)
+	// and tests that pass an isolated CODEX_HOME (hs.Home != "") always enrich.
+	if e.opts.HeadlessProcess != nil && homeDir == "" {
+		return
+	}
+	var envFn harness.Env
+	if len(envOverride) > 0 {
+		envFn = func(k string) string { return envValue(envOverride, k) }
+	} else {
+		envFn = headlessHomeEnv(harnessName, homeDir)
+	}
+	harness.HeadlessProfileFor(harnessName).EnrichReading(envFn, sessionID, r)
+}
+
+func (c *cycle) readEnrichedHeadlessStream(hs HeadlessStartedData, fallbackSession string) harness.HeadlessReading {
+	r := readHeadlessStream(hs.Harness, hs.Out)
+	sid := cmp.Or(hs.Session, fallbackSession, r.Session)
+	c.e.enrichHeadlessReading(hs.Harness, hs.Home, sid, nil, &r)
+	return r
+}
+
 // normalizeHeadlessUsage converts a parsed HeadlessReading into a normalized
 // harness.Usage (falling back to token-only readings when Usage is zero) and
 // fills default harness and model names. ok is true iff r carries stream usage.
@@ -109,7 +152,7 @@ func normalizeForkedHeadlessUsage(r harness.HeadlessReading, defaultHarness, def
 			}
 			return a - b
 		}
-		hasRawFirstTurn := raw.FirstTurnInputTokens != 0 || raw.FirstTurnCacheReadTokens != 0 || raw.FirstTurnCacheWriteTokens != 0
+		hasRawFirstTurn := !r.PerCallTurnUsage && (raw.FirstTurnInputTokens != 0 || raw.FirstTurnCacheReadTokens != 0 || raw.FirstTurnCacheWriteTokens != 0)
 		rolledBack := raw.InputTokens < baseline.InputTokens ||
 			raw.OutputTokens < baseline.OutputTokens ||
 			raw.CacheReadTokens < baseline.CacheReadTokens ||
@@ -142,7 +185,16 @@ func normalizeForkedHeadlessUsage(r harness.HeadlessReading, defaultHarness, def
 		}
 		delta.ReasoningTokens = sub(raw.ReasoningTokens, baseline.ReasoningTokens)
 		delta.TotalTokens = sub(raw.TotalTokens, baseline.TotalTokens)
-		if rolledBack {
+		if r.PerCallTurnUsage {
+			delta.FirstTurnInputTokens = raw.FirstTurnInputTokens
+			delta.FirstTurnCacheReadTokens = raw.FirstTurnCacheReadTokens
+			delta.FirstTurnCacheWriteTokens = raw.FirstTurnCacheWriteTokens
+			delta.FirstTurnAggregated = raw.FirstTurnAggregated
+			delta.LastTurnContextTokens = raw.LastTurnContextTokens
+			delta.LastTurnAggregated = raw.LastTurnAggregated
+			raw.LastTurnContextTokens = delta.LastTurnContextTokens
+			raw.LastTurnAggregated = delta.LastTurnAggregated
+		} else if rolledBack {
 			delta.FirstTurnInputTokens = 0
 			delta.FirstTurnCacheReadTokens = 0
 			delta.FirstTurnCacheWriteTokens = 0
@@ -284,7 +336,7 @@ func normalizeHeadlessLaunchUsage(r harness.HeadlessReading, hs HeadlessStartedD
 			}
 			return a - b
 		}
-		hasRawFirstTurn := curRaw.FirstTurnInputTokens != 0 || curRaw.FirstTurnCacheReadTokens != 0 || curRaw.FirstTurnCacheWriteTokens != 0
+		hasRawFirstTurn := !r.PerCallTurnUsage && (curRaw.FirstTurnInputTokens != 0 || curRaw.FirstTurnCacheReadTokens != 0 || curRaw.FirstTurnCacheWriteTokens != 0)
 		rolledBack := curRaw.InputTokens < base.InputTokens ||
 			curRaw.OutputTokens < base.OutputTokens ||
 			curRaw.CacheReadTokens < base.CacheReadTokens ||
@@ -321,6 +373,10 @@ func normalizeHeadlessLaunchUsage(r harness.HeadlessReading, hs HeadlessStartedD
 		}
 		stepDelta.ReasoningTokens = sub(curRaw.ReasoningTokens, base.ReasoningTokens)
 		stepDelta.TotalTokens = sub(curRaw.TotalTokens, base.TotalTokens)
+		if r.PerCallTurnUsage {
+			stepDelta.CacheDropCount = int(sub(int64(curRaw.CacheDropCount), int64(base.CacheDropCount)))
+			stepDelta.CacheDropLostTokens = sub(curRaw.CacheDropLostTokens, base.CacheDropLostTokens)
+		}
 		newRaw.InputTokens = base.InputTokens + stepDelta.InputTokens
 		newRaw.OutputTokens = base.OutputTokens + stepDelta.OutputTokens
 		newRaw.CacheReadTokens = base.CacheReadTokens + stepDelta.CacheReadTokens
@@ -330,7 +386,16 @@ func normalizeHeadlessLaunchUsage(r harness.HeadlessReading, hs HeadlessStartedD
 		newRaw.CacheDropCount = base.CacheDropCount + stepDelta.CacheDropCount
 		newRaw.CacheDropLostTokens = base.CacheDropLostTokens + stepDelta.CacheDropLostTokens
 		newRaw.UnpricedTurns = base.UnpricedTurns + stepDelta.UnpricedTurns
-		if rolledBack {
+		if r.PerCallTurnUsage {
+			stepDelta.FirstTurnInputTokens = curRaw.FirstTurnInputTokens
+			stepDelta.FirstTurnCacheReadTokens = curRaw.FirstTurnCacheReadTokens
+			stepDelta.FirstTurnCacheWriteTokens = curRaw.FirstTurnCacheWriteTokens
+			stepDelta.FirstTurnAggregated = curRaw.FirstTurnAggregated
+			stepDelta.LastTurnContextTokens = curRaw.LastTurnContextTokens
+			stepDelta.LastTurnAggregated = curRaw.LastTurnAggregated
+			newRaw.LastTurnContextTokens = curRaw.LastTurnContextTokens
+			newRaw.LastTurnAggregated = curRaw.LastTurnAggregated
+		} else if rolledBack {
 			stepDelta.FirstTurnInputTokens = 0
 			stepDelta.FirstTurnCacheReadTokens = 0
 			stepDelta.FirstTurnCacheWriteTokens = 0
@@ -620,7 +685,6 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 	var hasUsage, headlessFinal bool
 	var forkStatus ForkCacheStatus
 	var forkParentCtx int64
-	var forkProgram, forkModel string
 
 	if hs := effectiveHeadlessOf(u); hs != nil {
 		unitHarness = cmp.Or(normalizeHarness(hs.Harness), unitHarness)
@@ -633,7 +697,7 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 		exited := readable && !c.headlessInert() && pollRetiredHeadlessState(c.e.headlessProcess(), *hs) == HeadlessExited
 		var r harness.HeadlessReading
 		if !c.e.recordedReplay && readable {
-			r = readHeadlessStream(hs.Harness, hs.Out)
+			r = c.readEnrichedHeadlessStream(*hs, u.Claim.Agent)
 		}
 		sessionID = cmp.Or(hs.Session, u.Claim.Agent, r.Session)
 		deltaTokens := 0
@@ -647,10 +711,6 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 			}
 			if exited {
 				forkStatus, forkParentCtx = evalForkCacheParity(hs.ForkOf, hs.ForkCrossModel, hs.ForkBaseline, usage)
-				if forkStatus == ForkCacheMiss {
-					forkProgram = hs.Program
-					forkModel = hs.Model
-				}
 			}
 		} else {
 			if tokens > 0 {
@@ -700,8 +760,6 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 		Partial:           partial,
 		ForkCacheStatus:   forkStatus,
 		ForkParentContext: forkParentCtx,
-		ForkProgram:       forkProgram,
-		ForkModel:         forkModel,
 	}
 }
 
@@ -792,16 +850,11 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 	var cumulativeUsage *harness.Usage
 	var forkStatus ForkCacheStatus
 	var forkParentCtx int64
-	var forkProgram, forkModel string
 	if hasUsage {
 		rawCopy := rawUsage
 		cumulativeUsage = &rawCopy
 		if final {
 			forkStatus, forkParentCtx = evalForkCacheParity(hs.ForkOf, hs.ForkCrossModel, hs.ForkBaseline, usage)
-			if forkStatus == ForkCacheMiss {
-				forkProgram = hs.Program
-				forkModel = hs.Model
-			}
 		} else {
 			forkStatus = existing.ForkCacheStatus
 			forkParentCtx = existing.ForkParentContext
@@ -844,8 +897,6 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 		Partial:           partial || existing.Partial,
 		ForkCacheStatus:   forkStatus,
 		ForkParentContext: forkParentCtx,
-		ForkProgram:       forkProgram,
-		ForkModel:         forkModel,
 	}
 }
 
@@ -1073,16 +1124,6 @@ func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preser
 		ForkCacheStatus:   forkStatus,
 		ForkParentContext: forkParentCtx,
 		EndedAt:           endedAt,
-	}
-	if snap.ForkCacheStatus == ForkCacheMiss {
-		st.disableFork(ForkDisabled{
-			Harness:            usage.Harness,
-			Program:            snap.ForkProgram,
-			Model:              snap.ForkModel,
-			Unit:               snap.Unit,
-			FirstTurnCacheRead: usage.FirstTurnCacheReadTokens,
-			ParentContext:      forkParentCtx,
-		})
 	}
 }
 
@@ -1334,7 +1375,6 @@ func (st *runState) updateCoordRoot(session, root string, at time.Time) {
 // rewind fork captures a clean post-rewind baseline.
 func (st *runState) clearUnfinalizedCoordOnRewind() {
 	st.retiredHeadless = nil
-	st.forkDisabled = nil
 	st.activeCoordSpan = 0
 	if len(st.coordSpans) == 0 {
 		st.coordSpans = nil
@@ -1597,7 +1637,6 @@ type liveHeadlessSample struct {
 	sessionID         string
 	forkCacheStatus   ForkCacheStatus
 	forkParentContext int64
-	forkDisabled      *ForkDisabled
 }
 
 // usageReport derives an immutable UsageReport from st and optional read-only
@@ -1611,12 +1650,11 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 		}
 	}
 	rep := UsageReport{
-		Run:          run,
-		Phase:        phase,
-		ByLabel:      []LabelUsage{},
-		Total:        LabelUsage{Label: "TOTAL", IsTotal: true},
-		Units:        []UnitUsageRow{},
-		ForkDisabled: slices.Clone(st.forkDisabled),
+		Run:     run,
+		Phase:   phase,
+		ByLabel: []LabelUsage{},
+		Total:   LabelUsage{Label: "TOTAL", IsTotal: true},
+		Units:   []UnitUsageRow{},
 	}
 
 	for _, name := range st.usageOrder {
@@ -1640,20 +1678,6 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 				if sample.forkCacheStatus != ForkCacheUnchecked {
 					forkStatus = sample.forkCacheStatus
 					forkParentCtx = sample.forkParentContext
-				}
-				if sample.forkDisabled != nil {
-					fd := *sample.forkDisabled
-					fd.Harness = normalizeHarness(cmp.Or(fd.Harness, usage.Harness))
-					dup := false
-					for _, cur := range rep.ForkDisabled {
-						if cur.Harness == fd.Harness && cur.Program == fd.Program && cur.Model == fd.Model {
-							dup = true
-							break
-						}
-					}
-					if !dup && fd.Harness != "" {
-						rep.ForkDisabled = append(rep.ForkDisabled, fd)
-					}
 				}
 			}
 		}
@@ -1836,6 +1860,7 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 		}
 		rep.ByLabel = append(rep.ByLabel, lu)
 	}
+	rep.ForkCacheWarnings = forkCacheWarningsFromUnits(rep.Units)
 	return rep
 }
 
@@ -1934,7 +1959,6 @@ func (e *Engine) usageSinceSlice(run RunID, sinceSeq int64) (UsageReport, error)
 		st.retiredHeadless = nil
 		st.coordSpans = nil
 		st.activeCoordSpan = 0
-		st.forkDisabled = nil
 		cutDone = true
 	}
 	for i, r := range recs {
@@ -1959,14 +1983,6 @@ func (e *Engine) usageSinceSlice(run RunID, sinceSeq int64) (UsageReport, error)
 		st.usageOrder = slices.DeleteFunc(st.usageOrder, func(name string) bool {
 			return preCutUnits[name]
 		})
-	}
-	if len(preCutUnits) > 0 && len(st.forkDisabled) > 0 {
-		st.forkDisabled = slices.DeleteFunc(st.forkDisabled, func(fd ForkDisabled) bool {
-			return preCutUnits[fd.Unit]
-		})
-		if len(st.forkDisabled) == 0 {
-			st.forkDisabled = nil
-		}
 	}
 	c := &cycle{
 		e:          e,
@@ -2006,24 +2022,13 @@ func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, 
 				}
 				exitedHeadless[name] = true
 			}
-			r := readHeadlessStream(hs.Harness, hs.Out)
+			r := c.readEnrichedHeadlessStream(hs, c.st.usageUnits[name].SessionID)
 			sessID := cmp.Or(hs.Session, r.Session)
 			if u, _, ok := normalizeHeadlessLaunchUsage(r, hs, hs.Harness, hs.Model); ok {
 				var fkStatus ForkCacheStatus
 				var fkParentCtx int64
-				var fkDis *ForkDisabled
 				if exited {
 					fkStatus, fkParentCtx = evalForkCacheParity(hs.ForkOf, hs.ForkCrossModel, hs.ForkBaseline, u)
-					if fkStatus == ForkCacheMiss {
-						fkDis = &ForkDisabled{
-							Harness:            normalizeHarness(cmp.Or(hs.Harness, u.Harness)),
-							Program:            hs.Program,
-							Model:              hs.Model,
-							Unit:               name,
-							FirstTurnCacheRead: u.FirstTurnCacheReadTokens,
-							ParentContext:      fkParentCtx,
-						}
-					}
 				}
 				if prev, hasPrev := c.st.usageUnits[name]; hasPrev {
 					u.Harness = cmp.Or(u.Harness, prev.Usage.Harness)
@@ -2043,7 +2048,6 @@ func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, 
 					sessionID:         sessID,
 					forkCacheStatus:   fkStatus,
 					forkParentContext: fkParentCtx,
-					forkDisabled:      fkDis,
 				}
 			} else if sessID != "" {
 				if prev, hasPrev := c.st.usageUnits[name]; !hasPrev || prev.SessionID == "" {

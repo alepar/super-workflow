@@ -1337,3 +1337,448 @@ func TestClaudeHeadlessReadInit(t *testing.T) {
 		}
 	})
 }
+
+func writeCodexRolloutFile(t *testing.T, codexHome, sessionID string, lines ...string) string {
+	t.Helper()
+	dir := filepath.Join(codexHome, "sessions", "2026", "12", "20")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "rollout-2026-12-20T03-00-00-"+sessionID+".jsonl")
+	body := ""
+	if len(lines) > 0 {
+		body = strings.Join(lines, "\n") + "\n"
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestCodexEnrichUsage(t *testing.T) {
+	prof := harness.HeadlessProfileFor("codex")
+
+	t.Run("multi-call parent and multi-call forked child recover exact Call-1 and final context", func(t *testing.T) {
+		codexHome := t.TempDir()
+		env := func(k string) string {
+			if k == "CODEX_HOME" {
+				return codexHome
+			}
+			return ""
+		}
+
+		// Parent multi-call stdout (saw command_execution -> FirstTurnAggregated=true, LastTurnAggregated=true).
+		parentOut := stream(t,
+			`{"type":"thread.started","thread_id":"thread-parent-1"}`,
+			`{"type":"turn.started"}`,
+			`{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"ls"}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":54913,"cached_input_tokens":36000,"output_tokens":420,"reasoning_output_tokens":180}}`,
+		)
+		parentR := prof.ReadStream(parentOut)
+		if !parentR.Usage.FirstTurnAggregated || !parentR.LastTurnAggregated || parentR.PerCallTurnUsage {
+			t.Fatalf("pre-enrich parent reading = %+v", parentR)
+		}
+
+		writeCodexRolloutFile(t, codexHome, "thread-parent-1",
+			`{"type":"turn_context","payload":{"model":"gpt-6.2-astra"}}`,
+			`{"type":"event_msg","payload":{"type":"token_count","info":null}}`,
+			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":24000,"cached_input_tokens":12000,"output_tokens":200,"reasoning_output_tokens":80,"total_tokens":24200},"last_token_usage":{"input_tokens":24000,"cached_input_tokens":12000,"output_tokens":200,"reasoning_output_tokens":80,"total_tokens":24200}}}}`,
+			// Duplicate consecutive total_token_usage (rate-limit header refresh) must be deduplicated.
+			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":24000,"cached_input_tokens":12000,"output_tokens":200,"reasoning_output_tokens":80,"total_tokens":24200},"last_token_usage":{"input_tokens":24000,"cached_input_tokens":12000,"output_tokens":200,"reasoning_output_tokens":80,"total_tokens":24200}}}}`,
+			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":54913,"cached_input_tokens":36000,"output_tokens":420,"reasoning_output_tokens":180,"total_tokens":55333},"last_token_usage":{"input_tokens":30913,"cached_input_tokens":24000,"output_tokens":220,"reasoning_output_tokens":100,"total_tokens":31133}}}}`,
+		)
+		prof.EnrichReading(env, parentR.Session, &parentR)
+		if !parentR.PerCallTurnUsage || parentR.LastTurnAggregated || parentR.Usage.FirstTurnAggregated || parentR.Usage.LastTurnAggregated {
+			t.Fatalf("enriched parent flags = %+v", parentR)
+		}
+		if parentR.Usage.FirstTurnInputTokens != 12000 || parentR.Usage.FirstTurnCacheReadTokens != 12000 ||
+			parentR.Usage.LastTurnContextTokens != 30913 || parentR.Usage.Model != "gpt-6.2-astra" {
+			t.Fatalf("enriched parent usage = %+v", parentR.Usage)
+		}
+
+		// Forked child multi-call stdout + rollout: Call 1 input=35909, cached=30720 -> uncached=5189, cacheRead=30720.
+		childOut := stream(t,
+			`{"type":"thread.started","thread_id":"thread-child-1"}`,
+			`{"type":"turn.started"}`,
+			`{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"git status"}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":132822,"cached_input_tokens":102720,"output_tokens":750,"reasoning_output_tokens":310}}`,
+		)
+		childR := prof.ReadStream(childOut)
+		writeCodexRolloutFile(t, codexHome, "thread-child-1",
+			`{"type":"turn_context","payload":{"model":{"id":"gpt-6.2-astra"}}}`,
+			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":90822,"cached_input_tokens":66720,"output_tokens":570,"reasoning_output_tokens":230,"total_tokens":91392},"last_token_usage":{"input_tokens":35909,"cached_input_tokens":30720,"output_tokens":150,"reasoning_output_tokens":50,"total_tokens":36059}}}}`,
+			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":132822,"cached_input_tokens":102720,"output_tokens":750,"reasoning_output_tokens":310,"total_tokens":133572},"last_token_usage":{"input_tokens":42000,"cached_input_tokens":36000,"output_tokens":180,"reasoning_output_tokens":80,"total_tokens":42180}}}}`,
+		)
+		prof.EnrichReading(env, childR.Session, &childR)
+		if !childR.PerCallTurnUsage || childR.Usage.FirstTurnAggregated || childR.Usage.LastTurnAggregated {
+			t.Fatalf("enriched child flags = %+v", childR)
+		}
+		if childR.Usage.FirstTurnInputTokens != 5189 || childR.Usage.FirstTurnCacheReadTokens != 30720 ||
+			childR.Usage.LastTurnContextTokens != 42000 || childR.Usage.Model != "gpt-6.2-astra" {
+			t.Fatalf("enriched child usage = %+v", childR.Usage)
+		}
+		// Cumulative stdout totals remain intact for baseline subtraction in wf.
+		if childR.Usage.InputTokens != 30102 || childR.Usage.CacheReadTokens != 102720 || childR.Usage.OutputTokens != 750 {
+			t.Fatalf("enriched child unexpectedly altered cumulative stdout totals: %+v", childR.Usage)
+		}
+		// HeadlessReading remains ==-comparable.
+		copyR := childR
+		if copyR != childR {
+			t.Fatal("HeadlessReading equality broken")
+		}
+	})
+
+	t.Run("mid-session cache drops detected across rollout calls without double-counting stdout drops", func(t *testing.T) {
+		codexHome := t.TempDir()
+		env := func(k string) string {
+			if k == "CODEX_HOME" {
+				return codexHome
+			}
+			return ""
+		}
+		// Multi-turn stdout without tools already recorded 1 drop on stdout (12000 -> 2000 = 10000 lost).
+		out := stream(t,
+			`{"type":"thread.started","thread_id":"thread-drop-1"}`,
+			`{"type":"turn.started"}`,
+			`{"type":"turn.completed","usage":{"input_tokens":13000,"cached_input_tokens":12000,"output_tokens":50}}`,
+			`{"type":"turn.started"}`,
+			`{"type":"turn.completed","usage":{"input_tokens":4000,"cached_input_tokens":2000,"output_tokens":50}}`,
+		)
+		r := prof.ReadStream(out)
+		if r.Usage.CacheDropCount != 1 || r.Usage.CacheDropLostTokens != 10000 {
+			t.Fatalf("pre-enrich stdout drops = (%d, %d), want (1, 10000)", r.Usage.CacheDropCount, r.Usage.CacheDropLostTokens)
+		}
+		r.Usage.Model = "explicit-model"
+		writeCodexRolloutFile(t, codexHome, "thread-drop-1",
+			`{"type":"turn_context","payload":{"model":"rollout-model"}}`,
+			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":13000,"cached_input_tokens":12000,"output_tokens":50,"total_tokens":13050},"last_token_usage":{"input_tokens":13000,"cached_input_tokens":12000,"output_tokens":50,"total_tokens":13050}}}}`,
+			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":17000,"cached_input_tokens":14000,"output_tokens":100,"total_tokens":17100},"last_token_usage":{"input_tokens":4000,"cached_input_tokens":2000,"output_tokens":50,"total_tokens":4050}}}}`,
+		)
+		prof.EnrichReading(env, "thread-drop-1", &r)
+		// Drop count must be 1 (10000 lost), NOT double-counted to 2 (20000 lost), and existing Model is preserved.
+		if r.Usage.CacheDropCount != 1 || r.Usage.CacheDropLostTokens != 10000 || r.Usage.Model != "explicit-model" {
+			t.Fatalf("post-enrich drops/model = (count=%d, lost=%d, model=%q), want (1, 10000, explicit-model)",
+				r.Usage.CacheDropCount, r.Usage.CacheDropLostTokens, r.Usage.Model)
+		}
+	})
+
+	t.Run("graceful fallback on zero usage missing empty info-null unreadable and invalid sessionID", func(t *testing.T) {
+		codexHome := t.TempDir()
+		env := func(k string) string {
+			if k == "CODEX_HOME" {
+				return codexHome
+			}
+			return ""
+		}
+
+		// 1. Zero Usage (mid-turn killed child before turn.completed) must stay IsZero() == true.
+		writeCodexRolloutFile(t, codexHome, "thread-zero",
+			`{"type":"turn_context","payload":{"model":"gpt-6.2-astra"}}`,
+			`{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":9000,"cached_input_tokens":8000,"output_tokens":50}}}}`,
+		)
+		zeroOut := stream(t, `{"type":"thread.started","thread_id":"thread-zero"}`, `{"type":"turn.started"}`)
+		zeroR := prof.ReadStream(zeroOut)
+		beforeZero := zeroR
+		prof.EnrichReading(env, "thread-zero", &zeroR)
+		if zeroR != beforeZero || !zeroR.Usage.IsZero() || zeroR.PerCallTurnUsage {
+			t.Fatalf("zero-usage reading was mutated: %+v", zeroR)
+		}
+
+		// Base multi-call reading for fallback cases.
+		baseOut := stream(t,
+			`{"type":"thread.started","thread_id":"thread-fb"}`,
+			`{"type":"turn.started"}`,
+			`{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"pwd"}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":10000,"cached_input_tokens":8000,"output_tokens":50}}`,
+		)
+		orig := prof.ReadStream(baseOut)
+
+		// 2. Missing rollout file.
+		rMissing := orig
+		prof.EnrichReading(env, "thread-missing", &rMissing)
+		if rMissing != orig {
+			t.Fatalf("missing rollout mutated reading: %+v", rMissing)
+		}
+
+		// 3. Empty rollout file.
+		writeCodexRolloutFile(t, codexHome, "thread-empty")
+		rEmpty := orig
+		prof.EnrichReading(env, "thread-empty", &rEmpty)
+		if rEmpty != orig {
+			t.Fatalf("empty rollout mutated reading: %+v", rEmpty)
+		}
+
+		// 4. Only info: null events.
+		writeCodexRolloutFile(t, codexHome, "thread-null",
+			`{"type":"turn_context","payload":{"model":"gpt-6.2-astra"}}`,
+			`{"type":"event_msg","payload":{"type":"token_count","info":null}}`,
+		)
+		rNull := orig
+		prof.EnrichReading(env, "thread-null", &rNull)
+		if rNull != orig {
+			t.Fatalf("info-null rollout mutated reading: %+v", rNull)
+		}
+
+		// 5. Unreadable rollout file (when not running as root).
+		if os.Geteuid() != 0 {
+			unreadable := writeCodexRolloutFile(t, codexHome, "thread-unreadable",
+				`{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":9000,"cached_input_tokens":8000,"output_tokens":50}}}}`,
+			)
+			if err := os.Chmod(unreadable, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
+			rUnreadable := orig
+			prof.EnrichReading(env, "thread-unreadable", &rUnreadable)
+			if rUnreadable != orig {
+				t.Fatalf("unreadable rollout mutated reading: %+v", rUnreadable)
+			}
+		}
+
+		// 6. Invalid session IDs (glob metacharacters / path traversal) and non-codex profiles.
+		writeCodexRolloutFile(t, codexHome, "thread-glob-target",
+			`{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":9000,"cached_input_tokens":8000,"output_tokens":50}}}}`,
+		)
+		for _, badID := range []string{"", ".", "..", "../thread-glob-target", "a/b", `a\b`, "thread-*", "thread-?", "thread-[g]lob-target"} {
+			rBad := orig
+			prof.EnrichReading(env, badID, &rBad)
+			if rBad != orig {
+				t.Fatalf("bad sessionID %q mutated reading: %+v", badID, rBad)
+			}
+		}
+		for _, h := range []string{"claude", "agy", "unknown"} {
+			rOther := orig
+			harness.HeadlessProfileFor(h).EnrichReading(env, "thread-glob-target", &rOther)
+			if rOther != orig {
+				t.Fatalf("profile %q EnrichReading mutated reading: %+v", h, rOther)
+			}
+		}
+	})
+
+	t.Run("HOME/.codex fallback and CODEX_HOME override precedence", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		overrideCodex := t.TempDir()
+		// Both rollouts match the completed stdout totals (20000 input, 15000 cached, 40 output)
+		// with different 2-call splits so LastTurnContextTokens proves which directory won.
+		writeCodexRolloutFile(t, filepath.Join(fakeHome, ".codex"), "thread-home",
+			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":13000,"cached_input_tokens":10000,"output_tokens":20},"last_token_usage":{"input_tokens":13000,"cached_input_tokens":10000,"output_tokens":20}}}}`,
+			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20000,"cached_input_tokens":15000,"output_tokens":40},"last_token_usage":{"input_tokens":7000,"cached_input_tokens":5000,"output_tokens":20}}}}`,
+		)
+		writeCodexRolloutFile(t, overrideCodex, "thread-home",
+			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":10},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":10}}}}`,
+			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20000,"cached_input_tokens":15000,"output_tokens":40},"last_token_usage":{"input_tokens":19000,"cached_input_tokens":15000,"output_tokens":30}}}}`,
+		)
+		out := stream(t,
+			`{"type":"thread.started","thread_id":"thread-home"}`,
+			`{"type":"turn.started"}`,
+			`{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"ls"}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":20000,"cached_input_tokens":15000,"output_tokens":40}}`,
+		)
+
+		// Unset CODEX_HOME falls back to $HOME/.codex.
+		rHome := prof.ReadStream(out)
+		prof.EnrichReading(func(k string) string {
+			if k == "HOME" {
+				return fakeHome
+			}
+			return ""
+		}, "thread-home", &rHome)
+		if !rHome.PerCallTurnUsage || rHome.Usage.LastTurnContextTokens != 7000 {
+			t.Fatalf("$HOME/.codex fallback failed: %+v", rHome)
+		}
+
+		// Explicit CODEX_HOME takes precedence over $HOME/.codex.
+		rOverride := prof.ReadStream(out)
+		prof.EnrichReading(func(k string) string {
+			switch k {
+			case "CODEX_HOME":
+				return overrideCodex
+			case "HOME":
+				return fakeHome
+			default:
+				return ""
+			}
+		}, "thread-home", &rOverride)
+		if !rOverride.PerCallTurnUsage || rOverride.Usage.LastTurnContextTokens != 19000 {
+			t.Fatalf("CODEX_HOME precedence failed: %+v", rOverride)
+		}
+	})
+
+	t.Run("bounds enrichment to completed stdout usage across lagging ahead forked resumed and multi-turn rollouts", func(t *testing.T) {
+		const (
+			tc1    = `{"type":"turn_context","payload":{"model":"gpt-6.2-astra"}}`
+			tc2    = `{"type":"turn_context","payload":{"model":"gpt-6.2-future-wrong"}}`
+			first  = `{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20000,"cached_input_tokens":10000,"output_tokens":100,"reasoning_output_tokens":30},"last_token_usage":{"input_tokens":20000,"cached_input_tokens":10000,"output_tokens":100,"reasoning_output_tokens":30}}}}`
+			second = `{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":50000,"cached_input_tokens":30000,"output_tokens":200,"reasoning_output_tokens":75},"last_token_usage":{"input_tokens":30000,"cached_input_tokens":20000,"output_tokens":100,"reasoning_output_tokens":45}}}}`
+			future = `{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":90000,"cached_input_tokens":31000,"output_tokens":300,"reasoning_output_tokens":110},"last_token_usage":{"input_tokens":40000,"cached_input_tokens":1000,"output_tokens":100,"reasoning_output_tokens":35}}}}`
+		)
+
+		// 1. Fresh single-turn lagging vs ahead (note stdout omits reasoning_output_tokens as codex exec --json does,
+		// while rollout includes reasoning_output_tokens > 0 and a future turn_context model change).
+		for _, tc := range []struct {
+			name    string
+			records []string
+			lagged  bool
+		}{
+			{name: "lagging rollout retains stdout fallback untouched", records: []string{tc1, first}, lagged: true},
+			{name: "diverged rollout retains stdout fallback untouched", records: []string{tc1, `{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":50000,"cached_input_tokens":29999,"output_tokens":200},"last_token_usage":{"input_tokens":30000,"cached_input_tokens":19999,"output_tokens":100}}}}`}, lagged: true},
+			{name: "rollout ahead of completed stdout bounds to matching call", records: []string{tc1, first, second, tc2, future}, lagged: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				home := t.TempDir()
+				env := func(k string) string {
+					if k == "CODEX_HOME" {
+						return home
+					}
+					return ""
+				}
+				out := stream(t,
+					`{"type":"thread.started","thread_id":"thread-boundary"}`,
+					`{"type":"turn.started"}`,
+					`{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"ls"}}`,
+					`{"type":"turn.completed","usage":{"input_tokens":50000,"cached_input_tokens":30000,"output_tokens":200}}`,
+				)
+				before := prof.ReadStream(out)
+				r := before
+				writeCodexRolloutFile(t, home, "thread-boundary", tc.records...)
+				prof.EnrichReading(env, r.Session, &r)
+				if tc.lagged {
+					if r != before {
+						t.Fatalf("lagging/diverged rollout mutated reading:\nbefore=%+v\nafter =%+v", before, r)
+					}
+					return
+				}
+				if !r.PerCallTurnUsage || r.LastTurnAggregated || r.Usage.FirstTurnAggregated || r.Usage.LastTurnAggregated {
+					t.Fatalf("ahead rollout flags = %+v", r)
+				}
+				if r.Usage.FirstTurnInputTokens != 10000 || r.Usage.FirstTurnCacheReadTokens != 10000 ||
+					r.Usage.LastTurnContextTokens != 30000 || r.Usage.CacheDropCount != 0 || r.Usage.CacheDropLostTokens != 0 ||
+					r.Usage.Model != "gpt-6.2-astra" {
+					t.Fatalf("ahead rollout contaminated completed boundary: %+v", r.Usage)
+				}
+			})
+		}
+
+		// 2. Forked rollout with parent cumulative prefix (parent = 30k input, 20k cached, 40 cw, 150 out):
+		// Child Call 1: last=(20k, 10k, 10 cw, 100 out) -> tot=(50k, 30k, 50 cw, 250 out)
+		// Child Call 2: last=(30k, 25k,  0 cw, 100 out) -> tot=(80k, 55k, 50 cw, 350 out) [completed stdout!]
+		// Child Call 3 (future): last=(45k, 2k, 0 cw, 90 out) -> tot=(125k, 57k, 50 cw, 440 out) [23k drop]
+		t.Run("forked rollout with parent prefix lagging and ahead", func(t *testing.T) {
+			const (
+				fkCall1  = `{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":50000,"cached_input_tokens":30000,"cache_write_input_tokens":50,"output_tokens":250},"last_token_usage":{"input_tokens":20000,"cached_input_tokens":10000,"cache_write_input_tokens":10,"output_tokens":100}}}}`
+				fkCall2  = `{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":80000,"cached_input_tokens":55000,"cache_write_input_tokens":50,"output_tokens":350},"last_token_usage":{"input_tokens":30000,"cached_input_tokens":25000,"cache_write_input_tokens":0,"output_tokens":100}}}}`
+				fkFuture = `{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":125000,"cached_input_tokens":57000,"cache_write_input_tokens":50,"output_tokens":440},"last_token_usage":{"input_tokens":45000,"cached_input_tokens":2000,"cache_write_input_tokens":0,"output_tokens":90}}}}`
+			)
+			home := t.TempDir()
+			env := func(k string) string {
+				if k == "CODEX_HOME" {
+					return home
+				}
+				return ""
+			}
+			fkOut := stream(t,
+				`{"type":"thread.started","thread_id":"thread-fk-bound"}`,
+				`{"type":"turn.started"}`,
+				`{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"git diff"}}`,
+				`{"type":"turn.completed","usage":{"input_tokens":80000,"cached_input_tokens":55000,"cache_write_input_tokens":50,"output_tokens":350}}`,
+			)
+			before := prof.ReadStream(fkOut)
+
+			// Lagging forked rollout (only fkCall1 flushed).
+			writeCodexRolloutFile(t, home, "thread-fk-bound", tc1, fkCall1)
+			rLag := before
+			prof.EnrichReading(env, "thread-fk-bound", &rLag)
+			if rLag != before {
+				t.Fatalf("lagging forked rollout mutated reading: %+v", rLag)
+			}
+
+			// Ahead forked rollout (fkCall1, fkCall2, tc2, fkFuture).
+			writeCodexRolloutFile(t, home, "thread-fk-bound", tc1, fkCall1, fkCall2, tc2, fkFuture)
+			rAhead := before
+			prof.EnrichReading(env, "thread-fk-bound", &rAhead)
+			if !rAhead.PerCallTurnUsage || rAhead.Usage.FirstTurnInputTokens != 10000 ||
+				rAhead.Usage.FirstTurnCacheReadTokens != 10000 || rAhead.Usage.FirstTurnCacheWriteTokens != 10 ||
+				rAhead.Usage.LastTurnContextTokens != 30000 || rAhead.Usage.CacheDropCount != 0 ||
+				rAhead.Usage.Model != "gpt-6.2-astra" {
+				t.Fatalf("ahead forked rollout boundary mismatch: %+v", rAhead.Usage)
+			}
+		})
+
+		// 3. Resumed rollout: Launch 1's stdout is enriched after Launch 2 already appended
+		// future calls (with a cache drop and a model switch) to the shared rollout file.
+		t.Run("resumed rollout enriches Launch 1 stdout without Launch 2 future calls or model", func(t *testing.T) {
+			home := t.TempDir()
+			env := func(k string) string {
+				if k == "CODEX_HOME" {
+					return home
+				}
+				return ""
+			}
+			writeCodexRolloutFile(t, home, "thread-resumed-shared",
+				`{"type":"turn_context","payload":{"model":"gpt-6.2-launch1"}}`,
+				first,
+				second,
+				`{"type":"turn_context","payload":{"model":"gpt-6.2-launch2"}}`,
+				future,
+			)
+			launch1Out := stream(t,
+				`{"type":"thread.started","thread_id":"thread-resumed-shared"}`,
+				`{"type":"turn.started"}`,
+				`{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"ls"}}`,
+				`{"type":"turn.completed","usage":{"input_tokens":50000,"cached_input_tokens":30000,"output_tokens":200}}`,
+			)
+			r1 := prof.ReadStream(launch1Out)
+			prof.EnrichReading(env, "thread-resumed-shared", &r1)
+			if !r1.PerCallTurnUsage || r1.Usage.LastTurnContextTokens != 30000 ||
+				r1.Usage.CacheDropCount != 0 || r1.Usage.Model != "gpt-6.2-launch1" {
+				t.Fatalf("Launch 1 reading leaked Launch 2 records: %+v", r1.Usage)
+			}
+
+			launch2Out := stream(t,
+				`{"type":"thread.started","thread_id":"thread-resumed-shared"}`,
+				`{"type":"turn.started"}`,
+				`{"type":"item.completed","item":{"id":"i2","type":"command_execution","command":"make"}}`,
+				`{"type":"turn.completed","usage":{"input_tokens":90000,"cached_input_tokens":31000,"output_tokens":300}}`,
+			)
+			r2 := prof.ReadStream(launch2Out)
+			prof.EnrichReading(env, "thread-resumed-shared", &r2)
+			if !r2.PerCallTurnUsage || r2.Usage.LastTurnContextTokens != 40000 ||
+				r2.Usage.CacheDropCount != 1 || r2.Usage.CacheDropLostTokens != 19000 ||
+				r2.Usage.Model != "gpt-6.2-launch2" {
+				t.Fatalf("Launch 2 reading mismatch: %+v", r2.Usage)
+			}
+		})
+
+		// 4. Multi-turn stdout (2 completed turns + in-flight 3rd turn on stdout and rollout):
+		// Turn 1 completed (20k/10k/100) + Turn 2 completed (30k/20k/100) -> cumulative stdout 50k/30k/200,
+		// while Turn 3 is mid-turn on stdout and already wrote `future` (40k/1k/100) to the rollout.
+		t.Run("multi-turn stdout with in-flight turn bounds to last completed turn", func(t *testing.T) {
+			home := t.TempDir()
+			env := func(k string) string {
+				if k == "CODEX_HOME" {
+					return home
+				}
+				return ""
+			}
+			writeCodexRolloutFile(t, home, "thread-multiturn", tc1, first, second, tc2, future)
+			mtOut := stream(t,
+				`{"type":"thread.started","thread_id":"thread-multiturn"}`,
+				`{"type":"turn.started"}`,
+				`{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"ls"}}`,
+				`{"type":"turn.completed","usage":{"input_tokens":20000,"cached_input_tokens":10000,"output_tokens":100}}`,
+				`{"type":"turn.started"}`,
+				`{"type":"item.completed","item":{"id":"i2","type":"command_execution","command":"pwd"}}`,
+				`{"type":"turn.completed","usage":{"input_tokens":30000,"cached_input_tokens":20000,"output_tokens":100}}`,
+				`{"type":"turn.started"}`,
+				`{"type":"item.completed","item":{"id":"i3","type":"command_execution","command":"still-running"}}`,
+			)
+			rMT := prof.ReadStream(mtOut)
+			prof.EnrichReading(env, "thread-multiturn", &rMT)
+			if !rMT.PerCallTurnUsage || rMT.End != harness.HeadlessEndNone ||
+				rMT.Usage.LastTurnContextTokens != 30000 || rMT.Usage.CacheDropCount != 0 ||
+				rMT.Usage.Model != "gpt-6.2-astra" {
+				t.Fatalf("multi-turn mid-turn reading leaked in-flight turn 3: %+v", rMT)
+			}
+		})
+	})
+}

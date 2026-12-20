@@ -408,7 +408,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		}
 		var fork *harness.HeadlessFork
 		if !resuming && o.SingleShot {
-			if fk := c.forks(target); fk != nil && (retryCand != "" || effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0) && !c.st.isForkDisabled(target, program, d.Model) && c.forkSupportedForProgram(target, fk, program, env, dir) {
+			if fk := c.forks(target); fk != nil && (retryCand != "" || effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0) && c.forkSupportedForProgram(target, fk, program, env, dir) {
 				fork = fk
 			}
 		}
@@ -436,11 +436,10 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		forkOf := ""
 		var forkBaseline *harness.Usage
 		forkedSession := false
-		ephemeral := false
 		if resuming {
 			pendingResume := *u.PendingResume
 			session = pendingResume.Session
-			resumeBaseline, resumeAccum := c.computeResumeUsage(pendingResume.Prior)
+			resumeBaseline, resumeAccum := c.computeResumeUsage(pendingResume.Prior, session)
 			started.Session = session
 			started.ResumeOf = session
 			started.ResumeBaseline = resumeBaseline
@@ -569,11 +568,9 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			if o.NoUserTurn && forkOf == "" {
 				o.SingleShot, forkedSession = false, false
 			}
-			ephemeral = forkOf != "" && !isForkTarget(c.st.def, in.node()) && !canBeForkedOnRetry(c.st, in, in.node(), d, fork)
 			started.SingleShot = o.SingleShot
 			started.ForkOf = forkOf
 			started.ForkBaseline = forkBaseline
-			started.Ephemeral = ephemeral
 			if o.SingleShot {
 				// The launch is recorded before the claim, with no process yet:
 				// its status file does not exist, which reads as an exited
@@ -616,13 +613,11 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			Shell:     d.Shell,
 			Browser:   d.Browser,
 			ForkOf:    forkOf,
-			Ephemeral: ephemeral,
 		}
 		if resuming {
 			hsSpawn.ResumeOf = session
 			hsSpawn.Session = ""
 			hsSpawn.ForkOf = ""
-			hsSpawn.Ephemeral = false
 		}
 		hs := c.headless().applySpawnWithPolicy(target, eff, hsSpawn)
 		argv, err := headlessArgv(c.headless(), target, hl, hs, c.run, u.Name)
@@ -787,9 +782,6 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 					continue
 				}
 				fork, program, home, env = tc.fork, tc.program, tc.home, tc.env
-				if c.st.isForkDisabled(target, program, d.Model) {
-					fork = nil
-				}
 			}
 
 			c.commandHarness = target
@@ -952,9 +944,9 @@ func (c *cycle) resumeSupportedForProgram(target string, resume *harness.Headles
 
 // computeResumeUsage extracts the prior launch's raw cumulative session
 // lineage baseline and the unit's accumulated delta usage up through prior.
-func (c *cycle) computeResumeUsage(prior HeadlessStartedData) (baseline, accum *harness.Usage) {
+func (c *cycle) computeResumeUsage(prior HeadlessStartedData, pendingSession string) (baseline, accum *harness.Usage) {
 	if c != nil && !c.e.recordedReplay && c.st.hasReadableHeadlessStream(prior) {
-		r := readHeadlessStream(prior.Harness, prior.Out)
+		r := c.readEnrichedHeadlessStream(prior, pendingSession)
 		if delta, raw, ok := normalizeHeadlessLaunchUsage(r, prior, prior.Harness, prior.Model); ok {
 			dCopy, rCopy := delta, raw
 			return &rCopy, &dCopy

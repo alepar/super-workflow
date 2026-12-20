@@ -451,10 +451,10 @@ type RunStatus struct {
 	Tokens int `json:",omitempty"`
 	// Degraded is every degraded record the run journaled, in journal order.
 	Degraded []DegradedData `json:",omitempty"`
-	// ForkDisabled lists (harness, program, model) tuples for which further
-	// session seeding and forking were disabled in this run after a confirmed
-	// turn-1 fork prompt-cache parity miss.
-	ForkDisabled []ForkDisabled `json:"forkDisabled,omitempty"`
+	// ForkCacheWarnings lists same-model forked launches whose turn-1
+	// prompt-cache read fell below half their parent session's final context.
+	// Informational only; does not disable subsequent forking.
+	ForkCacheWarnings []ForkCacheWarning `json:"forkCacheWarnings,omitempty"`
 	// Segments are the run's harness segments in journal order.
 	Segments []SegmentView `json:",omitempty"`
 	// Models is what the current segment spawns with: its bound
@@ -1776,7 +1776,8 @@ type HeadlessStartedData struct {
 	// ToolSig is the canonical prompt-prefix MCP/disallowed-tools signature of
 	// the launch, used to verify ForkFrom cache prefix parity.
 	ToolSig string `json:",omitempty"`
-	// Ephemeral records whether this launch was started with HeadlessSpawn.Ephemeral.
+	// Ephemeral is retained for historical journal records from earlier releases
+	// that launched ephemeral forked sessions.
 	Ephemeral bool `json:",omitempty"`
 	// ResumeOf is the existing session ID resumed in place by this launch
 	// (mutually exclusive with ForkOf and Seed).

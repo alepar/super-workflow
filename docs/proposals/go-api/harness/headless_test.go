@@ -563,7 +563,6 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 				in: harness.HeadlessSpawn{
 					Seed:      true,
 					Writable:  true,
-					Ephemeral: true,
 					Sandbox:   harness.SandboxDangerFullAccess,
 					Profile:   "review",
 					NoMCP:     true,
@@ -580,7 +579,6 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 					Seed:      true,
 					ForkOf:    "thread-parent",
 					Writable:  true,
-					Ephemeral: true,
 					Profile:   "review",
 					NoMCP:     true,
 					Workspace: "/w",
@@ -591,40 +589,37 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 				want: `codex exec -p review -C /s fork --skip-git-repo-check -c sandbox_mode="read-only" -c approval_policy="never" -c mcp_servers={} -m gpt-6.2-mini -c model_reasoning_effort=low --json thread-parent -`,
 			},
 			{
-				name: "forked leaf child default sandbox with ephemeral",
+				name: "forked leaf child default sandbox never passes ephemeral",
 				in: harness.HeadlessSpawn{
 					ForkOf:    "thread-parent",
-					Ephemeral: true,
 					Workspace: "/w",
 					StateDir:  "/s",
 					Model:     "gpt-6.2-astra",
 					Effort:    "high",
 				},
-				want: `codex exec -C /s fork --skip-git-repo-check -c sandbox_mode="workspace-write" -c approval_policy="never" -m gpt-6.2-astra -c model_reasoning_effort=high --ephemeral --json thread-parent -`,
+				want: `codex exec -C /s fork --skip-git-repo-check -c sandbox_mode="workspace-write" -c approval_policy="never" -m gpt-6.2-astra -c model_reasoning_effort=high --json thread-parent -`,
 			},
 			{
 				name: "forked non-leaf child omits ephemeral and honors explicit sandbox",
 				in: harness.HeadlessSpawn{
-					ForkOf:    "thread-parent",
-					Ephemeral: false,
-					Sandbox:   harness.SandboxReadOnly,
-					Profile:   "review",
-					NoMCP:     true,
-					StateDir:  "/s",
+					ForkOf:   "thread-parent",
+					Sandbox:  harness.SandboxReadOnly,
+					Profile:  "review",
+					NoMCP:    true,
+					StateDir: "/s",
 				},
 				want: `codex exec -p review -C /s fork --skip-git-repo-check -c sandbox_mode="read-only" -c approval_policy="never" -c mcp_servers={} --json thread-parent -`,
 			},
 			{
-				name: "forked writable child with inherit sandbox omits sandbox_mode",
+				name: "forked writable child with inherit sandbox omits sandbox_mode and ephemeral",
 				in: harness.HeadlessSpawn{
 					ForkOf:    "thread-parent",
 					Writable:  true,
-					Ephemeral: true,
 					Sandbox:   harness.SandboxInherit,
 					Workspace: "/w",
 					StateDir:  "/s",
 				},
-				want: `codex exec -C /w --add-dir /s fork --skip-git-repo-check -c approval_policy="never" --ephemeral --json thread-parent -`,
+				want: `codex exec -C /w --add-dir /s fork --skip-git-repo-check -c approval_policy="never" --json thread-parent -`,
 			},
 		}
 		for _, tc := range codexCases {
@@ -862,7 +857,6 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 	t.Run("codex resume argv uses exec resume and omits --ephemeral", func(t *testing.T) {
 		readOnly := strings.Join(cx.HeadlessArgv(harness.HeadlessSpawn{
 			ResumeOf:  "thread-cx-1",
-			Ephemeral: true,
 			Profile:   "dev",
 			NoMCP:     true,
 			Sandbox:   harness.SandboxReadOnly,
@@ -882,7 +876,6 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 		writable := strings.Join(cx.HeadlessArgv(harness.HeadlessSpawn{
 			ResumeOf:  "thread-cx-2",
 			Writable:  true,
-			Ephemeral: true,
 			Workspace: "/w",
 			StateDir:  "/s",
 		}), " ")
@@ -928,6 +921,8 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 		if clRes == nil || len(clRes.ProbeArgs) != 0 || clRes.CumulativeResumeTokens || !clRes.CumulativeResumeCost || clRes.EphemeralUnresumable {
 			t.Errorf("claude HeadlessProfile.Resume = %+v", clRes)
 		}
+		// EphemeralUnresumable is retained on Codex for historical pre-v0.30 journals
+		// whose HeadlessStartedData.Ephemeral was recorded as true.
 		cxRes := harness.HeadlessProfileFor("codex").Resume
 		if cxRes == nil || !slices.Equal(cxRes.ProbeArgs, []string{"exec", "resume", "--help"}) || !cxRes.CumulativeResumeTokens || cxRes.CumulativeResumeCost || !cxRes.EphemeralUnresumable {
 			t.Errorf("codex HeadlessProfile.Resume = %+v", cxRes)

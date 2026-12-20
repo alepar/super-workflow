@@ -124,7 +124,7 @@ func RenderStatus(rs RunStatus) string {
 	for _, d := range rs.Degraded {
 		fmt.Fprintf(&b, "degraded: %s %s: %q: %q\n", d.Unit, d.Kind, d.Cause, d.Action)
 	}
-	writeForkDisabledWarnings(&b, rs.ForkDisabled)
+	writeForkCacheMissWarnings(&b, rs.ForkCacheWarnings)
 	for _, h := range rs.Held {
 		if h.ApprovalAction != "" {
 			fmt.Fprintf(&b, "held: %s needs approval. Reported action: %q\n", h.Name, h.ApprovalAction)

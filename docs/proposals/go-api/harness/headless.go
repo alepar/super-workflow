@@ -132,11 +132,6 @@ type HeadlessSpawn struct {
 	// Profile selects a named CLI configuration profile where supported
 	// (Codex's -p / --profile).
 	Profile string
-	// Ephemeral, when set on a non-seed forked launch whose own session will
-	// not be forked downstream, tells CLIs that support it (Codex's
-	// --ephemeral) not to persist a rollout file for the forked child.
-	// Ignored on fresh launches and Seed launches.
-	Ephemeral bool
 }
 
 // HeadlessFork is how a CLI starts sibling children as copies of one seed,
@@ -193,9 +188,11 @@ type HeadlessResume struct {
 	// reported CostUSD (when HeadlessReading.CumulativeCost is true) includes
 	// cost accumulated by earlier invocations of the same session.
 	CumulativeResumeCost bool
-	// EphemeralUnresumable reports whether a prior launch started with
-	// HeadlessSpawn.Ephemeral persisted no session state on disk and
-	// therefore cannot be resumed in place (for example Codex's --ephemeral).
+	// EphemeralUnresumable is retained strictly for backward-compatible
+	// recovery of historical pre-v0.30 journals whose HeadlessStartedData.Ephemeral
+	// was recorded as true: harnesses where that flag persisted no session state
+	// on disk (Codex's --ephemeral) cannot resume those historical launches,
+	// whereas harnesses that ignored it (Claude) still can.
 	EphemeralUnresumable bool
 }
 
@@ -252,6 +249,13 @@ type HeadlessProfile struct {
 	// turn/result event appears). nil means this harness does not emit an
 	// inspectable init/MCP status event.
 	ReadInit func(stdout string) HeadlessInit
+	// EnrichUsage, when set, enriches a HeadlessReading's per-call turn cache
+	// telemetry (FirstTurn*, LastTurnContextTokens, CacheDrop*, Model) from the
+	// CLI's persisted session store (for example Codex's rollout JSONL
+	// info.last_token_usage). Implementations must leave *r untouched when the
+	// session store is absent or holds no per-call records, and set
+	// r.PerCallTurnUsage = true when per-call telemetry is applied.
+	EnrichUsage func(env Env, sessionID string, r *HeadlessReading)
 	// Fork is set when HeadlessArgv can start children as copies of an
 	// upstream or bridge session. nil: every child of this harness starts a
 	// session of its own.
@@ -324,6 +328,7 @@ var headlessProfiles = map[string]HeadlessProfile{
 		SubscriptionLogin: codexSubscriptionLogin,
 		Read:              codexHeadlessRead,
 		ReadTail:          codexHeadlessReadTail,
+		EnrichUsage:       codexEnrichUsage,
 		Fork: &HeadlessFork{
 			ProbeArgs:            []string{"exec", "fork", "--help"},
 			BridgePrompt:         codexBridgePrompt,
@@ -431,6 +436,14 @@ func (p HeadlessProfile) ReadInitStream(stdout string) HeadlessInit {
 		return HeadlessInit{}
 	}
 	return p.ReadInit(stdout)
+}
+
+// EnrichReading invokes p.EnrichUsage when set and sessionID is non-empty.
+func (p HeadlessProfile) EnrichReading(env Env, sessionID string, r *HeadlessReading) {
+	if p.EnrichUsage == nil || r == nil || sessionID == "" {
+		return
+	}
+	p.EnrichUsage(env, sessionID, r)
 }
 
 // HeadlessFor is the named harness's Headless, or nil when it has none.
@@ -579,9 +592,6 @@ func (codex) HeadlessArgv(s HeadlessSpawn) []string {
 		}
 		if s.Effort != "" {
 			argv = append(argv, "-c", "model_reasoning_effort="+s.Effort)
-		}
-		if !s.Seed && s.Ephemeral {
-			argv = append(argv, "--ephemeral")
 		}
 		return append(argv, "--json", s.ForkOf, "-")
 	}

@@ -173,19 +173,19 @@ func RenderUsage(rep UsageReport) string {
 	if forkEval > 0 {
 		fmt.Fprintf(&b, "Fork cache parity: %d/%d hit on turn 1\n", forkHit, forkEval)
 	}
-	writeForkDisabledWarnings(&b, rep.ForkDisabled)
+	writeForkCacheMissWarnings(&b, rep.ForkCacheWarnings)
 	return b.String()
 }
 
-func writeForkDisabledWarnings(b *strings.Builder, list []ForkDisabled) {
-	for _, fd := range list {
-		who := cmp.Or(fd.Unit, fd.Harness)
-		target := fd.Harness
-		if fd.Model != "" {
-			target = fd.Harness + ", " + fd.Model
+func writeForkCacheMissWarnings(b *strings.Builder, list []ForkCacheWarning) {
+	for _, w := range list {
+		who := cmp.Or(w.Unit, w.Harness)
+		target := w.Harness
+		if w.Model != "" {
+			target = w.Harness + ", " + w.Model
 		}
-		fmt.Fprintf(b, "Warning: fork cache miss on %s (%s): turn-1 cache_read %s < parent_context/2 (%s); disabled further forking in this run\n",
-			who, target, formatGroupedInt(fd.FirstTurnCacheRead), formatGroupedInt(fd.ParentContext/2))
+		fmt.Fprintf(b, "Warning: fork cache miss on %s (%s): turn-1 cache_read %s < parent_context/2 (%s)\n",
+			who, target, formatGroupedInt(w.FirstTurnCacheRead), formatGroupedInt(w.ParentContext/2))
 	}
 }
 

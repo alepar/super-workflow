@@ -1019,7 +1019,7 @@ func TestStatusSchemaRoundTrips(t *testing.T) {
 	}
 	statuses = append(statuses, string(rawTurnStatus))
 
-	// A run where a same-model fork suffered a turn-1 cache miss (populates RunStatus.ForkDisabled).
+	// A run where a same-model fork suffered a turn-1 cache miss (populates RunStatus.ForkCacheWarnings).
 	{
 		fkDef := wf.New("status-fork-miss")
 		fkScout := wf.NewAgent[ffScout, ffOut](fkDef)

@@ -161,3 +161,138 @@ func TestForkParityRolloverAndAggregateTelemetryUnchecked(t *testing.T) {
 		t.Fatalf("aggregated child turn 1 produced parity %q, want unchecked", status)
 	}
 }
+
+func TestPerCallTurnUsageForkAndResumeNormalization(t *testing.T) {
+	// 1. Forked Codex child enriched from rollout (PerCallTurnUsage=true):
+	// FirstTurnInputTokens (5189) < parent cumulative InputTokens (50000) must NOT
+	// trigger rolledBack or subtract parent baseline from FirstTurn* / LastTurnContextTokens,
+	// while cumulative totals still subtract parent baseline.
+	parentBase := harness.Usage{
+		Harness:               "codex",
+		Model:                 "gpt-6.2-astra",
+		InputTokens:           50000,
+		CacheReadTokens:       36000,
+		OutputTokens:          420,
+		ReasoningTokens:       180,
+		TotalTokens:           50420,
+		LastTurnContextTokens: 30913,
+		LastTurnAggregated:    false,
+	}
+	childHit := harness.HeadlessReading{
+		PerCallTurnUsage: true,
+		Usage: harness.Usage{
+			Harness:                  "codex",
+			Model:                    "gpt-6.2-astra",
+			InputTokens:              61189,
+			CacheReadTokens:          102720,
+			OutputTokens:             750,
+			ReasoningTokens:          310,
+			TotalTokens:              61939,
+			FirstTurnInputTokens:     5189,
+			FirstTurnCacheReadTokens: 30720,
+			FirstTurnAggregated:      false,
+			LastTurnContextTokens:    42000,
+			LastTurnAggregated:       false,
+			CacheDropCount:           1,
+			CacheDropLostTokens:      6500,
+		},
+	}
+	delta, raw, ok := normalizeForkedHeadlessUsage(childHit, "codex", "gpt-6.2-astra", "thread-parent", &parentBase)
+	if !ok {
+		t.Fatal("normalizeForkedHeadlessUsage returned !ok")
+	}
+	if delta.InputTokens != 11189 || delta.CacheReadTokens != 66720 || delta.OutputTokens != 330 ||
+		delta.ReasoningTokens != 130 || delta.TotalTokens != 11519 {
+		t.Fatalf("cumulative totals not baseline-subtracted: delta=%+v", delta)
+	}
+	if delta.FirstTurnInputTokens != 5189 || delta.FirstTurnCacheReadTokens != 30720 || delta.FirstTurnAggregated ||
+		delta.LastTurnContextTokens != 42000 || delta.LastTurnAggregated || raw.LastTurnContextTokens != 42000 ||
+		delta.CacheDropCount != 1 || delta.CacheDropLostTokens != 6500 {
+		t.Fatalf("PerCallTurnUsage fork normalization corrupted turn telemetry: delta=%+v raw=%+v", delta, raw)
+	}
+	if st, ctx := evalForkCacheParity("thread-parent", false, &parentBase, delta); st != ForkCacheHit || ctx != 30913 {
+		t.Fatalf("evalForkCacheParity(hit) = (%q, %d), want (hit, 30913)", st, ctx)
+	}
+
+	childMiss := childHit
+	childMiss.Usage.FirstTurnCacheReadTokens = 1200
+	deltaMiss, _, ok := normalizeForkedHeadlessUsage(childMiss, "codex", "gpt-6.2-astra", "thread-parent", &parentBase)
+	if !ok {
+		t.Fatal("normalizeForkedHeadlessUsage(miss) returned !ok")
+	}
+	if st, ctx := evalForkCacheParity("thread-parent", false, &parentBase, deltaMiss); st != ForkCacheMiss || ctx != 30913 {
+		t.Fatalf("evalForkCacheParity(miss) = (%q, %d), want (miss, 30913)", st, ctx)
+	}
+
+	// 2. Resumed Codex launch (hs.ResumeOf != "") with PerCallTurnUsage=true:
+	// Launch 1 had 1 cache drop (8000 lost); Launch 2 appends to the same rollout file
+	// and adds 1 more drop (9000 lost -> cumulative curRaw has 2 drops / 17000 lost).
+	// normalizeHeadlessLaunchUsage must subtract Launch 1's drops so combineResumedUsage
+	// reports 2 total drops (17000 lost), never 3 (25000 lost).
+	launch1Accum := harness.Usage{
+		Harness:                  "codex",
+		Model:                    "gpt-6.2-astra",
+		InputTokens:              4500,
+		CacheReadTokens:          13000,
+		OutputTokens:             120,
+		TotalTokens:              4620,
+		FirstTurnInputTokens:     2000,
+		FirstTurnCacheReadTokens: 10000,
+		LastTurnContextTokens:    5500,
+		CacheDropCount:           1,
+		CacheDropLostTokens:      8000,
+		UnpricedTurns:            1,
+	}
+	launch1Base := launch1Accum
+	hsResumed := HeadlessStartedData{
+		Harness:           "codex",
+		Model:             "gpt-6.2-astra",
+		ResumeOf:          "thread-res-1",
+		ResumeBaseline:    &launch1Base,
+		ResumeAccumulated: &launch1Accum,
+	}
+	launch2Reading := harness.HeadlessReading{
+		PerCallTurnUsage: true,
+		Usage: harness.Usage{
+			Harness:                  "codex",
+			Model:                    "gpt-6.2-astra",
+			InputTokens:              10000,
+			CacheReadTokens:          26000,
+			OutputTokens:             260,
+			TotalTokens:              10260,
+			FirstTurnInputTokens:     2000,
+			FirstTurnCacheReadTokens: 10000,
+			LastTurnContextTokens:    6000,
+			CacheDropCount:           2,
+			CacheDropLostTokens:      17000,
+			UnpricedTurns:            2,
+		},
+	}
+	resDelta, resRaw, ok := normalizeHeadlessLaunchUsage(launch2Reading, hsResumed, "codex", "gpt-6.2-astra")
+	if !ok {
+		t.Fatal("normalizeHeadlessLaunchUsage(resumed) returned !ok")
+	}
+	if resDelta.CacheDropCount != 2 || resDelta.CacheDropLostTokens != 17000 ||
+		resRaw.CacheDropCount != 2 || resRaw.CacheDropLostTokens != 17000 {
+		t.Fatalf("resumed cache drops double-counted: delta=(%d,%d) raw=(%d,%d), want (2,17000)",
+			resDelta.CacheDropCount, resDelta.CacheDropLostTokens, resRaw.CacheDropCount, resRaw.CacheDropLostTokens)
+	}
+	if resDelta.FirstTurnInputTokens != 2000 || resDelta.FirstTurnCacheReadTokens != 10000 ||
+		resDelta.LastTurnContextTokens != 6000 || resRaw.LastTurnContextTokens != 6000 {
+		t.Fatalf("resumed PerCallTurnUsage turn context mismatch: delta=%+v raw=%+v", resDelta, resRaw)
+	}
+	if resDelta.InputTokens != 10000 || resDelta.CacheReadTokens != 26000 || resDelta.OutputTokens != 260 || resDelta.TotalTokens != 10260 {
+		t.Fatalf("resumed cumulative token totals mismatch: delta=%+v", resDelta)
+	}
+
+	// 3. headlessHomeEnv pins hs.Home even when empty, isolating from operator CODEX_HOME.
+	t.Setenv("CODEX_HOME", "/operator/override/codex")
+	t.Setenv("HOME", "/child/default/home")
+	envEmpty := headlessHomeEnv("codex", "")
+	if got := envEmpty("CODEX_HOME"); got != "" {
+		t.Fatalf("headlessHomeEnv(codex, empty)(CODEX_HOME) = %q, want empty", got)
+	}
+	if got := envEmpty("HOME"); got != "/child/default/home" {
+		t.Fatalf("headlessHomeEnv(codex, empty)(HOME) = %q, want /child/default/home", got)
+	}
+}
