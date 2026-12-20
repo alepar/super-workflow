@@ -413,7 +413,7 @@ func ClassifyFanout(records []JournalRecord, target FanoutTarget) (FanoutOutcome
 			if err := json.Unmarshal(r.Data, &d); err != nil {
 				return out, err
 			}
-			if d.Cause == LostCauseDied || d.Cause == LostCauseOrphan || d.Cause == LostCauseMCPFailed {
+			if d.Cause == LostCauseDied || d.Cause == LostCauseOrphan || d.Cause == LostCauseMCPFailed || d.Cause == LostCauseForkMCPMismatch {
 				ended = true
 			}
 		}

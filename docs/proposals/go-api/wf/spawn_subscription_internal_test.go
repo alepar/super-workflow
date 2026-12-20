@@ -81,16 +81,44 @@ func TestSubscriptionOnlySpawnProvesTheLoginItStarts(t *testing.T) {
 	})
 }
 
-// unprovenHeadless is a Headless adapter with no registered SubscriptionLogin.
+// unprovenHeadless is a Headless adapter with no SubscriptionProof capability.
 type unprovenHeadless struct{}
 
-func (unprovenHeadless) HeadlessArgv(harness.HeadlessSpawn) []string { return []string{"unproven"} }
-func (unprovenHeadless) HeadlessSession(string) string               { return "" }
-func (unprovenHeadless) HeadlessIdentity() []string                  { return nil }
-func (unprovenHeadless) HeadlessHome() string                        { return "UNPROVEN_HOME" }
-func (unprovenHeadless) HeadlessLogin() ([]string, func([]byte, int) bool) {
-	return []string{"unproven", "login"}, func([]byte, int) bool { return true }
+func (unprovenHeadless) EnvSpec() harness.HeadlessEnvSpec {
+	return harness.HeadlessEnvSpec{DefaultBin: "unproven", LoginHomeVar: "UNPROVEN_HOME"}
 }
+func (unprovenHeadless) Capabilities() harness.HeadlessCapabilities {
+	caps := harness.HeadlessFor("claude").Capabilities()
+	caps.SubscriptionProof = harness.Unsupported("unproven login check")
+	return caps
+}
+func (unprovenHeadless) CheckVersion([]byte, int) error { return nil }
+func (unprovenHeadless) LoginCheck(bin string) harness.HeadlessLoginSpec {
+	if bin == "" {
+		bin = "unproven"
+	}
+	return harness.HeadlessLoginSpec{
+		Argv:     []string{bin, "login"},
+		LoggedIn: func([]byte, int) bool { return true },
+	}
+}
+func (unprovenHeadless) ValidateModel(string) error    { return nil }
+func (unprovenHeadless) ValidateToolRule(string) error { return nil }
+func (unprovenHeadless) EffortLadder() []string        { return nil }
+func (unprovenHeadless) PromptDelivery() harness.PromptDeliverySpec {
+	return harness.PromptDeliverySpec{}
+}
+func (unprovenHeadless) SessionID(string) string                         { return "" }
+func (unprovenHeadless) ToolPrefixKey(harness.HeadlessToolPolicy) string { return "" }
+func (unprovenHeadless) BuildLaunch(harness.LaunchContext, harness.HeadlessSpawn) (harness.LaunchPlan, error) {
+	return harness.LaunchPlan{Argv: []string{"unproven"}}, nil
+}
+func (unprovenHeadless) ReadStream(string) harness.HeadlessReading                 { return harness.HeadlessReading{} }
+func (unprovenHeadless) ReadTail(string) harness.HeadlessReading                   { return harness.HeadlessReading{} }
+func (unprovenHeadless) ReadInit(string) harness.HeadlessInit                      { return harness.HeadlessInit{} }
+func (unprovenHeadless) EnrichUsage(harness.Env, string, *harness.HeadlessReading) {}
+func (unprovenHeadless) Fork() harness.Forker                                      { return nil }
+func (unprovenHeadless) Resume() harness.Resumer                                   { return nil }
 
 // A harness whose login check proves no login kind is refused; a run that
 // did not ask is not checked at all.

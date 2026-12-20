@@ -8,7 +8,16 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
+
+func testCanonicalPath(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	return filepath.Clean(p)
+}
 
 // fakeCodexOnPath puts a `codex execpolicy check --rules F... CMD...` on PATH
 // that allows when a rule's two-word pattern is CMD's first two words.
@@ -66,18 +75,18 @@ trust_level = "trusted"
 model = "x"
 trust_level = "trusted" # comment
 `
-	if got, want := trustedProjects(cfg), []string{"/a", "/b c", "/d"}; !slices.Equal(got, want) {
-		t.Fatalf("trustedProjects = %q, want %q", got, want)
+	if got, want := harness.CodexTrustedProjects(cfg), []string{"/a", "/b c", "/d"}; !slices.Equal(got, want) {
+		t.Fatalf("CodexTrustedProjects = %q, want %q", got, want)
 	}
 }
 
-// codexProjectLayers walks from the project root (the nearest .git) down to
+// CodexProjectLayers walks from the project root (the nearest .git) down to
 // the working directory, and trusts by the root only: a trusted parent of
 // the root does not count, a trusted main checkout does for its linked
 // worktree. Codex 0.172 behaves so for project config layers
 // (`codex doctor` reports the layered model).
 func TestCodexProjectLayers(t *testing.T) {
-	top := canonicalPath(t.TempDir())
+	top := testCanonicalPath(t.TempDir())
 	repo := filepath.Join(top, "repo")
 	cwd := filepath.Join(repo, "a", "b")
 	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
@@ -90,7 +99,7 @@ func TestCodexProjectLayers(t *testing.T) {
 	env := map[string]string{"CODEX_HOME": home}
 	get := func(k string) string { return env[k] }
 
-	dirs, root, _ := codexProjectLayers(get, cwd)
+	dirs, root, _ := harness.CodexProjectLayers(get, cwd)
 	want := []string{filepath.Join(repo, ".codex", "rules"), filepath.Join(repo, "a", ".codex", "rules"), filepath.Join(cwd, ".codex", "rules")}
 	if root != repo || !slices.Equal(dirs, want) {
 		t.Fatalf("layers = %q root %q, want %q root %q", dirs, root, want, repo)
@@ -105,7 +114,7 @@ func TestCodexProjectLayers(t *testing.T) {
 		{[]string{repo}, true},
 	} {
 		writeTestFile(t, filepath.Join(home, "config.toml"), trustConfig(c.trust...))
-		if _, _, got := codexProjectLayers(get, cwd); got != c.want {
+		if _, _, got := harness.CodexProjectLayers(get, cwd); got != c.want {
 			t.Errorf("trusting %q: trusted = %v, want %v", c.trust, got, c.want)
 		}
 	}
@@ -116,7 +125,7 @@ func TestCodexProjectLayers(t *testing.T) {
 	writeTestFile(t, filepath.Join(wt, ".git"), "gitdir: "+gitdir+"\n")
 	writeTestFile(t, filepath.Join(gitdir, "commondir"), "../..\n")
 	writeTestFile(t, filepath.Join(home, "config.toml"), trustConfig(repo))
-	dirs, root, trusted := codexProjectLayers(get, wt)
+	dirs, root, trusted := harness.CodexProjectLayers(get, wt)
 	if root != wt || !trusted || !slices.Equal(dirs, []string{filepath.Join(wt, ".codex", "rules")}) {
 		t.Fatalf("worktree: layers %q root %q trusted %v", dirs, root, trusted)
 	}
@@ -127,7 +136,7 @@ func TestCodexProjectLayers(t *testing.T) {
 // project; untrusted, it says so.
 func TestCodexRuleCheckFindsTrustedProjectRules(t *testing.T) {
 	fakeCodexOnPath(t)
-	top := canonicalPath(t.TempDir())
+	top := testCanonicalPath(t.TempDir())
 	repo, home := filepath.Join(top, "repo"), filepath.Join(top, "codex")
 	sub := filepath.Join(repo, "sub")
 	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
@@ -139,19 +148,19 @@ func TestCodexRuleCheckFindsTrustedProjectRules(t *testing.T) {
 	t.Chdir(sub)
 	env := map[string]string{"CODEX_HOME": home}
 	c := &cli{env: func(k string) string { return env[k] }, stdout: &strings.Builder{}, stderr: &strings.Builder{}}
-	writeTestFile(t, filepath.Join(repo, ".codex", "rules", codexRulesName), codexRule(c.spawnPrefix()))
+	writeTestFile(t, filepath.Join(repo, ".codex", "rules", harness.CodexRulesName), harness.CodexRule(c.spawnPrefix()))
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	printed := multiVerbLine(exe, filepath.Join(top, "state"), "r1", "spawn", "--claim", strings.Repeat("0", 16))
 
-	why, fix := c.codexRuleCheck(printed)
+	why, fix := c.coordinatorSpawnPreflight("codex", printed)
 	if !strings.Contains(why, "does not trust the project "+repo) || !strings.Contains(fix, "trust "+repo) {
 		t.Fatalf("untrusted project: why %q fix %q", why, fix)
 	}
 	writeTestFile(t, filepath.Join(home, "config.toml"), trustConfig(repo))
-	if why, fix := c.codexRuleCheck(printed); why != "" {
+	if why, fix := c.coordinatorSpawnPreflight("codex", printed); why != "" {
 		t.Fatalf("trusted project rule failed the check: %s (fix: %s)", why, fix)
 	}
 }
@@ -163,7 +172,7 @@ func TestCodexProjectRule(t *testing.T) {
 	if _, _, ok, _ := (MainConfig{}).CodexProjectRule("/r"); ok {
 		t.Fatal("a config without InstalledBinary has a project rule")
 	}
-	repo := canonicalPath(t.TempDir())
+	repo := testCanonicalPath(t.TempDir())
 	cfg := MainConfig{Binary: "super", InstalledBinary: ".bin/super"}
 	file, rule, ok, err := cfg.CodexProjectRule(repo)
 	if err != nil || !ok {

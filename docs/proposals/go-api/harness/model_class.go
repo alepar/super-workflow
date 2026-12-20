@@ -49,10 +49,6 @@ var knownModelTargets = map[string]ModelTarget{
 	"openrouter/z-ai/glm-5.3-flash":                {Family: "open", Class: "strong"},
 }
 
-type modelAliasProvider interface {
-	modelAliases() map[string]ModelTarget
-}
-
 var claudeModelAliases = map[string]ModelTarget{
 	"haiku":  {Family: "claude", Class: "light"},
 	"sonnet": {Family: "claude", Class: "standard"},
@@ -68,19 +64,6 @@ var agyModelAliases = map[string]ModelTarget{
 	"neon":       {Family: "gemini", Class: "top"},
 }
 
-func (claude) modelAliases() map[string]ModelTarget { return claudeModelAliases }
-func (agy) modelAliases() map[string]ModelTarget    { return agyModelAliases }
-
-// ModelClassifier is an optional capability on Adapter that classifies a
-// resolved model string for that harness into ModelClassCompact ("compact"),
-// ModelClassStandard ("standard"), ModelClassFrontier ("frontier"), or "" when
-// unknown.
-type ModelClassifier interface {
-	ModelClass(model string) string
-}
-
-var _ = []ModelClassifier{claude{}, codex{}, agy{}, pi{}, opencode{}, hermes{}, Generic{}}
-
 type adapterUnwrapper interface {
 	Unwrap() Adapter
 }
@@ -88,9 +71,9 @@ type adapterUnwrapper interface {
 const maxUnwrapDepth = 16
 
 // LookupModelTarget resolves model against the concrete model catalog first,
-// then against harness-scoped aliases on a (unwrapping adapter decorators that
-// implement Unwrap() Adapter up to a fixed depth bound). Unrecognized or
-// inherited models return the zero ModelTarget.
+// then against harness-scoped aliases on a.Models().Aliases (unwrapping
+// adapter decorators that implement Unwrap() Adapter up to a fixed depth
+// bound). Unrecognized or inherited models return the zero ModelTarget.
 func LookupModelTarget(a Adapter, model string) ModelTarget {
 	if model == "" {
 		return ModelTarget{}
@@ -102,8 +85,8 @@ func LookupModelTarget(a Adapter, model string) ModelTarget {
 		if a == nil {
 			return ModelTarget{}
 		}
-		if p, ok := a.(modelAliasProvider); ok {
-			return p.modelAliases()[model]
+		if aliases := a.Models().Aliases; len(aliases) > 0 {
+			return aliases[model]
 		}
 		u, ok := a.(adapterUnwrapper)
 		if !ok {
@@ -114,17 +97,16 @@ func LookupModelTarget(a Adapter, model string) ModelTarget {
 	return ModelTarget{}
 }
 
-// ClassifyModel classifies model using a's optional ModelClassifier capability,
-// unwrapping adapter decorators that implement Unwrap() Adapter up to a fixed
-// depth bound. Empty, missing, or unrecognized values normalize to
-// ModelClassUnknown ("unknown").
+// ClassifyModel classifies model using a.Models().Classify, unwrapping adapter
+// decorators that implement Unwrap() Adapter up to a fixed depth bound. Empty,
+// missing, or unrecognized values normalize to ModelClassUnknown ("unknown").
 func ClassifyModel(a Adapter, model string) string {
 	for range maxUnwrapDepth {
 		if a == nil {
 			return ModelClassUnknown
 		}
-		if mc, ok := a.(ModelClassifier); ok {
-			return normalizeModelClass(mc.ModelClass(model))
+		if classify := a.Models().Classify; classify != nil {
+			return normalizeModelClass(classify(model))
 		}
 		u, ok := a.(adapterUnwrapper)
 		if !ok {
@@ -144,29 +126,27 @@ func normalizeModelClass(cls string) string {
 	}
 }
 
-func knownModelClass(a Adapter, lowerModel string) string {
+func knownModelClass(aliases map[string]ModelTarget, lowerModel string) string {
 	if t, ok := knownModelTargets[lowerModel]; ok {
 		if cls := ModelClassForTemplateClass(t.Class); cls != ModelClassUnknown {
 			return cls
 		}
 	}
-	if p, ok := a.(modelAliasProvider); ok {
-		if t, ok := p.modelAliases()[lowerModel]; ok {
-			if cls := ModelClassForTemplateClass(t.Class); cls != ModelClassUnknown {
-				return cls
-			}
+	if t, ok := aliases[lowerModel]; ok {
+		if cls := ModelClassForTemplateClass(t.Class); cls != ModelClassUnknown {
+			return cls
 		}
 	}
 	return ""
 }
 
-// ModelClass classifies Claude model names and aliases.
-func (c claude) ModelClass(model string) string {
+// modelClass classifies Claude model names and aliases.
+func (claude) modelClass(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if m == "" {
 		return ""
 	}
-	if cls := knownModelClass(c, m); cls != "" {
+	if cls := knownModelClass(claudeModelAliases, m); cls != "" {
 		return cls
 	}
 	switch {
@@ -181,13 +161,13 @@ func (c claude) ModelClass(model string) string {
 	}
 }
 
-// ModelClass classifies Codex model names.
-func (c codex) ModelClass(model string) string {
+// modelClass classifies Codex model names.
+func (codex) modelClass(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if m == "" {
 		return ""
 	}
-	if cls := knownModelClass(c, m); cls != "" {
+	if cls := knownModelClass(nil, m); cls != "" {
 		return cls
 	}
 	switch {
@@ -202,28 +182,13 @@ func (c codex) ModelClass(model string) string {
 	}
 }
 
-// ModelClass classifies Antigravity tier names and catalogued concrete models.
-func (a agy) ModelClass(model string) string {
+// modelClass classifies Antigravity tier names and catalogued concrete models.
+func (agy) modelClass(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if m == "" {
 		return ""
 	}
-	return knownModelClass(a, m)
-}
-
-// ModelClass classifies generic / multi-provider model strings.
-func (Generic) ModelClass(model string) string {
-	return genericModelClass(model)
-}
-
-// ModelClass classifies pi model strings.
-func (pi) ModelClass(model string) string {
-	return genericModelClass(model)
-}
-
-// ModelClass classifies opencode model strings.
-func (opencode) ModelClass(model string) string {
-	return genericModelClass(model)
+	return knownModelClass(agyModelAliases, m)
 }
 
 func genericModelClass(model string) string {

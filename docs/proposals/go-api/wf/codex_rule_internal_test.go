@@ -47,11 +47,11 @@ if cat $rules | grep -qF "pattern = [\"$1\",\"$2\"]"; then echo '{"decision":"al
 	}
 	ws := filepath.Join(root, "ws")
 	printed := multiVerbLine(exe, filepath.Join(root, "state"), "r1", "spawn", "--claim", strings.Repeat("0", 16))
-	if why, fix := c.codexRuleCheck(printed); why != "" {
+	if why, fix := c.coordinatorSpawnPreflight("codex", printed); why != "" {
 		t.Fatalf("the printed spawn command failed the rule check: %s (fix: %s)", why, fix)
 	}
 	for _, altered := range []string{"cd " + ws + " && " + printed, "env " + printed} {
-		if why, _ := c.codexRuleCheck(altered); !strings.Contains(why, "no Codex rule lets the spawn verb run outside") {
+		if why, _ := c.coordinatorSpawnPreflight("codex", altered); !strings.Contains(why, "no Codex rule lets the spawn verb run outside") {
 			t.Errorf("a form the rule does not match passed the check (why %q): %s", why, altered)
 		}
 	}

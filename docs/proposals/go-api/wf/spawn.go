@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,7 +16,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 )
 
 // PerCommandSandboxInit are the pid 1 programs of a sandbox that gives each
@@ -107,11 +110,12 @@ const (
 // osProcess is the HeadlessProcess of the host: the spawn verb starts this
 // binary as the supervisor (HeadlessSupervisorVerb), which owns the child.
 type osProcess struct {
-	mcpHarness string
+	mcpHarness     string
+	initPolicyPath string
 }
 
 func (p osProcess) Start(argv, env []string, dir, stdin, stdout, stderr, status string) (int, uint64, error) {
-	return startSupervisedWithMCP(argv, env, dir, stdin, stdout, stderr, status, p.mcpHarness)
+	return startSupervisedWithPolicy(argv, env, dir, stdin, stdout, stderr, status, p.mcpHarness, p.initPolicyPath)
 }
 
 // State reads the supervisor's files. A record from before the supervisor
@@ -194,24 +198,100 @@ func (osProcess) Sandboxed() string {
 // headlessProcess is the engine's HeadlessProcess: the option's, else the
 // host's.
 func (e *Engine) headlessProcess() HeadlessProcess {
-	return e.headlessProcessFor("")
+	return e.headlessProcessForPolicy("", "")
 }
 
 func (e *Engine) headlessProcessFor(mcpHarness string) HeadlessProcess {
+	return e.headlessProcessForPolicy(mcpHarness, "")
+}
+
+func (e *Engine) headlessProcessForPolicy(mcpHarness, initPolicyPath string) HeadlessProcess {
 	if e.opts.HeadlessProcess != nil {
 		return e.opts.HeadlessProcess
 	}
-	return osProcess{mcpHarness: mcpHarness}
+	return osProcess{mcpHarness: mcpHarness, initPolicyPath: initPolicyPath}
+}
+
+func buildInitPolicy(cfg *HeadlessConfig, target string, hl harness.Headless, eff ToolPolicy, expected *harness.InitSnapshot, expectKind string, crossModel bool) supervisorInitPolicy {
+	if hl == nil || !hl.Capabilities().InitMCPStatus.Supported() {
+		return supervisorInitPolicy{}
+	}
+	if cfg != nil && (cfg.SkipMCPCheck || cfg.customCmd(target) != nil) {
+		return supervisorInitPolicy{}
+	}
+	pol := supervisorInitPolicy{
+		Harness:     normalizeHarness(target),
+		CheckFailed: !(eff.NoMCP && eff.MCPConfig == ""),
+		CrossModel:  crossModel,
+	}
+	if len(eff.MinMCPTools) > 0 && hl.Capabilities().InitToolList.Supported() {
+		pol.MinMCPTools = maps.Clone(eff.MinMCPTools)
+	}
+	if expected != nil && expected.Observed {
+		snap := *expected
+		pol.ExpectedInit = &snap
+		pol.ExpectKind = expectKind
+	}
+	if !pol.active() {
+		return supervisorInitPolicy{}
+	}
+	return pol
 }
 
 func mcpCheckEnabled(cfg *HeadlessConfig, target string, eff ToolPolicy) bool {
-	if eff.NoMCP && eff.MCPConfig == "" {
-		return false
+	return buildInitPolicy(cfg, target, harness.HeadlessFor(normalizeHarness(target)), eff, nil, "", false).active()
+}
+
+func makeLaunchContext(cfg *HeadlessConfig, target string, hl harness.Headless, bin string, env []string, dir string, customProc bool) harness.LaunchContext {
+	var runner func(argv, env []string, dir string) ([]byte, int)
+	if bin != "" {
+		allowProbe := !customProc || (cfg != nil && (cfg.Bins[target] != "" || cfg.Homes[target] != ""))
+		if !allowProbe && hl != nil {
+			homeVar := hl.EnvSpec().LoginHomeVar
+			if (homeVar != "" && envValue(env, homeVar) != "") || envValue(env, "PATH") != os.Getenv("PATH") {
+				allowProbe = true
+			}
+		}
+		if allowProbe {
+			runner = runCheckCombinedIn
+		}
 	}
-	if cfg != nil && (cfg.SkipMCPCheck || cfg.customCmd(target) != nil) {
-		return false
+	return harness.LaunchContext{
+		Bin:      bin,
+		Env:      env,
+		Dir:      dir,
+		RunCheck: runner,
 	}
-	return harness.HeadlessProfileFor(target).ReadInit != nil
+}
+
+func (c *cycle) emitUnsupportedCapabilities(in *instance, unitName, target string, unsup []harness.UnsupportedOption) error {
+	for _, opt := range unsup {
+		cause := fmt.Sprintf("harness %s (%s): %s", normalizeHarness(target), opt.Feature, opt.Reason)
+		already := false
+		for _, prev := range c.st.degraded {
+			if prev.Kind == DegradedHarnessCapability && prev.Cause == cause {
+				already = true
+				break
+			}
+		}
+		if already {
+			continue
+		}
+		rec := DegradedData{
+			Unit:   unitName,
+			Kind:   DegradedHarnessCapability,
+			Cause:  cause,
+			Action: "continued with supported launch subset",
+		}
+		if in != nil {
+			if err := c.emit(in, JournalDegraded, 0, rec); err != nil {
+				return err
+			}
+		} else if err := c.emitAs("", "", 0, JournalDegraded, 0, rec); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // spawnSandboxFix is what a coordinator inside a per-command sandbox does
@@ -219,11 +299,10 @@ func mcpCheckEnabled(cfg *HeadlessConfig, target string, eff ToolPolicy) bool {
 // preflight found a rule that lets the printed command run outside the
 // sandbox, so the command was most likely not run as printed.
 func spawnSandboxFix(coord string, ruled bool) string {
-	if normalizeHarness(coord) == "codex" && ruled {
-		return "a Codex rule lets the spawn command run outside the sandbox only as next printed it (the run's preflight checked that form), so this one was most likely run chained or altered (a cd or another command before it, a pipe, changed arguments): run the printed spawn command again exactly as printed, alone"
-	}
-	if normalizeHarness(coord) == "codex" {
-		return "install the Codex rule that lets the spawn verb run outside the sandbox (run the setup-codex-rules verb and follow it), then run the printed spawn command again as printed"
+	if fn := harness.For(normalizeHarness(coord)).Coordinator().SpawnSandboxFix; fn != nil {
+		if fix := fn(ruled); fix != "" {
+			return fix
+		}
 	}
 	return "allow the spawn verb to run outside your harness's sandbox in its own settings, then run the printed spawn command again as printed"
 }
@@ -332,7 +411,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if err := c.headless().problem(); err != nil {
 			return fmt.Errorf("spawn: %w", err)
 		}
-		session := hl.HeadlessSession(claim)
+		session := hl.SessionID(claim)
 		parent := u.HandSession
 		if parent == "" {
 			parent = "wf-" + claim // a sessionless coordinator: still never the child's own
@@ -377,13 +456,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if verified == "" {
 			verified = verifiedVer
 		}
-		toolSig := eff.prefixKey()
-		mcpCheck := mcpCheckEnabled(c.headless(), target, eff)
-		mcpHarness := ""
-		if mcpCheck {
-			mcpHarness = target
-		}
-		p = e.headlessProcessFor(mcpHarness)
+		toolSig := eff.prefixKeyFor(hl)
 		errLog := u.errLogOf(claim)
 		if errLog == "" {
 			errLog = c.childErrLog(claim)
@@ -406,13 +479,13 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if !resuming {
 			retryCand = c.retryForkCandidateUnit(in)
 		}
-		var fork *harness.HeadlessFork
+		var fork harness.Forker
 		if !resuming && o.SingleShot {
 			if fk := c.forks(target); fk != nil && (retryCand != "" || effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0) && c.forkSupportedForProgram(target, fk, program, env, dir) {
 				fork = fk
 			}
 		}
-		home := envValue(env, hl.HeadlessHome())
+		home := envValue(env, hl.EnvSpec().LoginHomeVar)
 		started := HeadlessStartedData{
 			Handle:    handle,
 			Name:      u.Name,
@@ -427,7 +500,6 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			Workspace: c.workspace(),
 			Program:   program,
 			Home:      home,
-			MCPCheck:  mcpCheck,
 			ToolSig:   toolSig,
 		}
 		c.commandHarness = target
@@ -437,6 +509,10 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		var forkBaseline *harness.Usage
 		forkedSession := false
 		ephemeral := false
+		var expectedInit *harness.InitSnapshot
+		expectKind := ""
+		expectCrossModel := false
+		var initPol supervisorInitPolicy
 		if resuming {
 			pendingResume := *u.PendingResume
 			session = pendingResume.Session
@@ -449,10 +525,26 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			if lease := c.mapLeaseOf(in); lease > 0 {
 				started.LeaseExpires = c.now().Add(lease)
 			}
+			var priorSnap harness.InitSnapshot
+			if !c.e.recordedReplay && c.st.hasReadableHeadlessStream(pendingResume.Prior) && hl.Capabilities().InitMCPStatus.Supported() {
+				priorSnap = hl.ReadInit(pendingResume.Prior.Out).Snapshot()
+			}
+			if !priorSnap.Observed {
+				if fu, hasFU := c.st.usageUnits[u.Name]; hasFU && fu.Init != nil && fu.Init.Observed {
+					priorSnap = *fu.Init
+				}
+			}
+			if priorSnap.Observed {
+				expectedInit = &priorSnap
+				expectKind = "resume"
+				expectCrossModel = d.Model != pendingResume.Prior.Model
+			}
+			initPol = buildInitPolicy(c.headless(), target, hl, eff, expectedInit, expectKind, expectCrossModel)
+			started.MCPCheck = initPol.active()
 			var compatErr error
-			prof := harness.HeadlessProfileFor(target)
+			resumer := hl.Resume()
 			switch {
-			case prof.Resume == nil:
+			case resumer == nil:
 				compatErr = fmt.Errorf("%w: spawn: harness %s does not support headless session resume", ErrRejected, target)
 			case c.headless().customCmd(target) != nil:
 				compatErr = fmt.Errorf("%w: spawn: harness %s uses a custom --headless-cmd launch and cannot be resumed in place", ErrRejected, target)
@@ -460,7 +552,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				compatErr = fmt.Errorf("%w: spawn: workspace changed from %s to %s; session %s cannot be resumed in place", ErrRejected, pendingResume.Prior.Workspace, c.workspace(), session)
 			case pendingResume.Prior.Home != home:
 				compatErr = fmt.Errorf("%w: spawn: %s login home changed; session %s cannot be resumed in place", ErrRejected, target, session)
-			case !c.resumeSupportedForProgram(target, prof.Resume, program, env, dir):
+			case !c.resumeSupportedForProgram(target, resumer, program, env, dir):
 				compatErr = fmt.Errorf("%w: spawn: %s (%s) does not support headless session resume", ErrRejected, target, program)
 			}
 			if err := c.emit(in, JournalHeadlessStarted, 0, started); err != nil {
@@ -471,17 +563,27 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			}
 			brief = c.headlessResumePrompt(in, u, pendingResume.ResumeText)
 		} else {
-			if o.SingleShot && fork != nil && (!d.Writable || fork.WritableFork) {
+			var forkMeta harness.ForkMeta
+			if fork != nil {
+				forkMeta = fork.Meta()
+			}
+			if o.SingleShot && fork != nil && (!d.Writable || forkMeta.WritableFork) {
 				switch {
 				case retryCand != "":
 					if u.firstOfferOfAttempt(claim) {
 						if prev, ok := c.resolveForkUnit(retryCand); ok && prev.matchesContext(target, c.workspace(), program, home) {
-							if (d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || fork.CrossModel {
+							if (d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || forkMeta.CrossModel {
 								if c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
 									forkOf = prev.Session
 									forkBaseline = prev.CumulativeUsage
 									started.ForkCrossModel = d.Model != prev.Model || d.Effort != prev.Effort || toolSig != prev.ToolSig
 									forkedSession = true
+									if toolSig == prev.ToolSig && prev.Init.Observed {
+										snap := prev.Init
+										expectedInit = &snap
+										expectKind = "fork"
+										expectCrossModel = d.Model != prev.Model || d.Effort != prev.Effort
+									}
 								} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
 									Unit:   u.Name,
 									Kind:   DegradedForkSessionMissing,
@@ -501,6 +603,11 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 								forkOf = up.Session
 								forkBaseline = up.CumulativeUsage
 								forkedSession = true
+								if up.Init.Observed {
+									snap := up.Init
+									expectedInit = &snap
+									expectKind = "fork"
+								}
 							} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
 								Unit:   u.Name,
 								Kind:   DegradedForkSessionMissing,
@@ -509,7 +616,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 							}); err != nil {
 								return err
 							}
-						case fork.CrossModel:
+						case forkMeta.CrossModel:
 							wantBridge := HeadlessSeedData{
 								ForkOf:          up.Session,
 								Harness:         target,
@@ -528,6 +635,11 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 									started.Seed = bridge.Session
 									forkBaseline = bridge.CumulativeUsage
 									forkedSession = true
+									if bridge.Init != nil && bridge.Init.Observed {
+										snap := *bridge.Init
+										expectedInit = &snap
+										expectKind = "fork"
+									}
 								} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
 									if err := c.emit(in, JournalDegraded, 0, DegradedData{
 										Unit:   u.Name,
@@ -541,6 +653,12 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 									forkBaseline = up.CumulativeUsage
 									started.ForkCrossModel = true
 									forkedSession = true
+									if toolSig == up.ToolSig && up.Init.Observed {
+										snap := up.Init
+										expectedInit = &snap
+										expectKind = "fork"
+										expectCrossModel = true
+									}
 								} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
 									Unit:   u.Name,
 									Kind:   DegradedForkSessionMissing,
@@ -554,6 +672,12 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 								forkBaseline = up.CumulativeUsage
 								started.ForkCrossModel = true
 								forkedSession = true
+								if toolSig == up.ToolSig && up.Init.Observed {
+									snap := up.Init
+									expectedInit = &snap
+									expectKind = "fork"
+									expectCrossModel = true
+								}
 							} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
 								Unit:   u.Name,
 								Kind:   DegradedForkSessionMissing,
@@ -571,10 +695,12 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			}
 			ephemeral = forkOf != "" &&
 				fork != nil &&
-				fork.EphemeralLeafForks &&
+				forkMeta.EphemeralLeafForks &&
 				!c.headless().persistLeafForks() &&
 				!isForkTarget(c.st.def, in.node()) &&
 				!canBeForkedOnRetry(c.st, in, in.node(), d, fork)
+			initPol = buildInitPolicy(c.headless(), target, hl, eff, expectedInit, expectKind, expectCrossModel)
+			started.MCPCheck = initPol.active()
 			started.SingleShot = o.SingleShot
 			started.ForkOf = forkOf
 			started.ForkBaseline = forkBaseline
@@ -630,17 +756,38 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			hsSpawn.Ephemeral = false
 		}
 		hs := c.headless().applySpawnWithPolicy(target, eff, hsSpawn)
-		argv, err := headlessArgv(c.headless(), target, hl, hs, c.run, u.Name)
+		launchCtx := makeLaunchContext(c.headless(), target, hl, cmp.Or(verified, program), env, dir, c.e.opts.HeadlessProcess != nil)
+		plan, err := headlessLaunch(c.headless(), target, hl, launchCtx, hs, c.run, u.Name)
 		if err != nil {
 			return c.spawnFailed(in, o, started, err)
 		}
+		argv := plan.Argv
 		if verified != "" {
 			// The program whose login was proven is the one started.
 			argv[0] = verified
 		}
-		pid, start, err := p.Start(argv, env, dir, briefFile, outFile, errLog, statusFile)
+		policyPath := ""
+		if initPol.active() {
+			if err := writeInitPolicy(statusFile, initPol); err != nil {
+				return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write init policy: %w", err))
+			}
+			policyPath = headlessInitPolicyPath(statusFile)
+		} else {
+			_ = os.Remove(headlessInitPolicyPath(statusFile))
+		}
+		p = e.headlessProcessForPolicy(initPol.Harness, policyPath)
+		launchEnv := mergeLaunchEnv(env, plan.Env)
+		pid, start, err := p.Start(argv, launchEnv, dir, briefFile, outFile, errLog, statusFile)
 		if err != nil {
 			return c.spawnFailed(in, o, started, fmt.Errorf("%w: spawn: start %s: %v", ErrRejected, argv[0], err))
+		}
+		if len(plan.Unsupported) > 0 {
+			if err := c.emitUnsupportedCapabilities(in, u.Name, target, plan.Unsupported); err != nil {
+				if !o.SingleShot && !resuming {
+					_ = p.Stop(started)
+				}
+				return c.spawnFailed(in, o, started, err)
+			}
 		}
 		started.Pid, started.Start = pid, start
 		started.Argv = boundHeadlessArgv(argv)
@@ -714,7 +861,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 		program string
 		home    string
 		env     []string
-		fork    *harness.HeadlessFork
+		fork    harness.Forker
 	}
 	var out map[string]warmKey
 	_ = e.withReadOnly(run, func(c *cycle) error {
@@ -748,7 +895,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 				verified = verifiedVer
 			}
 			tc.program = c.resolveHeadlessProgram(target, hl, env, verified)
-			tc.home = envValue(env, hl.HeadlessHome())
+			tc.home = envValue(env, hl.EnvSpec().LoginHomeVar)
 			tc.env = env
 			if fk := c.forks(target); fk != nil && c.forkSupportedForProgram(target, fk, tc.program, env, dir) {
 				tc.fork = fk
@@ -776,14 +923,14 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 			if err != nil {
 				continue
 			}
-			toolSig := eff.prefixKey()
+			toolSig := eff.prefixKeyFor(hl)
 			parent := u.HandSession
 			if parent == "" {
 				parent = "wf-" + claim
 			}
 			retryCand := c.retryForkCandidateUnit(in)
 			needForkCtx := retryCand != "" || effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0
-			var fork *harness.HeadlessFork
+			var fork harness.Forker
 			var program, home string
 			var env []string
 			if needForkCtx {
@@ -796,12 +943,16 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 
 			c.commandHarness = target
 			forkOf, seeded := "", false
-			if fork != nil && (!d.Writable || fork.WritableFork) {
+			var forkMeta harness.ForkMeta
+			if fork != nil {
+				forkMeta = fork.Meta()
+			}
+			if fork != nil && (!d.Writable || forkMeta.WritableFork) {
 				switch {
 				case retryCand != "":
 					if u.firstOfferOfAttempt(claim) {
 						if prev, ok := c.resolveForkUnitPreview(retryCand); ok && prev.matchesContext(target, c.workspace(), program, home) {
-							if ((d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || fork.CrossModel) && c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
+							if ((d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || forkMeta.CrossModel) && c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
 								forkOf = prev.Session
 							}
 						}
@@ -813,7 +964,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 							if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
 								forkOf = up.Session
 							}
-						case fork.CrossModel:
+						case forkMeta.CrossModel:
 							wantBridge := HeadlessSeedData{
 								ForkOf:          up.Session,
 								Harness:         target,
@@ -917,11 +1068,12 @@ var resumeCheck = runCheckCombinedIn
 // resumeSupportedForProgram reports whether target's headless session resume
 // capability is supported by the resolved CLI executable program (running
 // resume.ProbeArgs once per binary version when ProbeArgs is non-empty).
-func (c *cycle) resumeSupportedForProgram(target string, resume *harness.HeadlessResume, program string, env []string, dir string) bool {
+func (c *cycle) resumeSupportedForProgram(target string, resume harness.Resumer, program string, env []string, dir string) bool {
 	if resume == nil {
 		return false
 	}
-	if len(resume.ProbeArgs) == 0 {
+	probeArgs := resume.Meta().ProbeArgs
+	if len(probeArgs) == 0 {
 		return true
 	}
 	if program == "" {
@@ -941,9 +1093,9 @@ func (c *cycle) resumeSupportedForProgram(target string, resume *harness.Headles
 			return v.(bool)
 		}
 	}
-	argv := make([]string, 1+len(resume.ProbeArgs))
+	argv := make([]string, 1+len(probeArgs))
 	argv[0] = program
-	copy(argv[1:], resume.ProbeArgs)
+	copy(argv[1:], probeArgs)
 	_, code := resumeCheck(argv, env, dir)
 	supported := code == 0
 	if cacheable {
@@ -1001,17 +1153,12 @@ func subscriptionLaunch(cfg *HeadlessConfig, target string, hl harness.Headless,
 	if cfg.customCmd(target) != nil {
 		return "", fmt.Errorf("%s, and %s children start with a launch of the run's own (--headless-cmd), whose login nothing here can check", asked, target)
 	}
-	proves := harness.HeadlessProfileFor(target).SubscriptionLogin
-	login, _ := hl.HeadlessLogin()
-	defaultLaunch := hl.HeadlessArgv(harness.HeadlessSpawn{})
-	if proves == nil || len(login) == 0 || len(defaultLaunch) == 0 || login[0] != defaultLaunch[0] {
+	defaultBin := hl.EnvSpec().DefaultBin
+	defaultLogin := hl.LoginCheck(defaultBin)
+	if !hl.Capabilities().SubscriptionProof.Supported() || defaultLogin.SubscriptionOK == nil || len(defaultLogin.Argv) == 0 || defaultBin == "" || defaultLogin.Argv[0] != defaultBin {
 		return "", fmt.Errorf("%s, and %s's login check does not prove which kind of login its children run on", asked, target)
 	}
-	launch := hl.HeadlessArgv(cfg.applySpawn(target, harness.HeadlessSpawn{}))
-	prog := launch[0]
-	if b := cfg.bin(target); b != "" {
-		prog = b
-	}
+	prog := cmp.Or(cfg.bin(target), defaultBin)
 	bin := executableOn(envValue(env, "PATH"), prog)
 	if bin == "" {
 		if filepath.IsAbs(prog) {
@@ -1019,8 +1166,8 @@ func subscriptionLaunch(cfg *HeadlessConfig, target string, hl harness.Headless,
 		}
 		return "", fmt.Errorf("%s, and %s is not on the child's PATH, so its login cannot be checked", asked, prog)
 	}
-	login, _ = harness.HeadlessLoginArgv(hl, bin)
-	if out, code := loginCheck(login, env, dir); !proves(out, code) {
+	loginSpec := hl.LoginCheck(bin)
+	if out, code := loginCheck(loginSpec.Argv, env, dir); loginSpec.SubscriptionOK == nil || !loginSpec.SubscriptionOK(out, code) {
 		return "", fmt.Errorf("%s, and %s (run as the child would run it, in %s) does not report a subscription login (exit %d): log in to %s with your subscription, or start a run with --subscription-only=false", asked, bin, dir, code, target)
 	}
 	return bin, nil
@@ -1032,7 +1179,7 @@ var loginCheck = runCheckCombinedIn
 // versionCheck runs `<bin> --version` capturing stdout (a var: a test seam).
 var versionCheck = runCheckIn
 
-// versionLaunch enforces HeadlessProfile.CheckVersion at spawn time before
+// versionLaunch enforces Headless.CheckVersion at spawn time before
 // login checks or process start, returning the resolved executable path whose
 // version passed so argv[0] is pinned to that binary. Custom --headless-cmd
 // launches take no harness --version check; in-memory HeadlessProcess test
@@ -1041,17 +1188,12 @@ func versionLaunch(cfg *HeadlessConfig, target string, hl harness.Headless, env 
 	if cfg.customCmd(target) != nil {
 		return "", nil
 	}
-	checkVer := harness.HeadlessProfileFor(target).CheckVersion
-	if checkVer == nil {
+	if hl.EnvSpec().MinVersion == "" {
 		return "", nil
 	}
-	launch := hl.HeadlessArgv(cfg.applySpawn(target, harness.HeadlessSpawn{}))
-	if len(launch) == 0 {
+	prog := cmp.Or(cfg.bin(target), hl.EnvSpec().DefaultBin)
+	if prog == "" {
 		return "", nil
-	}
-	prog := launch[0]
-	if b := cfg.bin(target); b != "" {
-		prog = b
 	}
 	bin := executableOn(envValue(env, "PATH"), prog)
 	if bin == "" {
@@ -1064,7 +1206,7 @@ func versionLaunch(cfg *HeadlessConfig, target string, hl harness.Headless, env 
 		return "", fmt.Errorf("%s is not on the child's PATH, so its version cannot be checked", prog)
 	}
 	out, code := versionCheck([]string{bin, "--version"}, env, dir)
-	if err := checkVer(out, code); err != nil {
+	if err := hl.CheckVersion(out, code); err != nil {
 		return "", err
 	}
 	return bin, nil
@@ -1116,7 +1258,7 @@ func childEnv(environ []string, cfg *HeadlessConfig, target string, hl harness.H
 	}
 	env := harness.ScrubbedEnv(environ, drop)
 	if cfg != nil && cfg.Homes[target] != "" {
-		if home := hl.HeadlessHome(); home != "" {
+		if home := hl.EnvSpec().LoginHomeVar; home != "" {
 			env = append(harness.ScrubbedEnv(env, []string{home}), home+"="+cfg.Homes[target])
 		}
 	}
@@ -1126,27 +1268,37 @@ func childEnv(environ []string, cfg *HeadlessConfig, target string, hl harness.H
 	return env
 }
 
-// headlessArgv is the launch of a child of harness target: the run's
-// configured template for it, its placeholders replaced, else the adapter's
-// default. Optional placeholders ({model}, {effort}, {session}) that expand to
-// empty drop their token (and a preceding standalone flag token, or a combined
-// --flag={placeholder} token). A template referencing the removed {system}
-// placeholder is rejected with an error.
+// headlessArgv is the launch argv of a child of harness target without runtime
+// CLI probing (used by template-expansion unit tests).
 func headlessArgv(cfg *HeadlessConfig, target string, hl harness.Headless, s harness.HeadlessSpawn, run RunID, unit string) ([]string, error) {
+	plan, err := headlessLaunch(cfg, target, hl, harness.LaunchContext{}, s, run, unit)
+	return plan.Argv, err
+}
+
+// headlessLaunch is the launch plan of a child of harness target: the run's
+// configured template for it, its placeholders replaced, else the adapter's
+// BuildLaunch plan. Optional placeholders ({model}, {effort}, {session}) that
+// expand to empty drop their token (and a preceding standalone flag token, or a
+// combined --flag={placeholder} token). A template referencing the removed
+// {system} placeholder is rejected with an error.
+func headlessLaunch(cfg *HeadlessConfig, target string, hl harness.Headless, ctx harness.LaunchContext, s harness.HeadlessSpawn, run RunID, unit string) (harness.LaunchPlan, error) {
 	tmpl := []string(nil)
 	if cfg != nil {
 		tmpl = cfg.Cmd[target]
 	}
 	if len(tmpl) == 0 {
-		argv := hl.HeadlessArgv(s)
-		if s.Bin != "" && len(argv) > 0 {
-			argv[0] = s.Bin
+		plan, err := hl.BuildLaunch(ctx, s)
+		if err != nil {
+			return harness.LaunchPlan{}, err
 		}
-		return argv, nil
+		if s.Bin != "" && len(plan.Argv) > 0 {
+			plan.Argv[0] = s.Bin
+		}
+		return plan, nil
 	}
 	for _, a := range tmpl {
 		if strings.Contains(a, "{system}") {
-			return nil, fmt.Errorf("headless launch template for %s uses removed placeholder {system}; remove it from --headless-cmd", target)
+			return harness.LaunchPlan{}, fmt.Errorf("headless launch template for %s uses removed placeholder {system}; remove it from --headless-cmd", target)
 		}
 	}
 	var emptyOptional []string
@@ -1180,7 +1332,7 @@ func headlessArgv(cfg *HeadlessConfig, target string, hl harness.Headless, s har
 		out = append(out, r.Replace(a))
 		prevWasFlag = i > 0 && isStandaloneFlag(a)
 	}
-	return out, nil
+	return harness.LaunchPlan{Argv: out}, nil
 }
 
 // isStandaloneFlag reports whether tok is a flag token without an inline value
@@ -1273,9 +1425,26 @@ func truncateHeadlessArg(s string, maxBytes int) string {
 	return s[:cut] + ellipsis
 }
 
+// mergeLaunchEnv overlays extra KEY=VALUE bindings from LaunchPlan.Env onto base,
+// replacing any prior binding for the same key so child processes see a single
+// authoritative value per key.
+func mergeLaunchEnv(base, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	names := make([]string, 0, len(extra))
+	for _, kv := range extra {
+		if k, _, ok := form.ParseParamKV(kv); ok {
+			names = append(names, k)
+		}
+	}
+	return append(harness.ScrubbedEnv(base, names), extra...)
+}
+
 // boundHeadlessArgv returns a defensive bounded copy of argv suitable for
-// journaling on HeadlessStartedData and HeadlessSeedData, or nil when argv is
-// empty so json:"argv,omitempty" round-trips identically under foldcheck.
+// journaling on HeadlessStartedData and HeadlessSeedData (with inline MCP
+// server transport/credential overrides redacted), or nil when argv is empty so
+// json:"argv,omitempty" round-trips identically under foldcheck.
 func boundHeadlessArgv(argv []string) []string {
 	if len(argv) == 0 {
 		return nil
@@ -1287,7 +1456,7 @@ func boundHeadlessArgv(argv []string) []string {
 			out = append(out, fmt.Sprintf("...(+%d args)", len(argv)-i))
 			return out
 		}
-		elem := truncateHeadlessArg(arg, maxJournalArgvElemBytes)
+		elem := truncateHeadlessArg(sink.RedactTOMLMCPServerOverride(arg), maxJournalArgvElemBytes)
 		if totalBytes+len(elem) > maxJournalArgvTotalBytes {
 			remBudget := maxJournalArgvTotalBytes - totalBytes
 			if remBudget > 3 && len(out) == 0 {

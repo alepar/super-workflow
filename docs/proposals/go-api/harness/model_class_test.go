@@ -2,30 +2,27 @@ package harness_test
 
 import (
 	"testing"
-	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
 // minimalAdapter implements harness.Adapter directly without embedding Generic
-// and without implementing the optional ModelClassifier capability.
+// and with a zero ModelSpec (nil Classify), testing unwrap fallback when an
+// outer wrapper leaves Models() empty.
 type minimalAdapter struct{}
 
-func (minimalAdapter) Name() string                       { return "minimal" }
-func (minimalAdapter) Caller(harness.Env) harness.Caller  { return harness.Caller{} }
-func (minimalAdapter) OutputLimit(harness.Env) (int, int) { return 0, 0 }
-func (minimalAdapter) Resolve(string, string, []harness.Want) map[harness.Want]harness.Child {
-	return nil
-}
-func (minimalAdapter) Tiers() map[string]harness.Tier          { return nil }
-func (minimalAdapter) AgentType() string                       { return "" }
-func (minimalAdapter) SpawnLine(harness.Spawn) string          { return "" }
-func (minimalAdapter) ChildrenDieWithCoordinator() bool        { return false }
-func (minimalAdapter) Ended(string) bool                       { return false }
-func (minimalAdapter) Limit(harness.Env, string) (int, string) { return 0, "" }
-func (minimalAdapter) ResumeLine(string, string) string        { return "" }
-func (minimalAdapter) ReadAny(string, []string) (bool, bool)   { return false, false }
-func (minimalAdapter) ToolLimit(harness.Env) time.Duration     { return 0 }
+func (minimalAdapter) Name() string                              { return "minimal" }
+func (minimalAdapter) Identity() harness.IdentitySpec            { return harness.IdentitySpec{} }
+func (minimalAdapter) Caller(harness.Env) harness.Caller         { return harness.Caller{} }
+func (minimalAdapter) Coordinator() harness.CoordinatorSpec      { return harness.CoordinatorSpec{} }
+func (minimalAdapter) Tiers() map[string]harness.Tier            { return nil }
+func (minimalAdapter) AgentType() string                         { return "" }
+func (minimalAdapter) Models() harness.ModelSpec                 { return harness.ModelSpec{} }
+func (minimalAdapter) SpawnLine(harness.Spawn) string            { return "" }
+func (minimalAdapter) ResumeLine(string, string) string          { return "" }
+func (minimalAdapter) Limits(harness.Env, string) harness.Limits { return harness.Limits{} }
+func (minimalAdapter) Transcripts() harness.TranscriptReader     { return nil }
+func (minimalAdapter) Headless() harness.Headless                { return nil }
 
 var _ harness.Adapter = minimalAdapter{}
 
@@ -33,7 +30,8 @@ type wrappedAdapter struct {
 	harness.Adapter
 }
 
-func (w wrappedAdapter) Unwrap() harness.Adapter { return w.Adapter }
+func (w wrappedAdapter) Models() harness.ModelSpec { return harness.ModelSpec{} }
+func (w wrappedAdapter) Unwrap() harness.Adapter   { return w.Adapter }
 
 // taggedAdapter is a non-comparable value decorator (contains a slice field).
 type taggedAdapter struct {
@@ -41,7 +39,8 @@ type taggedAdapter struct {
 	tags []string
 }
 
-func (t taggedAdapter) Unwrap() harness.Adapter { return t.Adapter }
+func (t taggedAdapter) Models() harness.ModelSpec { return harness.ModelSpec{} }
+func (t taggedAdapter) Unwrap() harness.Adapter   { return t.Adapter }
 
 type cyclicAdapter struct {
 	minimalAdapter
@@ -54,7 +53,9 @@ type bogusClassifierAdapter struct {
 	minimalAdapter
 }
 
-func (bogusClassifierAdapter) ModelClass(string) string { return "not-a-valid-class" }
+func (bogusClassifierAdapter) Models() harness.ModelSpec {
+	return harness.ModelSpec{Classify: func(string) string { return "not-a-valid-class" }}
+}
 
 func TestClassifyModel(t *testing.T) {
 	cases := []struct {

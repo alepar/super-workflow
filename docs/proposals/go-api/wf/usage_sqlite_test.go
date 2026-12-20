@@ -5013,6 +5013,20 @@ type freshPathCoordTestAdapter struct {
 
 func (freshPathCoordTestAdapter) Name() string { return "fresh-path-coord-test" }
 
+func (a freshPathCoordTestAdapter) Transcripts() harness.TranscriptReader { return a }
+func (a freshPathCoordTestAdapter) Telemetry() harness.Telemetry          { return a }
+func (freshPathCoordTestAdapter) Resolve(string, string, []harness.Want) map[harness.Want]harness.Child {
+	return nil
+}
+func (freshPathCoordTestAdapter) EndVerdict(string) harness.EndVerdict { return harness.EndNo }
+func (freshPathCoordTestAdapter) ChildLive(string) (bool, error)       { return false, nil }
+func (freshPathCoordTestAdapter) ReadAny(string, []string) (bool, bool) {
+	return false, false
+}
+func (freshPathCoordTestAdapter) InspectCoordinator(string, []string) harness.CoordinatorEvidence {
+	return harness.CoordinatorEvidence{}
+}
+
 func (freshPathCoordTestAdapter) CoordinatorTranscript(root, session string) string {
 	if root == "" || session == "" {
 		return ""
@@ -5021,15 +5035,15 @@ func (freshPathCoordTestAdapter) CoordinatorTranscript(root, session string) str
 }
 
 func (freshPathCoordTestAdapter) Usage(path string) (int, bool) {
-	return harness.For("claude").(harness.Telemetry).Usage(path)
+	return harness.For("claude").Transcripts().Telemetry().Usage(path)
 }
 
 func (freshPathCoordTestAdapter) Tail(path string) (string, string) {
-	return harness.For("claude").(harness.Telemetry).Tail(path)
+	return harness.For("claude").Transcripts().Telemetry().Tail(path)
 }
 
 func (freshPathCoordTestAdapter) UsageDetail(path string) (harness.Usage, bool) {
-	u, ok := harness.For("claude").(harness.UsageDetailer).UsageDetail(path)
+	u, ok := harness.For("claude").Transcripts().Telemetry().UsageDetail(path)
 	if !ok {
 		return harness.Usage{}, false
 	}
@@ -6056,7 +6070,7 @@ func TestUsageSQLitePartialAndUnavailableColumnsAndV5SelfHealUpgrade(t *testing.
 	if err := dbCheck.QueryRow(`SELECT cache_schema_version FROM store_meta WHERE id = 1`).Scan(&gotCacheVer); err != nil {
 		t.Fatal(err)
 	}
-	if gotCacheVer != sqliteCacheVersion || sqliteCacheVersion != 9 {
-		t.Fatalf("cache_schema_version = %d, want %d (9)", gotCacheVer, sqliteCacheVersion)
+	if gotCacheVer != sqliteCacheVersion || sqliteCacheVersion != 10 {
+		t.Fatalf("cache_schema_version = %d, want %d (10)", gotCacheVer, sqliteCacheVersion)
 	}
 }

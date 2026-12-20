@@ -33,14 +33,6 @@ type Usage struct {
 	Harness                   string  `json:"harness,omitempty"`
 }
 
-// UsageDetailer is an optional capability on Adapter that extracts structured
-// token and reported cost telemetry from a session transcript.
-type UsageDetailer interface {
-	UsageDetail(transcript string) (Usage, bool)
-}
-
-var _ = []UsageDetailer{claude{}, codex{}, pi{}, agy{}}
-
 // IsZero reports whether u is the zero Usage value.
 func (u Usage) IsZero() bool { return u == (Usage{}) }
 
@@ -196,9 +188,8 @@ func decodeModelName(raw json.RawMessage) string {
 	return ""
 }
 
-// ReadUsage extracts structured transcript usage from a using UsageDetailer,
-// unwrapping adapter decorators up to maxUnwrapDepth and falling back to
-// Telemetry.Usage when no layer implements UsageDetailer.
+// ReadUsage extracts structured transcript usage from a.Transcripts().Telemetry(),
+// unwrapping adapter decorators up to maxUnwrapDepth.
 func ReadUsage(a Adapter, transcript string) (Usage, bool) {
 	if a == nil {
 		return Usage{}, false
@@ -208,15 +199,17 @@ func ReadUsage(a Adapter, transcript string) (Usage, bool) {
 		if cur == nil {
 			break
 		}
-		if ud, ok := cur.(UsageDetailer); ok {
-			u, ok := ud.UsageDetail(transcript)
-			if !ok {
-				return Usage{}, false
+		if tr := cur.Transcripts(); tr != nil {
+			if tel := tr.Telemetry(); tel != nil {
+				u, ok := tel.UsageDetail(transcript)
+				if !ok {
+					return Usage{}, false
+				}
+				if u.Harness == "" {
+					u.Harness = a.Name()
+				}
+				return u, true
 			}
-			if u.Harness == "" {
-				u.Harness = a.Name()
-			}
-			return u, true
 		}
 		uw, ok := cur.(adapterUnwrapper)
 		if !ok {
@@ -224,35 +217,5 @@ func ReadUsage(a Adapter, transcript string) (Usage, bool) {
 		}
 		cur = uw.Unwrap()
 	}
-
-	cur = a
-	for range maxUnwrapDepth {
-		if cur == nil {
-			return Usage{}, false
-		}
-		if tel, ok := cur.(Telemetry); ok {
-			n, ok := tel.Usage(transcript)
-			if !ok {
-				return Usage{}, false
-			}
-			return Usage{
-				TotalTokens:   int64(n),
-				UnpricedTurns: boolToInt64(n > 0),
-				Harness:       a.Name(),
-			}, true
-		}
-		uw, ok := cur.(adapterUnwrapper)
-		if !ok {
-			return Usage{}, false
-		}
-		cur = uw.Unwrap()
-	}
 	return Usage{}, false
-}
-
-func boolToInt64(b bool) int64 {
-	if b {
-		return 1
-	}
-	return 0
 }

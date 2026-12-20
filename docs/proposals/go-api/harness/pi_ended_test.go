@@ -89,7 +89,7 @@ func TestPiEndReader(t *testing.T) {
 }
 
 func TestPiEndedOnlyAtOnce(t *testing.T) {
-	p := For("pi")
+	tr := For("pi").Transcripts()
 	for _, c := range []struct {
 		file string
 		want bool
@@ -103,54 +103,53 @@ func TestPiEndedOnlyAtOnce(t *testing.T) {
 		{"pi-deferred.jsonl", false},
 		{"missing.jsonl", false},
 	} {
-		if got := p.Ended(filepath.Join("testdata", "ended", c.file)); got != c.want {
+		if got := tr.EndVerdict(filepath.Join("testdata", "ended", c.file)) == EndYes; got != c.want {
 			t.Errorf("Ended(%s) = %v, want %v", c.file, got, c.want)
 		}
 	}
-	se, ok := p.(SettlingEnd)
-	if !ok {
-		t.Fatal("pi must implement SettlingEnd")
-	}
-	if v := se.EndVerdict(filepath.Join("testdata", "ended", "pi-final-error.jsonl")); v != EndIfSettled {
+	if v := tr.EndVerdict(filepath.Join("testdata", "ended", "pi-final-error.jsonl")); v != EndIfSettled {
 		t.Errorf("EndVerdict of a file = %d, want EndIfSettled", v)
 	}
-	if v := se.EndVerdict(filepath.Join("testdata", "ended", "missing.jsonl")); v != EndNo {
+	if v := tr.EndVerdict(filepath.Join("testdata", "ended", "missing.jsonl")); v != EndNo {
 		t.Errorf("EndVerdict of a missing file = %d, want EndNo", v)
 	}
-	for _, name := range []string{"claude", "codex", "generic"} {
-		if _, ok := For(name).(SettlingEnd); ok {
-			t.Errorf("%s must not implement SettlingEnd", name)
+	for _, name := range []string{"claude", "codex"} {
+		if v := For(name).Transcripts().EndVerdict(filepath.Join("testdata", "ended", "missing.jsonl")); v == EndIfSettled {
+			t.Errorf("%s must not return EndIfSettled", name)
 		}
+	}
+	if For("generic").Transcripts() != nil {
+		t.Error("generic must not supply a TranscriptReader")
 	}
 }
 
 func TestPiTailNamesTheFinalStop(t *testing.T) {
-	p := For("pi")
-	_, msg := p.(Telemetry).Tail(filepath.Join("testdata", "ended", "pi-final-error.jsonl"))
+	tel := For("pi").Transcripts().Telemetry()
+	_, msg := tel.Tail(filepath.Join("testdata", "ended", "pi-final-error.jsonl"))
 	if msg != "error: No API key found for openrouter." {
 		t.Errorf("final error: Tail msg = %q", msg)
 	}
 	// Only the first line of a multi-line errorMessage.
-	_, msg = p.(Telemetry).Tail(filepath.Join("testdata", "ended", "pi-retry-then-stop.jsonl"))
+	_, msg = tel.Tail(filepath.Join("testdata", "ended", "pi-retry-then-stop.jsonl"))
 	if msg != "done" {
 		t.Errorf("a later successful stop replaces the error: Tail msg = %q", msg)
 	}
 	dir := t.TempDir()
 	multi := filepath.Join(dir, "multi.jsonl")
 	os.WriteFile(multi, []byte(`{"type":"message","message":{"role":"assistant","stopReason":"error","errorMessage":"429 rate limited\nretry later","content":[]}}`+"\n"), 0o644)
-	if _, msg = p.(Telemetry).Tail(multi); msg != "error: 429 rate limited" {
+	if _, msg = tel.Tail(multi); msg != "error: 429 rate limited" {
 		t.Errorf("multi-line error: Tail msg = %q", msg)
 	}
 	length := filepath.Join(dir, "length.jsonl")
 	lines := endLines(t, "pi-length-recovery.jsonl")[:3]
 	os.WriteFile(length, []byte(string(lines[0])+"\n"+string(lines[1])+"\n"+string(lines[2])+"\n"), 0o644)
-	if _, msg = p.(Telemetry).Tail(length); msg != "length: output cut at the token limit" {
+	if _, msg = tel.Tail(length); msg != "length: output cut at the token limit" {
 		t.Errorf("length: Tail msg = %q", msg)
 	}
 }
 
 func TestPiTailClearsARecoveredStop(t *testing.T) {
-	p := For("pi")
+	tel := For("pi").Transcripts().Telemetry()
 	dir := t.TempDir()
 	const (
 		user   = `{"type":"message","id":"u1","message":{"role":"user","content":[{"type":"text","text":"go"}]}}`
@@ -174,7 +173,7 @@ func TestPiTailClearsARecoveredStop(t *testing.T) {
 		if err := os.WriteFile(path, []byte(strings.Join(c.lines, "\n")+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		tool, msg := p.(Telemetry).Tail(path)
+		tool, msg := tel.Tail(path)
 		if tool != c.wantTool || msg != c.want {
 			t.Errorf("%s: Tail = %q, %q; want %q, %q", c.name, tool, msg, c.wantTool, c.want)
 		}
@@ -292,7 +291,7 @@ func TestPiChildLiveRealScan(t *testing.T) {
 	}
 	pgid := cmd.Process.Pid
 	defer func() { syscall.Kill(-pgid, syscall.SIGKILL); cmd.Wait() }()
-	p := For("pi").(SettlingEnd)
+	p := For("pi").Transcripts()
 	if live, err := p.ChildLive(id); err != nil || !live {
 		t.Fatalf("running: ChildLive = %v, %v; want true, nil", live, err)
 	}

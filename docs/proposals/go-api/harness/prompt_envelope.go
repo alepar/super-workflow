@@ -10,7 +10,8 @@ func PromptEnvelopeFor(name string, env Env) PromptEnvelope {
 	if env == nil {
 		return e
 	}
-	bytes, lines := For(name).OutputLimit(env)
+	lim := For(name).Limits(env, "")
+	bytes, lines := lim.OutputBytes, lim.OutputLines
 	if bytes >= 8<<10 {
 		e.Bytes = 6 << 10
 	} else if bytes > 0 {

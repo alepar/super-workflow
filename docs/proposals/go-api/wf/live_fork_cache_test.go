@@ -216,17 +216,21 @@ func liveHarnessLoggedIn(name string, env []string) (bool, string) {
 	if hl == nil {
 		return false, "no headless adapter"
 	}
-	argv, okFn := hl.HeadlessLogin()
-	if len(argv) == 0 {
-		return false, "no login check"
+	defaultBin := hl.EnvSpec().DefaultBin
+	if defaultBin == "" {
+		return false, "no default executable"
 	}
-	bin, err := exec.LookPath(argv[0])
+	bin, err := exec.LookPath(defaultBin)
 	if err != nil {
-		return false, fmt.Sprintf("%s not on PATH", argv[0])
+		return false, fmt.Sprintf("%s not on PATH", defaultBin)
+	}
+	spec := hl.LoginCheck(bin)
+	if len(spec.Argv) == 0 || spec.LoggedIn == nil {
+		return false, "no login check"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, argv[1:]...)
+	cmd := exec.CommandContext(ctx, spec.Argv[0], spec.Argv[1:]...)
 	cmd.Env = env
 	out, runErr := cmd.CombinedOutput()
 	exitCode := 0
@@ -237,8 +241,8 @@ func liveHarnessLoggedIn(name string, env []string) (bool, string) {
 			exitCode = -1
 		}
 	}
-	if !okFn(out, exitCode) {
-		return false, fmt.Sprintf("%s exited %d: %s", strings.Join(argv, " "), exitCode, strings.TrimSpace(string(out)))
+	if !spec.LoggedIn(out, exitCode) {
+		return false, fmt.Sprintf("%s exited %d: %s", strings.Join(spec.Argv, " "), exitCode, strings.TrimSpace(string(out)))
 	}
 	return true, bin
 }

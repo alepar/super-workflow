@@ -22,6 +22,19 @@ func write(t *testing.T, path, content string) {
 	}
 }
 
+func adapterEnded(name, path string) bool {
+	tr := harness.For(name).Transcripts()
+	return tr != nil && tr.EndVerdict(path) == harness.EndYes
+}
+
+func adapterReadAny(name, path string, paths []string) (bool, bool) {
+	tr := harness.For(name).Transcripts()
+	if tr == nil {
+		return false, false
+	}
+	return tr.ReadAny(path, paths)
+}
+
 // Three children of one Claude session are each found by their own claim
 // token; the coordinator's transcript, which holds every token, is not a match.
 func TestClaudeResolvesThreeChildrenByToken(t *testing.T) {
@@ -34,7 +47,7 @@ func TestClaudeResolvesThreeChildrenByToken(t *testing.T) {
 	// another session's child with the same token text is out of scope
 	write(t, filepath.Join(root, "projects", "-repo", "sess-2", "subagents", "agent-zz.jsonl"), "tok-a")
 	wants := []harness.Want{{Token: "tok-a"}, {Token: "tok-b"}, {Token: "tok-c"}, {Token: "tok-unflushed"}}
-	got := harness.For("claude").Resolve(root, "sess-1", wants)
+	got := harness.For("claude").Transcripts().Resolve(root, "sess-1", wants)
 	if len(got) != 3 {
 		t.Fatalf("resolved %d children, want 3: %v", len(got), got)
 	}
@@ -53,7 +66,7 @@ func TestClaudeAmbiguousTokenResolvesNothing(t *testing.T) {
 	sub := filepath.Join(root, "projects", "-repo", "s", "subagents")
 	write(t, filepath.Join(sub, "agent-a.jsonl"), "tok")
 	write(t, filepath.Join(sub, "agent-b.jsonl"), "tok")
-	if got := harness.For("claude").Resolve(root, "s", []harness.Want{{Token: "tok"}}); len(got) != 0 {
+	if got := harness.For("claude").Transcripts().Resolve(root, "s", []harness.Want{{Token: "tok"}}); len(got) != 0 {
 		t.Fatalf("got %v", got)
 	}
 }
@@ -76,7 +89,7 @@ func TestCodexCallerAndRollout(t *testing.T) {
 	rollout := filepath.Join(root, "sessions", "2026", "11", "14", "rollout-2026-11-14T10-00-00-kid.jsonl")
 	write(t, rollout, "{}")
 	w := harness.Want{Token: "t", Agent: "kid"}
-	got := harness.For("codex").Resolve(root, "boss", []harness.Want{w})
+	got := harness.For("codex").Transcripts().Resolve(root, "boss", []harness.Want{w})
 	if got[w].Transcript != rollout || got[w].Agent != "kid" {
 		t.Fatalf("got %v", got)
 	}
@@ -131,7 +144,7 @@ func TestUsageFromTranscripts(t *testing.T) {
 {"type":"assistant","message":{"id":"m2","usage":{"input_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":6000,"output_tokens":7}}}
 not json
 `)
-	if n, ok := harness.For("claude").(harness.Telemetry).Usage(claude); !ok || n != 10+100+40+3+7 {
+	if n, ok := harness.For("claude").Transcripts().Telemetry().Usage(claude); !ok || n != 10+100+40+3+7 {
 		t.Errorf("claude usage = %d, %v; want 160, true", n, ok)
 	}
 	codex := filepath.Join(dir, "rollout-x.jsonl")
@@ -139,18 +152,18 @@ not json
 {"type":"event_msg","payload":{"type":"token_count","info":null}}
 {"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":3000,"cached_input_tokens":2500,"output_tokens":20,"reasoning_output_tokens":4}}}}
 `)
-	if n, ok := harness.For("codex").(harness.Telemetry).Usage(codex); !ok || n != 3000-2500+20 {
+	if n, ok := harness.For("codex").Transcripts().Telemetry().Usage(codex); !ok || n != 3000-2500+20 {
 		t.Errorf("codex usage = %d, %v; want 520, true", n, ok)
 	}
-	if _, ok := harness.For("codex").(harness.Telemetry).Usage(filepath.Join(dir, "missing.jsonl")); ok {
+	if _, ok := harness.For("codex").Transcripts().Telemetry().Usage(filepath.Join(dir, "missing.jsonl")); ok {
 		t.Error("a missing transcript has usage")
 	}
-	if _, ok := harness.For("nonesuch").(harness.Telemetry); ok {
-		t.Error("the generic harness reads telemetry")
+	if harness.For("nonesuch").Transcripts() != nil {
+		t.Error("the generic harness reads transcripts/telemetry")
 	}
 	empty := filepath.Join(dir, "empty.jsonl")
 	write(t, empty, `{"type":"user"}`+"\n")
-	if _, ok := harness.For("claude").(harness.Telemetry).Usage(empty); ok {
+	if _, ok := harness.For("claude").Transcripts().Telemetry().Usage(empty); ok {
 		t.Error("a transcript with no usage has usage")
 	}
 }
@@ -159,7 +172,7 @@ not json
 // known of a generic child.
 func TestChildrenDieWithCoordinator(t *testing.T) {
 	for name, want := range map[string]bool{"claude": true, "codex": true, "hermes": false, "nonesuch": false, "generic": false} {
-		if got := harness.For(name).ChildrenDieWithCoordinator(); got != want {
+		if got := harness.For(name).Coordinator().ChildrenDieWithCoordinator; got != want {
 			t.Errorf("%s: children die with coordinator = %v, want %v", name, got, want)
 		}
 	}
@@ -185,11 +198,11 @@ func TestEndedOnlyOnTheEndMarker(t *testing.T) {
 		{"codex", "codex-killed-mid-turn.jsonl", false},
 		{"nonesuch", "claude-handback.jsonl", false},
 	} {
-		if got := harness.For(c.harness).Ended(filepath.Join("testdata", "ended", c.file)); got != c.want {
+		if got := adapterEnded(c.harness, filepath.Join("testdata", "ended", c.file)); got != c.want {
 			t.Errorf("%s %s: ended = %v, want %v", c.harness, c.file, got, c.want)
 		}
 	}
-	if harness.For("claude").Ended(filepath.Join(t.TempDir(), "missing.jsonl")) {
+	if adapterEnded("claude", filepath.Join(t.TempDir(), "missing.jsonl")) {
 		t.Error("a missing transcript has ended")
 	}
 	// A turn that resumes after the end marker has not ended.
@@ -200,7 +213,7 @@ func TestEndedOnlyOnTheEndMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, resumed, string(raw)+`{"type":"event_msg","payload":{"type":"task_started"}}`+"\n")
-	if harness.For("codex").Ended(resumed) {
+	if adapterEnded("codex", resumed) {
 		t.Error("a Codex thread that started a new task after task_complete has ended")
 	}
 }
@@ -211,26 +224,26 @@ func TestEndedOnlyOnTheEndMarker(t *testing.T) {
 func TestCodexLimitFromConfig(t *testing.T) {
 	home, repo := t.TempDir(), t.TempDir()
 	env := envOf(map[string]string{"CODEX_HOME": home})
-	if n, _ := harness.For("codex").Limit(env, repo); n != 0 {
+	if n := harness.For("codex").Limits(env, repo).Concurrency; n != 0 {
 		t.Errorf("no config: limit %d, want 0 (unknown)", n)
 	}
 	write(t, filepath.Join(home, "config.toml"), "model = \"x\"\n\n[agents]\n# the cap\nmax_threads = 20\n")
-	if n, src := harness.For("codex").Limit(env, repo); n != 20 || !strings.Contains(src, filepath.Join(home, "config.toml")) {
-		t.Errorf("home config: limit %d from %q, want 20 from it", n, src)
+	if lim := harness.For("codex").Limits(env, repo); lim.Concurrency != 20 || !strings.Contains(lim.ConcurrencySource, filepath.Join(home, "config.toml")) {
+		t.Errorf("home config: limit %d from %q, want 20 from it", lim.Concurrency, lim.ConcurrencySource)
 	}
 	write(t, filepath.Join(repo, ".codex", "config.toml"), "[agents]\nmax_threads = 6 # repo cap\n[other]\nmax_threads = 99\n")
 	sub := filepath.Join(repo, "a", "b")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if n, src := harness.For("codex").Limit(env, sub); n != 6 || !strings.Contains(src, filepath.Join(repo, ".codex", "config.toml")) {
-		t.Errorf("repo config: limit %d from %q, want 6 from it", n, src)
+	if lim := harness.For("codex").Limits(env, sub); lim.Concurrency != 6 || !strings.Contains(lim.ConcurrencySource, filepath.Join(repo, ".codex", "config.toml")) {
+		t.Errorf("repo config: limit %d from %q, want 6 from it", lim.Concurrency, lim.ConcurrencySource)
 	}
 	write(t, filepath.Join(repo, ".codex", "config.toml"), "agents.max_threads = 4\n")
-	if n, _ := harness.For("codex").Limit(env, repo); n != 4 {
+	if n := harness.For("codex").Limits(env, repo).Concurrency; n != 4 {
 		t.Errorf("dotted key: limit %d, want 4", n)
 	}
-	if n, _ := harness.For("claude").Limit(env, repo); n != 0 {
+	if n := harness.For("claude").Limits(env, repo).Concurrency; n != 0 {
 		t.Errorf("claude limit %d, want 0", n)
 	}
 }
@@ -241,15 +254,15 @@ func TestCoordinatorTranscript(t *testing.T) {
 	cl := filepath.Join(root, "projects", "-repo", "sess.jsonl")
 	write(t, cl, "{}\n")
 	write(t, filepath.Join(root, "projects", "-repo", "sess", "subagents", "agent-a.jsonl"), "{}\n")
-	if got := harness.For("claude").(harness.Telemetry).CoordinatorTranscript(root, "sess"); got != cl {
+	if got := harness.For("claude").Transcripts().Telemetry().CoordinatorTranscript(root, "sess"); got != cl {
 		t.Errorf("claude coordinator transcript = %q, want %q", got, cl)
 	}
 	cx := filepath.Join(root, "sessions", "2026", "11", "14", "rollout-2026-11-14T20-00-00-thr.jsonl")
 	write(t, cx, "{}\n")
-	if got := harness.For("codex").(harness.Telemetry).CoordinatorTranscript(root, "thr"); got != cx {
+	if got := harness.For("codex").Transcripts().Telemetry().CoordinatorTranscript(root, "thr"); got != cx {
 		t.Errorf("codex coordinator transcript = %q, want %q", got, cx)
 	}
-	if got := harness.For("claude").(harness.Telemetry).CoordinatorTranscript(root, "other"); got != "" {
+	if got := harness.For("claude").Transcripts().Telemetry().CoordinatorTranscript(root, "other"); got != "" {
 		t.Errorf("an unknown session has transcript %q", got)
 	}
 }
@@ -269,12 +282,12 @@ func TestReadOfTheBody(t *testing.T) {
 		{"codex", "codex-exec-other.jsonl", false, true},
 		{"nonesuch", "claude-read-tool.jsonl", false, false},
 	} {
-		read, known := harness.For(c.harness).ReadAny(filepath.Join("testdata", "read", c.file), []string{"/elsewhere/prompt.md", body})
+		read, known := adapterReadAny(c.harness, filepath.Join("testdata", "read", c.file), []string{"/elsewhere/prompt.md", body})
 		if read != c.read || known != c.known {
 			t.Errorf("%s %s: read %v known %v, want %v %v", c.harness, c.file, read, known, c.read, c.known)
 		}
 	}
-	if read, known := harness.For("claude").ReadAny(filepath.Join(t.TempDir(), "missing.jsonl"), []string{body}); read || known {
+	if read, known := adapterReadAny("claude", filepath.Join(t.TempDir(), "missing.jsonl"), []string{body}); read || known {
 		t.Error("a missing transcript shows a read")
 	}
 	// A read relative to the body's directory names its unique directory
@@ -285,15 +298,15 @@ func TestReadOfTheBody(t *testing.T) {
 	write(t, rel, `{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"text(await tools.exec_command({cmd:\"sed -n 1,200p prompt.md\",workdir:\"/state/runs/r1/prompt/0123456789abcdef\"}));"}}`+"\n")
 	ctx := filepath.Join(dir, "ctx.jsonl")
 	write(t, ctx, `{"type":"turn_context","payload":{"cwd":"/state/runs/r1/prompt/0123456789abcdef"}}`+"\n"+`{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cat prompt.md\"}"}}`+"\n")
-	if read, known := harness.For("codex").ReadAny(ctx, []string{body}); !read || !known {
+	if read, known := adapterReadAny("codex", ctx, []string{body}); !read || !known {
 		t.Errorf("a Codex exec with no workdir runs in the turn's cwd: read %v known %v", read, known)
 	}
 	other := filepath.Join(dir, "other.jsonl")
 	write(t, other, `{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"text(await tools.exec_command({cmd:\"cat other-prompt.md\",workdir:\"/state/runs/r1/prompt/0123456789abcdef\"}));"}}`+"\n")
-	if read, _ := harness.For("codex").ReadAny(other, []string{body}); read {
+	if read, _ := adapterReadAny("codex", other, []string{body}); read {
 		t.Error("another file in the body's directory was taken for the body")
 	}
-	if read, known := harness.For("codex").ReadAny(rel, []string{body}); !read || !known {
+	if read, known := adapterReadAny("codex", rel, []string{body}); !read || !known {
 		t.Errorf("a read in the body's directory: read %v known %v, want both", read, known)
 	}
 	// cross-review: a relative read resolves against the record's own cwd
@@ -317,14 +330,14 @@ func TestReadOfTheBody(t *testing.T) {
 	} {
 		p := filepath.Join(dir, "cwd.jsonl")
 		write(t, p, c.line+"\n")
-		if read, known := harness.For(c.harness).ReadAny(p, []string{body}); read != c.read || !known {
+		if read, known := adapterReadAny(c.harness, p, []string{body}); read != c.read || !known {
 			t.Errorf("%s %s: read %v known %v, want read %v", c.harness, c.line, read, known, c.read)
 		}
 	}
 	bare := filepath.Join(dir, "bare.jsonl")
 	write(t, bare, `{"type":"user","message":{"content":"x"}}`+"\n")
 	for _, h := range []string{"claude", "codex"} {
-		if read, known := harness.For(h).ReadAny(bare, []string{body}); read || known {
+		if read, known := adapterReadAny(h, bare, []string{body}); read || known {
 			t.Errorf("%s: a transcript with no tool call: read %v known %v, want unknown", h, read, known)
 		}
 	}
@@ -345,6 +358,7 @@ func TestHermesAdapter(t *testing.T) {
 	write(t, logA, string(ended))
 	write(t, filepath.Join(root, "cache", "delegation", "live", "deleg_other", "task-0.log"), "goal: Run: super wf prompt --claim ffffffffffffffff, then do what it prints\n")
 	h := harness.For("hermes")
+	tr := h.Transcripts()
 	if h.Name() != "hermes" {
 		t.Fatalf("name %q", h.Name())
 	}
@@ -353,27 +367,27 @@ func TestHermesAdapter(t *testing.T) {
 		t.Fatalf("caller = %+v", c)
 	}
 	want := harness.Want{Token: "1111222233334444"}
-	got := h.Resolve(root, c.Session, []harness.Want{want, {Token: "0000000000000000"}})
+	got := tr.Resolve(root, c.Session, []harness.Want{want, {Token: "0000000000000000"}})
 	if len(got) != 1 || got[want].Agent != "deleg_fixture/task-0" || got[want].Transcript != logA {
 		t.Fatalf("resolve = %+v", got)
 	}
-	if !h.Ended(logA) || h.Ended(filepath.Join("testdata", "hermes", "task-midrun.log")) {
+	if tr.EndVerdict(logA) != harness.EndYes || tr.EndVerdict(filepath.Join("testdata", "hermes", "task-midrun.log")) == harness.EndYes {
 		t.Error("ended: want the final end line to end it, and a log without it not")
 	}
 	body := "/state/runs/sample/prompt/1111222233334444/prompt.md"
 	// Hermes previews a read_file by base name alone: prompt.md could be any
 	// unit's body, so it is unknown (context unverified), never a pass.
-	if read, known := h.ReadAny(logA, []string{body}); read || known {
+	if read, known := tr.ReadAny(logA, []string{body}); read || known {
 		t.Errorf("read_file(prompt.md): read %v known %v, want unknown", read, known)
 	}
 	full := filepath.Join(root, "full.log")
 	write(t, full, "01:00:28 tool     | -> terminal(cat "+body+")\n")
-	if read, known := h.ReadAny(full, []string{body}); !read || !known {
+	if read, known := tr.ReadAny(full, []string{body}); !read || !known {
 		t.Errorf("a tool line naming the full path: read %v known %v, want a read", read, known)
 	}
 	paged := filepath.Join(root, "paged.log")
 	write(t, paged, "01:00:30 tool     | -> read_file(prompt.md L1-200)\n01:00:31 tool     | -> read_file(prompt.md L201-400)\n")
-	if read, known := h.ReadAny(paged, []string{body}); read || known {
+	if read, known := tr.ReadAny(paged, []string{body}); read || known {
 		t.Errorf("a paged read_file of prompt.md: read %v known %v, want unknown like any base-name read", read, known)
 	}
 	// Cross-review: a claim token quoted outside the goal or kickoff line (a
@@ -382,13 +396,13 @@ func TestHermesAdapter(t *testing.T) {
 	other := t.TempDir()
 	write(t, filepath.Join(other, "cache", "delegation", "live", "deleg_b", "task-0.log"),
 		"goal: Run: super wf prompt --claim bbbbbbbbbbbbbbbb, then do what it prints\n01:00:28 result   | terminal ok: run: super wf prompt --claim 1111222233334444, then do what it prints\n")
-	if got := h.Resolve(other, "", []harness.Want{want}); len(got) != 0 {
+	if got := tr.Resolve(other, "", []harness.Want{want}); len(got) != 0 {
 		t.Errorf("a log quoting the token in a tool result resolved: %+v", got)
 	}
-	if read, known := h.ReadAny(logA, []string{"/x/other.md"}); read || !known {
+	if read, known := tr.ReadAny(logA, []string{"/x/other.md"}); read || !known {
 		t.Errorf("another file: read %v known %v, want unread and known", read, known)
 	}
-	if _, ok := h.(harness.Telemetry); ok || h.ChildrenDieWithCoordinator() {
+	if tr.Telemetry() != nil || h.Coordinator().ChildrenDieWithCoordinator {
 		t.Error("hermes reads no telemetry and does not claim its children die with the coordinator")
 	}
 	if !strings.Contains(h.SpawnLine(harness.Spawn{Brief: "run: x"}), "run: x") {
@@ -414,7 +428,7 @@ func TestToolLimits(t *testing.T) {
 		{"codex", none, 0},
 		{"nonesuch", none, 0},
 	} {
-		if got := harness.For(c.harness).ToolLimit(c.env); got != c.want {
+		if got := harness.For(c.harness).Limits(c.env, "").ToolTimeout; got != c.want {
 			t.Errorf("%s: tool limit %s, want %s", c.harness, got, c.want)
 		}
 	}
@@ -424,10 +438,10 @@ func TestToolLimits(t *testing.T) {
 // 400 characters: a result that is the start of this unit's body (at least
 // 200 characters of it) is a read; another body's, or a short one, is not.
 func TestHermesBaseNameReadIsVerifiedByItsResult(t *testing.T) {
-	h := harness.For("hermes")
+	tr := harness.For("hermes").Transcripts()
 	log := filepath.Join("testdata", "hermes", "task-basename-read.log")
 	body := filepath.Join("testdata", "hermes", "body", "prompt.md")
-	if read, known := h.ReadAny(log, []string{body}); !read || !known {
+	if read, known := tr.ReadAny(log, []string{body}); !read || !known {
 		t.Errorf("the base-name read of this body = (%v, %v), want a read", read, known)
 	}
 	raw, err := os.ReadFile(body)
@@ -439,7 +453,7 @@ func TestHermesBaseNameReadIsVerifiedByItsResult(t *testing.T) {
 	if err := os.WriteFile(other, []byte(strings.Replace(string(raw), "GCD", "Gcd", 1)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if read, known := h.ReadAny(log, []string{other}); read || known {
+	if read, known := tr.ReadAny(log, []string{other}); read || known {
 		t.Errorf("a base-name read of another body = (%v, %v), want unknown", read, known)
 	}
 	// A preview shorter than 200 characters proves nothing.
@@ -448,7 +462,7 @@ func TestHermesBaseNameReadIsVerifiedByItsResult(t *testing.T) {
 	_ = os.WriteFile(short, []byte("tiny body\n"), 0o644)
 	shortLog := filepath.Join(dir, "short.log")
 	_ = os.WriteFile(shortLog, []byte("10:07:00 tool     | -> read_file(prompt.md)\n10:07:00 result   | read_file ok 0.0s: {\"content\": \"1|tiny body\", \"total_lines\": 1}\n"), 0o644)
-	if read, known := h.ReadAny(shortLog, []string{short}); read || known {
+	if read, known := tr.ReadAny(shortLog, []string{short}); read || known {
 		t.Errorf("a short base-name read = (%v, %v), want unknown", read, known)
 	}
 }
@@ -488,13 +502,13 @@ func TestHermesCallerTellsChildFromCoordinator(t *testing.T) {
 // A failed Hermes child turn ends its log on "final | end status=failed".
 // A log that stops mid-reply is still open.
 func TestHermesFailedTurnEnds(t *testing.T) {
-	h := harness.For("hermes")
-	if !h.Ended(filepath.Join("testdata", "hermes", "task-failed-turn.log")) {
+	tr := harness.For("hermes").Transcripts()
+	if tr.EndVerdict(filepath.Join("testdata", "hermes", "task-failed-turn.log")) != harness.EndYes {
 		t.Error("a failed child turn's log has not ended")
 	}
 	p := filepath.Join(t.TempDir(), "mid.log")
 	_ = os.WriteFile(p, []byte("13:47:00 assistant| such? that? such?\n"), 0o644)
-	if h.Ended(p) {
+	if tr.EndVerdict(p) == harness.EndYes {
 		t.Error("a log mid-reply has ended")
 	}
 }
@@ -517,15 +531,15 @@ func TestOutputLimits(t *testing.T) {
 		for k, v := range c.env {
 			env[k] = v
 		}
-		if b, l := harness.For(c.harness).OutputLimit(envOf(env)); b != c.bytes || l != c.lines {
-			t.Errorf("%s: output limit %d bytes %d lines, want %d, %d", c.harness, b, l, c.bytes, c.lines)
+		if lim := harness.For(c.harness).Limits(envOf(env), ""); lim.OutputBytes != c.bytes || lim.OutputLines != c.lines {
+			t.Errorf("%s: output limit %d bytes %d lines, want %d, %d", c.harness, lim.OutputBytes, lim.OutputLines, c.bytes, c.lines)
 		}
 	}
 	// Claude Code's bashOutputMaxChars setting, clamped to 4000..128000.
 	for set, want := range map[string]int{`{"bashOutputMaxChars": 8000}`: 8000, `{"bashOutputMaxChars": 100}`: 4000, `{"bashOutputMaxChars": 900000}`: 128000, `{}`: 30000} {
 		dir := t.TempDir()
 		_ = os.WriteFile(filepath.Join(dir, "settings.json"), []byte(set), 0o644)
-		if b, _ := harness.For("claude").OutputLimit(envOf(map[string]string{"CLAUDE_CONFIG_DIR": dir})); b != want {
+		if b := harness.For("claude").Limits(envOf(map[string]string{"CLAUDE_CONFIG_DIR": dir}), "").OutputBytes; b != want {
 			t.Errorf("settings %s: %d, want %d", set, b, want)
 		}
 	}
@@ -541,12 +555,12 @@ func TestCodexHomeIsNotShadowedByAncestorHomeConfig(t *testing.T) {
 	write(t, filepath.Join(home, ".codex", "config.toml"), "[agents]\nmax_threads = 20\n")
 	write(t, filepath.Join(selected, "config.toml"), "[agents]\nmax_threads = 7\n")
 	env := envOf(map[string]string{"HOME": home, "CODEX_HOME": selected})
-	if n, src := harness.For("codex").Limit(env, repo); n != 7 || !strings.Contains(src, selected) {
-		t.Fatalf("run home shadowed: %d from %s", n, src)
+	if lim := harness.For("codex").Limits(env, repo); lim.Concurrency != 7 || !strings.Contains(lim.ConcurrencySource, selected) {
+		t.Fatalf("run home shadowed: %d from %s", lim.Concurrency, lim.ConcurrencySource)
 	}
 	write(t, filepath.Join(repo, ".codex", "config.toml"), "[agents]\nmax_threads = 3\n")
-	if n, src := harness.For("codex").Limit(env, repo); n != 3 || !strings.Contains(src, repo) {
-		t.Fatalf("project override: %d from %s", n, src)
+	if lim := harness.For("codex").Limits(env, repo); lim.Concurrency != 3 || !strings.Contains(lim.ConcurrencySource, repo) {
+		t.Fatalf("project override: %d from %s", lim.Concurrency, lim.ConcurrencySource)
 	}
 }
 
@@ -565,8 +579,8 @@ func TestCodexHomeBoundaryResolvesSymlinks(t *testing.T) {
 	write(t, filepath.Join(selected, "config.toml"), "[agents]\nmax_threads = 7\n")
 	for _, paths := range [][2]string{{alias, repo}, {home, filepath.Join(alias, "projects", "repo")}} {
 		env := envOf(map[string]string{"HOME": paths[0], "CODEX_HOME": selected})
-		if n, src := harness.For("codex").Limit(env, paths[1]); n != 7 || !strings.Contains(src, selected) {
-			t.Fatalf("aliased home shadowed: %d from %s", n, src)
+		if lim := harness.For("codex").Limits(env, paths[1]); lim.Concurrency != 7 || !strings.Contains(lim.ConcurrencySource, selected) {
+			t.Fatalf("aliased home shadowed: %d from %s", lim.Concurrency, lim.ConcurrencySource)
 		}
 	}
 }
@@ -588,11 +602,11 @@ func TestUsageDetailAcrossHarnessesAndR1R2(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 
-	// OpenCode, Hermes, and Generic must not implement UsageDetailer.
+	// OpenCode, Hermes, and Generic expose no Telemetry.
 	for _, name := range []string{"opencode", "hermes", "generic", "nonesuch"} {
 		a := harness.For(name)
-		if _, ok := a.(harness.UsageDetailer); ok {
-			t.Errorf("%s must not implement UsageDetailer", name)
+		if tr := a.Transcripts(); tr != nil && tr.Telemetry() != nil {
+			t.Errorf("%s must not expose Telemetry", name)
 		}
 		if u, ok := harness.ReadUsage(a, filepath.Join(dir, "any.jsonl")); ok || !u.IsZero() {
 			t.Errorf("ReadUsage(%s) = (%+v, %v), want (zero, false)", name, u, ok)
@@ -602,11 +616,12 @@ func TestUsageDetailAcrossHarnessesAndR1R2(t *testing.T) {
 	checkConsistent := func(t *testing.T, adapterName, path string, want harness.Usage, wantOK bool) {
 		t.Helper()
 		a := harness.For(adapterName)
-		ud, ok := a.(harness.UsageDetailer)
-		if !ok {
-			t.Fatalf("%s must implement UsageDetailer", adapterName)
+		tr := a.Transcripts()
+		if tr == nil || tr.Telemetry() == nil {
+			t.Fatalf("%s must implement Transcripts().Telemetry()", adapterName)
 		}
-		got, gotOK := ud.UsageDetail(path)
+		tel := tr.Telemetry()
+		got, gotOK := tel.UsageDetail(path)
 		if gotOK != wantOK {
 			t.Fatalf("%s UsageDetail ok = %v, want %v (got=%+v)", adapterName, gotOK, wantOK, got)
 		}
@@ -631,7 +646,7 @@ func TestUsageDetailAcrossHarnessesAndR1R2(t *testing.T) {
 				t.Fatalf("%s ReadUsage = %+v, want %+v", adapterName, viaRead, want)
 			}
 		}
-		telTokens, telOK := a.(harness.Telemetry).Usage(path)
+		telTokens, telOK := tel.Usage(path)
 		if telOK != wantOK || telTokens != int(want.TotalTokens) {
 			t.Fatalf("%s Telemetry.Usage = (%d, %v), want (%d, %v)", adapterName, telTokens, telOK, want.TotalTokens, wantOK)
 		}

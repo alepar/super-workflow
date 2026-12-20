@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
@@ -50,6 +51,9 @@ type HeadlessConfig struct {
 	// DisallowedTools are tool permission rules explicitly denied on the
 	// built-in launch where the harness supports it.
 	DisallowedTools []string `json:",omitempty"`
+	// MinMCPTools maps an MCP server name to the minimum number of tools that
+	// server must expose in the headless child's initialization event.
+	MinMCPTools map[string]int `json:",omitempty"`
 	// Sandbox overrides the headless child's sandbox policy where the
 	// harness supports it (e.g. read-only, workspace-write,
 	// danger-full-access, inherit).
@@ -129,6 +133,17 @@ func (cfg *HeadlessConfig) problem() error {
 			return fmt.Errorf("%w: --headless-disallow-tool: %s", ErrRejected, why)
 		}
 	}
+	for _, srv := range slices.Sorted(maps.Keys(cfg.MinMCPTools)) {
+		if err := form.CheckMCPServerName(srv); err != nil {
+			return fmt.Errorf("%w: --headless-min-mcp-tools: %v", ErrRejected, err)
+		}
+		if cfg.MinMCPTools[srv] <= 0 {
+			return fmt.Errorf("%w: --headless-min-mcp-tools: server %q count must be positive (got %d)", ErrRejected, srv, cfg.MinMCPTools[srv])
+		}
+	}
+	if cfg.NoMCP && cfg.MCPConfig == "" && len(cfg.MinMCPTools) > 0 {
+		return fmt.Errorf("%w: --headless-min-mcp-tools cannot be combined with --headless-no-mcp without --headless-mcp-config", ErrRejected)
+	}
 	for _, role := range slices.Sorted(maps.Keys(cfg.RoleTools)) {
 		if !validRoleSelector(role) {
 			return fmt.Errorf("%w: invalid headless role selector %q", ErrRejected, role)
@@ -142,7 +157,7 @@ func (cfg *HeadlessConfig) problem() error {
 			continue
 		}
 		norm := normalizeHarness(h)
-		if hl := harness.HeadlessFor(norm); hl != nil && hl.HeadlessHome() == "" {
+		if hl := harness.HeadlessFor(norm); hl != nil && hl.EnvSpec().LoginHomeVar == "" {
 			return fmt.Errorf("%w: harness %s has no login home environment variable (--family-home is not supported)", ErrRejected, norm)
 		}
 	}
@@ -215,6 +230,9 @@ func (cfg *HeadlessConfig) applySpawn(h string, base harness.HeadlessSpawn) harn
 	base.MCPConfig = cfg.MCPConfig
 	base.ExtraAllowedTools = cfg.ExtraAllowedTools
 	base.DisallowedTools = cfg.DisallowedTools
+	if len(cfg.MinMCPTools) > 0 {
+		base.MinMCPTools = maps.Clone(cfg.MinMCPTools)
+	}
 	base.Sandbox = cfg.Sandbox
 	base.Profile = cfg.Profile
 	return base
@@ -234,11 +252,11 @@ func (cfg *HeadlessConfig) applySpawnWithPolicy(h string, eff ToolPolicy, base h
 		base.ExtraAllowedTools = eff.AllowedTools
 	}
 	base.DisallowedTools = eff.DisallowedTools
+	if len(eff.MinMCPTools) > 0 {
+		base.MinMCPTools = maps.Clone(eff.MinMCPTools)
+	}
 	return base
 }
-
-// defaultOther is FamilyOther's resolution with no configuration.
-var defaultOther = map[string]string{"claude": "codex", "codex": "claude"}
 
 // headlessPlaceholders are the words a Cmd template may hold; spawn
 // replaces each with its value for the unit.
@@ -265,7 +283,7 @@ func resolveFamily(f Family, coord string, cfg *HeadlessConfig) (target string, 
 	case "":
 		return all, true
 	case FamilyOther:
-		other := defaultOther[coord]
+		other := harness.For(coord).Coordinator().DefaultPeerHarness
 		if cfg != nil {
 			if o, set := cfg.Other["other"]; set {
 				other = o

@@ -752,3 +752,635 @@ func TestOptionInjectionRefusedAcrossToolRulesMCPConfigAndModels(t *testing.T) {
 		})
 	}
 }
+
+func TestRequireMCPToolsLintInspectRenderHashAndMerging(t *testing.T) {
+	d1 := buildToolPolicyDef(
+		Model("sonnet"),
+		MCPConfig(".wf/mcp/team.json"),
+		RequireMCPTools("herdr", 2),
+		RequireMCPTools("playwright", 1),
+	)
+	d2 := buildToolPolicyDef(
+		RequireMCPTools("playwright", 1),
+		MCPConfig(".wf/mcp/team.json"),
+		RequireMCPTools("herdr", 2),
+		Model("sonnet"),
+	)
+	const wantDispatch = `model=sonnet mcp-config=".wf/mcp/team.json" min-mcp-tools=["herdr"=2,"playwright"=1]`
+	if got := Inspect(d1).States[0].Dispatch; got != wantDispatch {
+		t.Fatalf("Inspect Dispatch =\n  %s\nwant\n  %s", got, wantDispatch)
+	}
+	if !strings.Contains(d1.Render(), "dispatch: "+wantDispatch+"\n") {
+		t.Fatalf("Render missing min-mcp-tools:\n%s", d1.Render())
+	}
+	if d1.Hash() != d2.Hash() {
+		t.Fatalf("RequireMCPTools order changed Def.Hash(): %s != %s", d1.Hash(), d2.Hash())
+	}
+	if d1.Hash() == buildToolPolicyDef(Model("sonnet"), MCPConfig(".wf/mcp/team.json")).Hash() {
+		t.Fatal("RequireMCPTools did not affect Def.Hash()")
+	}
+	if ps := d1.Lint(); len(ps) != 0 {
+		t.Fatalf("valid RequireMCPTools linted: %v", ps)
+	}
+
+	// MinMCPTools is a health check, NOT a prompt-prefix modifier: prefixKeyFor ignores it.
+	tpWithMin := ToolPolicy{MCPConfig: "/abs/mcp.json", MinMCPTools: map[string]int{"herdr": 2}}
+	tpNoMin := ToolPolicy{MCPConfig: "/abs/mcp.json"}
+	for _, hName := range []string{"claude", "codex", "agy"} {
+		hl := harness.HeadlessFor(hName)
+		if tpWithMin.prefixKeyFor(hl) != tpNoMin.prefixKeyFor(hl) {
+			t.Errorf("%s prefixKeyFor changed on MinMCPTools: %q != %q", hName, tpWithMin.prefixKeyFor(hl), tpNoMin.prefixKeyFor(hl))
+		}
+	}
+
+	// Lint rejections under RuleDispatchHint.
+	bad := map[string][]DispatchOption{
+		"duplicate server":        {RequireMCPTools("herdr", 1), RequireMCPTools("herdr", 2)},
+		"empty server":            {RequireMCPTools("", 1)},
+		"whitespace server":       {RequireMCPTools("herdr mcp", 1)},
+		"option-shaped server":    {RequireMCPTools("--bad", 1)},
+		"zero minCount":           {RequireMCPTools("herdr", 0)},
+		"negative minCount":       {RequireMCPTools("herdr", -3)},
+		"NoMCP without MCPConfig": {NoMCP(), RequireMCPTools("herdr", 1)},
+	}
+	for name, opts := range bad {
+		t.Run("lint/"+name, func(t *testing.T) {
+			found := false
+			for _, p := range buildToolPolicyDef(opts...).Lint() {
+				if p.Rule == RuleDispatchHint {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("%s did not trigger RuleDispatchHint", name)
+			}
+		})
+	}
+	// NoMCP WITH MCPConfig + RequireMCPTools is valid (only MCPConfig servers load, and server must expose >= N tools).
+	if ps := buildToolPolicyDef(NoMCP(), MCPConfig(".wf/mcp/only.json"), RequireMCPTools("only", 1)).Lint(); len(ps) != 0 {
+		t.Fatalf("NoMCP + MCPConfig + RequireMCPTools should be valid, got: %v", ps)
+	}
+
+	// Rejected on Map.Dispatch and SpawnGraph.Dispatch.
+	type item struct{ ID string }
+	child := New("child-min")
+	childTyped := Typed[item, ssAnswer](child)
+	ca := NewAgent[ssAsk, ssAnswer](child)
+	ce := NewTerminal[ssDone](child, Success)
+	child.OnFailure(Blocked, ce)
+	cdone := ca.To(ce, "ok")
+	ca.Spec(PromptText("c"), Retry[ssAsk](Const(1), cdone))
+	ca.Then(cdone)
+
+	dm := New("map-min-bad")
+	endM := NewTerminal[ssDone](dm, Success)
+	m := NewMap[ssAsk](dm, FromValues(item{ID: "1"}), func(it item) string { return it.ID }, childTyped)
+	m.Join(AllOK(), m.To(endM, "ok"), m.To(endM, "partial"))
+	m.Dispatch(RequireMCPTools("herdr", 1))
+	hasMapProblem := false
+	for _, p := range dm.Lint() {
+		if p.Rule == RuleDispatchHint && strings.Contains(p.Msg, "min-mcp-tools") {
+			hasMapProblem = true
+		}
+	}
+	if !hasMapProblem {
+		t.Fatalf("Map.Dispatch(RequireMCPTools) did not trigger RuleDispatchHint: %v", dm.Lint())
+	}
+
+	// mergeToolPolicy precedence & NoMCP clearing.
+	base := ToolPolicy{
+		MCPConfig:   "/etc/base.json",
+		MinMCPTools: map[string]int{"alpha": 2, "beta": 1},
+	}
+	cleared := mergeToolPolicy(base, ToolPolicy{NoMCP: true})
+	if len(cleared.MinMCPTools) != 0 {
+		t.Fatalf("NoMCP without MCPConfig must clear inherited MinMCPTools, got %+v", cleared.MinMCPTools)
+	}
+	replaced := mergeToolPolicy(base, ToolPolicy{NoMCP: true, MCPConfig: "/etc/role.json", MinMCPTools: map[string]int{"alpha": 5, "gamma": 1}})
+	if replaced.MinMCPTools["alpha"] != 5 || replaced.MinMCPTools["beta"] != 1 || replaced.MinMCPTools["gamma"] != 1 {
+		t.Fatalf("NoMCP with MCPConfig merge = %+v", replaced.MinMCPTools)
+	}
+
+	// CLI flags validation and HeadlessConfig.orNil()/problem().
+	for _, badArgs := range [][]string{
+		{"run", "x", "--headless-min-mcp-tools", ""},
+		{"run", "x", "--headless-min-mcp-tools", "herdr"},
+		{"run", "x", "--headless-min-mcp-tools", "herdr=0"},
+		{"run", "x", "--headless-min-mcp-tools", "-bad=1"},
+		{"run", "x", "--headless-role-min-mcp-tools", "ui=herdr"},
+		{"run", "x", "--headless-role-min-mcp-tools", "ui=herdr=0"},
+		{"run", "x", "--headless-role-min-mcp-tools", "=herdr=1"},
+	} {
+		var out, errOut bytes.Buffer
+		if code := CLI(MainConfig{}, badArgs, &out, &errOut); code == 0 {
+			t.Errorf("CLI(%v) succeeded, want non-zero", badArgs)
+		}
+	}
+	if (HeadlessConfig{MinMCPTools: map[string]int{"herdr": 1}}).orNil() == nil {
+		t.Error("HeadlessConfig{MinMCPTools}.orNil() = nil, want non-nil")
+	}
+	if err := (&HeadlessConfig{NoMCP: true, MinMCPTools: map[string]int{"herdr": 1}}).problem(); !errors.Is(err, ErrRejected) {
+		t.Errorf("contradictory HeadlessConfig{NoMCP, MinMCPTools}.problem() = %v, want ErrRejected", err)
+	}
+}
+
+func TestCodexAndAgyNativeMCPAndDegradedCapabilities(t *testing.T) {
+	// 1. Codex end-to-end SpawnWith with fake `codex mcp list --json`, MCPConfig translation,
+	// MCP tool rules, MinMCPTools gated `required=true`, deduplicated DegradedHarnessCapability,
+	// and PR 1 EphemeralLeafForks / PersistLeafForks.
+	binDir := t.TempDir()
+	fakeCodex := filepath.Join(binDir, "codex")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.179.0'; exit 0; fi\n" +
+		"if [ \"$1\" = \"-p\" ] && [ \"$2\" = \"review\" ] && [ \"$3\" = \"mcp\" ] && [ \"$4\" = \"list\" ]; then\n" +
+		"  echo 'WARNING: proceeding, even though we could not update PATH'\n" +
+		"  echo '[{\"name\":\"alpha\",\"enabled\":true},{\"name\":\"beta\",\"enabled\":true},{\"name\":\"off\",\"enabled\":false}]'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ws := t.TempDir()
+	mcpDir := filepath.Join(ws, ".wf", "mcp")
+	if err := os.MkdirAll(mcpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mcpJSON := `{
+		"mcpServers": {
+			"gamma": {"command": "/usr/bin/gamma-mcp", "args": ["--port", "9000"]},
+			"legacy": {"type": "sse", "url": "https://legacy.example.com/sse"}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(mcpDir, "codex.json"), []byte(mcpJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	type item struct{ ID string }
+	child := New("codex-child")
+	childTyped := Typed[item, ssAnswer](child)
+	ca := NewAgent[ssAsk, ssAnswer](child)
+	ce := NewTerminal[ssDone](child, Success)
+	child.OnFailure(Blocked, ce)
+	child.OnFailure(Unavailable, ce)
+	cdone := ca.To(ce, "ok")
+	ca.Spec(PromptText("Inspect with gamma"), Retry[ssAsk](Const(1), cdone))
+	ca.Dispatch(
+		OnFamily(FamilyNamed("codex")),
+		ModelTier(TierStandard),
+		NoMCP(),
+		MCPConfig(".wf/mcp/codex.json"),
+		AllowedTools("mcp__gamma__query", "Bash(git status *)"),
+		DisallowedTools("mcp__gamma__mutate", "WebFetch"),
+		RequireMCPTools("gamma", 2),
+		RequireMCPTools("missing_srv", 1),
+	)
+	ca.Route(func(ssAnswer, Ctx) Edge[ssAsk] { return cdone }, cdone)
+
+	d := New("codex-map")
+	m := NewMap[ssAsk](d, FromValues(item{ID: "1"}, item{ID: "2"}), func(it item) string { return it.ID }, childTyped)
+	end := NewTerminal[ssDone](d, Success)
+	fail := NewTerminal[ssGaveUp](d, Stopped)
+	d.OnFailure(Blocked, fail)
+	d.OnFailure(Unavailable, fail)
+	m.Join(AllOK(), m.To(end, "ok"), m.To(fail, "partial"))
+
+	var argvs [][]string
+	proc := &seedOKProcess{onStart: func(argv []string, _ string) {
+		argvs = append(argvs, slices.Clone(argv))
+	}}
+	root := t.TempDir()
+	codexHome := t.TempDir()
+	e := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
+		Defs:      []*Def{d},
+		RunID:     "r-codex-mcp",
+		Workspace: ws,
+		Clock:     func() time.Time { return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC) },
+		StateRoot: root,
+		RunDir:    func(id RunID) string { return filepath.Join(root, "runs", string(id)) },
+		Harness:   "claude",
+		Headless: &HeadlessConfig{
+			Bins:    map[string]string{"codex": fakeCodex},
+			Homes:   map[string]string{"codex": codexHome},
+			Profile: "review",
+		},
+		HeadlessProcess: proc,
+	}).(*Engine)
+	runID, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := Coordinator{Harness: "claude", Session: "c1"}
+	env := []string{"PATH=" + binDir}
+	ins, err := e.HandOutAs(runID, 2, co)
+	if err != nil || len(ins) != 2 {
+		t.Fatalf("HandOutAs: %v %+v", err, ins)
+	}
+	for _, in := range ins {
+		if _, err := e.SpawnWith(runID, in.Claim, co, env, SpawnOptions{SingleShot: true}); err != nil {
+			t.Fatalf("SpawnWith(%s): %v", in.Name, err)
+		}
+	}
+	if len(argvs) != 2 {
+		t.Fatalf("started %d launches, want 2", len(argvs))
+	}
+	joined := strings.Join(argvs[0], " ")
+	for _, want := range []string{
+		"-p review",
+		"mcp_servers.alpha.enabled=false",
+		"mcp_servers.beta.enabled=false",
+		`mcp_servers.gamma={enabled = true, command = "/usr/bin/gamma-mcp", args = ["--port", "9000"]}`,
+		`mcp_servers.gamma.enabled_tools=["query"]`,
+		`mcp_servers.gamma.disabled_tools=["mutate"]`,
+		"mcp_servers.gamma.required=true",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("codex argv missing %q:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "mcp_servers.missing_srv.required=true") {
+		t.Errorf("codex argv must not set required=true on unconfigured server missing_srv:\n%s", joined)
+	}
+	if strings.Contains(joined, "mcp_servers.off.enabled=false") {
+		t.Errorf("codex argv need not disable already-disabled server off:\n%s", joined)
+	}
+
+	// Verify DegradedHarnessCapability warnings were journaled AND deduplicated across the 2 sibling units!
+	rs, err := e.Status(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capCauses := map[string]int{}
+	for _, dg := range rs.Degraded {
+		if dg.Kind == DegradedHarnessCapability {
+			capCauses[dg.Cause]++
+		}
+	}
+	if len(capCauses) == 0 {
+		t.Fatalf("expected DegradedHarnessCapability warnings, got %+v", rs.Degraded)
+	}
+	for cause, count := range capCauses {
+		if count != 1 {
+			t.Errorf("DegradedHarnessCapability %q emitted %d times across 2 identical siblings, want 1 (deduplicated)", cause, count)
+		}
+	}
+	wantSubstrings := []string{
+		"Bash(git status *)",
+		"WebFetch",
+		"legacy",
+		"gamma",
+		"missing_srv",
+	}
+	for _, sub := range wantSubstrings {
+		matched := false
+		for cause := range capCauses {
+			if strings.Contains(cause, sub) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Errorf("DegradedHarnessCapability causes missing mention of %q: %v", sub, capCauses)
+		}
+	}
+
+	// 2. Agy with unsupported MCP/Profile/RequireMCPTools/Network warns via DegradedHarnessCapability
+	// while natively applying AllowedTools and SandboxReadOnly in --settings/--sandbox, and continues cleanly.
+	agyDef := buildToolPolicyDef(
+		OnFamily(FamilyNamed("agy")),
+		Model("gemini-4-carbon-high"),
+		NoMCP(),
+		MCPConfig(".wf/mcp/codex.json"),
+		AllowedTools("WebSearch"),
+		RequireMCPTools("gamma", 1),
+		Network(),
+	)
+	var agyArgv []string
+	agyProc := &seedOKProcess{onStart: func(argv []string, _ string) { agyArgv = slices.Clone(argv) }}
+	agyRoot := t.TempDir()
+	eAgy := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
+		Defs:      []*Def{agyDef},
+		RunID:     "r-agy-cap",
+		Workspace: ws,
+		Clock:     func() time.Time { return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC) },
+		StateRoot: agyRoot,
+		RunDir:    func(id RunID) string { return filepath.Join(agyRoot, "runs", string(id)) },
+		Harness:   "claude",
+		Headless: &HeadlessConfig{
+			Sandbox: harness.SandboxReadOnly,
+			Profile: "p1",
+		},
+		HeadlessProcess: agyProc,
+	}).(*Engine)
+	agyRun, err := eAgy.Run(agyDef, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agyIns, err := eAgy.HandOutAs(agyRun, 1, co)
+	if err != nil || len(agyIns) != 1 {
+		t.Fatalf("agy HandOutAs: %v %+v", err, agyIns)
+	}
+	if _, err := eAgy.SpawnWith(agyRun, agyIns[0].Claim, co, []string{"PATH=" + t.TempDir()}, SpawnOptions{SingleShot: true}); err != nil {
+		t.Fatalf("agy SpawnWith should warn and succeed, got err: %v", err)
+	}
+	if len(agyArgv) == 0 || !strings.Contains(strings.Join(agyArgv, " "), "WebSearch") {
+		t.Fatalf("agy argv missing native AllowedTools WebSearch: %v", agyArgv)
+	}
+	if _, err := eAgy.Done(agyRun, agyIns[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+		t.Fatalf("agy Done: %v", err)
+	}
+	agyStatus, err := eAgy.Status(agyRun)
+	if err != nil || agyStatus.Outcome != Success {
+		t.Fatalf("agy run status = %+v, err=%v", agyStatus, err)
+	}
+	agyCapCount := 0
+	for _, dg := range agyStatus.Degraded {
+		if dg.Kind == DegradedHarnessCapability {
+			agyCapCount++
+		}
+	}
+	if agyCapCount != 5 {
+		t.Fatalf("expected 5 DegradedHarnessCapability entries on agy (no-mcp, mcp-config, min-mcp-tools, profile, capability-hints), got %d: %+v", agyCapCount, agyStatus.Degraded)
+	}
+}
+
+func TestCodexMCPConfigDisabledAndJournalCredentialRedaction(t *testing.T) {
+	harness.ResetCodexMCPListCache()
+	t.Cleanup(harness.ResetCodexMCPListCache)
+
+	binDir := t.TempDir()
+	fakeCodex := filepath.Join(binDir, "codex")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.179.0'; exit 0; fi\n" +
+		"if [ \"$1\" = \"mcp\" ] && [ \"$2\" = \"list\" ]; then\n" +
+		"  echo '[{\"name\":\"existing\",\"enabled\":true},{\"name\":\"untouched\",\"enabled\":true}]'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"if [ \"$1\" = \"exec\" ] && [ \"$2\" = \"fork\" ] && [ \"$3\" = \"--help\" ]; then exit 0; fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		envSentinel    = "test_sentinel_env_value"
+		headerSentinel = "test_sentinel_header_value"
+		argSentinel    = "test_sentinel_arg_value"
+		urlSentinel    = "test_sentinel_url_value"
+	)
+
+	ws := t.TempDir()
+	mcpDir := filepath.Join(ws, ".wf", "mcp")
+	if err := os.MkdirAll(mcpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mcpJSON := `{
+		"mcpServers": {
+			"existing": {"disabled": true},
+			"stdio": {
+				"command": "/usr/bin/mcp-stdio",
+				"args": ["--api-key=` + argSentinel + `"],
+				"env": {"API_TOKEN": "` + envSentinel + `"}
+			},
+			"remote": {
+				"url": "https://user:` + urlSentinel + `@example.invalid/mcp",
+				"headers": {"Authorization": "Bearer ` + headerSentinel + `"}
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(mcpDir, "creds.json"), []byte(mcpJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a workflow with a parent Codex state and two cross-model forked Codex children
+	// so BOTH SeedShared (HeadlessSeedData.Argv) AND SpawnWith (HeadlessStartedData.Argv) run!
+	type nodeIn struct{ K string }
+	tmpl := New("codex-fork-worker")
+	Typed[nodeIn, ssAnswer](tmpl)
+	ta := NewAgent[ssAsk, ssAnswer](tmpl)
+	te := NewTerminal[ssDone](tmpl, Success)
+	tmpl.OnFailure(Blocked, te)
+	tmpl.OnFailure(Unavailable, te)
+	tdone := ta.To(te, "ok")
+	ta.Spec(PromptText("Child task"), Retry[ssAsk](Const(1), tdone))
+	ta.Dispatch(
+		OnFamily(FamilyNamed("codex")),
+		Model("gpt-6.2-mini"),
+		Effort("low"),
+		MCPConfig(".wf/mcp/creds.json"),
+		AllowedTools("mcp__stdio__ping"),
+		RequireMCPTools("stdio", 1),
+	)
+	ta.Route(func(ssAnswer, Ctx) Edge[ssAsk] { return tdone }, tdone)
+
+	type parentStep struct{}
+	d := New("codex-mcp-redaction")
+	parent := NewAgent[parentStep, ssAnswer](d)
+	end := NewTerminal[ssDone](d, Success)
+	fail := NewTerminal[ssGaveUp](d, Stopped)
+	d.OnFailure(Blocked, fail)
+	d.OnFailure(Unavailable, fail)
+	sg := NewSpawnGraph[ssAsk](d, func(Ctx) (GraphSpec, error) {
+		return GraphSpec{
+			Nodes: []NodeSpec{
+				{ID: "c1", Template: "w", Input: nodeIn{K: "1"}},
+				{ID: "c2", Template: "w", Input: nodeIn{K: "2"}},
+			},
+		}, nil
+	}).Template("w", tmpl).Bounds(GraphBounds{MaxNodes: 4, MaxDepth: 2})
+	sg.Dispatch(ForkFrom(parent))
+	toSG := parent.To(sg, "fan")
+	parent.Spec(PromptText("Parent task"), Retry[parentStep](Const(1), toSG))
+	parent.Dispatch(
+		OnFamily(FamilyNamed("codex")),
+		Model("gpt-6.2-astra"),
+		Effort("high"),
+		MCPConfig(".wf/mcp/creds.json"),
+		AllowedTools("mcp__stdio__ping"),
+		RequireMCPTools("stdio", 1),
+	)
+	parent.Route(func(ssAnswer, Ctx) Edge[parentStep] { return toSG }, toSG)
+	sg.Join(AllOK(), sg.To(end, "ok"), sg.To(fail, "partial"))
+
+	codexHome := t.TempDir()
+	parentThreadID := "019b0000-0000-7000-8000-000000000099"
+	seedThreadID := "019b0000-0000-7000-8000-0000000000aa"
+	sessionsDir := filepath.Join(codexHome, "sessions", "2026", "12", "20")
+	if err := os.MkdirAll(sessionsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tid := range []string{parentThreadID, seedThreadID} {
+		rollout := filepath.Join(sessionsDir, "rollout-2026-12-20T00-00-00-"+tid+".jsonl")
+		if err := os.WriteFile(rollout, []byte(`{"type":"session_meta","payload":{"id":"`+tid+`"}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var launchedArgvs [][]string
+	var launchedEnvs [][]string
+	proc := &seedOKProcess{
+		onStartEnv: func(argv, env []string, _ string) {
+			launchedArgvs = append(launchedArgvs, slices.Clone(argv))
+			launchedEnvs = append(launchedEnvs, slices.Clone(env))
+		},
+		onStartStatus: func(argv []string, stdout, status string) {
+			if slices.Contains(argv, "fork") {
+				_ = os.WriteFile(stdout, []byte(
+					`{"type":"thread.started","thread_id":"`+seedThreadID+`"}`+"\n"+
+						`{"type":"item.completed","item":{"type":"agent_message","text":"READY"}}`+"\n"+
+						`{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}`+"\n",
+				), 0o600)
+			} else {
+				_ = os.WriteFile(stdout, []byte(
+					`{"type":"thread.started","thread_id":"`+parentThreadID+`"}`+"\n"+
+						`{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}`+"\n",
+				), 0o600)
+			}
+			_ = os.WriteFile(status, []byte(`{"exited":true,"code":0}`), 0o600)
+		},
+	}
+
+	stateRoot := t.TempDir()
+	e := NewEngine(rootedFileJournal(stateRoot, ws), NewAdapters(), EngineOptions{
+		Defs:      []*Def{d},
+		RunID:     "r-codex-redact",
+		Workspace: ws,
+		Clock:     func() time.Time { return time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC) },
+		StateRoot: stateRoot,
+		RunDir:    func(id RunID) string { return filepath.Join(stateRoot, "runs", string(id)) },
+		Harness:   "claude",
+		Headless: &HeadlessConfig{
+			Bins:  map[string]string{"codex": fakeCodex},
+			Homes: map[string]string{"codex": codexHome},
+		},
+		HeadlessProcess: proc,
+	}).(*Engine)
+
+	runID, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := Coordinator{Harness: "claude", Session: "c1"}
+	baseEnv := []string{"PATH=" + binDir, "API_TOKEN=stale_parent_token"}
+
+	// 1. Run parent unit via SpawnWith.
+	pIns, err := e.HandOutAs(runID, 1, co)
+	if err != nil || len(pIns) != 1 {
+		t.Fatalf("parent HandOutAs: %v %+v", err, pIns)
+	}
+	if _, err := e.SpawnWith(runID, pIns[0].Claim, co, baseEnv, SpawnOptions{SingleShot: true}); err != nil {
+		t.Fatalf("parent SpawnWith: %v", err)
+	}
+	if _, err := e.Done(runID, pIns[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+		t.Fatalf("parent Done: %v", err)
+	}
+
+	// 2. Hand out the 2 cross-model forked children, run SeedShared (bridge seed!), then SpawnWith.
+	cIns, err := e.HandOutAs(runID, 2, co)
+	if err != nil || len(cIns) != 2 {
+		t.Fatalf("children HandOutAs: %v %+v", err, cIns)
+	}
+	claims := []string{cIns[0].Claim, cIns[1].Claim}
+	seeds, err := e.SeedShared(runID, claims, 2, co, baseEnv)
+	if err != nil || len(seeds) != 1 {
+		t.Fatalf("SeedShared = (%v, %v), want 1 bridge seed", seeds, err)
+	}
+	for _, in := range cIns {
+		if _, err := e.SpawnWith(runID, in.Claim, co, baseEnv, SpawnOptions{SingleShot: true, Seeds: seeds}); err != nil {
+			t.Fatalf("child SpawnWith(%s): %v", in.Name, err)
+		}
+	}
+
+	// Verify every actual launch (parent, bridge seed, 2 forked children):
+	// - disabled configured server "existing" via -c mcp_servers.existing.enabled=false
+	// - never placed envSentinel or headerSentinel into launch argv
+	// - passed API_TOKEN=<envSentinel> (replacing stale_parent_token!) and WF_MCP_HDR_REMOTE_0=Bearer <headerSentinel> in launch env.
+	if len(launchedArgvs) != 4 {
+		t.Fatalf("expected 4 launches (parent + seed + 2 children), got %d", len(launchedArgvs))
+	}
+	for i := range launchedArgvs {
+		jArgv := strings.Join(launchedArgvs[i], " ")
+		if !strings.Contains(jArgv, "-c mcp_servers.existing.enabled=false") {
+			t.Errorf("launch %d did not disable configured server existing:\n%s", i, jArgv)
+		}
+		if strings.Contains(jArgv, envSentinel) || strings.Contains(jArgv, headerSentinel) {
+			t.Errorf("launch %d argv leaked env/header sentinel:\n%s", i, jArgv)
+		}
+		if !slices.Contains(launchedEnvs[i], "API_TOKEN="+envSentinel) {
+			t.Errorf("launch %d env missing API_TOKEN=%s: %v", i, envSentinel, launchedEnvs[i])
+		}
+		if slices.Contains(launchedEnvs[i], "API_TOKEN=stale_parent_token") {
+			t.Errorf("launch %d env retained stale duplicate API_TOKEN: %v", i, launchedEnvs[i])
+		}
+		if !slices.Contains(launchedEnvs[i], "WF_MCP_HDR_REMOTE_0=Bearer "+headerSentinel) {
+			t.Errorf("launch %d env missing WF_MCP_HDR_REMOTE_0: %v", i, launchedEnvs[i])
+		}
+	}
+
+	// Verify durable journal records (both HeadlessStartedData and HeadlessSeedData)
+	// contain ZERO sentinel values (including argSentinel and urlSentinel!) while
+	// preserving safe policy flags (enabled=false, required=true, enabled_tools).
+	recs, err := ReadJournal(stateRoot, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawStarted, sawSeeded := 0, 0
+	for _, rec := range recs {
+		rawBytes, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawStr := string(rawBytes)
+		for _, secret := range []string{envSentinel, headerSentinel, argSentinel, urlSentinel} {
+			if strings.Contains(rawStr, secret) {
+				t.Fatalf("journal record seq=%d kind=%s leaked secret %q:\n%s", rec.Seq, rec.Kind, secret, rawStr)
+			}
+		}
+		switch rec.Kind {
+		case JournalHeadlessStarted:
+			var d HeadlessStartedData
+			if err := json.Unmarshal(rec.Data, &d); err != nil {
+				t.Fatal(err)
+			}
+			if d.Pid == 0 {
+				continue // pre-start reservation record carries no Argv
+			}
+			sawStarted++
+			j := strings.Join(d.Argv, " ")
+			for _, want := range []string{
+				"mcp_servers.existing.enabled=false",
+				"mcp_servers.stdio={<redacted>}",
+				"mcp_servers.remote={<redacted>}",
+				`mcp_servers.stdio.enabled_tools=["ping"]`,
+				"mcp_servers.stdio.required=true",
+			} {
+				if !strings.Contains(j, want) {
+					t.Errorf("HeadlessStartedData.Argv missing %q:\n%s", want, j)
+				}
+			}
+		case JournalHeadlessSeeded:
+			var d HeadlessSeedData
+			if err := json.Unmarshal(rec.Data, &d); err != nil {
+				t.Fatal(err)
+			}
+			if d.Reserved {
+				sawSeeded++
+				j := strings.Join(d.Argv, " ")
+				for _, want := range []string{
+					"mcp_servers.existing.enabled=false",
+					"mcp_servers.stdio={<redacted>}",
+					"mcp_servers.remote={<redacted>}",
+					"mcp_servers.stdio.required=true",
+				} {
+					if !strings.Contains(j, want) {
+						t.Errorf("HeadlessSeedData.Argv missing %q:\n%s", want, j)
+					}
+				}
+			}
+		}
+	}
+	if sawStarted != 3 || sawSeeded != 1 {
+		t.Fatalf("journaled HeadlessStarted=%d (want 3), reserved HeadlessSeeded=%d (want 1)", sawStarted, sawSeeded)
+	}
+}

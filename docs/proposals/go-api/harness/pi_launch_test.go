@@ -207,7 +207,7 @@ func TestPiLaunchMatchesTheRecordedErrLog(t *testing.T) {
 	}
 	resolve := func(root, errLog string) bool {
 		w := Want{Token: piToken, After: handOut, ErrLog: errLog}
-		_, ok := a.Resolve(root, coord, []Want{w})[w]
+		_, ok := a.Transcripts().Resolve(root, coord, []Want{w})[w]
 		return ok
 	}
 
@@ -232,16 +232,16 @@ func TestPiLaunchMatchesTheRecordedErrLog(t *testing.T) {
 }
 
 func TestPiStartLogNamesThePath(t *testing.T) {
-	s, ok := For("pi").(StartLog)
-	if !ok {
-		t.Fatal("pi implements StartLog")
+	startLog := For("pi").Coordinator().StartLog
+	if startLog == nil {
+		t.Fatal("pi supplies Coordinator().StartLog")
 	}
-	if got := s.StartLog("/s/child-logs/run-1/wf-k.stderr"); !strings.Contains(got, "/s/child-logs/run-1/wf-k.stderr") || !strings.Contains(got, "did not start") {
+	if got := startLog("/s/child-logs/run-1/wf-k.stderr"); !strings.Contains(got, "/s/child-logs/run-1/wf-k.stderr") || !strings.Contains(got, "did not start") {
 		t.Fatalf("StartLog = %q", got)
 	}
 	for _, h := range []string{"claude", "codex", "generic"} {
-		if _, ok := For(h).(StartLog); ok {
-			t.Errorf("%s must not implement StartLog", h)
+		if For(h).Coordinator().StartLog != nil {
+			t.Errorf("%s must not set Coordinator().StartLog", h)
 		}
 	}
 }

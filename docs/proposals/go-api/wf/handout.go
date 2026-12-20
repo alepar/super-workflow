@@ -754,7 +754,7 @@ func (c *cycle) spawnLine(claim string) string {
 // (its harness's subagents). A headless child is its own process session
 // and outlives a replaced coordinator.
 func childDiesWithCoordinator(u *unit) bool {
-	return u.ChildHarness == "" && harness.For(u.Claim.Harness).ChildrenDieWithCoordinator()
+	return u.ChildHarness == "" && harness.For(u.Claim.Harness).Coordinator().ChildrenDieWithCoordinator
 }
 
 // coordinatorAdapter is the adapter of the coordinator being handed to.
@@ -783,11 +783,10 @@ func lastErrLog(in *instance) string {
 	return ""
 }
 
-// briefChecker is the coordinator's adapter as a BriefChecker, or nil when
-// its harness has none. It is the one place the assertion is made.
-func (c *cycle) briefChecker() harness.BriefChecker {
-	bc, _ := harness.For(normalizeHarness(c.caller.Harness)).(harness.BriefChecker)
-	return bc
+// briefChecker returns the coordinator harness's CheckBrief function, or nil
+// when its harness has none.
+func (c *cycle) briefChecker() func(string) error {
+	return harness.For(normalizeHarness(c.caller.Harness)).Coordinator().CheckBrief
 }
 
 // briefProblem is why the coordinator's harness cannot launch brief, or "".
@@ -798,7 +797,7 @@ func (c *cycle) briefProblem(brief, claim string) string {
 	if bc == nil {
 		return ""
 	}
-	err := bc.CheckBrief(brief)
+	err := bc(brief)
 	if err == nil {
 		return ""
 	}
@@ -946,7 +945,8 @@ func (c *cycle) useFileSubmission(in *instance, u *unit, claim string) bool {
 	if u == nil || u.ChildHarness == "" {
 		return false
 	}
-	if !harness.HeadlessProfileFor(u.ChildHarness).NoReadOnlyHeredoc {
+	hl := harness.HeadlessFor(u.ChildHarness)
+	if hl == nil || !hl.PromptDelivery().NoReadOnlyHeredoc {
 		return false
 	}
 	return !c.dispatchForOffer(in, u, claim).Writable
@@ -1504,9 +1504,9 @@ func (c *cycle) unitsThatFit(order []*instance, others []Instruction, co Coordin
 		lines += strings.Count(in.Prompt, "\n") + 6
 	}
 	a := harness.For(normalizeHarness(co.Harness))
-	if n, ok := a.(harness.SpawnNote); ok {
+	if note := a.Coordinator().SpawnNote; note != "" {
 		// Printed once under the offer's header (RenderNext).
-		bytes += len(n.SpawnNote()) + 1
+		bytes += len(note) + 1
 		lines++
 	}
 	over := func(bytes, lines int) bool {

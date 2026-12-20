@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -55,8 +57,199 @@ type headlessStatus struct {
 	// processes may still run, while the supervisor stops them.
 	Quiet bool `json:",omitempty"`
 	// MCPFailed records MCP servers that failed initialization in the child's
-	// byte-0 init event when --check-mcp-harness is enabled.
+	// byte-0 init event when init health checking is enabled.
 	MCPFailed []harness.HeadlessMCPServer `json:",omitempty"`
+	// MCPToolViolations records per-server minimum MCP tool count violations
+	// observed in the child's byte-0 init event.
+	MCPToolViolations []harness.MCPToolCountViolation `json:",omitempty"`
+	// MCPParityMismatch records any discrepancy between a forked or resumed
+	// child's byte-0 init event and its expected parent/prior InitSnapshot.
+	MCPParityMismatch *harness.ForkMCPParityDiff `json:",omitempty"`
+}
+
+// supervisorInitPolicy is written beside a child's status file
+// (<status>.init-policy.json) and passed to HeadlessSupervisorVerb via
+// --init-policy whenever byte-0 MCP or tool parity checks apply.
+type supervisorInitPolicy struct {
+	Harness      string                `json:"harness"`
+	CheckFailed  bool                  `json:"checkFailed,omitempty"`
+	MinMCPTools  map[string]int        `json:"minMCPTools,omitempty"`
+	ExpectedInit *harness.InitSnapshot `json:"expectedInit,omitempty"`
+	ExpectKind   string                `json:"expectKind,omitempty"` // "fork" or "resume"
+	CrossModel   bool                  `json:"crossModel,omitempty"`
+}
+
+func (p supervisorInitPolicy) active() bool {
+	return p.Harness != "" && (p.CheckFailed || len(p.MinMCPTools) > 0 || (p.ExpectedInit != nil && p.ExpectedInit.Observed))
+}
+
+type initEvalResult struct {
+	Failed         []harness.HeadlessMCPServer
+	ToolViolations []harness.MCPToolCountViolation
+	ParityMismatch *harness.ForkMCPParityDiff
+}
+
+func (r initEvalResult) hasFault() bool {
+	return len(r.Failed) > 0 || len(r.ToolViolations) > 0 || r.ParityMismatch != nil
+}
+
+func evalInitPolicy(pol supervisorInitPolicy, init harness.HeadlessInit) initEvalResult {
+	if !init.Observed {
+		return initEvalResult{}
+	}
+	var res initEvalResult
+	if pol.CheckFailed {
+		res.Failed = init.FailedMCP()
+	}
+	if len(pol.MinMCPTools) > 0 {
+		res.ToolViolations = init.MinToolViolations(pol.MinMCPTools)
+	}
+	if pol.ExpectedInit != nil && pol.ExpectedInit.Observed {
+		res.ParityMismatch = init.CompareParityWith(*pol.ExpectedInit, !pol.CrossModel)
+	}
+	return res
+}
+
+func formatToolViolations(vs []harness.MCPToolCountViolation) string {
+	var b strings.Builder
+	for i, v := range vs {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(escapeControl(v.Server))
+		b.WriteString(" (got ")
+		b.WriteString(strconv.Itoa(v.GotCount))
+		b.WriteString(" tools, want >= ")
+		b.WriteString(strconv.Itoa(v.WantMin))
+		if v.Status != "" {
+			b.WriteString(", status: ")
+			b.WriteString(escapeControl(v.Status))
+		}
+		b.WriteByte(')')
+	}
+	return b.String()
+}
+
+func formatParityDiff(expectKind string, d *harness.ForkMCPParityDiff) string {
+	if d == nil {
+		return ""
+	}
+	baselineLabel := "parent"
+	if expectKind == "resume" {
+		baselineLabel = "prior"
+	}
+	var b strings.Builder
+	appendPart := func(part string) {
+		if part == "" {
+			return
+		}
+		if b.Len() > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(part)
+	}
+	if len(d.MissingServers) > 0 {
+		var sb strings.Builder
+		sb.WriteString("missing connected MCP server(s): ")
+		for i, s := range d.MissingServers {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(escapeControl(s))
+		}
+		appendPart(sb.String())
+	}
+	if len(d.ExtraServers) > 0 {
+		var sb strings.Builder
+		sb.WriteString("unexpected connected MCP server(s): ")
+		for i, s := range d.ExtraServers {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(escapeControl(s))
+		}
+		appendPart(sb.String())
+	}
+	if len(d.ToolCountDiffs) > 0 {
+		var sb strings.Builder
+		sb.WriteString("MCP tool count changed: ")
+		for i, cd := range d.ToolCountDiffs {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(escapeControl(cd.Server))
+			sb.WriteString(" (")
+			sb.WriteString(baselineLabel)
+			sb.WriteByte(' ')
+			sb.WriteString(strconv.Itoa(cd.ParentCount))
+			sb.WriteString(" -> child ")
+			sb.WriteString(strconv.Itoa(cd.ChildCount))
+			sb.WriteByte(')')
+		}
+		appendPart(sb.String())
+	}
+	if d.ToolsDigestDiff {
+		appendPart(fmt.Sprintf("tool inventory changed (%s %d tools -> child %d tools)", baselineLabel, d.ParentToolCount, d.ChildToolCount))
+	}
+	return b.String()
+}
+
+func formatInitEvalFault(expectKind string, eval initEvalResult) string {
+	var b strings.Builder
+	appendPart := func(part string) {
+		if part == "" {
+			return
+		}
+		if b.Len() > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(part)
+	}
+	if len(eval.Failed) > 0 {
+		appendPart(formatFailedMCP(eval.Failed))
+	}
+	if len(eval.ToolViolations) > 0 {
+		appendPart("minimum MCP tools not met: " + formatToolViolations(eval.ToolViolations))
+	}
+	if eval.ParityMismatch != nil {
+		appendPart(formatParityDiff(expectKind, eval.ParityMismatch))
+	}
+	return b.String()
+}
+
+func headlessInitPolicyPath(status string) string { return status + ".init-policy.json" }
+
+func readInitPolicy(path string) (supervisorInitPolicy, error) {
+	var pol supervisorInitPolicy
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return pol, err
+	}
+	return pol, json.Unmarshal(b, &pol)
+}
+
+func writeInitPolicy(status string, pol supervisorInitPolicy) error {
+	b, err := json.Marshal(pol)
+	if err != nil {
+		return err
+	}
+	path := headlessInitPolicyPath(status)
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
+		return err
+	}
+	_, werr := tmp.Write(b)
+	if werr == nil {
+		werr = tmp.Sync()
+	}
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		_ = os.Remove(tmp.Name())
+		return werr
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // headlessAlivePath is the supervisor's heartbeat file, beside its status
@@ -71,10 +264,14 @@ func headlessStopPath(status string) string { return status + ".stop" }
 // session, its diagnostics appended to the child's stderr file, and waits
 // for it to record the child's start.
 func startSupervised(argv, env []string, dir, stdin, stdout, stderr, status string) (int, uint64, error) {
-	return startSupervisedWithMCP(argv, env, dir, stdin, stdout, stderr, status, "")
+	return startSupervisedWithPolicy(argv, env, dir, stdin, stdout, stderr, status, "", "")
 }
 
 func startSupervisedWithMCP(argv, env []string, dir, stdin, stdout, stderr, status, mcpHarness string) (int, uint64, error) {
+	return startSupervisedWithPolicy(argv, env, dir, stdin, stdout, stderr, status, mcpHarness, "")
+}
+
+func startSupervisedWithPolicy(argv, env []string, dir, stdin, stdout, stderr, status, mcpHarness, initPolicyPath string) (int, uint64, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return 0, 0, err
@@ -95,7 +292,9 @@ func startSupervisedWithMCP(argv, env []string, dir, stdin, stdout, stderr, stat
 	}
 	defer log.Close()
 	args := []string{HeadlessSupervisorVerb, "--status", status, "--dir", dir, "--stdin", stdin, "--stdout", stdout, "--stderr", stderr, "--beat", headlessBeat.String()}
-	if mcpHarness != "" {
+	if initPolicyPath != "" {
+		args = append(args, "--init-policy", initPolicyPath)
+	} else if mcpHarness != "" {
 		args = append(args, "--check-mcp-harness", mcpHarness)
 	}
 	args = append(append(args, "--"), argv...)
@@ -281,7 +480,7 @@ func RunHeadlessSupervisor(args []string, stderr io.Writer) int {
 }
 
 func runHeadlessSupervisor(args []string, stderr io.Writer) int {
-	var status, dir, stdin, stdout, errPath, mcpHarness string
+	var status, dir, stdin, stdout, errPath, mcpHarness, initPolicyPath string
 	var argv []string
 	beat := headlessBeat
 	for i := 0; i < len(args); i++ {
@@ -307,6 +506,8 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 			errPath = v
 		case "--check-mcp-harness":
 			mcpHarness = v
+		case "--init-policy":
+			initPolicyPath = v
 		case "--beat":
 			d, err := time.ParseDuration(v)
 			if err != nil || d <= 0 {
@@ -323,6 +524,18 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 	if status == "" || stdin == "" || stdout == "" || errPath == "" || len(argv) == 0 {
 		fmt.Fprintf(stderr, "usage: %s --status <path> --dir <dir> --stdin <path> --stdout <path> --stderr <path> [--beat <d>] -- argv...\n", HeadlessSupervisorVerb)
 		return 2
+	}
+	var pol supervisorInitPolicy
+	switch {
+	case initPolicyPath != "":
+		loaded, err := readInitPolicy(initPolicyPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "%s: --init-policy %s: %v\n", HeadlessSupervisorVerb, initPolicyPath, err)
+			return 2
+		}
+		pol = loaded
+	case mcpHarness != "":
+		pol = supervisorInitPolicy{Harness: mcpHarness, CheckFailed: true}
 	}
 	// The launch is this supervisor's only once it created the status file:
 	// one given up meanwhile, or held by another supervisor, starts nothing.
@@ -377,22 +590,34 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 	tick := time.NewTicker(headlessPoll)
 	defer tick.Stop()
 	exited, lastBeat := false, time.Now()
-	mcpChecked := mcpHarness == ""
-	var mcpFailed []harness.HeadlessMCPServer
+	initChecked := !pol.active()
 	var end headlessStatus
 	var termAt time.Time
-	checkMCP := func() {
-		if mcpChecked {
+	checkInit := func() {
+		if initChecked {
 			return
 		}
-		init := harness.HeadlessProfileFor(mcpHarness).ReadInitStream(stdout)
+		hl := harness.HeadlessFor(normalizeHarness(pol.Harness))
+		if hl == nil {
+			initChecked = true
+			return
+		}
+		init := hl.ReadInit(stdout)
 		if !init.Observed {
 			return
 		}
-		mcpChecked = true
-		if failed := init.FailedMCP(); len(failed) > 0 {
-			mcpFailed = failed
-			fmt.Fprintf(stderr, "%s: child (pid %d) failed MCP server init: %s\n", HeadlessSupervisorVerb, pid, formatFailedMCP(failed))
+		initChecked = true
+		eval := evalInitPolicy(pol, init)
+		if eval.hasFault() {
+			running.MCPFailed = eval.Failed
+			running.MCPToolViolations = eval.ToolViolations
+			running.MCPParityMismatch = eval.ParityMismatch
+			_ = writeHeadlessStatus(status, running)
+			if len(eval.Failed) > 0 && len(eval.ToolViolations) == 0 && eval.ParityMismatch == nil {
+				fmt.Fprintf(stderr, "%s: child (pid %d) failed MCP server init: %s\n", HeadlessSupervisorVerb, pid, formatFailedMCP(eval.Failed))
+			} else {
+				fmt.Fprintf(stderr, "%s: child (pid %d) failed MCP init policy: %s\n", HeadlessSupervisorVerb, pid, formatInitEvalFault(pol.ExpectKind, eval))
+			}
 			if !exited && termAt.IsZero() {
 				termAt = time.Now()
 				_ = syscall.Kill(-pid, syscall.SIGTERM)
@@ -403,15 +628,15 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 		select {
 		case code := <-done:
 			exited = true
-			checkMCP()
+			checkInit()
 			end = running
-			end.Exited, end.Code, end.At, end.MCPFailed = true, code, time.Now(), mcpFailed
+			end.Exited, end.Code, end.At = true, code, time.Now()
 			if err := writeHeadlessStatus(status, end); err != nil {
 				fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, err)
 			}
 		case <-tick.C:
 			if !exited {
-				checkMCP()
+				checkInit()
 			}
 		}
 		if exited && !groupMembers(pid) {

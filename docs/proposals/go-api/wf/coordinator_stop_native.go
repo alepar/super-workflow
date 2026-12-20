@@ -14,21 +14,23 @@ import (
 	"syscall"
 	"unicode/utf8"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 )
 
 const coordinatorStopVerb = "coordinator-stop"
 
-// parseCoordinatorStop examines only the public event metadata. Codex's turn ID
+// parseCoordinatorStop examines only the public event metadata. A native turn ID
 // identifies the turn, not an individual Stop attempt. stop_hook_active is
 // descriptive and cannot gate or deduplicate a workflow continuation.
-func parseCoordinatorStop(harness string, input io.Reader) (session, nativeTurn string, active bool, err error) {
-	if harness != "codex" && harness != "claude" {
-		return "", "", false, fmt.Errorf("unsupported coordinator Stop harness %q", harness)
+func parseCoordinatorStop(harnessName string, input io.Reader) (session, nativeTurn string, active bool, err error) {
+	spec := harness.For(harnessName).Coordinator().StopHook
+	if spec == nil {
+		return "", "", false, fmt.Errorf("unsupported coordinator Stop harness %q", harnessName)
 	}
 	fields, err := coordinatorHookObject(input)
 	if err != nil {
-		return "", "", false, fmt.Errorf("decode %s Stop payload: %w", harness, err)
+		return "", "", false, fmt.Errorf("decode %s Stop payload: %w", harnessName, err)
 	}
 	event, err := coordinatorHookString(fields, "hook_event_name")
 	if err != nil {
@@ -49,7 +51,7 @@ func parseCoordinatorStop(harness string, input io.Reader) (session, nativeTurn 
 	if strings.TrimSpace(session) == "" {
 		return "", "", false, errors.New("Stop payload is missing the native session ID")
 	}
-	if harness == "codex" {
+	if spec.HasNativeTurnID {
 		nativeTurn, err = coordinatorHookString(fields, "turn_id")
 		if err != nil {
 			return "", "", false, err
@@ -81,16 +83,12 @@ func renderCoordinatorStop(continuation, diagnostic string) ([]byte, error) {
 
 // installCoordinatorStop edits only the explicitly selected project config.
 // Native permission and hook-trust review still apply to the installed entry.
-func installCoordinatorStop(harness, workspace, executable string, named bool) error {
-	var configDir, configName string
-	switch harness {
-	case "codex":
-		configDir, configName = ".codex", "hooks.json"
-	case "claude":
-		configDir, configName = ".claude", "settings.local.json"
-	default:
-		return fmt.Errorf("unsupported coordinator Stop harness %q", harness)
+func installCoordinatorStop(harnessName, workspace, executable string, named bool) error {
+	spec := harness.For(harnessName).Coordinator().StopHook
+	if spec == nil {
+		return fmt.Errorf("unsupported coordinator Stop harness %q", harnessName)
 	}
+	configDir, configName := spec.ConfigDir, spec.ConfigFile
 	if !filepath.IsAbs(workspace) || !filepath.IsAbs(executable) {
 		return errors.New("Stop hook requires absolute workspace and client executable paths")
 	}
@@ -144,24 +142,13 @@ func installCoordinatorStop(harness, workspace, executable string, named bool) e
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return fmt.Errorf("lock Stop hook config: %w", err)
 	}
-	if harness == "codex" {
-		// A project-layer inline hook can coexist with hooks.json. Refuse a
-		// second coordinator registration across those two formats.
-		inline, _, err := readCoordinatorHookConfig(config, "config.toml")
+	if spec.ConflictFile != "" {
+		conflict, _, err := readCoordinatorHookConfig(config, spec.ConflictFile)
 		if err != nil {
 			return err
 		}
-		if bytes.Contains(inline, []byte(coordinatorStopVerb)) {
-			return errors.New("check .codex/config.toml for an existing coordinator Stop hook before installing")
-		}
-	}
-	if harness == "claude" {
-		shared, _, err := readCoordinatorHookConfig(config, "settings.json")
-		if err != nil {
-			return err
-		}
-		if bytes.Contains(shared, []byte(coordinatorStopVerb)) {
-			return errors.New("check .claude/settings.json for an existing coordinator Stop hook before installing")
+		if bytes.Contains(conflict, []byte(coordinatorStopVerb)) {
+			return fmt.Errorf("check %s/%s for an existing coordinator Stop hook before installing", configDir, spec.ConflictFile)
 		}
 	}
 
@@ -169,13 +156,11 @@ func installCoordinatorStop(harness, workspace, executable string, named bool) e
 	if named {
 		argv = append(argv, "wf")
 	}
-	argv = append(argv, coordinatorStopVerb, "--hook", harness, "--workspace", workspace)
+	argv = append(argv, coordinatorStopVerb, "--hook", harnessName, "--workspace", workspace)
 	for i, arg := range argv {
 		argv[i] = sink.Quote(arg)
-		if harness == "claude" {
-			// Claude expands its path placeholders before the shell sees
-			// quotes. Keep literal placeholder text across itself in quotes.
-			argv[i] = strings.ReplaceAll(argv[i], "${CLAUDE_", "$''{CLAUDE_")
+		if spec.EscapeArg != nil {
+			argv[i] = spec.EscapeArg(argv[i])
 		}
 	}
 	data, mode, err := readCoordinatorHookConfig(config, configName)

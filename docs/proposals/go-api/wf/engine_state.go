@@ -1625,12 +1625,17 @@ func (c *cycle) effectiveToolPolicy(in *instance, requireAbsMCP bool) (ToolPolic
 				return ToolPolicy{}, fmt.Errorf("%w: --headless-disallow-tool: %s", ErrRejected, why)
 			}
 		}
-		eff = mergeToolPolicy(eff, ToolPolicy{
+		baseTP := ToolPolicy{
 			NoMCP:           cfg.NoMCP,
 			MCPConfig:       cfg.MCPConfig,
 			AllowedTools:    cfg.ExtraAllowedTools,
 			DisallowedTools: cfg.DisallowedTools,
-		})
+			MinMCPTools:     cfg.MinMCPTools,
+		}
+		if why := validateToolPolicy(baseTP, false); why != "" {
+			return ToolPolicy{}, fmt.Errorf("%w: %s", ErrRejected, why)
+		}
+		eff = mergeToolPolicy(eff, baseTP)
 	}
 	if n := in.node(); n != nil {
 		if k, ok := n.kind.(*agentKind); ok {
@@ -1695,6 +1700,9 @@ func (c *cycle) effectiveToolPolicy(in *instance, requireAbsMCP bool) (ToolPolic
 		if why := validateToolRule(r); why != "" {
 			return ToolPolicy{}, fmt.Errorf("%w: disallowedTools: %s", ErrRejected, why)
 		}
+	}
+	if why := validateToolPolicy(eff, !requireAbsMCP); why != "" {
+		return ToolPolicy{}, fmt.Errorf("%w: %s", ErrRejected, why)
 	}
 	return eff, nil
 }

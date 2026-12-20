@@ -326,7 +326,7 @@ var Subcommands = []Subcommand{
 	{Name: "version", Flags: []string{"--json"}, Summary: "print this binary's build stamp: engine and workflow source, Go toolchain, journal format (--json: the BuildStamp)", handle: version},
 	{
 		Name:    "run",
-		Flags:   []string{"--param k=v", "--options file", "--workspace dir", "--state-dir dir", "--assets dir", "--run-id id", "--snapshots", "--paged-prompts", "--escalate-retries", "--fork-retries", "--halt-before STATE[,STATE]", "--halt-before-launch", "--model-map key=model[,key=model]", "--budget turns=N,tokens=N,wall=D", "--delegate gate=value", "--harness h", "--continue run", "--family coord=harness", "--family-home harness=dir", "--family-bin harness=path", "--child-env-drop NAME[*]", "--child-handle-env NAME", "--headless harness", "--subscription-only", "--headless-no-mcp", "--headless-mcp-config file", "--headless-allow-tool rule", "--headless-disallow-tool rule", "--headless-role-no-mcp role", "--headless-role-mcp-config role=file", "--headless-role-allow-tool role=rule", "--headless-role-disallow-tool role=rule", "--headless-skip-mcp-check", "--headless-sandbox mode", "--headless-profile name", "--headless-persist-leaf-forks", "--headless-cmd harness=JSON-argv"},
+		Flags:   []string{"--param k=v", "--options file", "--workspace dir", "--state-dir dir", "--assets dir", "--run-id id", "--snapshots", "--paged-prompts", "--escalate-retries", "--fork-retries", "--halt-before STATE[,STATE]", "--halt-before-launch", "--model-map key=model[,key=model]", "--budget turns=N,tokens=N,wall=D", "--delegate gate=value", "--harness h", "--continue run", "--family coord=harness", "--family-home harness=dir", "--family-bin harness=path", "--child-env-drop NAME[*]", "--child-handle-env NAME", "--headless harness", "--subscription-only", "--headless-no-mcp", "--headless-mcp-config file", "--headless-allow-tool rule", "--headless-disallow-tool rule", "--headless-min-mcp-tools server=N", "--headless-role-no-mcp role", "--headless-role-mcp-config role=file", "--headless-role-allow-tool role=rule", "--headless-role-disallow-tool role=rule", "--headless-role-min-mcp-tools role=server=N", "--headless-skip-mcp-check", "--headless-sandbox mode", "--headless-profile name", "--headless-persist-leaf-forks", "--headless-cmd harness=JSON-argv"},
 		Summary: "start or resume a run of <def>; prints the RunID on stdout and the coordinator bootstrap on stderr",
 		handle:  (*cli).drive,
 		subject: "definition name",
@@ -1677,7 +1677,7 @@ func (c *cli) drive(row Subcommand, args []string) int {
 		// no tool limit (Codex) bounds them by next's default wait, so the
 		// lock wait's printed bound is one the call keeps.
 		budget := f.timeout
-		if budget == 0 && harness.For(envHarness(c.env)).ToolLimit(c.env) == 0 {
+		if budget == 0 && harness.For(envHarness(c.env)).Limits(c.env, "").ToolTimeout == 0 {
 			budget = capWait(DefaultNextWait)
 		}
 		c.budget(budget)
@@ -2445,11 +2445,11 @@ func (c *cli) engine(stateDir string, opts EngineOptions) (Executor, error) {
 // (harness.SettlingEnd); a harness without SettlingEnd has no live check
 // and answers not live.
 func adapterChildLive(h, child string) (bool, error) {
-	se, ok := harness.For(h).(harness.SettlingEnd)
-	if !ok {
+	tr := harness.For(h).Transcripts()
+	if tr == nil {
 		return false, nil
 	}
-	return se.ChildLive(child)
+	return tr.ChildLive(child)
 }
 
 // budget fixes, once per invocation, when its lock waits and next's own wait
@@ -2461,7 +2461,7 @@ func (c *cli) budget(timeout time.Duration) {
 		return
 	}
 	c.budgetFrom = time.Now()
-	switch limit := harness.For(envHarness(c.env)).ToolLimit(c.env); {
+	switch limit := harness.For(envHarness(c.env)).Limits(c.env, "").ToolTimeout; {
 	case timeout > 0:
 		c.lockBy = c.budgetFrom.Add(timeout)
 	case limit > 0:

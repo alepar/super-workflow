@@ -3,12 +3,17 @@ package harness
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 )
 
 // HeadlessEnd is how a headless child's CLI says its turn ended, read from
@@ -80,7 +85,7 @@ type HeadlessReading struct {
 
 // HasResponse reports whether the stream shows the model has begun responding
 // or ended its turn. Falls back to LastTool/LastMessage/End for custom
-// HeadlessProfile readers that do not set ResponseStarted explicitly.
+// Headless readers that do not set ResponseStarted explicitly.
 func (r HeadlessReading) HasResponse() bool {
 	return r.ResponseStarted || r.LastTool != "" || r.LastMessage != "" || r.End != HeadlessEndNone
 }
@@ -100,6 +105,50 @@ type HeadlessInit struct {
 	Observed bool
 	// MCPServers are the MCP servers reported in the init event, in stream order.
 	MCPServers []HeadlessMCPServer
+	// ToolsObserved is true when the init event carried a non-null tools array (even if empty).
+	ToolsObserved bool
+	// Tools are the tool names reported in the init event, in stream order.
+	Tools []string
+	// MCPToolCounts maps each MCP server name to its observed tool count (nil when !ToolsObserved).
+	MCPToolCounts map[string]int
+}
+
+// InitSnapshot is the compact, journal-safe summary of a HeadlessInit reading
+// persisted for fork and resume MCP/tool parity checks.
+type InitSnapshot struct {
+	Observed      bool           `json:"observed,omitempty"`
+	ConnectedMCP  []string       `json:"connectedMCP,omitempty"`
+	ToolsObserved bool           `json:"toolsObserved,omitempty"`
+	ToolCount     int            `json:"toolCount,omitempty"`
+	ToolsDigest   string         `json:"toolsDigest,omitempty"`
+	MCPToolCounts map[string]int `json:"mcpToolCounts,omitempty"`
+}
+
+// MCPToolCountViolation describes one server that failed a minimum MCP tool count requirement.
+type MCPToolCountViolation struct {
+	Server   string `json:"server"`
+	WantMin  int    `json:"wantMin"`
+	GotCount int    `json:"gotCount"`
+	Status   string `json:"status,omitempty"`
+}
+
+// MCPCountDiff records a per-server tool count discrepancy between an upstream
+// (fork parent or prior resume launch) and a child launch.
+type MCPCountDiff struct {
+	Server      string `json:"server"`
+	ParentCount int    `json:"parentCount"`
+	ChildCount  int    `json:"childCount"`
+}
+
+// ForkMCPParityDiff summarizes any MCP server or tool inventory discrepancy
+// between an expected upstream InitSnapshot and an observed child HeadlessInit.
+type ForkMCPParityDiff struct {
+	MissingServers  []string       `json:"missingServers,omitempty"`
+	ExtraServers    []string       `json:"extraServers,omitempty"`
+	ToolCountDiffs  []MCPCountDiff `json:"toolCountDiffs,omitempty"`
+	ToolsDigestDiff bool           `json:"toolsDigestDiff,omitempty"`
+	ParentToolCount int            `json:"parentToolCount,omitempty"`
+	ChildToolCount  int            `json:"childToolCount,omitempty"`
 }
 
 // FailedMCP returns the servers whose status is neither "connected" nor
@@ -118,6 +167,193 @@ func (hi HeadlessInit) FailedMCP() []HeadlessMCPServer {
 	return failed
 }
 
+// Snapshot builds a canonical, compact InitSnapshot from hi. Empty slices and
+// maps remain nil so JSON round-tripping preserves equality.
+func (hi HeadlessInit) Snapshot() InitSnapshot {
+	if !hi.Observed {
+		return InitSnapshot{}
+	}
+	var connected []string
+	for _, s := range hi.MCPServers {
+		if s.Name != "" && s.Status == claudeMCPConnected {
+			connected = append(connected, s.Name)
+		}
+	}
+	if len(connected) > 0 {
+		slices.Sort(connected)
+		connected = slices.Compact(connected)
+	}
+	snap := InitSnapshot{
+		Observed:     true,
+		ConnectedMCP: connected,
+	}
+	if !hi.ToolsObserved {
+		return snap
+	}
+	var sortedTools []string
+	for _, t := range hi.Tools {
+		if t != "" {
+			sortedTools = append(sortedTools, t)
+		}
+	}
+	slices.Sort(sortedTools)
+	sortedTools = slices.Compact(sortedTools)
+	h := sha256.New()
+	for i, t := range sortedTools {
+		if i > 0 {
+			_, _ = h.Write([]byte{0})
+		}
+		_, _ = h.Write([]byte(t))
+	}
+	var counts map[string]int
+	if len(hi.MCPToolCounts) > 0 {
+		counts = make(map[string]int, len(hi.MCPToolCounts))
+		for k, v := range hi.MCPToolCounts {
+			if k != "" {
+				counts[k] = v
+			}
+		}
+		if len(counts) == 0 {
+			counts = nil
+		}
+	}
+	snap.ToolsObserved = true
+	snap.ToolCount = len(sortedTools)
+	snap.ToolsDigest = hex.EncodeToString(h.Sum(nil))
+	snap.MCPToolCounts = counts
+	return snap
+}
+
+// MinToolViolations checks every positive entry in minTools in sorted server
+// order, reporting missing or non-connected servers, unobserved tool lists, or
+// tool counts below the required minimum.
+func (hi HeadlessInit) MinToolViolations(minTools map[string]int) []MCPToolCountViolation {
+	if len(minTools) == 0 {
+		return nil
+	}
+	var servers []string
+	for srv, want := range minTools {
+		if srv != "" && want > 0 {
+			servers = append(servers, srv)
+		}
+	}
+	if len(servers) == 0 {
+		return nil
+	}
+	slices.Sort(servers)
+	statusByServer := make(map[string]string, len(hi.MCPServers))
+	for _, s := range hi.MCPServers {
+		if s.Name != "" {
+			statusByServer[s.Name] = s.Status
+		}
+	}
+	var out []MCPToolCountViolation
+	for _, srv := range servers {
+		want := minTools[srv]
+		status, present := statusByServer[srv]
+		got := hi.MCPToolCounts[srv]
+		switch {
+		case !present:
+			out = append(out, MCPToolCountViolation{Server: srv, WantMin: want, GotCount: got, Status: "missing"})
+		case status != claudeMCPConnected:
+			st := status
+			if st == "" {
+				st = "unknown"
+			}
+			out = append(out, MCPToolCountViolation{Server: srv, WantMin: want, GotCount: got, Status: st})
+		case !hi.ToolsObserved:
+			out = append(out, MCPToolCountViolation{Server: srv, WantMin: want, GotCount: 0, Status: "tools-unobserved"})
+		case got < want:
+			out = append(out, MCPToolCountViolation{Server: srv, WantMin: want, GotCount: got, Status: status})
+		}
+	}
+	return out
+}
+
+// CompareParity compares hi against expected, checking connected MCP servers,
+// per-server MCP tool counts, and full tool-digest parity. Returns nil when
+// both sides match (or either side was not observed).
+func (hi HeadlessInit) CompareParity(expected InitSnapshot) *ForkMCPParityDiff {
+	return hi.CompareParityWith(expected, true)
+}
+
+// CompareParityWith compares hi against expected. When checkBuiltinTools is
+// false (for example on a cross-model fork or bridge whose target model may
+// expose different built-in tools), connected MCP servers and per-server MCP
+// tool counts are still checked while built-in ToolsDigest differences are
+// ignored.
+func (hi HeadlessInit) CompareParityWith(expected InitSnapshot, checkBuiltinTools bool) *ForkMCPParityDiff {
+	if !hi.Observed || !expected.Observed {
+		return nil
+	}
+	actual := hi.Snapshot()
+	var diff ForkMCPParityDiff
+	for _, srv := range expected.ConnectedMCP {
+		if !slices.Contains(actual.ConnectedMCP, srv) {
+			diff.MissingServers = append(diff.MissingServers, srv)
+		}
+	}
+	for _, srv := range actual.ConnectedMCP {
+		if !slices.Contains(expected.ConnectedMCP, srv) {
+			diff.ExtraServers = append(diff.ExtraServers, srv)
+		}
+	}
+	if expected.ToolsObserved {
+		if actual.ToolsObserved {
+			var allServers []string
+			for srv := range expected.MCPToolCounts {
+				allServers = append(allServers, srv)
+			}
+			for srv := range actual.MCPToolCounts {
+				if !slices.Contains(allServers, srv) {
+					allServers = append(allServers, srv)
+				}
+			}
+			slices.Sort(allServers)
+			for _, srv := range allServers {
+				pCnt := expected.MCPToolCounts[srv]
+				cCnt := actual.MCPToolCounts[srv]
+				if pCnt != cCnt {
+					diff.ToolCountDiffs = append(diff.ToolCountDiffs, MCPCountDiff{
+						Server:      srv,
+						ParentCount: pCnt,
+						ChildCount:  cCnt,
+					})
+				}
+			}
+			if checkBuiltinTools && expected.ToolsDigest != actual.ToolsDigest {
+				diff.ToolsDigestDiff = true
+				diff.ParentToolCount = expected.ToolCount
+				diff.ChildToolCount = actual.ToolCount
+			}
+		} else {
+			var servers []string
+			for srv, pCnt := range expected.MCPToolCounts {
+				if pCnt > 0 {
+					servers = append(servers, srv)
+				}
+			}
+			slices.Sort(servers)
+			for _, srv := range servers {
+				diff.ToolCountDiffs = append(diff.ToolCountDiffs, MCPCountDiff{
+					Server:      srv,
+					ParentCount: expected.MCPToolCounts[srv],
+					ChildCount:  0,
+				})
+			}
+			if checkBuiltinTools && expected.ToolsDigest != "" {
+				diff.ToolsDigestDiff = true
+				diff.ParentToolCount = expected.ToolCount
+				diff.ChildToolCount = 0
+			}
+		}
+	}
+	if len(diff.MissingServers) == 0 && len(diff.ExtraServers) == 0 && len(diff.ToolCountDiffs) == 0 && !diff.ToolsDigestDiff {
+		return nil
+	}
+	return &diff
+}
+
 const (
 	claudeMCPConnected  = "connected"
 	claudeMCPDisabled   = "disabled"
@@ -126,9 +362,9 @@ const (
 )
 
 // claudeHeadlessReadInit performs a bounded O(1) head scan of Claude's
-// stream-json stdout for the byte-0 system/init event and its mcp_servers
-// status list, stopping immediately once system/init or the first turn/result
-// event is observed.
+// stream-json stdout for the byte-0 system/init event, its mcp_servers status
+// list, and its observed tools inventory, stopping immediately once
+// system/init or the first turn/result event is observed.
 func claudeHeadlessReadInit(stdout string) HeadlessInit {
 	if stdout == "" {
 		return HeadlessInit{}
@@ -154,6 +390,7 @@ func claudeHeadlessReadInit(stdout string) HeadlessInit {
 			Type       string              `json:"type"`
 			Subtype    string              `json:"subtype"`
 			MCPServers []HeadlessMCPServer `json:"mcp_servers"`
+			RawTools   json.RawMessage     `json:"tools"`
 		}
 		if json.Unmarshal(trimmed, &e) != nil {
 			continue
@@ -164,6 +401,7 @@ func claudeHeadlessReadInit(stdout string) HeadlessInit {
 				continue
 			}
 			var servers []HeadlessMCPServer
+			var knownNames []string
 			for _, s := range e.MCPServers {
 				name := strings.TrimSpace(s.Name)
 				status := strings.TrimSpace(s.Status)
@@ -171,8 +409,36 @@ func claudeHeadlessReadInit(stdout string) HeadlessInit {
 					continue
 				}
 				servers = append(servers, HeadlessMCPServer{Name: name, Status: status})
+				knownNames = append(knownNames, name)
 			}
-			return HeadlessInit{Observed: true, MCPServers: servers}
+			hi := HeadlessInit{Observed: true, MCPServers: servers}
+			rawTools := bytes.TrimSpace(e.RawTools)
+			if len(rawTools) > 0 && !bytes.Equal(rawTools, []byte("null")) {
+				var rawList []string
+				if json.Unmarshal(rawTools, &rawList) == nil {
+					hi.ToolsObserved = true
+					counts := make(map[string]int)
+					for _, s := range servers {
+						if s.Status == claudeMCPConnected {
+							counts[s.Name] = 0
+						}
+					}
+					for _, rawTool := range rawList {
+						t := strings.TrimSpace(rawTool)
+						if t == "" {
+							continue
+						}
+						hi.Tools = append(hi.Tools, t)
+						if srv, toolName, ok := form.ParseMCPToolServer(t, knownNames); ok && toolName != "*" {
+							counts[srv]++
+						}
+					}
+					if len(counts) > 0 {
+						hi.MCPToolCounts = counts
+					}
+				}
+			}
+			return hi
 		case "assistant", "stream_event", "result", "error":
 			return HeadlessInit{}
 		}

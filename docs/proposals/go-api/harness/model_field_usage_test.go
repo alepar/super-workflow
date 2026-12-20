@@ -22,7 +22,7 @@ func TestUsageIgnoresTheShapeOfModelFields(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "t.jsonl")
 			writeFile(t, path, c.line+"\n")
-			if n, ok := For(c.adapter).(Telemetry).Usage(path); !ok || n != c.want {
+			if n, ok := For(c.adapter).Transcripts().Telemetry().Usage(path); !ok || n != c.want {
 				t.Fatalf("Usage = %d, %v; want %d, true", n, ok, c.want)
 			}
 		})

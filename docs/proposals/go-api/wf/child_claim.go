@@ -108,7 +108,7 @@ func (c *cycle) noteChildCaller(in *instance, u *unit, token string, who harness
 		}
 	case u.ChildHarness != "" && u.HandSession != "" && who.Is == harness.IsChild && who.Session != handParent(u, token) && who.Session != u.HandSession:
 		cause = fmt.Sprintf("the caller is a headless child of coordinator session %s, the unit was handed out by %s", who.Session, handParent(u, token))
-	case u.ChildHarness == "" && u.HandSession != "" && u.HandRoot != "" && who.Is == harness.IsChild && (u.HandHarness == "codex" || u.HandHarness == "pi" || u.HandHarness == "opencode") && who.Session != handParent(u, token):
+	case u.ChildHarness == "" && u.HandSession != "" && u.HandRoot != "" && who.Is == harness.IsChild && harness.For(normalizeHarness(u.HandHarness)).Identity().ChildReportsParentSession && who.Session != handParent(u, token):
 		cause = fmt.Sprintf("the caller is a child of coordinator session %s, the unit was handed out by %s", who.Session, handParent(u, token))
 	case !sameChild(owner, who):
 		cause = fmt.Sprintf("owner %s/%s, caller %s/%s", owner.Session, owner.Agent, who.Session, who.Agent)
@@ -137,7 +137,7 @@ func boundChildCaller(u *unit) *Claim {
 	// Old journals already record the first fetching session in Claim.
 	if owner == nil && u.Bound != "" && u.Claim != nil && u.Claim.Env {
 		owner = &Claim{Harness: u.Claim.Harness, Session: u.Claim.Session, Agent: u.Claim.Agent, Root: u.Claim.Root, Env: true}
-		if owner.Harness == "claude" {
+		if harness.For(normalizeHarness(owner.Harness)).Identity().LegacyAgentWasResolved {
 			owner.Agent = ""
 		} // old Agent was resolved metadata, not a shell identity
 	}

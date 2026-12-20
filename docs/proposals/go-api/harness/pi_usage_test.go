@@ -14,7 +14,7 @@ import (
 const piUsageHeader = `{"type":"session","version":3,"id":"usage-fixture","timestamp":"2026-11-19T00:00:00.000Z","cwd":"/work"}`
 
 func TestPiUsageCountsEveryKind(t *testing.T) {
-	n, ok := For("pi").(Telemetry).Usage("testdata/usage/pi-all-kinds.jsonl")
+	n, ok := For("pi").Transcripts().Telemetry().Usage("testdata/usage/pi-all-kinds.jsonl")
 	if !ok || n != 561 {
 		t.Fatalf("Usage = (%d, %v), want (561, true); the old assistant-only rule gives 125", n, ok)
 	}
@@ -36,7 +36,7 @@ func TestPiUsageEachKindAlone(t *testing.T) {
 		t.Run(c.kind, func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), "s.jsonl")
 			writeFile(t, p, strings.Join([]string{piUsageHeader, c.line}, "\n")+"\n")
-			n, ok := For("pi").(Telemetry).Usage(p)
+			n, ok := For("pi").Transcripts().Telemetry().Usage(p)
 			if !ok || n != c.want {
 				t.Fatalf("Usage = (%d, %v), want (%d, true)", n, ok, c.want)
 			}
@@ -52,17 +52,18 @@ func TestPiUsageNothingRecorded(t *testing.T) {
 		`{"type":"message","id":"m2","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}`,
 		`{"type":"compaction","id":"k1","summary":"s"}`,
 	}, "\n")+"\n")
-	if n, ok := For("pi").(Telemetry).Usage(p); ok || n != 0 {
+	tel := For("pi").Transcripts().Telemetry()
+	if n, ok := tel.Usage(p); ok || n != 0 {
 		t.Fatalf("Usage = (%d, %v), want (0, false)", n, ok)
 	}
-	if n, ok := For("pi").(Telemetry).Usage(filepath.Join(t.TempDir(), "missing.jsonl")); ok || n != 0 {
+	if n, ok := tel.Usage(filepath.Join(t.TempDir(), "missing.jsonl")); ok || n != 0 {
 		t.Fatalf("missing file: Usage = (%d, %v), want (0, false)", n, ok)
 	}
 }
 
 func TestPiUsageDetailR2(t *testing.T) {
 	t.Parallel()
-	ud := For("pi").(UsageDetailer)
+	ud := For("pi").Transcripts().Telemetry()
 
 	t.Run("all five kinds fixture", func(t *testing.T) {
 		got, ok := ud.UsageDetail("testdata/usage/pi-all-kinds.jsonl")

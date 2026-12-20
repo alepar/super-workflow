@@ -541,13 +541,13 @@ func hasAgent(ins []Instruction) bool {
 // spawnNoteOf is a's note on its own spawn refusal, when ins offers a
 // native spawn (not a headless one), else "".
 func spawnNoteOf(a harness.Adapter, ins []Instruction) string {
-	n, ok := a.(harness.SpawnNote)
-	if !ok {
+	note := a.Coordinator().SpawnNote
+	if note == "" {
 		return ""
 	}
 	for _, in := range ins {
 		if in.Kind == InstructionAgent && in.Spawn == "" {
-			return n.SpawnNote()
+			return note
 		}
 	}
 	return ""
@@ -572,7 +572,7 @@ func renderUnit(a harness.Adapter, in Instruction) string {
 			again = fmt.Sprintf(NextSameOffer+"\n", in.Name)
 		}
 		if sl := startLogOf(a); sl != nil && in.PrevErrLog != "" {
-			again += sl.StartLog(in.PrevErrLog) + "\n"
+			again += sl(in.PrevErrLog) + "\n"
 			if len(in.PrevErrTail) > 0 {
 				again += "its last lines:\n"
 				for _, l := range in.PrevErrTail {

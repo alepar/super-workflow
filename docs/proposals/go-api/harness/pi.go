@@ -27,12 +27,36 @@ import (
 // <agent dir>/sessions/<cwd slug>/<timestamp>_<session id>.jsonl, whose first
 // line is the session header and whose first user message is the prompt the
 // process was started with, verbatim.
-type pi struct{ Generic }
+type pi struct{}
 
 func (pi) Name() string { return "pi" }
 
-// Markers: pi sets PI_SESSION_ID for each bash command it runs.
-func (pi) Markers() []string { return []string{"PI_SESSION_ID"} }
+func (p pi) Identity() IdentitySpec {
+	// pi sets PI_SESSION_ID for each bash command it runs.
+	return IdentitySpec{
+		Markers:                   []string{"PI_SESSION_ID"},
+		ChildReportsParentSession: true,
+		SameChild:                 p.SameChild,
+	}
+}
+
+const piBootstrapAdvice = "pi: no sub-agent tool; run the background pi -p command each offer prints with bash, the brief pasted unchanged in place of <the text between the lines> (a here-document)."
+
+func (p pi) Coordinator() CoordinatorSpec {
+	return CoordinatorSpec{
+		BootstrapAdvice: piBootstrapAdvice,
+		ResumeNote:      p.ResumeNote(),
+		SpawnSession:    piSessionID,
+		StartLog:        p.StartLog,
+		CheckBrief:      p.CheckBrief,
+	}
+}
+
+func (pi) AgentType() string { return "" }
+
+func (pi) Models() ModelSpec {
+	return ModelSpec{Classify: genericModelClass}
+}
 
 // Caller: the session of the pi process whose bash ran the command, and the
 // agent dir (PI_CODING_AGENT_DIR, else ~/.pi/agent). A child started by the
@@ -82,14 +106,25 @@ func (pi) SameChild(owner, caller Caller) bool {
 	return owner.Agent == caller.Agent && owner.Session == caller.Session
 }
 
-// OutputLimit: pi's bash tool keeps the last 2000 lines or 50 KB of a
-// command's output, whichever is less (core/tools/truncate.js).
-func (pi) OutputLimit(Env) (int, int) { return 50 << 10, 2000 }
+// Limits: pi's bash tool keeps the last 2000 lines or 50 KB of a command's
+// output, whichever is less (core/tools/truncate.js). pi's bash tool has no
+// default timeout; the model may pass one per call, in seconds, and
+// deepseek-v4.1-flash passed 30 and 60 in the probe, as Hermes models did.
+func (pi) Limits(Env, string) Limits {
+	return Limits{
+		OutputBytes: 50 << 10,
+		OutputLines: 2000,
+		ToolTimeout: hermesCallLimit,
+	}
+}
 
-// ToolLimit: pi's bash tool has no default timeout; the model may pass one
-// per call, in seconds, and deepseek-v4.1-flash passed 30 and 60 in the
-// probe, as Hermes models did. The limit is the shortest seen, as Hermes's.
-func (pi) ToolLimit(Env) time.Duration { return hermesCallLimit }
+func (p pi) Transcripts() TranscriptReader { return p }
+func (p pi) Telemetry() Telemetry          { return p }
+func (pi) Headless() Headless              { return nil }
+
+func (pi) InspectCoordinator(string, []string) CoordinatorEvidence {
+	return CoordinatorEvidence{ChildVerbs: map[string]int{}}
+}
 
 // Tiers: OpenRouter models through pi's openrouter provider, at thinking
 // levels each one has in pi's catalog (both lack medium and xhigh; pi would

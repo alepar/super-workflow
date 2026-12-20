@@ -6,9 +6,9 @@ import (
 )
 
 func TestPiChecksBriefsByThePredicate(t *testing.T) {
-	bc, ok := For("pi").(BriefChecker)
-	if !ok {
-		t.Fatal("pi does not implement BriefChecker")
+	check := For("pi").Coordinator().CheckBrief
+	if check == nil {
+		t.Fatal("pi does not supply Coordinator().CheckBrief")
 	}
 	for _, brief := range []string{
 		"/example/x/workflow prompt r --claim c\nmore",
@@ -17,7 +17,7 @@ func TestPiChecksBriefsByThePredicate(t *testing.T) {
 		"@file prompt",             // stdin is never read as an @file
 		"-x prompt",                // nor as an option
 	} {
-		if err := bc.CheckBrief(brief); err != nil {
+		if err := check(brief); err != nil {
 			t.Errorf("CheckBrief(%q) = %v, want nil", brief, err)
 		}
 	}
@@ -29,7 +29,7 @@ func TestPiChecksBriefsByThePredicate(t *testing.T) {
 		if why == "" {
 			t.Fatalf("test brief %q is accepted by the predicate", brief)
 		}
-		err := bc.CheckBrief(brief)
+		err := check(brief)
 		if err == nil || !strings.Contains(err.Error(), why) {
 			t.Errorf("CheckBrief(%q) = %v, want an error holding %q", brief, err, why)
 		}
@@ -38,8 +38,8 @@ func TestPiChecksBriefsByThePredicate(t *testing.T) {
 
 func TestOtherHarnessesHaveNoBriefChecker(t *testing.T) {
 	for _, name := range []string{"claude", "codex", "generic"} {
-		if _, ok := For(name).(BriefChecker); ok {
-			t.Errorf("%s implements BriefChecker", name)
+		if For(name).Coordinator().CheckBrief != nil {
+			t.Errorf("%s sets Coordinator().CheckBrief", name)
 		}
 	}
 }

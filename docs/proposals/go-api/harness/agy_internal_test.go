@@ -96,11 +96,11 @@ func TestAgyResumeAndChildren(t *testing.T) {
 	if a.ResumeLine("", msg) != "" {
 		t.Fatal("no agent, no resume line")
 	}
-	if !a.ChildrenDieWithCoordinator() {
+	if !a.Coordinator().ChildrenDieWithCoordinator {
 		t.Error("agy children run inside the coordinator's process")
 	}
-	if n, src := a.Limit(envMap(nil), t.TempDir()); n != 0 || src != "" {
-		t.Errorf("Limit = %d, %q", n, src)
+	if lim := a.Limits(envMap(nil), t.TempDir()); lim.Concurrency != 0 || lim.ConcurrencySource != "" {
+		t.Errorf("Limits.Concurrency = %d, %q", lim.Concurrency, lim.ConcurrencySource)
 	}
 }
 
@@ -121,10 +121,11 @@ func TestAgyTiersAreInherit(t *testing.T) {
 
 func TestAgyLimits(t *testing.T) {
 	a := For("agy")
-	if b, l := a.OutputLimit(envMap(nil)); b != 9<<10 || l != 0 {
-		t.Errorf("OutputLimit = %d, %d", b, l)
+	lim := a.Limits(envMap(nil), "")
+	if lim.OutputBytes != 9<<10 || lim.OutputLines != 0 {
+		t.Errorf("OutputLimit = %d, %d", lim.OutputBytes, lim.OutputLines)
 	}
-	if d := a.ToolLimit(envMap(nil)); d != 0 {
-		t.Errorf("ToolLimit = %v", d)
+	if lim.ToolTimeout != 0 {
+		t.Errorf("ToolLimit = %v", lim.ToolTimeout)
 	}
 }

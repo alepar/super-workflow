@@ -95,25 +95,54 @@ func formatFailedMCP(failed []harness.HeadlessMCPServer) string {
 	return b.String()
 }
 
-func seedFailedMCP(harnessName, outPath, statusPath string) []harness.HeadlessMCPServer {
-	if outPath != "" {
-		if failed := harness.HeadlessProfileFor(harnessName).ReadInitStream(outPath).FailedMCP(); len(failed) > 0 {
-			return failed
-		}
-	}
+func readLaunchInitEval(harnessName, outPath, statusPath string) initEvalResult {
+	var res initEvalResult
 	if statusPath != "" {
-		if st, err := readHeadlessStatus(statusPath); err == nil && len(st.MCPFailed) > 0 {
-			return st.MCPFailed
+		if st, err := readHeadlessStatus(statusPath); err == nil {
+			res.Failed = st.MCPFailed
+			res.ToolViolations = st.MCPToolViolations
+			res.ParityMismatch = st.MCPParityMismatch
+			if res.hasFault() {
+				return res
+			}
 		}
 	}
-	return nil
+	if outPath == "" {
+		return res
+	}
+	hl := harness.HeadlessFor(normalizeHarness(harnessName))
+	if hl == nil {
+		return res
+	}
+	init := hl.ReadInit(outPath)
+	if !init.Observed {
+		return res
+	}
+	var pol supervisorInitPolicy
+	if statusPath != "" {
+		if loaded, err := readInitPolicy(headlessInitPolicyPath(statusPath)); err == nil && loaded.Harness != "" {
+			pol = loaded
+		}
+	}
+	if pol.Harness == "" {
+		pol = supervisorInitPolicy{Harness: harnessName, CheckFailed: true}
+	}
+	return evalInitPolicy(pol, init)
+}
+
+func seedFailedMCP(harnessName, outPath, statusPath string) []harness.HeadlessMCPServer {
+	return readLaunchInitEval(harnessName, outPath, statusPath).Failed
+}
+
+func (c *cycle) initHealthEval(hs HeadlessStartedData) initEvalResult {
+	if !hs.MCPCheck || c.headless().customCmd(hs.Harness) != nil {
+		return initEvalResult{}
+	}
+	return readLaunchInitEval(hs.Harness, hs.Out, hs.Status)
 }
 
 func (c *cycle) failedMCPServers(hs HeadlessStartedData) []harness.HeadlessMCPServer {
-	if !hs.MCPCheck || c.headless().customCmd(hs.Harness) != nil {
-		return nil
-	}
-	return seedFailedMCP(hs.Harness, hs.Out, hs.Status)
+	return c.initHealthEval(hs).Failed
 }
 
 func mcpFailedCause(hs HeadlessStartedData, unitName string, failed []harness.HeadlessMCPServer) string {
@@ -121,6 +150,30 @@ func mcpFailedCause(hs HeadlessStartedData, unitName string, failed []harness.He
 		return fmt.Sprintf("the headless %s child of %s (pid %d) failed to connect MCP server(s): %s", hs.Harness, unitName, hs.Pid, formatFailedMCP(failed))
 	}
 	return fmt.Sprintf("the headless %s child of %s failed to connect MCP server(s): %s", hs.Harness, unitName, formatFailedMCP(failed))
+}
+
+func initEvalCause(hs HeadlessStartedData, unitName string, eval initEvalResult) string {
+	if len(eval.Failed) > 0 && len(eval.ToolViolations) == 0 && (hs.ResumeOf == "" || eval.ParityMismatch == nil) {
+		return mcpFailedCause(hs, unitName, eval.Failed)
+	}
+	expectKind := "fork"
+	baselineDesc := "parent session"
+	if hs.ResumeOf != "" {
+		expectKind = "resume"
+		baselineDesc = "prior session"
+	}
+	if len(eval.Failed) == 0 && len(eval.ToolViolations) == 0 && eval.ParityMismatch != nil {
+		detail := formatParityDiff(expectKind, eval.ParityMismatch)
+		if hs.Pid > 0 {
+			return fmt.Sprintf("the headless %s child of %s (pid %d) diverged from %s MCP/tool inventory: %s", hs.Harness, unitName, hs.Pid, baselineDesc, detail)
+		}
+		return fmt.Sprintf("the headless %s child of %s diverged from %s MCP/tool inventory: %s", hs.Harness, unitName, baselineDesc, detail)
+	}
+	detail := formatInitEvalFault(expectKind, eval)
+	if hs.Pid > 0 {
+		return fmt.Sprintf("the headless %s child of %s (pid %d) failed MCP initialization policy: %s", hs.Harness, unitName, hs.Pid, detail)
+	}
+	return fmt.Sprintf("the headless %s child of %s failed MCP initialization policy: %s", hs.Harness, unitName, detail)
 }
 
 func (c *cycle) hasPendingHeadlessMCPCheck() bool {
@@ -140,11 +193,13 @@ func (c *cycle) hasPendingHeadlessMCPCheck() bool {
 		if hs == nil || !hs.MCPCheck || c.headless().customCmd(hs.Harness) != nil {
 			continue
 		}
-		if len(c.failedMCPServers(*hs)) > 0 {
+		if c.initHealthEval(*hs).hasFault() {
 			return true
 		}
-		if c.headlessLive(u) && !harness.HeadlessProfileFor(hs.Harness).ReadInitStream(hs.Out).Observed {
-			return true
+		if c.headlessLive(u) {
+			if hl := harness.HeadlessFor(normalizeHarness(hs.Harness)); hl != nil && !hl.ReadInit(hs.Out).Observed {
+				return true
+			}
 		}
 	}
 	return false
@@ -168,7 +223,7 @@ func (c *cycle) loseGoneHeadless() error {
 		u := in.Unit
 		hs := headlessOf(u)
 		if !in.Settled && hs != nil && u.State.live() && u.Recovery == nil && u.PendingResume == nil && !u.waveClaim() {
-			if failed := c.failedMCPServers(*hs); len(failed) > 0 {
+			if eval := c.initHealthEval(*hs); eval.hasFault() {
 				p := c.e.headlessProcess()
 				state := pollRetiredHeadlessState(p, *hs)
 				if state != HeadlessExited {
@@ -178,14 +233,20 @@ func (c *cycle) loseGoneHeadless() error {
 				if state != HeadlessExited {
 					continue // process group still draining; retry on next poll so no two children overlap
 				}
-				cause := mcpFailedCause(*hs, u.Name, failed)
+				cause := initEvalCause(*hs, u.Name, eval)
 				if hs.ResumeOf != "" && u.State.claimed() && u.Claim != nil {
 					if err := c.offerEnded(in, cause); err != nil {
 						return err
 					}
 					continue
 				}
-				if err := c.loseNoted(in, DegradedMCPFailed, cause, LostCauseMCPFailed); err != nil {
+				if len(eval.Failed) > 0 || len(eval.ToolViolations) > 0 {
+					if err := c.loseNoted(in, DegradedMCPFailed, cause, LostCauseMCPFailed); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := c.loseNoted(in, DegradedForkMCPMismatch, cause, LostCauseForkMCPMismatch); err != nil {
 					return err
 				}
 				continue

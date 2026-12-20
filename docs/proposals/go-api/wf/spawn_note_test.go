@@ -14,7 +14,7 @@ import (
 // harnesses, and an offer with no native spawn, print no such line.
 func TestCodexOfferCarriesSpawnRefusalNote(t *testing.T) {
 	l := func(verb string, args ...string) string { return "wf " + verb + " " + strings.Join(args, " ") }
-	note := hn.For("codex").(hn.SpawnNote).SpawnNote()
+	note := hn.For("codex").Coordinator().SpawnNote
 	for _, want := range []string{`"agent thread limit reached"`, "do not end your turn", "Run next again", "not started yet"} {
 		if !strings.Contains(note, want) {
 			t.Errorf("codex spawn note %q lacks %q", note, want)

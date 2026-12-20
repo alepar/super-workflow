@@ -13,9 +13,13 @@ import (
 // agy's transcript and identity implementation.
 type unchainedAdapter struct{ hn.Generic }
 
-func (unchainedAdapter) Name() string            { return "unchained-test" }
-func (unchainedAdapter) Markers() []string       { return []string{"WF_TEST_UNCHAINED"} }
-func (unchainedAdapter) UnchainedCommands() bool { return true }
+func (unchainedAdapter) Name() string { return "unchained-test" }
+func (unchainedAdapter) Identity() hn.IdentitySpec {
+	return hn.IdentitySpec{Markers: []string{"WF_TEST_UNCHAINED"}}
+}
+func (unchainedAdapter) Coordinator() hn.CoordinatorSpec {
+	return hn.CoordinatorSpec{UnchainedCommands: true}
+}
 func (a unchainedAdapter) Caller(env hn.Env) hn.Caller {
 	return hn.Caller{Harness: a.Name(), Session: env("WF_TEST_UNCHAINED_SESSION"), FromEnv: true}
 }

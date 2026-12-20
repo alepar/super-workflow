@@ -75,22 +75,31 @@ func TestAgyHeadlessChildIsAChildOnlyWithItsParent(t *testing.T) {
 	}
 }
 
+func buildArgv(t *testing.T, hl harness.Headless, s harness.HeadlessSpawn) []string {
+	t.Helper()
+	plan, err := hl.BuildLaunch(harness.LaunchContext{}, s)
+	if err != nil {
+		t.Fatalf("BuildLaunch(%+v): %v", s, err)
+	}
+	return plan.Argv
+}
+
 func TestHeadlessArgvAsksForNativeProtections(t *testing.T) {
 	s := harness.HeadlessSpawn{Model: "gpt-6.2-astra", Effort: "high", Workspace: "/w", StateDir: "/s", WF: "/bin/workflow"}
-	got := strings.Join(harness.HeadlessFor("codex").HeadlessArgv(s), " ")
+	got := strings.Join(buildArgv(t, harness.HeadlessFor("codex"), s), " ")
 	want := `codex exec --skip-git-repo-check -s workspace-write -c approval_policy="never" -C /s -m gpt-6.2-astra -c model_reasoning_effort=high --json -`
 	if got != want {
 		t.Errorf("codex argv\n got %s\nwant %s", got, want)
 	}
 	s.Model, s.Effort, s.Session = "fable", "high", "u-1"
-	got = strings.Join(harness.HeadlessFor("claude").HeadlessArgv(s), " ")
+	got = strings.Join(buildArgv(t, harness.HeadlessFor("claude"), s), " ")
 	want = `claude -p --model fable --effort high --session-id u-1 --permission-mode dontAsk --add-dir /s --output-format stream-json --verbose --include-partial-messages --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**)`
 	if got != want {
 		t.Errorf("claude argv\n got %s\nwant %s", got, want)
 	}
 	agyRead := s
 	agyRead.Model = "gemini-4-neon-medium"
-	got = strings.Join(harness.HeadlessFor("agy").HeadlessArgv(agyRead), " ")
+	got = strings.Join(buildArgv(t, harness.HeadlessFor("agy"), agyRead), " ")
 	want = `agy --no-server --new-project --model gemini-4-neon-medium --effort high --sandbox --add-dir /s --settings {"agentMode":"","permissions":{"allow":["command(/bin/workflow)","read_file(/w/**)","read_file(/s/**)","write_file(/s/**)","edit_file(/s/**)"],"deny":["write_file(/w/**)","write_file(/w)","edit_file(/w/**)","edit_file(/w)"]}} --output-format stream-json`
 	if got != want {
 		t.Errorf("agy argv\n got %s\nwant %s", got, want)
@@ -99,19 +108,19 @@ func TestHeadlessArgvAsksForNativeProtections(t *testing.T) {
 	// and none of the switches that turn the CLI's own protections off.
 	w := s
 	w.Writable = true
-	got = strings.Join(harness.HeadlessFor("codex").HeadlessArgv(w), " ")
+	got = strings.Join(buildArgv(t, harness.HeadlessFor("codex"), w), " ")
 	want = `codex exec --skip-git-repo-check -s workspace-write -c approval_policy="never" -C /w --add-dir /s -m fable -c model_reasoning_effort=high --json -`
 	if got != want {
 		t.Errorf("writable codex argv\n got %s\nwant %s", got, want)
 	}
-	got = strings.Join(harness.HeadlessFor("claude").HeadlessArgv(w), " ")
+	got = strings.Join(buildArgv(t, harness.HeadlessFor("claude"), w), " ")
 	want = `claude -p --model fable --effort high --session-id u-1 --permission-mode auto --add-dir /s --output-format stream-json --verbose --include-partial-messages --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**) Write(//w/**) Edit(//w/**)`
 	if got != want {
 		t.Errorf("writable claude argv\n got %s\nwant %s", got, want)
 	}
 	agyWrite := agyRead
 	agyWrite.Writable = true
-	got = strings.Join(harness.HeadlessFor("agy").HeadlessArgv(agyWrite), " ")
+	got = strings.Join(buildArgv(t, harness.HeadlessFor("agy"), agyWrite), " ")
 	want = `agy --no-server --new-project --model gemini-4-neon-medium --effort high --mode auto --sandbox --add-dir /s --output-format stream-json`
 	if got != want {
 		t.Errorf("writable agy argv\n got %s\nwant %s", got, want)
@@ -119,7 +128,7 @@ func TestHeadlessArgvAsksForNativeProtections(t *testing.T) {
 	for _, bad := range []string{"bypass", "dangerously", "--full-auto", "--bare", "danger-full-access"} {
 		for _, h := range []string{"claude", "codex", "agy"} {
 			for _, spawn := range []harness.HeadlessSpawn{s, w, agyRead, agyWrite} {
-				if a := strings.Join(harness.HeadlessFor(h).HeadlessArgv(spawn), " "); strings.Contains(a, bad) {
+				if a := strings.Join(buildArgv(t, harness.HeadlessFor(h), spawn), " "); strings.Contains(a, bad) {
 					t.Errorf("%s argv holds %q: %s", h, bad, a)
 				}
 			}
@@ -128,13 +137,13 @@ func TestHeadlessArgvAsksForNativeProtections(t *testing.T) {
 }
 
 func TestHeadlessSessionAndAdapters(t *testing.T) {
-	if s := harness.HeadlessFor("codex").HeadlessSession("k"); s != "" {
+	if s := harness.HeadlessFor("codex").SessionID("k"); s != "" {
 		t.Errorf("codex picks its own thread id, got %q", s)
 	}
-	if s := harness.HeadlessFor("agy").HeadlessSession("k"); s != "" {
+	if s := harness.HeadlessFor("agy").SessionID("k"); s != "" {
 		t.Errorf("agy picks its own conversation id, got %q", s)
 	}
-	u := harness.HeadlessFor("claude").HeadlessSession("k")
+	u := harness.HeadlessFor("claude").SessionID("k")
 	if !regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(u) {
 		t.Errorf("claude session id %q is not a v4 UUID", u)
 	}
@@ -149,7 +158,8 @@ func TestHeadlessSessionAndAdapters(t *testing.T) {
 }
 
 func TestHeadlessLoginChecks(t *testing.T) {
-	argv, ok := harness.HeadlessFor("claude").HeadlessLogin()
+	clSpec := harness.HeadlessFor("claude").LoginCheck("")
+	argv, ok, sub := clSpec.Argv, clSpec.LoggedIn, clSpec.SubscriptionOK
 	if strings.Join(argv, " ") != "claude auth status" {
 		t.Errorf("claude login argv %v", argv)
 	}
@@ -159,46 +169,43 @@ func TestHeadlessLoginChecks(t *testing.T) {
 	if !ok([]byte(`{"loggedIn": true, "authMethod": "api_key"}`), 0) {
 		t.Error("the plain claude check takes any login")
 	}
-	sub := harness.HeadlessProfileFor("claude").SubscriptionLogin
 	if !sub([]byte(`{"loggedIn": true, "authMethod": "claude.ai"}`), 0) || sub([]byte(`{"loggedIn": true, "authMethod": "api_key"}`), 0) || sub([]byte(`{"loggedIn": true}`), 0) || sub([]byte(`{"loggedIn": false, "authMethod": "claude.ai"}`), 0) {
 		t.Error("the subscription-only claude check wants a logged-in claude.ai login")
 	}
-	argv, ok = harness.HeadlessFor("codex").HeadlessLogin()
+	cxSpec := harness.HeadlessFor("codex").LoginCheck("")
+	argv, ok, codexSub := cxSpec.Argv, cxSpec.LoggedIn, cxSpec.SubscriptionOK
 	if strings.Join(argv, " ") != "codex login status" || !ok(nil, 0) || ok(nil, 1) {
 		t.Errorf("codex login check %v", argv)
 	}
-	// Harnesses with no SubscriptionLogin profile fail closed under --subscription-only.
+	// Harnesses with no Headless implementation return nil from HeadlessFor.
 	for _, h := range []string{"pi", "no-such-harness"} {
-		if harness.HeadlessProfileFor(h).SubscriptionLogin != nil {
-			t.Errorf("%s claims to prove a subscription login", h)
+		if harness.HeadlessFor(h) != nil {
+			t.Errorf("%s claims a Headless implementation", h)
 		}
 	}
-	codexSub := harness.HeadlessProfileFor("codex").SubscriptionLogin
 	if codexSub == nil {
-		t.Fatal("codex has no SubscriptionLogin")
+		t.Fatal("codex has no SubscriptionOK")
 	}
 	if !codexSub([]byte("Logged in using ChatGPT\n"), 0) || codexSub([]byte("Logged in using API key\n"), 0) || codexSub([]byte("Logged in using ChatGPT\n"), 1) {
 		t.Error("the subscription-only codex check wants a zero-exit ChatGPT login")
 	}
-	argv, ok = harness.HeadlessFor("agy").HeadlessLogin()
+	agSpec := harness.HeadlessFor("agy").LoginCheck("")
+	argv, ok, agySub := agSpec.Argv, agSpec.LoggedIn, agSpec.SubscriptionOK
 	if strings.Join(argv, " ") != "agy login --status" || !ok(nil, 0) || ok(nil, 1) {
 		t.Errorf("agy login check %v", argv)
 	}
-	agySub := harness.HeadlessProfileFor("agy").SubscriptionLogin
 	if agySub == nil {
-		t.Fatal("agy has no SubscriptionLogin")
+		t.Fatal("agy has no SubscriptionOK")
 	}
 	if !agySub([]byte("Signed in as dev@example.com (Google OAuth).\n"), 0) || agySub([]byte("Signed in as dev@example.com (ADC).\n"), 0) || agySub([]byte("Signed in as dev@example.com (Google OAuth).\n"), 1) {
 		t.Error("the subscription-only agy check wants a zero-exit Google OAuth login")
 	}
-	if got := harness.HeadlessProfileFor("no-such-harness").ReadStream("/nonexistent"); got != (harness.HeadlessReading{}) {
-		t.Errorf("a harness with no profile reads %+v", got)
-	}
 }
 
 func TestClaudeAuthStatusJSONTolerance(t *testing.T) {
-	_, login := harness.HeadlessFor("claude").HeadlessLogin()
-	sub := harness.HeadlessProfileFor("claude").SubscriptionLogin
+	spec := harness.HeadlessFor("claude").LoginCheck("")
+	login := spec.LoggedIn
+	sub := spec.SubscriptionOK
 	cases := []struct {
 		name      string
 		out       string
@@ -233,8 +240,9 @@ func TestClaudeAuthStatusJSONTolerance(t *testing.T) {
 }
 
 func TestCodexSubscriptionLogin(t *testing.T) {
-	_, login := harness.HeadlessFor("codex").HeadlessLogin()
-	sub := harness.HeadlessProfileFor("codex").SubscriptionLogin
+	spec := harness.HeadlessFor("codex").LoginCheck("")
+	login := spec.LoggedIn
+	sub := spec.SubscriptionOK
 	cases := []struct {
 		name      string
 		out       string
@@ -265,20 +273,6 @@ func TestCodexSubscriptionLogin(t *testing.T) {
 		})
 	}
 }
-
-// legacyHeadless has the Headless method set as it was before profiles: an
-// adapter a binary registered against it still is a Headless.
-type legacyHeadless struct{ harness.Generic }
-
-func (legacyHeadless) HeadlessArgv(harness.HeadlessSpawn) []string { return []string{"x"} }
-func (legacyHeadless) HeadlessSession(string) string               { return "" }
-func (legacyHeadless) HeadlessIdentity() []string                  { return nil }
-func (legacyHeadless) HeadlessHome() string                        { return "X_HOME" }
-func (legacyHeadless) HeadlessLogin() ([]string, func([]byte, int) bool) {
-	return []string{"x", "login"}, func([]byte, int) bool { return true }
-}
-
-var _ harness.Headless = legacyHeadless{}
 
 // The billing overrides of every headless harness, scrubbed together under
 // subscription-only; the login homes and the subscription token stay.
@@ -323,30 +317,30 @@ func TestClaudeResolvesAHeadlessChildBySession(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := harness.Want{Token: "t", Agent: "4ba3398e"}
-	got := harness.For("claude").Resolve(root, "", []harness.Want{w})
+	got := harness.For("claude").Transcripts().Resolve(root, "", []harness.Want{w})
 	if got[w].Transcript != f || got[w].Agent != "4ba3398e" {
 		t.Fatalf("got %+v", got)
 	}
-	if got := harness.For("claude").Resolve(root, "coord", []harness.Want{{Token: "t", Agent: "missing"}}); len(got) != 0 {
+	if got := harness.For("claude").Transcripts().Resolve(root, "coord", []harness.Want{{Token: "t", Agent: "missing"}}); len(got) != 0 {
 		t.Errorf("an unknown session resolved: %+v", got)
 	}
 }
 
 func TestHeadlessAdditiveLaunchControls(t *testing.T) {
-	t.Run("binary pin in HeadlessArgv and HeadlessLoginArgv", func(t *testing.T) {
+	t.Run("binary pin in BuildLaunch and HeadlessLoginArgv", func(t *testing.T) {
 		cl := harness.HeadlessFor("claude")
 		cx := harness.HeadlessFor("codex")
-		if got := cl.HeadlessArgv(harness.HeadlessSpawn{Bin: "/opt/bin/claude", StateDir: "/s"}); got[0] != "/opt/bin/claude" {
+		if got := buildArgv(t, cl, harness.HeadlessSpawn{Bin: "/opt/bin/claude", StateDir: "/s"}); got[0] != "/opt/bin/claude" {
 			t.Errorf("claude argv[0] = %q, want /opt/bin/claude", got[0])
 		}
-		if got := cx.HeadlessArgv(harness.HeadlessSpawn{Bin: "/opt/bin/codex", StateDir: "/s"}); got[0] != "/opt/bin/codex" {
+		if got := buildArgv(t, cx, harness.HeadlessSpawn{Bin: "/opt/bin/codex", StateDir: "/s"}); got[0] != "/opt/bin/codex" {
 			t.Errorf("codex argv[0] = %q, want /opt/bin/codex", got[0])
 		}
 		login, ok := harness.HeadlessLoginArgv(cl, "/opt/bin/claude")
 		if !slices.Equal(login, []string{"/opt/bin/claude", "auth", "status"}) || !ok([]byte(`{"loggedIn":true}`), 0) {
 			t.Errorf("claude HeadlessLoginArgv = %v", login)
 		}
-		// Original HeadlessLogin slice is unchanged when bin is empty.
+		// Original LoginCheck slice is unchanged when bin is empty.
 		orig, _ := harness.HeadlessLoginArgv(cl, "")
 		if !slices.Equal(orig, []string{"claude", "auth", "status"}) {
 			t.Errorf("claude default HeadlessLoginArgv = %v", orig)
@@ -356,7 +350,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 			t.Errorf("codex HeadlessLoginArgv = %v", cxLogin)
 		}
 		ag := harness.HeadlessFor("agy")
-		if got := ag.HeadlessArgv(harness.HeadlessSpawn{Bin: "/opt/bin/agy", StateDir: "/s"}); got[0] != "/opt/bin/agy" {
+		if got := buildArgv(t, ag, harness.HeadlessSpawn{Bin: "/opt/bin/agy", StateDir: "/s"}); got[0] != "/opt/bin/agy" {
 			t.Errorf("agy argv[0] = %q, want /opt/bin/agy", got[0])
 		}
 		agLogin, agOK := harness.HeadlessLoginArgv(ag, "/opt/bin/agy")
@@ -370,25 +364,25 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 		cx := harness.HeadlessFor("codex")
 
 		// Claude: NoMCP alone passes --strict-mcp-config.
-		got := cl.HeadlessArgv(harness.HeadlessSpawn{StateDir: "/s", NoMCP: true})
+		got := buildArgv(t, cl, harness.HeadlessSpawn{StateDir: "/s", NoMCP: true})
 		if !slices.Contains(got, "--strict-mcp-config") || slices.Contains(got, "--mcp-config") {
 			t.Errorf("claude NoMCP argv = %v", got)
 		}
 		// Claude: MCPConfig alone passes --mcp-config <file>.
-		got = cl.HeadlessArgv(harness.HeadlessSpawn{StateDir: "/s", MCPConfig: "/etc/mcp.json"})
+		got = buildArgv(t, cl, harness.HeadlessSpawn{StateDir: "/s", MCPConfig: "/etc/mcp.json"})
 		if slices.Contains(got, "--strict-mcp-config") || !strings.Contains(strings.Join(got, " "), "--mcp-config /etc/mcp.json") {
 			t.Errorf("claude MCPConfig argv = %v", got)
 		}
 		// Claude: both NoMCP and MCPConfig pass both flags before --permission-mode.
-		got = cl.HeadlessArgv(harness.HeadlessSpawn{StateDir: "/s", NoMCP: true, MCPConfig: "/etc/mcp.json"})
+		got = buildArgv(t, cl, harness.HeadlessSpawn{StateDir: "/s", NoMCP: true, MCPConfig: "/etc/mcp.json"})
 		joined := strings.Join(got, " ")
 		if !strings.Contains(joined, "--strict-mcp-config --mcp-config /etc/mcp.json --permission-mode") {
 			t.Errorf("claude NoMCP+MCPConfig argv = %s", joined)
 		}
-		// Codex: NoMCP passes -c mcp_servers={}.
-		got = cx.HeadlessArgv(harness.HeadlessSpawn{StateDir: "/s", NoMCP: true, MCPConfig: "/etc/mcp.json"})
+		// Codex offline fallback (RunCheck == nil): NoMCP passes -c mcp_servers={}.
+		got = buildArgv(t, cx, harness.HeadlessSpawn{StateDir: "/s", NoMCP: true})
 		if !strings.Contains(strings.Join(got, " "), "-c mcp_servers={}") {
-			t.Errorf("codex NoMCP argv = %v", got)
+			t.Errorf("codex NoMCP offline fallback argv = %v", got)
 		}
 	})
 
@@ -404,7 +398,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 			ExtraAllowedTools: []string{"Bash(git *)", "WebSearch"},
 			DisallowedTools:   []string{"WebFetch", "NotebookEdit"},
 		}
-		got := strings.Join(cl.HeadlessArgv(s), " ")
+		got := strings.Join(buildArgv(t, cl, s), " ")
 		for _, want := range []string{
 			"/opt/bin/claude -p",
 			"--strict-mcp-config --mcp-config /etc/mcp.json",
@@ -420,7 +414,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 		// parity, but never grants ExtraAllowedTools or partial-message streaming.
 		seed := s
 		seed.Seed = true
-		gotSeed := strings.Join(cl.HeadlessArgv(seed), " ")
+		gotSeed := strings.Join(buildArgv(t, cl, seed), " ")
 		for _, want := range []string{
 			"/opt/bin/claude -p",
 			"--strict-mcp-config --mcp-config /etc/mcp.json",
@@ -496,7 +490,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				got := strings.Join(cx.HeadlessArgv(tc.in), " ")
+				got := strings.Join(buildArgv(t, cx, tc.in), " ")
 				if got != tc.want {
 					t.Errorf("got  %s\nwant %s", got, tc.want)
 				}
@@ -514,7 +508,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 			Writable:          true,
 			ExtraAllowedTools: []string{"Bash(git *)"},
 		}
-		gotW := strings.Join(cl.HeadlessArgv(w), " ")
+		gotW := strings.Join(buildArgv(t, cl, w), " ")
 		wantSub := "Write(//s/**) Edit(//s/**) Write(//w/**) Edit(//w/**) Bash(git *)"
 		if !strings.Contains(gotW, wantSub) {
 			t.Errorf("writable claude argv lacks %q:\n%s", wantSub, gotW)
@@ -523,7 +517,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 		// Non-writable does not allow workspace writes or edits.
 		ro := w
 		ro.Writable = false
-		gotRO := strings.Join(cl.HeadlessArgv(ro), " ")
+		gotRO := strings.Join(buildArgv(t, cl, ro), " ")
 		for _, forbid := range []string{"Write(//w/**)", "Edit(//w/**)"} {
 			if strings.Contains(gotRO, forbid) {
 				t.Errorf("non-writable claude argv must not include %q:\n%s", forbid, gotRO)
@@ -533,7 +527,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 		// Seed launch never allows workspace writes or edits even if Writable is set.
 		seed := w
 		seed.Seed = true
-		gotSeed := strings.Join(cl.HeadlessArgv(seed), " ")
+		gotSeed := strings.Join(buildArgv(t, cl, seed), " ")
 		for _, forbid := range []string{"Write(//w/**)", "Edit(//w/**)"} {
 			if strings.Contains(gotSeed, forbid) {
 				t.Errorf("seed claude argv must not include %q:\n%s", forbid, gotSeed)
@@ -543,7 +537,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 		// Writable without workspace does not emit malformed empty-path rules.
 		noWS := w
 		noWS.Workspace = ""
-		gotNoWS := strings.Join(cl.HeadlessArgv(noWS), " ")
+		gotNoWS := strings.Join(buildArgv(t, cl, noWS), " ")
 		if strings.Contains(gotNoWS, "Write(//**)") || strings.Contains(gotNoWS, "Edit(//**)") {
 			t.Errorf("writable claude argv with empty workspace emitted malformed rule:\n%s", gotNoWS)
 		}
@@ -640,7 +634,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 		}
 		for _, tc := range codexCases {
 			t.Run(tc.name, func(t *testing.T) {
-				got := strings.Join(cx.HeadlessArgv(tc.in), " ")
+				got := strings.Join(buildArgv(t, cx, tc.in), " ")
 				if got != tc.want {
 					t.Errorf("got  %s\nwant %s", got, tc.want)
 				}
@@ -649,7 +643,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 
 		// Claude 1-turn cross-model bridge fork retains --resume, --fork-session,
 		// --exclude-dynamic-system-prompt-sections, --settings guard hook, and dontAsk.
-		bridgeArgv := strings.Join(cl.HeadlessArgv(harness.HeadlessSpawn{
+		bridgeArgv := strings.Join(buildArgv(t, cl, harness.HeadlessSpawn{
 			Seed:      true,
 			ForkOf:    "parent-uuid",
 			Session:   "bridge-uuid",
@@ -674,7 +668,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 		if strings.Contains(bridgeArgv, "--append-system-prompt-file") {
 			t.Errorf("claude bridge argv must not pass --append-system-prompt-file:\n%s", bridgeArgv)
 		}
-		claudeLeafArgv := cl.HeadlessArgv(harness.HeadlessSpawn{
+		claudeLeafArgv := buildArgv(t, cl, harness.HeadlessSpawn{
 			ForkOf:    "parent-uuid",
 			Session:   "child-uuid",
 			Ephemeral: true,
@@ -684,12 +678,12 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 		if slices.Contains(claudeLeafArgv, "--ephemeral") {
 			t.Errorf("claude forked leaf argv must never emit --ephemeral: %v", claudeLeafArgv)
 		}
-		claudeFork := harness.HeadlessProfileFor("claude").Fork
-		if claudeFork == nil || len(claudeFork.ProbeArgs) != 0 || claudeFork.EphemeralLeafForks {
+		claudeFork := cl.Fork()
+		if claudeFork == nil || len(claudeFork.Meta().ProbeArgs) != 0 || claudeFork.Meta().EphemeralLeafForks {
 			t.Errorf("claude Fork = %+v, want empty ProbeArgs and EphemeralLeafForks=false", claudeFork)
 		}
-		codexFork := harness.HeadlessProfileFor("codex").Fork
-		if codexFork == nil || len(codexFork.ProbeArgs) != 3 || codexFork.ProbeArgs[0] != "exec" || codexFork.ProbeArgs[1] != "fork" || codexFork.ProbeArgs[2] != "--help" || !codexFork.EphemeralLeafForks {
+		codexFork := cx.Fork()
+		if codexFork == nil || !slices.Equal(codexFork.Meta().ProbeArgs, []string{"exec", "fork", "--help"}) || !codexFork.Meta().EphemeralLeafForks {
 			t.Errorf("codex Fork = %+v, want [exec fork --help] and EphemeralLeafForks=true", codexFork)
 		}
 	})
@@ -733,7 +727,7 @@ func TestEffortLadder(t *testing.T) {
 	}
 }
 
-func TestHeadlessProfileNoReadOnlyHeredoc(t *testing.T) {
+func TestHeadlessPromptDeliveryNoReadOnlyHeredoc(t *testing.T) {
 	cases := []struct {
 		name string
 		want bool
@@ -748,20 +742,24 @@ func TestHeadlessProfileNoReadOnlyHeredoc(t *testing.T) {
 		{"unknown-harness", false},
 	}
 	for _, tc := range cases {
-		if got := harness.HeadlessProfileFor(tc.name).NoReadOnlyHeredoc; got != tc.want {
-			t.Errorf("HeadlessProfileFor(%q).NoReadOnlyHeredoc = %v, want %v", tc.name, got, tc.want)
+		var got bool
+		if hl := harness.HeadlessFor(tc.name); hl != nil {
+			got = hl.PromptDelivery().NoReadOnlyHeredoc
+		}
+		if got != tc.want {
+			t.Errorf("HeadlessFor(%q).PromptDelivery().NoReadOnlyHeredoc = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
 
 func TestHeadlessForkSessionExists(t *testing.T) {
-	claudeFork := harness.HeadlessProfileFor("claude").Fork
-	if claudeFork == nil || claudeFork.SessionExists == nil {
-		t.Fatal("claude Fork.SessionExists is nil")
+	claudeFork := harness.HeadlessFor("claude").Fork()
+	if claudeFork == nil {
+		t.Fatal("claude Fork() is nil")
 	}
-	codexFork := harness.HeadlessProfileFor("codex").Fork
-	if codexFork == nil || codexFork.SessionExists == nil {
-		t.Fatal("codex Fork.SessionExists is nil")
+	codexFork := harness.HeadlessFor("codex").Fork()
+	if codexFork == nil {
+		t.Fatal("codex Fork() is nil")
 	}
 
 	envOf := func(kv map[string]string) harness.Env {
@@ -855,7 +853,7 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 	ag := harness.HeadlessFor("agy")
 
 	t.Run("claude resume argv omits fork-session, session-id, and exclude-dynamic-system-prompt-sections", func(t *testing.T) {
-		got := strings.Join(cl.HeadlessArgv(harness.HeadlessSpawn{
+		got := strings.Join(buildArgv(t, cl, harness.HeadlessSpawn{
 			ResumeOf:          "sess-claude-1",
 			Session:           "ignored-session-id",
 			Model:             "claude-opus-4-6",
@@ -881,7 +879,7 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 	})
 
 	t.Run("codex resume argv uses exec resume and omits --ephemeral", func(t *testing.T) {
-		readOnly := strings.Join(cx.HeadlessArgv(harness.HeadlessSpawn{
+		readOnly := strings.Join(buildArgv(t, cx, harness.HeadlessSpawn{
 			ResumeOf:  "thread-cx-1",
 			Ephemeral: true,
 			Profile:   "dev",
@@ -900,7 +898,7 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 			t.Errorf("codex resume argv must never pass --ephemeral: %s", readOnly)
 		}
 
-		writable := strings.Join(cx.HeadlessArgv(harness.HeadlessSpawn{
+		writable := strings.Join(buildArgv(t, cx, harness.HeadlessSpawn{
 			ResumeOf:  "thread-cx-2",
 			Writable:  true,
 			Ephemeral: true,
@@ -914,7 +912,7 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 	})
 
 	t.Run("agy resume argv omits --new-project and passes --resume", func(t *testing.T) {
-		readOnly := strings.Join(ag.HeadlessArgv(harness.HeadlessSpawn{
+		readOnly := strings.Join(buildArgv(t, ag, harness.HeadlessSpawn{
 			ResumeOf:  "conv-agy-1",
 			Model:     "gemini-4-neon-medium",
 			Effort:    "high",
@@ -930,7 +928,7 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 			t.Errorf("agy resume argv must not pass --new-project: %s", readOnly)
 		}
 
-		writable := strings.Join(ag.HeadlessArgv(harness.HeadlessSpawn{
+		writable := strings.Join(buildArgv(t, ag, harness.HeadlessSpawn{
 			ResumeOf:  "conv-agy-2",
 			Model:     "gemini-4-neon-medium",
 			Effort:    "medium",
@@ -944,24 +942,24 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 		}
 	})
 
-	t.Run("profile Resume metadata", func(t *testing.T) {
-		clRes := harness.HeadlessProfileFor("claude").Resume
-		if clRes == nil || len(clRes.ProbeArgs) != 0 || clRes.CumulativeResumeTokens || !clRes.CumulativeResumeCost || clRes.EphemeralUnresumable {
-			t.Errorf("claude HeadlessProfile.Resume = %+v", clRes)
+	t.Run("Resumer metadata", func(t *testing.T) {
+		clRes := cl.Resume()
+		if clRes == nil || len(clRes.Meta().ProbeArgs) != 0 || clRes.Meta().CumulativeTokens || !clRes.Meta().CumulativeCost || clRes.Meta().EphemeralUnresumable {
+			t.Errorf("claude Resume() = %+v", clRes)
 		}
 		// EphemeralUnresumable governs both current ephemeral Codex leaf forks and
 		// historical journals whose HeadlessStartedData.Ephemeral is true.
-		cxRes := harness.HeadlessProfileFor("codex").Resume
-		if cxRes == nil || !slices.Equal(cxRes.ProbeArgs, []string{"exec", "resume", "--help"}) || !cxRes.CumulativeResumeTokens || cxRes.CumulativeResumeCost || !cxRes.EphemeralUnresumable {
-			t.Errorf("codex HeadlessProfile.Resume = %+v", cxRes)
+		cxRes := cx.Resume()
+		if cxRes == nil || !slices.Equal(cxRes.Meta().ProbeArgs, []string{"exec", "resume", "--help"}) || !cxRes.Meta().CumulativeTokens || cxRes.Meta().CumulativeCost || !cxRes.Meta().EphemeralUnresumable {
+			t.Errorf("codex Resume() = %+v", cxRes)
 		}
-		agRes := harness.HeadlessProfileFor("agy").Resume
-		if agRes == nil || len(agRes.ProbeArgs) != 0 || agRes.CumulativeResumeTokens || agRes.CumulativeResumeCost || agRes.EphemeralUnresumable {
-			t.Errorf("agy HeadlessProfile.Resume = %+v", agRes)
+		agRes := ag.Resume()
+		if agRes == nil || len(agRes.Meta().ProbeArgs) != 0 || agRes.Meta().CumulativeTokens || agRes.Meta().CumulativeCost || agRes.Meta().EphemeralUnresumable {
+			t.Errorf("agy Resume() = %+v", agRes)
 		}
 		for _, h := range []string{"generic", "pi", "opencode", "unknown"} {
-			if got := harness.HeadlessProfileFor(h).Resume; got != nil {
-				t.Errorf("HeadlessProfileFor(%q).Resume = %+v, want nil", h, got)
+			if got := harness.HeadlessFor(h); got != nil {
+				t.Errorf("HeadlessFor(%q) = %+v, want nil", h, got)
 			}
 		}
 	})

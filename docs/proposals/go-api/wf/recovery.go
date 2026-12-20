@@ -87,10 +87,7 @@ func (c *cycle) recoveryInstruction(in *instance) (Instruction, bool) {
 
 // resumeNoteOf is the one ResumeNote assertion: a's note, or "".
 func resumeNoteOf(a harness.Adapter) string {
-	if n, ok := a.(harness.ResumeNote); ok {
-		return n.ResumeNote()
-	}
-	return ""
+	return a.Coordinator().ResumeNote
 }
 
 // recoveryText is the recovery instruction as the coordinator reads it.
@@ -186,8 +183,8 @@ func (c *cycle) offerEnded(in *instance, cause string) error {
 	u := in.Unit
 	a := harness.For(u.Claim.Harness)
 	var tool, msg string
-	if t, ok := a.(harness.Telemetry); ok {
-		tool, msg = t.Tail(u.Claim.Transcript)
+	if tr := a.Transcripts(); tr != nil && tr.Telemetry() != nil {
+		tool, msg = tr.Telemetry().Tail(u.Claim.Transcript)
 	}
 	d := RecoveryOfferedData{Unit: u.Name, Cause: cause, Transcript: u.Claim.Transcript, LastTool: tool, LastMessage: msg}
 	if hs := headlessOf(u); hs != nil {
@@ -214,7 +211,9 @@ func (c *cycle) offerEnded(in *instance, cause string) error {
 	if hs := headlessOf(u); hs != nil && hs.Out != "" && c.headless().customCmd(hs.Harness) == nil {
 		// A headless child: its own CLI's event stream says how it ended.
 		// A launch of the user's own writes a stream nobody here knows.
-		r = harness.HeadlessProfileFor(hs.Harness).ReadStream(hs.Out)
+		if hl := harness.HeadlessFor(normalizeHarness(hs.Harness)); hl != nil {
+			r = hl.ReadStream(hs.Out)
+		}
 		d.Ended, d.EndDetail, d.LimitResets = string(r.End), r.Detail, r.ResetsAt
 		if r.LastTool != "" || r.LastMessage != "" {
 			d.LastTool, d.LastMessage = r.LastTool, r.LastMessage
@@ -279,14 +278,16 @@ func (c *cycle) resumableHeadlessSession(u *unit, hs *HeadlessStartedData, r har
 	if hs.Pid == 0 {
 		return ""
 	}
-	prof := harness.HeadlessProfileFor(hs.Harness)
-	if prof.Resume == nil {
+	hl := harness.HeadlessFor(normalizeHarness(hs.Harness))
+	if hl == nil || hl.Resume() == nil {
 		return ""
 	}
+	res := hl.Resume()
+	meta := res.Meta()
 	// Launches started with Ephemeral on harnesses whose ephemeral flag
 	// persists no session state on disk (Codex's --ephemeral, including
 	// historical journals) cannot be resumed in place.
-	if hs.Ephemeral && prof.Resume.EphemeralUnresumable {
+	if hs.Ephemeral && meta.EphemeralUnresumable {
 		return ""
 	}
 	session := cmp.Or(r.Session, hs.Session, claimAgent(u))
@@ -299,18 +300,16 @@ func (c *cycle) resumableHeadlessSession(u *unit, hs *HeadlessStartedData, r har
 	if hs.ResumeOf != "" && r.Session == "" && (!r.HasResponse() || (r.End == harness.HeadlessEndError && !r.Usage.HasTokens() && r.LastTool == "" && r.LastMessage == "")) {
 		return ""
 	}
-	if len(prof.Resume.ProbeArgs) > 0 {
+	if len(meta.ProbeArgs) > 0 {
 		dir := c.workspace()
 		if dir == "" {
 			dir = c.e.opts.StateRoot
 		}
 		prog := hs.Program
 		if prog == "" {
-			if hl := harness.HeadlessFor(hs.Harness); hl != nil {
-				prog = c.resolveHeadlessProgram(hs.Harness, hl, os.Environ(), "")
-			}
+			prog = c.resolveHeadlessProgram(hs.Harness, hl, os.Environ(), "")
 		}
-		if !c.resumeSupportedForProgram(hs.Harness, prof.Resume, prog, os.Environ(), dir) {
+		if !c.resumeSupportedForProgram(hs.Harness, res, prog, os.Environ(), dir) {
 			return ""
 		}
 	}

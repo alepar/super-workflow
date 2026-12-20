@@ -21,7 +21,7 @@ import (
 // OPENCODE_SESSION_ID, the calling session, and OPENCODE_PARENT_SESSION_ID,
 // its parent: empty for a root session, "unknown" when the plugin's lookup
 // failed. Without the plugin a shell has OPENCODE alone and no identity.
-type opencode struct{ Generic }
+type opencode struct{}
 
 func (opencode) Name() string { return "opencode" }
 
@@ -34,13 +34,16 @@ const (
 	opencodeUnknownParent = "unknown"
 )
 
-// Markers: the plugin's session variable, then OpenCode's own OPENCODE=1.
-func (opencode) Markers() []string { return []string{opencodeSession, opencodeMarker} }
-
-// WeakMarkers: anything started from an opencode shell inherits OPENCODE,
-// so it names opencode only when no adapter's other markers are set. The
-// plugin sets OPENCODE_SESSION_ID afresh for every opencode command.
-func (opencode) WeakMarkers() []string { return []string{opencodeMarker} }
+func (o opencode) Identity() IdentitySpec {
+	return IdentitySpec{
+		Markers:                   []string{opencodeSession, opencodeMarker},
+		WeakMarkers:               []string{opencodeMarker},
+		ChildReportsParentSession: true,
+		SameChild:                 o.SameChild,
+		WeakHint:                  o.WeakHint,
+		SessionHint:               o.SessionHint,
+	}
+}
 
 // Caller: the coordinator's session is the parent for a child and the
 // session itself for a root. A parent the plugin could not look up leaves
@@ -120,38 +123,43 @@ func (opencode) ResumeLine(agent, message string) string {
 	return "task(" + spawnArgs("description", opencodeDescription, "subagent_type", opencodeAgentType, "task_id", agent, "prompt", message) + ")"
 }
 
-// ResumeNote: OpenCode does not refuse a task_id it does not know.
-func (opencode) ResumeNote() string {
-	return "a task_id OpenCode does not know starts a fresh child instead, which has no claim and is not this unit; restart the unit then"
-}
-
 // Tiers: none. The task tool takes no model.
 func (opencode) Tiers() map[string]Tier { return nil }
 
-var _ NoModelSpawn = opencode{}
-
-// NoModel: no model reaches a child, so no tier and no --model-map value
-// applies.
-func (opencode) NoModel() string {
-	return "opencode's task tool takes no model: children run on the coordinator's model"
+func (opencode) Coordinator() CoordinatorSpec {
+	// ChildrenDieWithCoordinator: a child is a session inside the coordinator's
+	// opencode process.
+	// NoModelReason: no model reaches a child, so no tier and no --model-map
+	// value applies.
+	// ResumeNote: OpenCode does not refuse a task_id it does not know.
+	return CoordinatorSpec{
+		ChildrenDieWithCoordinator: true,
+		NoModelReason:              "opencode's task tool takes no model: children run on the coordinator's model",
+		ResumeNote:                 "a task_id OpenCode does not know starts a fresh child instead, which has no claim and is not this unit; restart the unit then",
+	}
 }
 
-// ChildrenDieWithCoordinator: a child is a session inside the coordinator's
-// opencode process.
-func (opencode) ChildrenDieWithCoordinator() bool { return true }
-
-// OutputLimit: OpenCode cuts a tool's output at 2000 lines or 51200 bytes
-// (its tool_output defaults). A config that changes them is not read.
-func (opencode) OutputLimit(Env) (int, int) { return 51200, 2000 }
+func (opencode) Models() ModelSpec {
+	return ModelSpec{Classify: genericModelClass}
+}
 
 // opencodeBashTimeout is the bash tool's default timeout.
 const opencodeBashTimeout = 120 * time.Second
 
-// ToolLimit: the bash tool's default timeout,
+// Limits: OpenCode cuts a tool's output at 2000 lines or 51200 bytes (its
+// tool_output defaults), and times out bash commands after
 // OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS when set, else 120 s.
-func (opencode) ToolLimit(env Env) time.Duration {
+func (opencode) Limits(env Env, _ string) Limits {
+	timeout := opencodeBashTimeout
 	if ms, err := strconv.Atoi(env("OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS")); err == nil && ms > 0 {
-		return time.Duration(ms) * time.Millisecond
+		timeout = time.Duration(ms) * time.Millisecond
 	}
-	return opencodeBashTimeout
+	return Limits{
+		OutputBytes: 51200,
+		OutputLines: 2000,
+		ToolTimeout: timeout,
+	}
 }
+
+func (opencode) Transcripts() TranscriptReader { return nil }
+func (opencode) Headless() Headless            { return nil }

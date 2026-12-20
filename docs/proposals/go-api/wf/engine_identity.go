@@ -66,7 +66,10 @@ func (c *cycle) resolveChildren() error {
 		for i, p := range ps {
 			wants[i] = p.want
 		}
-		found := harness.For(k.harness).Resolve(k.root, k.session, wants)
+		var found map[harness.Want]harness.Child
+		if tr := harness.For(k.harness).Transcripts(); tr != nil {
+			found = tr.Resolve(k.root, k.session, wants)
+		}
 		for _, p := range ps {
 			ch, ok := found[p.want]
 			if !ok {
@@ -153,12 +156,12 @@ func (c *cycle) loseEndedChildren() error {
 		}
 		cause := fmt.Sprintf("the child of %s ended (its transcript's last turn is over) with no done or failed", u.Name)
 		ended := false
-		if se, ok := harness.For(u.Claim.Harness).(harness.SettlingEnd); ok {
-			switch se.EndVerdict(path) {
+		if tr := harness.For(u.Claim.Harness).Transcripts(); tr != nil {
+			switch tr.EndVerdict(path) {
 			case harness.EndYes:
 				ended = true
 			case harness.EndIfSettled:
-				settled, err := c.endSettled(se, u, path, mt)
+				settled, err := c.endSettled(tr, u, path, mt)
 				if err != nil {
 					return err
 				}
@@ -167,8 +170,6 @@ func (c *cycle) loseEndedChildren() error {
 				}
 				ended = true
 			}
-		} else {
-			ended = harness.For(u.Claim.Harness).Ended(path)
 		}
 		c.dropEndPending(path)
 		if ended {
@@ -201,7 +202,7 @@ func (c *cycle) dropEndPending(path string) {
 // it has none (or one for an older mtime), and when due asks whether a
 // process of the child is live. It returns true only when the settle is due
 // and none is; a live marker or a failed scan re-arms the settle.
-func (c *cycle) endSettled(se harness.SettlingEnd, u *unit, path string, mt time.Time) (bool, error) {
+func (c *cycle) endSettled(tr harness.TranscriptReader, u *unit, path string, mt time.Time) (bool, error) {
 	c.e.mu.Lock()
 	p, ok := c.e.endPending[path]
 	if !ok || !p.mt.Equal(mt) {
@@ -217,7 +218,7 @@ func (c *cycle) endSettled(se harness.SettlingEnd, u *unit, path string, mt time
 	}
 	live := c.e.opts.ChildLive
 	if live == nil {
-		live = func(_, child string) (bool, error) { return se.ChildLive(child) }
+		live = func(_, child string) (bool, error) { return tr.ChildLive(child) }
 	}
 	if alive, err := live(u.Claim.Harness, u.Claim.Agent); err != nil || alive {
 		c.e.mu.Lock()

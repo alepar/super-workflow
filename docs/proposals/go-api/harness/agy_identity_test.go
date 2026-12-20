@@ -54,7 +54,7 @@ func TestAgyProbeChildrenVerify(t *testing.T) {
 			t.Errorf("Caller(%s) = %+v", c.child, who)
 		}
 		w := harness.Want{Token: c.token, After: after}
-		got := a.Resolve(tr.Root, c.coord, []harness.Want{w})
+		got := a.Transcripts().Resolve(tr.Root, c.coord, []harness.Want{w})
 		if len(got) != 1 || got[w].Agent != c.child || got[w].Transcript != tr.Transcript(c.child) {
 			t.Errorf("Resolve(%s) = %v", c.token, got)
 		}
@@ -84,9 +84,9 @@ func TestAgySpoofListingElsewhere(t *testing.T) {
 }
 
 func TestAgySameChild(t *testing.T) {
-	m, ok := agyAdapter().(harness.ChildMatcher)
-	if !ok {
-		t.Fatal("agy must implement ChildMatcher")
+	sameChild := agyAdapter().Identity().SameChild
+	if sameChild == nil {
+		t.Fatal("agy must supply Identity().SameChild")
 	}
 	c := func(agent, session string) harness.Caller { return harness.Caller{Agent: agent, Session: session} }
 	for _, tc := range []struct {
@@ -99,7 +99,7 @@ func TestAgySameChild(t *testing.T) {
 		{"other agent, same session", c("a", "s"), c("b", "s"), false},
 		{"both agents empty", c("", "s"), c("", "s"), false},
 	} {
-		if got := m.SameChild(tc.owner, tc.caller); got != tc.want {
+		if got := sameChild(tc.owner, tc.caller); got != tc.want {
 			t.Errorf("%s: SameChild = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -192,7 +192,7 @@ func TestAgyResolveHonoursWantAgent(t *testing.T) {
 		want  bool
 	}{{"", true}, {child, true}, {childA, false}} {
 		w := harness.Want{Token: token, Agent: tc.agent, After: at}
-		if got := a.Resolve(tr.Root, coord, []harness.Want{w}); (len(got) == 1) != tc.want {
+		if got := a.Transcripts().Resolve(tr.Root, coord, []harness.Want{w}); (len(got) == 1) != tc.want {
 			t.Errorf("Resolve with agent %q = %v, want found %v", tc.agent, got, tc.want)
 		}
 	}

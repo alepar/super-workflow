@@ -26,9 +26,10 @@ type foldedUnitUsage struct {
 	CumulativeUsage   *harness.Usage `json:",omitempty"`
 	HasUsage          bool
 	HeadlessFinal     bool
-	Partial           bool            `json:",omitempty"`
-	ForkCacheStatus   ForkCacheStatus `json:",omitempty"`
-	ForkParentContext int64           `json:",omitempty"`
+	Partial           bool                  `json:",omitempty"`
+	ForkCacheStatus   ForkCacheStatus       `json:",omitempty"`
+	ForkParentContext int64                 `json:",omitempty"`
+	Init              *harness.InitSnapshot `json:",omitempty"`
 	EndedAt           time.Time
 }
 
@@ -59,16 +60,19 @@ func readHeadlessStream(harnessName, out string) harness.HeadlessReading {
 	if h := readHeadlessStreamHook; h != nil {
 		h(harnessName, out)
 	}
-	return harness.HeadlessProfileFor(harnessName).ReadStream(out)
+	if hl := harness.HeadlessFor(normalizeHarness(harnessName)); hl != nil {
+		return hl.ReadStream(out)
+	}
+	return harness.HeadlessReading{}
 }
 
 // headlessHomeEnv builds a harness.Env pinned to the child launch's recorded
-// HeadlessHome value (even when empty, so an unrelated override in the reader's
+// LoginHomeVar value (even when empty, so an unrelated override in the reader's
 // process environment cannot redirect default $HOME lookups).
 func headlessHomeEnv(harnessName, homeDir string) harness.Env {
 	var homeVar string
-	if hl := harness.HeadlessFor(harnessName); hl != nil {
-		homeVar = hl.HeadlessHome()
+	if hl := harness.HeadlessFor(normalizeHarness(harnessName)); hl != nil {
+		homeVar = hl.EnvSpec().LoginHomeVar
 	}
 	return func(k string) string {
 		if homeVar != "" && k == homeVar {
@@ -95,7 +99,9 @@ func (e *Engine) enrichHeadlessReading(harnessName, homeDir, sessionID string, e
 	} else {
 		envFn = headlessHomeEnv(harnessName, homeDir)
 	}
-	harness.HeadlessProfileFor(harnessName).EnrichReading(envFn, sessionID, r)
+	if hl := harness.HeadlessFor(normalizeHarness(harnessName)); hl != nil {
+		hl.EnrichUsage(envFn, sessionID, r)
+	}
 }
 
 func (c *cycle) readEnrichedHeadlessStream(hs HeadlessStartedData, fallbackSession string) harness.HeadlessReading {
@@ -143,11 +149,15 @@ func normalizeForkedHeadlessUsage(r harness.HeadlessReading, defaultHarness, def
 	if forkOf == "" || baseline == nil {
 		return delta, raw, true
 	}
-	fork := harness.HeadlessProfileFor(delta.Harness).Fork
-	if fork == nil {
+	var fk harness.Forker
+	if hl := harness.HeadlessFor(normalizeHarness(delta.Harness)); hl != nil {
+		fk = hl.Fork()
+	}
+	if fk == nil {
 		return delta, raw, true
 	}
-	if fork.CumulativeForkTokens {
+	forkMeta := fk.Meta()
+	if forkMeta.CumulativeTokens {
 		sub := func(a, b int64) int64 {
 			if a <= b {
 				return 0
@@ -220,7 +230,7 @@ func normalizeForkedHeadlessUsage(r harness.HeadlessReading, defaultHarness, def
 			raw.LastTurnAggregated = lastAgg
 		}
 	}
-	if fork.CumulativeForkCost && baseline.CostUSD > 0 {
+	if forkMeta.CumulativeCost && baseline.CostUSD > 0 {
 		if r.CumulativeCost {
 			if raw.CostUSD < baseline.CostUSD {
 				delta.CostUSD = 0
@@ -328,10 +338,13 @@ func normalizeHeadlessLaunchUsage(r harness.HeadlessReading, hs HeadlessStartedD
 		}
 		return harness.Usage{}, harness.Usage{}, false
 	}
-	resumeProf := harness.HeadlessProfileFor(curRaw.Harness).Resume
+	var res harness.Resumer
+	if hl := harness.HeadlessFor(normalizeHarness(curRaw.Harness)); hl != nil {
+		res = hl.Resume()
+	}
 	stepDelta := curRaw
 	newRaw := curRaw
-	if resumeProf != nil && resumeProf.CumulativeResumeTokens && base != nil {
+	if res != nil && res.Meta().CumulativeTokens && base != nil {
 		sub := func(a, b int64) int64 {
 			if a <= b {
 				return 0
@@ -459,7 +472,7 @@ func normalizeHeadlessLaunchUsage(r harness.HeadlessReading, hs HeadlessStartedD
 			newRaw.LastTurnAggregated = base.LastTurnAggregated
 		}
 	}
-	if resumeProf != nil && resumeProf.CumulativeResumeCost && base != nil && base.CostUSD > 0 {
+	if res != nil && res.Meta().CumulativeCost && base != nil && base.CostUSD > 0 {
 		if r.CumulativeCost {
 			if curRaw.CostUSD < base.CostUSD {
 				stepDelta.CostUSD = 0
@@ -509,8 +522,8 @@ func hasCoordinatorTelemetry(harnessName string) bool {
 	if h == "" {
 		return false
 	}
-	_, ok := harness.For(h).(harness.Telemetry)
-	return ok
+	tr := harness.For(h).Transcripts()
+	return tr != nil && tr.Telemetry() != nil
 }
 
 // hasReadableHeadlessStream reports whether hs writes a harness-owned stdout
@@ -687,6 +700,7 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 	var hasUsage, headlessFinal bool
 	var forkStatus ForkCacheStatus
 	var forkParentCtx int64
+	var initSnap *harness.InitSnapshot
 
 	if hs := effectiveHeadlessOf(u); hs != nil {
 		unitHarness = cmp.Or(normalizeHarness(hs.Harness), unitHarness)
@@ -700,6 +714,11 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 		var r harness.HeadlessReading
 		if !c.e.recordedReplay && readable {
 			r = c.readEnrichedHeadlessStream(*hs, u.Claim.Agent)
+			if hl := harness.HeadlessFor(unitHarness); hl != nil && hl.Capabilities().InitMCPStatus.Supported() {
+				if snap := hl.ReadInit(hs.Out).Snapshot(); snap.Observed {
+					initSnap = &snap
+				}
+			}
 		}
 		sessionID = cmp.Or(hs.Session, u.Claim.Agent, r.Session)
 		deltaTokens := 0
@@ -762,6 +781,7 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 		Partial:           partial,
 		ForkCacheStatus:   forkStatus,
 		ForkParentContext: forkParentCtx,
+		Init:              initSnap,
 	}
 }
 
@@ -884,6 +904,14 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 			usage.Model = cmp.Or(usage.Model, defaultModel)
 		}
 	}
+	initSnap := existing.Init
+	if !c.e.recordedReplay && c.st.hasReadableHeadlessStream(hs) {
+		if hl := harness.HeadlessFor(defaultHarness); hl != nil && hl.Capabilities().InitMCPStatus.Supported() {
+			if snap := hl.ReadInit(hs.Out).Snapshot(); snap.Observed {
+				initSnap = &snap
+			}
+		}
+	}
 	return UnitUsageSnapshot{
 		Unit:              name,
 		Instance:          instID,
@@ -899,6 +927,7 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 		Partial:           partial || existing.Partial,
 		ForkCacheStatus:   forkStatus,
 		ForkParentContext: forkParentCtx,
+		Init:              initSnap,
 	}
 }
 
@@ -913,11 +942,11 @@ func (e *Engine) readCoordinatorUsage(harnessName, root, session string) (harnes
 		return harness.Usage{}, false
 	}
 	a := harness.For(h)
-	tel, ok := a.(harness.Telemetry)
-	if !ok {
+	tr := a.Transcripts()
+	if tr == nil || tr.Telemetry() == nil {
 		return harness.Usage{}, false
 	}
-	path := tel.CoordinatorTranscript(root, session)
+	path := tr.Telemetry().CoordinatorTranscript(root, session)
 	if path == "" {
 		return harness.Usage{}, false
 	}
@@ -945,11 +974,11 @@ func (e *Engine) readCoordinatorBaseline(harnessName, root, session string) (har
 		return harness.Usage{}, false
 	}
 	a := harness.For(h)
-	tel, ok := a.(harness.Telemetry)
-	if !ok {
+	tr := a.Transcripts()
+	if tr == nil || tr.Telemetry() == nil {
 		return harness.Usage{}, false
 	}
-	path := tel.CoordinatorTranscript(root, session)
+	path := tr.Telemetry().CoordinatorTranscript(root, session)
 	if path == "" {
 		return harness.Usage{}, false
 	}
@@ -1110,6 +1139,10 @@ func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preser
 	if exists && sessionID == "" {
 		sessionID = prev.SessionID
 	}
+	initSnap := snap.Init
+	if initSnap == nil && exists {
+		initSnap = prev.Init
+	}
 	st.usageUnits[snap.Unit] = foldedUnitUsage{
 		Unit:              snap.Unit,
 		Instance:          instID,
@@ -1125,6 +1158,7 @@ func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preser
 		Partial:           partial,
 		ForkCacheStatus:   forkStatus,
 		ForkParentContext: forkParentCtx,
+		Init:              initSnap,
 		EndedAt:           endedAt,
 	}
 }
@@ -1250,6 +1284,7 @@ func (st *runState) foldHeadlessSeedUsage(d HeadlessSeedData, at time.Time) {
 		Usage:           u,
 		CumulativeUsage: cum,
 		HasUsage:        true,
+		Init:            d.Init,
 	}, at, false)
 }
 

@@ -41,12 +41,12 @@ func envCoordinator(env harness.Env) Coordinator {
 	a := harness.For(h)
 	who := a.Caller(env)
 	co := Coordinator{Harness: h, Session: who.Session, Root: who.Root}
-	if dir, err := os.Getwd(); err == nil {
-		co.Limit, co.LimitSource = a.Limit(env, dir)
-	}
-	co.OutBytes, co.OutLines = a.OutputLimit(env)
-	if limit := a.ToolLimit(env); limit > 0 {
-		co.Wait = max(limit-nextWaitMargin, limit/2) // under the limit, however short
+	dir, _ := os.Getwd()
+	lim := a.Limits(env, dir)
+	co.Limit, co.LimitSource = lim.Concurrency, lim.ConcurrencySource
+	co.OutBytes, co.OutLines = lim.OutputBytes, lim.OutputLines
+	if lim.ToolTimeout > 0 {
+		co.Wait = max(lim.ToolTimeout-nextWaitMargin, lim.ToolTimeout/2) // under the limit, however short
 	}
 	return co
 }
@@ -226,8 +226,8 @@ func mismatchNoSession(h string, env harness.Env) string {
 	if len(unset) > 0 {
 		detail += fmt.Sprintf(": of the variables %s is recognised by, not set: %s", name, strings.Join(unset, ", "))
 	}
-	if sh, ok := harness.For(name).(harness.SessionHinter); ok && env != nil {
-		if hint := sh.SessionHint(env); hint != "" {
+	if sh := harness.For(name).Identity().SessionHint; sh != nil && env != nil {
+		if hint := sh(env); hint != "" {
 			detail += ": " + hint
 		}
 	}
@@ -252,10 +252,7 @@ func harnessVars(name string) []string {
 	if name == "" {
 		return nil
 	}
-	if d, ok := harness.For(name).(harness.Detector); ok {
-		return d.Markers()
-	}
-	return nil
+	return harness.For(name).Identity().Markers
 }
 
 // TrustSessionlessCallers lets a CLI call whose harness environment names no

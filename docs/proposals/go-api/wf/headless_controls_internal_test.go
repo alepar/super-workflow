@@ -263,12 +263,16 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 
 type seedOKProcess struct {
 	onStart       func(argv []string, stdout string)
+	onStartEnv    func(argv, env []string, stdout string)
 	onStartStatus func(argv []string, stdout, status string)
 }
 
-func (p *seedOKProcess) Start(argv, _ []string, _, _, stdout, _, status string) (int, uint64, error) {
+func (p *seedOKProcess) Start(argv, env []string, _, _, stdout, _, status string) (int, uint64, error) {
 	if p.onStart != nil {
 		p.onStart(argv, stdout)
+	}
+	if p.onStartEnv != nil {
+		p.onStartEnv(argv, env, stdout)
 	}
 	if p.onStartStatus != nil {
 		p.onStartStatus(argv, stdout, status)
@@ -382,8 +386,8 @@ func TestHeadlessCodexSandboxAndProfileFlowToSpawn(t *testing.T) {
 
 func TestHeadlessAgyInternalGuards(t *testing.T) {
 	hl := harness.HeadlessFor("agy")
-	if hl == nil || hl.HeadlessHome() != "" {
-		t.Fatalf("agy headless = %v, home = %q", hl, hl.HeadlessHome())
+	if hl == nil || hl.EnvSpec().LoginHomeVar != "" {
+		t.Fatalf("agy headless = %v, home = %q", hl, hl.EnvSpec().LoginHomeVar)
 	}
 	cfg := &HeadlessConfig{Homes: map[string]string{"agy": "/ignored"}}
 	if err := cfg.problem(); !errors.Is(err, ErrRejected) {

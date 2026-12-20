@@ -257,5 +257,3 @@ func (agy) Resolve(root, session string, wants []Want) map[Want]Child {
 func (agy) SameChild(owner, caller Caller) bool {
 	return owner.Agent != "" && owner.Agent == caller.Agent && owner.Session == caller.Session
 }
-
-var _ ChildMatcher = agy{}

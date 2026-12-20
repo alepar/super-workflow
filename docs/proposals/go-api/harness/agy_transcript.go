@@ -472,3 +472,18 @@ func (agy) CoordinatorTranscript(root, session string) string {
 	}
 	return ""
 }
+
+func (a agy) EndVerdict(transcript string) EndVerdict {
+	if a.Ended(transcript) {
+		return EndYes
+	}
+	return EndNo
+}
+
+func (agy) ChildLive(string) (bool, error) { return false, nil }
+
+func (a agy) Telemetry() Telemetry { return a }
+
+func (agy) InspectCoordinator(string, []string) CoordinatorEvidence {
+	return CoordinatorEvidence{ChildVerbs: map[string]int{}}
+}

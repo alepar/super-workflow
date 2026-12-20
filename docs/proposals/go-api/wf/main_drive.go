@@ -502,12 +502,14 @@ func (d *RunDriver) pollWarmEntry(p HeadlessProcess, entry warmEntry) (responded
 			return false, false, false
 		}
 		if entry.mcpCheck && entry.stream != "" {
-			if len(harness.HeadlessProfileFor(entry.harness).ReadInitStream(entry.stream).FailedMCP()) > 0 {
+			if readLaunchInitEval(entry.harness, entry.stream, entry.proc.Status).hasFault() {
 				return false, true, true
 			}
 		}
-		if entry.stream != "" && harness.HeadlessProfileFor(entry.harness).ReadTailStream(entry.stream).HasResponse() {
-			return true, false, true
+		if entry.stream != "" {
+			if hl := harness.HeadlessFor(normalizeHarness(entry.harness)); hl != nil && hl.ReadTail(entry.stream).HasResponse() {
+				return true, false, true
+			}
 		}
 		if p != nil && entry.proc.Status != "" {
 			if st := p.State(entry.proc); st == HeadlessExited || st == HeadlessDraining {
@@ -664,7 +666,10 @@ func (d *RunDriver) status(e *Engine) {
 		return
 	}
 	view := RenderDriveStatus(rs, func(u UnitStatus) harness.HeadlessReading {
-		return harness.HeadlessProfileFor(u.Harness).ReadTailStream(u.Stream)
+		if hl := harness.HeadlessFor(normalizeHarness(u.Harness)); hl != nil {
+			return hl.ReadTail(u.Stream)
+		}
+		return harness.HeadlessReading{}
 	})
 	if view == d.shown {
 		return
@@ -741,10 +746,11 @@ func (c *cli) tailRun(row Subcommand, stateDir string, run RunID, f *flags) int 
 				return c.failf(exitRejected, "%s: unit %s has no headless child that was started: there is no stream to read", row.Name, u.Name)
 			}
 			t := UnitTail{Unit: u.Name, State: u.State, Harness: u.Harness, Pid: u.Pid, Stream: u.Stream}
-			prof := harness.HeadlessProfileFor(u.Harness)
-			r := prof.ReadTailStream(u.Stream)
-			t.Ended, t.EndDetail, t.LimitResets, t.LastTool, t.LastMessage = string(r.End), r.Detail, r.ResetsAt, r.LastTool, r.LastMessage
-			t.MCPFailed = prof.ReadInitStream(u.Stream).FailedMCP()
+			if hl := harness.HeadlessFor(normalizeHarness(u.Harness)); hl != nil {
+				r := hl.ReadTail(u.Stream)
+				t.Ended, t.EndDetail, t.LimitResets, t.LastTool, t.LastMessage = string(r.End), r.Detail, r.ResetsAt, r.LastTool, r.LastMessage
+				t.MCPFailed = hl.ReadInit(u.Stream).FailedMCP()
+			}
 			if f.json {
 				return c.printJSON(t)
 			}

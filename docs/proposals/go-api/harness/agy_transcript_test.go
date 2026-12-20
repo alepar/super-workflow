@@ -186,18 +186,19 @@ func TestAgyUsage(t *testing.T) {
 		{"truncated last line", agyEdge("truncated"), 120, true},
 		{"missing", filepath.Join(t.TempDir(), "none.jsonl"), 0, false},
 	} {
-		got, ok := For("agy").(Telemetry).Usage(c.path)
+		tel := For("agy").Transcripts().Telemetry()
+		got, ok := tel.Usage(c.path)
 		if got != c.want || ok != c.ok {
 			t.Errorf("%s: Usage = %d, %v; want %d, %v", c.name, got, ok, c.want, c.ok)
 		}
-		detail, detailOK := For("agy").(UsageDetailer).UsageDetail(c.path)
+		detail, detailOK := tel.UsageDetail(c.path)
 		if detailOK != c.ok || int(detail.TotalTokens) != c.want {
 			t.Errorf("%s: UsageDetail = (%+v, %v), want TotalTokens=%d, ok=%v", c.name, detail, detailOK, c.want, c.ok)
 		}
 	}
 
 	// Verify structured fields on edge fixture and synthetic multi-step transcript.
-	trailing, ok := For("agy").(UsageDetailer).UsageDetail(agyEdge("trailing-call"))
+	trailing, ok := For("agy").Transcripts().Telemetry().UsageDetail(agyEdge("trailing-call"))
 	wantTrailing := Usage{
 		InputTokens:     100,
 		OutputTokens:    20,
@@ -220,7 +221,7 @@ func TestAgyUsage(t *testing.T) {
 		`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","model":"ignored-generic-model","input_tokens":999,"output_tokens":999}`,
 		`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":{"id":"gemini-4-carbon-high"},"input_tokens":500,"cache_read_tokens":2800,"costUSD":4.56,"output_tokens":90}`,
 	}, "\n")+"\n"))
-	gotMulti, ok := For("agy").(UsageDetailer).UsageDetail(multi)
+	gotMulti, ok := For("agy").Transcripts().Telemetry().UsageDetail(multi)
 	wantMulti := Usage{
 		InputTokens:     900,
 		OutputTokens:    150,
@@ -237,10 +238,14 @@ func TestAgyUsage(t *testing.T) {
 	}
 }
 
+func agyEnded(path string) bool {
+	return For("agy").Transcripts().EndVerdict(path) == EndYes
+}
+
 func TestAgyEnded(t *testing.T) {
 	agyIsolate(t)
 	for _, id := range []string{agyCoord1, agyChild1A, agyChild1B, agyCoord2, agyChild2A, agyChild2B} {
-		if !For("agy").Ended(agyFix(id)) {
+		if !agyEnded(agyFix(id)) {
 			t.Errorf("fixture %s ends", id)
 		}
 	}
@@ -250,7 +255,7 @@ func TestAgyEnded(t *testing.T) {
 		// a RUNNING task more than tailWindow before the end, never completed
 		"running-far-back": false,
 	} {
-		if got := For("agy").Ended(agyEdge(name)); got != want {
+		if got := agyEnded(agyEdge(name)); got != want {
 			t.Errorf("edge %s: Ended = %v, want %v", name, got, want)
 		}
 	}
@@ -262,11 +267,11 @@ func TestAgyEnded(t *testing.T) {
 		"2A cut after step 7 (a message is last)":   {agyFix(agyChild2A), 8},
 		"coordinator 1 cut after step 15 (task-11)": {agyFix(agyCoord1), 16},
 	} {
-		if For("agy").Ended(agyHead(t, c.path, c.n)) {
+		if agyEnded(agyHead(t, c.path, c.n)) {
 			t.Errorf("%s: must not end", name)
 		}
 	}
-	if For("agy").Ended(filepath.Join(t.TempDir(), "none.jsonl")) {
+	if agyEnded(filepath.Join(t.TempDir(), "none.jsonl")) {
 		t.Error("a missing file does not end")
 	}
 }
@@ -295,7 +300,7 @@ func TestAgyEndedTailAgreesWithFullRead(t *testing.T) {
 	paths = append(paths, edges...)
 	for _, p := range paths {
 		full := agyEndedFull(p)
-		if got := For("agy").Ended(p); got != full {
+		if got := agyEnded(p); got != full {
 			t.Errorf("%s: Ended = %v, full read = %v", p, got, full)
 		}
 		if ended, decided := agyEndedTail(p); decided && ended != full {
@@ -382,7 +387,7 @@ func TestAgyEndedFallsBackOnlyWhenTheTailCannotAnswer(t *testing.T) {
 		if full != c.ended {
 			t.Errorf("%s: full read = %v, want %v", c.name, full, c.ended)
 		}
-		if got := For("agy").Ended(c.path); got != c.ended {
+		if got := agyEnded(c.path); got != c.ended {
 			t.Errorf("%s: Ended = %v, want %v", c.name, got, c.ended)
 		}
 		ended, decided := agyEndedTail(c.path)
@@ -394,27 +399,28 @@ func TestAgyEndedFallsBackOnlyWhenTheTailCannotAnswer(t *testing.T) {
 
 func TestAgyTail(t *testing.T) {
 	agyIsolate(t)
-	tool, msg := For("agy").(Telemetry).Tail(agyFix(agyCoord1))
+	tel := For("agy").Transcripts().Telemetry()
+	tool, msg := tel.Tail(agyFix(agyCoord1))
 	if !strings.HasPrefix(tool, "run_command {") || !strings.Contains(tool, "probe-sleep.sh") {
 		t.Errorf("coordinator 1 last tool: %q", tool)
 	}
 	if !strings.HasPrefix(msg, "### Step 3 Result") {
 		t.Errorf("coordinator 1 last message: %q", msg)
 	}
-	tool, msg = For("agy").(Telemetry).Tail(agyEdge("trailing-call"))
+	tool, msg = tel.Tail(agyEdge("trailing-call"))
 	if !strings.HasPrefix(tool, "run_command ") || !strings.Contains(tool, "cat /work/body.md") || msg != "" {
 		t.Errorf("trailing call: %q, %q", tool, msg)
 	}
 	// truncated: the half-written last line is skipped; the response before it is last.
-	if tool, msg = For("agy").(Telemetry).Tail(agyEdge("truncated")); tool != "" || msg != "All done." {
+	if tool, msg = tel.Tail(agyEdge("truncated")); tool != "" || msg != "All done." {
 		t.Errorf("truncated: %q, %q", tool, msg)
 	}
-	if tool, msg = For("agy").(Telemetry).Tail(filepath.Join(t.TempDir(), "none.jsonl")); tool != "" || msg != "" {
+	if tool, msg = tel.Tail(filepath.Join(t.TempDir(), "none.jsonl")); tool != "" || msg != "" {
 		t.Errorf("missing: %q, %q", tool, msg)
 	}
 	long := filepath.Join(t.TempDir(), "long.jsonl")
 	agyWrite(t, long, []byte(`{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"`+strings.Repeat("word\\n", 400)+`"}`+"\n"))
-	if _, msg = For("agy").(Telemetry).Tail(long); strings.Contains(msg, "\n") || !strings.HasSuffix(msg, "…") {
+	if _, msg = tel.Tail(long); strings.Contains(msg, "\n") || !strings.HasSuffix(msg, "…") {
 		t.Errorf("a long response is cut to one line: %q", msg)
 	}
 }
@@ -439,7 +445,7 @@ func TestAgyReadAny(t *testing.T) {
 		// The child ran the script; it never read it.
 		{"fixture script", agyFix(agyChild2A), []string{probe2}, false, true},
 	} {
-		read, known := For("agy").ReadAny(c.path, c.paths)
+		read, known := For("agy").Transcripts().ReadAny(c.path, c.paths)
 		if read != c.read || known != c.known {
 			t.Errorf("%s: ReadAny = %v, %v; want %v, %v", c.name, read, known, c.read, c.known)
 		}
@@ -474,7 +480,7 @@ func TestAgyReadAnyOnlyReadTools(t *testing.T) {
 	} {
 		p := filepath.Join(t.TempDir(), "t.jsonl")
 		agyWrite(t, p, []byte(c.line+"\n"))
-		read, known := For("agy").ReadAny(p, []string{body})
+		read, known := For("agy").Transcripts().ReadAny(p, []string{body})
 		if read != c.read || known != c.known {
 			t.Errorf("%s: ReadAny = %v, %v; want %v, %v", c.name, read, known, c.read, c.known)
 		}
@@ -490,7 +496,7 @@ func TestAgyCoordinatorTranscript(t *testing.T) {
 		{"empty root", "", agyCoord1, ""},
 		{"temp root", t.TempDir(), agyCoord1, ""},
 	} {
-		if got := For("agy").(Telemetry).CoordinatorTranscript(c.root, c.id); got != c.want {
+		if got := For("agy").Transcripts().Telemetry().CoordinatorTranscript(c.root, c.id); got != c.want {
 			t.Errorf("%s: %q want %q", c.name, got, c.want)
 		}
 	}

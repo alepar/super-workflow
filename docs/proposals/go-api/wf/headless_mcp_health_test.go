@@ -570,3 +570,488 @@ func TestHeadlessMCPHealthAbortsWarmStaggerEarly(t *testing.T) {
 		t.Fatalf("pollWarmEntry = (responded=%v, exited=%v, ok=%v), slept=%s; want (false, true, true) with 0 sleep", responded, exited, ok, slept)
 	}
 }
+
+func TestHeadlessMinMCPToolsSupervisorAndEngineEnforcement(t *testing.T) {
+	// 1. Engine + RunDriver end-to-end: attempt 1 connects "herdr" with only 1 tool (< want 2),
+	// gets stopped at byte-0 with DegradedMCPFailed + LostCauseMCPFailed without spending Retry(Const(1)),
+	// and attempt 2 connects "herdr" with 2 tools and succeeds.
+	d := newMCPTestDef("mcp-min-tools", RequireMCPTools("herdr", 2))
+	proc := &mcpSimProcess{}
+	proc.onSpawn = func(idx int, _ []string, c *mcpSimChild) {
+		switch idx {
+		case 1:
+			stream := `{"type":"system","subtype":"init","session_id":"s1","mcp_servers":[{"name":"herdr","status":"connected"}],"tools":["Read","mcp__herdr__list"]}` + "\n"
+			_ = os.WriteFile(c.stdout, []byte(stream), 0o600)
+		case 2:
+			stream := `{"type":"system","subtype":"init","session_id":"s2","mcp_servers":[{"name":"herdr","status":"connected"}],"tools":["Read","mcp__herdr__list","mcp__herdr__send"]}` + "\n"
+			_ = os.WriteFile(c.stdout, []byte(stream), 0o600)
+		}
+	}
+	root := t.TempDir()
+	j := MemJournal()
+	e := NewEngine(j, NewAdapters(), EngineOptions{
+		Defs:            []*Def{d},
+		RunID:           "r-min-tools",
+		Clock:           func() time.Time { return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC) },
+		StateRoot:       root,
+		RunDir:          func(id RunID) string { return filepath.Join(root, "runs", string(id)) },
+		Harness:         "codex",
+		Headless:        &HeadlessConfig{All: "claude"},
+		HeadlessProcess: proc,
+	}).(*Engine)
+	runID, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	driver := &RunDriver{
+		Run:         runID,
+		Coordinator: Coordinator{Harness: "codex", Session: "drv"},
+		Environ:     []string{"PATH=" + t.TempDir()},
+		SingleShot:  true,
+		Out:         &bytes.Buffer{},
+	}
+	if st, err := driver.Step(e); err != nil || st != DriveGoing || proc.startCounts != 1 {
+		t.Fatalf("Step 1 = (%v, %v), starts=%d", st, err, proc.startCounts)
+	}
+	if st, err := driver.Step(e); err != nil || st != DriveGoing || proc.startCounts != 2 || proc.stopCalls == 0 {
+		t.Fatalf("Step 2 = (%v, %v), starts=%d stops=%d", st, err, proc.startCounts, proc.stopCalls)
+	}
+	rs, err := e.Status(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundMinViolation := false
+	for _, dg := range rs.Degraded {
+		if dg.Kind == DegradedMCPFailed && strings.Contains(dg.Cause, "herdr (got 1 tools, want >= 2") {
+			foundMinViolation = true
+		}
+	}
+	if !foundMinViolation {
+		t.Fatalf("expected DegradedMCPFailed mentioning herdr tool count violation, got %+v", rs.Degraded)
+	}
+	liveUnit := ""
+	for _, u := range rs.Units {
+		if u.State == UnitRunning.String() || u.State == UnitStarted.String() {
+			liveUnit = u.Name
+		}
+	}
+	if _, err := e.Done(runID, liveUnit, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+		t.Fatalf("Done: %v", err)
+	}
+	if st, err := driver.Step(e); err != nil || st != DriveSucceeded {
+		t.Fatalf("Step 3 = (%v, %v), want DriveSucceeded", st, err)
+	}
+
+	// 2. Real RunHeadlessSupervisor subprocess enforcement via --init-policy:
+	// kills sleeping child process at byte-0 when MinMCPTools is violated and records MCPToolViolations in status.
+	supDir := t.TempDir()
+	fakeChild := filepath.Join(supDir, "fake-claude")
+	childScript := "#!/bin/sh\n" +
+		"echo '{\"type\":\"system\",\"subtype\":\"init\",\"mcp_servers\":[{\"name\":\"herdr\",\"status\":\"connected\"}],\"tools\":[\"Read\"]}'\n" +
+		"sleep 30\n"
+	if err := os.WriteFile(fakeChild, []byte(childScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stdinPath := filepath.Join(supDir, "in.brief")
+	stdoutPath := filepath.Join(supDir, "out.stdout")
+	stderrPath := filepath.Join(supDir, "err.stderr")
+	statusPath := filepath.Join(supDir, "child.status")
+	if err := os.WriteFile(stdinPath, []byte("hi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pol := supervisorInitPolicy{
+		Harness:     "claude",
+		CheckFailed: true,
+		MinMCPTools: map[string]int{"herdr": 2},
+	}
+	if err := writeInitPolicy(statusPath, pol); err != nil {
+		t.Fatal(err)
+	}
+	var supErr bytes.Buffer
+	startAt := time.Now()
+	exitCode := RunHeadlessSupervisor([]string{
+		"--status", statusPath,
+		"--dir", supDir,
+		"--stdin", stdinPath,
+		"--stdout", stdoutPath,
+		"--stderr", stderrPath,
+		"--beat", "200ms",
+		"--init-policy", headlessInitPolicyPath(statusPath),
+		"--", fakeChild,
+	}, &supErr)
+	if exitCode != 0 {
+		t.Fatalf("RunHeadlessSupervisor exited %d: %s", exitCode, supErr.String())
+	}
+	if elapsed := time.Since(startAt); elapsed >= 10*time.Second {
+		t.Fatalf("supervisor did not terminate 30s sleeping child early (elapsed %s)", elapsed)
+	}
+	st, err := readHeadlessStatus(statusPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Exited || !st.Quiet || len(st.MCPToolViolations) != 1 || st.MCPToolViolations[0].Server != "herdr" || st.MCPToolViolations[0].GotCount != 0 || st.MCPToolViolations[0].WantMin != 2 {
+		t.Fatalf("supervisor status = %+v, want Exited Quiet with herdr 0 < 2 violation", st)
+	}
+}
+
+func TestHeadlessForkMCPAndToolParity(t *testing.T) {
+	assets := t.TempDir()
+	if err := os.WriteFile(filepath.Join(assets, "worker.tmpl.md"), []byte("{{#if FORKED}}FORKED=true{{else}}FORKED=false{{/if}}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "claude")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	buildForkDef := func(name string, scoutTier, workerTier Tier, extraOpts ...DispatchOption) *Def {
+		type scoutStep struct{}
+		d := New(name)
+		d.Assets(assets)
+		scout := NewAgent[scoutStep, ssAnswer](d)
+		worker := NewAgent[ssAsk, ssAnswer](d)
+		done := NewTerminal[ssDone](d, Success)
+		gaveUp := NewTerminal[ssGaveUp](d, Stopped)
+		d.OnFailure(Blocked, gaveUp)
+		d.OnFailure(Unavailable, gaveUp)
+
+		scout.Spec(PromptText("Scout."), Retry[scoutStep](Const(1), scout.To(gaveUp, "x")))
+		scoutOpts := append([]DispatchOption{OnFamily(FamilyNamed("claude")), ModelTier(scoutTier)}, extraOpts...)
+		scout.Dispatch(scoutOpts...)
+		scout.Then(scout.To(worker, "next"))
+
+		worker.Spec(PromptTemplate("{assets}/worker.tmpl.md", Forked()), Retry[ssAsk](Const(1), worker.To(gaveUp, "x")))
+		workerOpts := append([]DispatchOption{OnFamily(FamilyNamed("claude")), ModelTier(workerTier), ForkFrom(scout)}, extraOpts...)
+		worker.Dispatch(workerOpts...)
+		worker.Then(worker.To(done, "ok"))
+		return d
+	}
+
+	t.Run("missing parent MCP server on forked child loses with DegradedForkMCPMismatch and retries fresh", func(t *testing.T) {
+		d := buildForkDef("fork-missing-mcp", TierStandard, TierStandard)
+		var workerArgvs [][]string
+		var workerBriefs []string
+		proc := &mcpSimProcess{}
+		proc.onSpawn = func(idx int, argv []string, c *mcpSimChild) {
+			switch idx {
+			case 1:
+				// Scout connects "herdr" with 2 tools and exits cleanly.
+				stream := `{"type":"system","subtype":"init","session_id":"scout-1","mcp_servers":[{"name":"herdr","status":"connected"}],"tools":["Read","mcp__herdr__list","mcp__herdr__send"]}` + "\n" +
+					`{"type":"result","subtype":"success","is_error":false}` + "\n"
+				_ = os.WriteFile(c.stdout, []byte(stream), 0o600)
+				c.running = false
+			case 2:
+				// Worker attempt 1 (forked): silently omits "herdr" (0 failed servers, missing from ConnectedMCP!).
+				workerArgvs = append(workerArgvs, argv)
+				briefBytes, _ := os.ReadFile(strings.TrimSuffix(c.stdout, ".stdout") + ".brief")
+				workerBriefs = append(workerBriefs, string(briefBytes))
+				stream := `{"type":"system","subtype":"init","session_id":"w-fork","mcp_servers":[],"tools":["Read"]}` + "\n"
+				_ = os.WriteFile(c.stdout, []byte(stream), 0o600)
+			case 3:
+				// Worker attempt 2 (retried fresh, non-forked): even without "herdr", it is no longer a fork so it runs cleanly!
+				workerArgvs = append(workerArgvs, argv)
+				briefBytes, _ := os.ReadFile(strings.TrimSuffix(c.stdout, ".stdout") + ".brief")
+				workerBriefs = append(workerBriefs, string(briefBytes))
+				stream := `{"type":"system","subtype":"init","session_id":"w-fresh","mcp_servers":[],"tools":["Read"]}` + "\n"
+				_ = os.WriteFile(c.stdout, []byte(stream), 0o600)
+			}
+		}
+		root := t.TempDir()
+		j := MemJournal()
+		e := NewEngine(j, NewAdapters(), EngineOptions{
+			Defs:            []*Def{d},
+			RunID:           "r-fork-parity",
+			Clock:           func() time.Time { return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC) },
+			StateRoot:       root,
+			RunDir:          func(id RunID) string { return filepath.Join(root, "runs", string(id)) },
+			Harness:         "codex",
+			Headless:        &HeadlessConfig{All: "claude", Bins: map[string]string{"claude": binPath}},
+			HeadlessProcess: proc,
+		}).(*Engine)
+		SkipForkSessionVerify(e)
+		runID, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := Coordinator{Harness: "codex", Session: "drv"}
+		env := []string{"PATH=" + binDir}
+
+		// Finish scout.
+		sIns, _ := e.HandOutAs(runID, 1, co)
+		if _, err := e.SpawnWith(runID, sIns[0].Claim, co, env, SpawnOptions{SingleShot: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Done(runID, sIns[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Spawn worker attempt 1 (forked).
+		wIns1, err := e.HandOutAs(runID, 1, co)
+		if err != nil || len(wIns1) != 1 {
+			t.Fatalf("worker HandOutAs 1: %v %+v", err, wIns1)
+		}
+		res1, err := e.SpawnWith(runID, wIns1[0].Claim, co, env, SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res1.ForkOf == "" || !slices.Contains(workerArgvs[0], "--fork-session") || !strings.Contains(workerBriefs[0], "FORKED=true") {
+			t.Fatalf("worker attempt 1 should be forked: ForkOf=%q argv=%v brief=%q", res1.ForkOf, workerArgvs[0], workerBriefs[0])
+		}
+
+		// Next HandOutAs detects fork MCP mismatch, stops attempt 1, journals DegradedForkMCPMismatch +
+		// LostCauseForkMCPMismatch, and offers attempt 2!
+		wIns2, err := e.HandOutAs(runID, 1, co)
+		if err != nil || len(wIns2) != 1 || wIns2[0].Attempt != 2 {
+			t.Fatalf("worker HandOutAs 2: %v %+v; want attempt 2", err, wIns2)
+		}
+		res2, err := e.SpawnWith(runID, wIns2[0].Claim, co, env, SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res2.ForkOf != "" || slices.Contains(workerArgvs[1], "--fork-session") || !strings.Contains(workerBriefs[1], "FORKED=false") {
+			t.Fatalf("worker attempt 2 must fall back to fresh non-forked launch: ForkOf=%q argv=%v brief=%q", res2.ForkOf, workerArgvs[1], workerBriefs[1])
+		}
+		if _, err := e.Done(runID, wIns2[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatalf("Done on fresh retry: %v", err)
+		}
+		rs, err := e.Status(runID)
+		if err != nil || rs.Outcome != Success {
+			t.Fatalf("Status = %+v, err=%v", rs, err)
+		}
+		sawMismatch := false
+		for _, dg := range rs.Degraded {
+			if dg.Kind == DegradedForkMCPMismatch && strings.Contains(dg.Cause, "missing connected MCP server(s): herdr") {
+				sawMismatch = true
+			}
+		}
+		if !sawMismatch {
+			t.Fatalf("expected DegradedForkMCPMismatch naming missing herdr, got %+v", rs.Degraded)
+		}
+		unlock, _ := j.Lock(runID)
+		recs, _ := j.Records(runID)
+		unlock()
+		sawLostCause := false
+		for _, rec := range recs {
+			if rec.Kind == JournalAttemptLost {
+				var al AttemptLostData
+				_ = json.Unmarshal(rec.Data, &al)
+				if al.Cause == LostCauseForkMCPMismatch {
+					sawLostCause = true
+				}
+			}
+		}
+		if !sawLostCause {
+			t.Fatal("missing JournalAttemptLost with LostCauseForkMCPMismatch")
+		}
+	})
+
+	t.Run("same-model fork under NoMCP still enforces built-in tool digest parity", func(t *testing.T) {
+		d := buildForkDef("fork-nomcp-tools", TierStandard, TierStandard, NoMCP())
+		proc := &mcpSimProcess{}
+		proc.onSpawn = func(idx int, _ []string, c *mcpSimChild) {
+			switch idx {
+			case 1:
+				stream := `{"type":"system","subtype":"init","session_id":"scout-nm","mcp_servers":[],"tools":["Read","Grep","Glob"]}` + "\n" +
+					`{"type":"result","subtype":"success","is_error":false}` + "\n"
+				_ = os.WriteFile(c.stdout, []byte(stream), 0o600)
+				c.running = false
+			case 2:
+				// Forked child drops Grep and Glob under NoMCP()!
+				stream := `{"type":"system","subtype":"init","session_id":"w-nm","mcp_servers":[],"tools":["Read"]}` + "\n"
+				_ = os.WriteFile(c.stdout, []byte(stream), 0o600)
+			}
+		}
+		root := t.TempDir()
+		e := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
+			Defs:            []*Def{d},
+			RunID:           "r-nomcp-parity",
+			Clock:           func() time.Time { return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC) },
+			StateRoot:       root,
+			RunDir:          func(id RunID) string { return filepath.Join(root, "runs", string(id)) },
+			Harness:         "codex",
+			Headless:        &HeadlessConfig{All: "claude", Bins: map[string]string{"claude": binPath}},
+			HeadlessProcess: proc,
+		}).(*Engine)
+		SkipForkSessionVerify(e)
+		runID, _ := e.Run(d, nil, nil)
+		co := Coordinator{Harness: "codex", Session: "drv"}
+		env := []string{"PATH=" + binDir}
+
+		sIns, _ := e.HandOutAs(runID, 1, co)
+		_, _ = e.SpawnWith(runID, sIns[0].Claim, co, env, SpawnOptions{SingleShot: true})
+		_, _ = e.Done(runID, sIns[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)})
+
+		wIns1, _ := e.HandOutAs(runID, 1, co)
+		res1, err := e.SpawnWith(runID, wIns1[0].Claim, co, env, SpawnOptions{SingleShot: true})
+		if err != nil || !res1.MCPCheck {
+			t.Fatalf("SpawnWith under NoMCP on fork must keep MCPCheck=true for tool parity: res=%+v err=%v", res1, err)
+		}
+		wIns2, err := e.HandOutAs(runID, 1, co)
+		if err != nil || len(wIns2) != 1 || wIns2[0].Attempt != 2 {
+			t.Fatalf("expected re-offer on built-in tool drift under NoMCP, got err=%v ins=%+v", err, wIns2)
+		}
+	})
+
+	t.Run("cross-model bridge SeedShared rejects missing parent MCP server and accepts model-specific built-in tool diff", func(t *testing.T) {
+		runBridgeCase := func(t *testing.T, bridgeInit string) ([]string, *HeadlessSeedData) {
+			t.Helper()
+			d := buildForkDef("bridge-parity", TierTop, TierLight)
+			launches := 0
+			proc := &seedOKProcess{onStartStatus: func(_ []string, stdout, status string) {
+				launches++
+				if launches == 1 {
+					stream := `{"type":"system","subtype":"init","session_id":"scout-top","mcp_servers":[{"name":"herdr","status":"connected"}],"tools":["Read","ToolSearch","mcp__herdr__list"]}` + "\n" +
+						`{"type":"result","subtype":"success","is_error":false}` + "\n"
+					_ = os.WriteFile(stdout, []byte(stream), 0o600)
+					_ = os.WriteFile(status, []byte(`{"exited":true,"code":0}`), 0o600)
+					return
+				}
+				guard := `{"type":"system","subtype":"hook_response","hook_event":"SessionStart","stderr":"wf-seed-guard\n","exit_code":0}` + "\n"
+				ready := `{"type":"assistant","message":{"content":[{"type":"text","text":"READY"}]}}` + "\n"
+				okEv := `{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1}` + "\n"
+				_ = os.WriteFile(stdout, []byte(guard+bridgeInit+"\n"+ready+okEv), 0o600)
+				_ = os.WriteFile(status, []byte(`{"exited":true,"code":0}`), 0o600)
+			}}
+			root := t.TempDir()
+			j := MemJournal()
+			e := NewEngine(j, NewAdapters(), EngineOptions{
+				Defs:            []*Def{d},
+				RunID:           "r-bridge",
+				Clock:           func() time.Time { return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC) },
+				StateRoot:       root,
+				RunDir:          func(id RunID) string { return filepath.Join(root, "runs", string(id)) },
+				Harness:         "codex",
+				Headless:        &HeadlessConfig{Bins: map[string]string{"claude": binPath}},
+				HeadlessProcess: proc,
+			}).(*Engine)
+			SkipForkSessionVerify(e)
+			id, _ := e.Run(d, nil, nil)
+			co := Coordinator{Harness: "codex", Session: "c1"}
+			env := []string{"PATH=" + binDir}
+			sIns, _ := e.HandOutAs(id, 1, co)
+			_, _ = e.SpawnWith(id, sIns[0].Claim, co, env, SpawnOptions{SingleShot: true})
+			_, _ = e.Done(id, sIns[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)})
+			wIns, _ := e.HandOutAs(id, 1, co)
+			seeds, err := e.SeedShared(id, []string{wIns[0].Claim}, 1, co, env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock, _ := j.Lock(id)
+			recs, _ := j.Records(id)
+			unlock()
+			var finalSeed *HeadlessSeedData
+			for _, r := range recs {
+				if r.Kind == JournalHeadlessSeeded {
+					var sd HeadlessSeedData
+					_ = json.Unmarshal(r.Data, &sd)
+					if !sd.Reserved {
+						finalSeed = &sd
+					}
+				}
+			}
+			return seeds, finalSeed
+		}
+
+		// Bridge drops "herdr" -> rejected!
+		badSeeds, badData := runBridgeCase(t, `{"type":"system","subtype":"init","session_id":"b-bad","permissionMode":"dontAsk","mcp_servers":[],"tools":["Read"]}`)
+		if len(badSeeds) != 0 || badData == nil || badData.OK || !strings.Contains(badData.Detail, "missing connected MCP server(s): herdr") {
+			t.Fatalf("bridge missing herdr: seeds=%v data=%+v", badSeeds, badData)
+		}
+
+		// Bridge keeps "herdr" with 1 tool, omits model-specific built-in "ToolSearch" -> accepted!
+		okSeeds, okData := runBridgeCase(t, `{"type":"system","subtype":"init","session_id":"b-ok","permissionMode":"dontAsk","mcp_servers":[{"name":"herdr","status":"connected"}],"tools":["Read","mcp__herdr__list"]}`)
+		if len(okSeeds) != 1 || okData == nil || !okData.OK || okData.Init == nil || !okData.Init.Observed {
+			t.Fatalf("bridge with matching MCP servers: seeds=%v data=%+v", okSeeds, okData)
+		}
+	})
+}
+
+func TestHeadlessResumeMCPAndParityRoutesToRecoveryOffer(t *testing.T) {
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "claude")
+	// Fake claude passes `--resume --help` probe if invoked.
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	d := newMCPTestDef("resume-parity")
+	proc := &mcpSimProcess{}
+	proc.onSpawn = func(idx int, _ []string, c *mcpSimChild) {
+		switch idx {
+		case 1:
+			// Initial launch connects "herdr" with 2 tools, starts working, and exits without `done`.
+			stream := `{"type":"system","subtype":"init","session_id":"s-orig","mcp_servers":[{"name":"herdr","status":"connected"}],"tools":["Read","mcp__herdr__list","mcp__herdr__send"]}` + "\n" +
+				`{"type":"assistant","message":{"content":[{"type":"text","text":"halfway done"}]}}` + "\n" +
+				`{"type":"result","subtype":"success","is_error":false}` + "\n"
+			_ = os.WriteFile(c.stdout, []byte(stream), 0o600)
+			c.running = false
+		case 2:
+			// Resumed launch (`ResumeOf != ""`): "herdr" silently disappears from ConnectedMCP while running!
+			stream := `{"type":"system","subtype":"init","session_id":"s-orig","mcp_servers":[],"tools":["Read"]}` + "\n"
+			_ = os.WriteFile(c.stdout, []byte(stream), 0o600)
+		}
+	}
+
+	root := t.TempDir()
+	j := MemJournal()
+	e := NewEngine(j, NewAdapters(), EngineOptions{
+		Defs:            []*Def{d},
+		RunID:           "r-resume-parity",
+		Clock:           func() time.Time { return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC) },
+		StateRoot:       root,
+		RunDir:          func(id RunID) string { return filepath.Join(root, "runs", string(id)) },
+		Harness:         "codex",
+		Headless:        &HeadlessConfig{Bins: map[string]string{"claude": binPath}},
+		HeadlessProcess: proc,
+	}).(*Engine)
+	runID, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := Coordinator{Harness: "codex", Session: "c1"}
+	env := []string{"PATH=" + binDir}
+
+	// 1. Spawn initial attempt.
+	ins1, _ := e.HandOutAs(runID, 1, co)
+	if _, err := e.SpawnWith(runID, ins1[0].Claim, co, env, SpawnOptions{SingleShot: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Child exited without done -> engine offers Recovery with ResumeSession.
+	recIns1, err := e.HandOutAs(runID, 1, co)
+	if err != nil || len(recIns1) != 1 || recIns1[0].Kind != InstructionRecovery || recIns1[0].Recovery == nil || recIns1[0].Recovery.ResumeSession == "" {
+		t.Fatalf("want resumable recovery offer, got err=%v ins=%+v", err, recIns1)
+	}
+
+	// 3. Operator answers RecoveryResume and spawns resumed child.
+	if err := e.Recover(runID, ins1[0].Name, RecoveryResume); err != nil {
+		t.Fatalf("Recover(RecoveryResume): %v", err)
+	}
+	resumeOffer, err := e.HandOutAs(runID, 1, co)
+	if err != nil || len(resumeOffer) != 1 || resumeOffer[0].Claim == "" {
+		t.Fatalf("want resume hand-out: %v %+v", err, resumeOffer)
+	}
+	resumeRes, err := e.SpawnWith(runID, resumeOffer[0].Claim, co, env, SpawnOptions{SingleShot: true})
+	if err != nil || resumeRes.ResumeOf == "" {
+		t.Fatalf("SpawnWith resume: res=%+v err=%v", resumeRes, err)
+	}
+
+	// 4. Next HandOutAs detects MCP parity mismatch against prior launch's InitSnapshot,
+	// stops the resumed launch, and routes to offerEnded (InstructionRecovery) instead of AttemptLost!
+	recIns2, err := e.HandOutAs(runID, 1, co)
+	if err != nil || len(recIns2) != 1 || recIns2[0].Kind != InstructionRecovery || recIns2[0].Recovery == nil {
+		t.Fatalf("resumed init parity fault must route to InstructionRecovery (preserving prior turns), got err=%v ins=%+v", err, recIns2)
+	}
+	if !strings.Contains(recIns2[0].Recovery.Cause, "diverged from prior session MCP/tool inventory") || !strings.Contains(recIns2[0].Recovery.Cause, "herdr") {
+		t.Fatalf("unexpected recovery cause: %q", recIns2[0].Recovery.Cause)
+	}
+	unlock, _ := j.Lock(runID)
+	recs, _ := j.Records(runID)
+	unlock()
+	for _, rec := range recs {
+		if rec.Kind == JournalAttemptLost {
+			t.Fatalf("resumed launch init fault must not emit JournalAttemptLost (would discard prior turns): %+v", rec)
+		}
+	}
+}

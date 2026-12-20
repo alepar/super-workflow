@@ -147,7 +147,7 @@ func (c *cycle) retryForkCandidateUnit(in *instance) string {
 // canBeForkedOnRetry reports whether a forked launch of in at state n may
 // itself be forked on a subsequent retry, SendBack, or wf.Reject return, so
 // CLIs with ephemeral forked rollouts (Codex) must persist its rollout file.
-func canBeForkedOnRetry(st *runState, in *instance, n *node, d DispatchHints, fork *harness.HeadlessFork) bool {
+func canBeForkedOnRetry(st *runState, in *instance, n *node, d DispatchHints, fork harness.Forker) bool {
 	if st == nil || in == nil || in.def == nil || n == nil || fork == nil {
 		return false
 	}
@@ -158,7 +158,7 @@ func canBeForkedOnRetry(st *runState, in *instance, n *node, d DispatchHints, fo
 	if r != nil && r.noForkRetry {
 		return false
 	}
-	if d.Writable && !fork.WritableFork {
+	if d.Writable && !fork.Meta().WritableFork {
 		return false
 	}
 	if r != nil && in.Spent+1 < in.eval(r.max) {

@@ -35,17 +35,26 @@ func decodeSettingsArg(t *testing.T, argv []string) (decodedAgySettings, bool) {
 	return s, true
 }
 
+func agyBuildArgv(t *testing.T, ag harness.Headless, s harness.HeadlessSpawn) []string {
+	t.Helper()
+	plan, err := ag.BuildLaunch(harness.LaunchContext{}, s)
+	if err != nil {
+		t.Fatalf("BuildLaunch(%+v): %v", s, err)
+	}
+	return plan.Argv
+}
+
 func TestAgyHeadlessArgv(t *testing.T) {
 	ag := harness.HeadlessFor("agy")
 	if ag == nil {
 		t.Fatal("agy has no Headless implementation")
 	}
-	if got := ag.HeadlessHome(); got != "" {
-		t.Errorf("agy.HeadlessHome() = %q, want empty", got)
+	if got := ag.EnvSpec().LoginHomeVar; got != "" {
+		t.Errorf("agy.EnvSpec().LoginHomeVar = %q, want empty", got)
 	}
 
 	t.Run("empty HeadlessSpawn sets agentMode empty and emits no malformed rules or -p", func(t *testing.T) {
-		argv := ag.HeadlessArgv(harness.HeadlessSpawn{})
+		argv := agyBuildArgv(t, ag, harness.HeadlessSpawn{})
 		want := []string{"agy", "--no-server", "--new-project", "--sandbox", "--settings", `{"agentMode":""}`, "--output-format", "stream-json"}
 		if !slices.Equal(argv, want) {
 			t.Fatalf("got  %v\nwant %v", argv, want)
@@ -56,30 +65,41 @@ func TestAgyHeadlessArgv(t *testing.T) {
 		}
 	})
 
-	t.Run("model inherit omitted, canonical and effort emitted, unsupported flags ignored", func(t *testing.T) {
-		inheritArgv := ag.HeadlessArgv(harness.HeadlessSpawn{
+	t.Run("model inherit omitted, canonical and effort emitted, unsupported flags reported and fork refused", func(t *testing.T) {
+		if _, err := ag.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{ForkOf: "parent-id"}); err == nil {
+			t.Fatal("BuildLaunch with ForkOf must fail on agy")
+		}
+		if _, err := ag.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{Seed: true}); err == nil {
+			t.Fatal("BuildLaunch with Seed must fail on agy")
+		}
+		plan, err := ag.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
 			Model:     "inherit",
 			Effort:    "high",
 			Session:   "ignored-session",
-			Seed:      true,
-			ForkOf:    "ignored-seed",
 			NoMCP:     true,
 			MCPConfig: "/etc/mcp.json",
 			Profile:   "ignored-profile",
 		})
+		if err != nil {
+			t.Fatalf("BuildLaunch: %v", err)
+		}
+		inheritArgv := plan.Argv
 		if slices.Contains(inheritArgv, "--model") || slices.Contains(inheritArgv, "-p") || slices.Contains(inheritArgv, "--print") {
 			t.Fatalf("inherit argv leaked unexpected flags: %v", inheritArgv)
 		}
 		if !strings.Contains(strings.Join(inheritArgv, " "), "--effort high") {
 			t.Fatalf("inherit argv missing --effort high: %v", inheritArgv)
 		}
+		if len(plan.Unsupported) != 3 {
+			t.Fatalf("plan.Unsupported = %+v, want 3 unsupported options (no-mcp, mcp-config, profile)", plan.Unsupported)
+		}
 
-		noEffortArgv := ag.HeadlessArgv(harness.HeadlessSpawn{Model: "gemini-4-carbon-high"})
+		noEffortArgv := agyBuildArgv(t, ag, harness.HeadlessSpawn{Model: "gemini-4-carbon-high"})
 		if !strings.Contains(strings.Join(noEffortArgv, " "), "--model gemini-4-carbon-high") || slices.Contains(noEffortArgv, "--effort") {
 			t.Fatalf("canonical model without effort argv: %v", noEffortArgv)
 		}
 
-		canonArgv := ag.HeadlessArgv(harness.HeadlessSpawn{Model: "gemini-4-carbon-high", Effort: "xhigh"})
+		canonArgv := agyBuildArgv(t, ag, harness.HeadlessSpawn{Model: "gemini-4-carbon-high", Effort: "xhigh"})
 		if !strings.Contains(strings.Join(canonArgv, " "), "--model gemini-4-carbon-high --effort xhigh") {
 			t.Fatalf("canonical model + effort argv: %v", canonArgv)
 		}
@@ -87,7 +107,7 @@ func TestAgyHeadlessArgv(t *testing.T) {
 
 	t.Run("read-mostly disjoint vs nested StateDir permissions and explicit agentMode", func(t *testing.T) {
 		// Disjoint Workspace and StateDir: sets "agentMode":"" and denies workspace write_file/edit_file explicitly.
-		disjoint := ag.HeadlessArgv(harness.HeadlessSpawn{
+		disjoint := agyBuildArgv(t, ag, harness.HeadlessSpawn{
 			Workspace:         "/repo",
 			StateDir:          "/state",
 			WF:                "/bin/wf",
@@ -131,7 +151,7 @@ func TestAgyHeadlessArgv(t *testing.T) {
 		// block StateDir writes, and explicitly sets "agentMode":"" so agy
 		// runs in Default (request-review) mode rather than Auto.
 		for _, nestedState := range []string{"/repo/.wf", "/repo"} {
-			nested := ag.HeadlessArgv(harness.HeadlessSpawn{
+			nested := agyBuildArgv(t, ag, harness.HeadlessSpawn{
 				Workspace:       "/repo",
 				StateDir:        nestedState,
 				WF:              "/bin/wf",
@@ -150,7 +170,7 @@ func TestAgyHeadlessArgv(t *testing.T) {
 		}
 
 		// Sibling prefix (/repo/.wf vs /repo-other) is NOT nested and still denies /repo-other.
-		sibling := ag.HeadlessArgv(harness.HeadlessSpawn{
+		sibling := agyBuildArgv(t, ag, harness.HeadlessSpawn{
 			Workspace: "/repo-other",
 			StateDir:  "/repo/.wf",
 		})
@@ -162,7 +182,7 @@ func TestAgyHeadlessArgv(t *testing.T) {
 
 	t.Run("writable and sandbox modes", func(t *testing.T) {
 		// Writable default omits --settings (and agentMode) when no extra allow/deny rules are given.
-		w := ag.HeadlessArgv(harness.HeadlessSpawn{
+		w := agyBuildArgv(t, ag, harness.HeadlessSpawn{
 			Workspace: "/w",
 			StateDir:  "/s",
 			WF:        "/bin/wf",
@@ -176,7 +196,7 @@ func TestAgyHeadlessArgv(t *testing.T) {
 		}
 
 		// Writable with ExtraAllowedTools and DisallowedTools passes both in --settings with nil AgentMode.
-		wTools := ag.HeadlessArgv(harness.HeadlessSpawn{
+		wTools := agyBuildArgv(t, ag, harness.HeadlessSpawn{
 			Workspace:         "/w",
 			StateDir:          "/s",
 			Writable:          true,
@@ -189,13 +209,13 @@ func TestAgyHeadlessArgv(t *testing.T) {
 		}
 
 		// SandboxWorkspaceWrite passes --sandbox.
-		wWS := ag.HeadlessArgv(harness.HeadlessSpawn{Writable: true, Sandbox: harness.SandboxWorkspaceWrite})
+		wWS := agyBuildArgv(t, ag, harness.HeadlessSpawn{Writable: true, Sandbox: harness.SandboxWorkspaceWrite})
 		if !slices.Contains(wWS, "--sandbox") {
 			t.Errorf("SandboxWorkspaceWrite should include --sandbox: %v", wWS)
 		}
 
 		// SandboxReadOnly forces read-mostly confinement (including agentMode="") even when Writable is true.
-		ro := ag.HeadlessArgv(harness.HeadlessSpawn{
+		ro := agyBuildArgv(t, ag, harness.HeadlessSpawn{
 			Workspace: "/w",
 			StateDir:  "/s",
 			WF:        "/bin/wf",
@@ -212,7 +232,7 @@ func TestAgyHeadlessArgv(t *testing.T) {
 
 		// SandboxInherit and SandboxDangerFullAccess omit --sandbox and never emit "danger-full-access".
 		for _, mode := range []harness.HeadlessSandbox{harness.SandboxInherit, harness.SandboxDangerFullAccess} {
-			got := ag.HeadlessArgv(harness.HeadlessSpawn{Writable: true, Sandbox: mode})
+			got := agyBuildArgv(t, ag, harness.HeadlessSpawn{Writable: true, Sandbox: mode})
 			if slices.Contains(got, "--sandbox") || strings.Contains(strings.Join(got, " "), "danger-full-access") {
 				t.Errorf("sandbox mode %q argv = %v", mode, got)
 			}
@@ -221,10 +241,11 @@ func TestAgyHeadlessArgv(t *testing.T) {
 }
 
 func TestAgySubscriptionLogin(t *testing.T) {
-	_, login := harness.HeadlessFor("agy").HeadlessLogin()
-	sub := harness.HeadlessProfileFor("agy").SubscriptionLogin
+	loginSpec := harness.HeadlessFor("agy").LoginCheck("")
+	login := loginSpec.LoggedIn
+	sub := loginSpec.SubscriptionOK
 	if sub == nil {
-		t.Fatal("agy SubscriptionLogin is nil")
+		t.Fatal("agy SubscriptionOK is nil")
 	}
 	cases := []struct {
 		name      string
@@ -258,10 +279,7 @@ func TestAgySubscriptionLogin(t *testing.T) {
 }
 
 func TestAgyCheckVersion(t *testing.T) {
-	check := harness.HeadlessProfileFor("agy").CheckVersion
-	if check == nil {
-		t.Fatal("agy HeadlessProfile.CheckVersion is nil")
-	}
+	check := harness.HeadlessFor("agy").CheckVersion
 	for _, valid := range []string{
 		"1.6.0\n",
 		"1.6.0\r\n",
@@ -311,36 +329,33 @@ func TestAgyCheckVersion(t *testing.T) {
 }
 
 func TestAgyHeadlessCheckModel(t *testing.T) {
-	check := harness.HeadlessProfileFor("agy").CheckModel
-	if check == nil {
-		t.Fatal("agy HeadlessProfile.CheckModel is nil")
-	}
+	check := harness.HeadlessFor("agy").ValidateModel
 	for _, ok := range []string{"inherit", "gemini-4-hydrogen-low", "gemini-4-neon-medium", "gemini-4-carbon-high"} {
 		if err := check(ok); err != nil {
-			t.Errorf("CheckModel(%q) = %v, want nil", ok, err)
+			t.Errorf("ValidateModel(%q) = %v, want nil", ok, err)
 		}
 	}
 	for _, bad := range []string{"", " ", "gemini-4 high", "gemini\t4", "gemini\n4", "gemini\x7f4", "flash_lite", "flash", "pro"} {
 		if err := check(bad); err == nil {
-			t.Errorf("CheckModel(%q) = nil, want error", bad)
+			t.Errorf("ValidateModel(%q) = nil, want error", bad)
 		}
 	}
-	// Interactive agy.CheckModel remains untouched for invoke_subagent mode.
-	mc := harness.For("agy").(harness.ModelChecker)
+	// Interactive agy.Models().Check remains untouched for invoke_subagent mode.
+	mc := harness.For("agy").Models().Check
 	for _, tier := range []string{"inherit", "flash_lite", "flash", "pro"} {
-		if err := mc.CheckModel(tier); err != nil {
+		if err := mc(tier); err != nil {
 			t.Errorf("interactive agy.CheckModel(%q) = %v, want nil", tier, err)
 		}
 	}
-	if err := mc.CheckModel("gemini-4-neon-medium"); err == nil || !strings.Contains(err.Error(), "inherit, flash_lite, flash, pro") {
+	if err := mc("gemini-4-neon-medium"); err == nil || !strings.Contains(err.Error(), "inherit, flash_lite, flash, pro") {
 		t.Errorf("interactive agy.CheckModel(canonical) = %v, want tier-only refusal", err)
 	}
 }
 
 func TestAgyHeadlessReadAndReadTail(t *testing.T) {
-	prof := harness.HeadlessProfileFor("agy")
-	read := prof.ReadStream
-	readTail := prof.ReadTailStream
+	hl := harness.HeadlessFor("agy")
+	read := hl.ReadStream
+	readTail := hl.ReadTail
 
 	const (
 		agyInit          = `{"event":"init","init":{"conversation_id":"c1","model":"gemini-4-neon-medium","permission_mode":"request-review"}}`

@@ -16,7 +16,7 @@ func workspaceCommand(harnessName, workspace, command string) string {
 		return command
 	}
 	// Some harnesses only apply their command permissions to a single invocation.
-	if adapter, ok := harness.For(harnessName).(interface{ UnchainedCommands() bool }); ok && adapter.UnchainedCommands() {
+	if harness.For(normalizeHarness(harnessName)).Coordinator().UnchainedCommands {
 		return command
 	}
 	return "cd " + sink.Quote(workspace) + " && " + command

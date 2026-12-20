@@ -197,6 +197,7 @@ type forkUpstream struct {
 	Home            string
 	ToolSig         string
 	CumulativeUsage *harness.Usage
+	Init            harness.InitSnapshot
 }
 
 func (u forkUpstream) matchesContext(targetHarness, workspace, program, home string) bool {
@@ -356,6 +357,15 @@ func (c *cycle) resolveForkUnitWith(unitName string, allowStop bool) (forkUpstre
 		u := fu.Usage
 		baseline = &u
 	}
+	var initSnap harness.InitSnapshot
+	if !c.e.recordedReplay && c.st.hasReadableHeadlessStream(hs) {
+		if hl := harness.HeadlessFor(normalizeHarness(hs.Harness)); hl != nil && hl.Capabilities().InitMCPStatus.Supported() {
+			initSnap = hl.ReadInit(hs.Out).Snapshot()
+		}
+	}
+	if !initSnap.Observed && hasFU && fu.Init != nil && fu.Init.Observed {
+		initSnap = *fu.Init
+	}
 	return forkUpstream{
 		Unit:            unitName,
 		Session:         session,
@@ -367,6 +377,7 @@ func (c *cycle) resolveForkUnitWith(unitName string, allowStop bool) (forkUpstre
 		Home:            hs.Home,
 		ToolSig:         hs.ToolSig,
 		CumulativeUsage: baseline,
+		Init:            initSnap,
 	}, true
 }
 
@@ -374,10 +385,7 @@ func (c *cycle) resolveHeadlessProgram(target string, hl harness.Headless, env [
 	if verified != "" {
 		return verified
 	}
-	prog := hl.HeadlessArgv(c.headless().applySpawn(target, harness.HeadlessSpawn{}))[0]
-	if b := c.headless().bin(target); b != "" {
-		prog = b
-	}
+	prog := cmp.Or(c.headless().bin(target), hl.EnvSpec().DefaultBin)
 	return executableOn(envValue(env, "PATH"), prog)
 }
 
@@ -396,11 +404,12 @@ var forkCheck = runCheckCombinedIn
 // forkSupportedForProgram reports whether target's fork capability is
 // supported by the resolved CLI executable program (running fork.ProbeArgs
 // once per binary version when ProbeArgs is non-empty).
-func (c *cycle) forkSupportedForProgram(target string, fork *harness.HeadlessFork, program string, env []string, dir string) bool {
+func (c *cycle) forkSupportedForProgram(target string, fork harness.Forker, program string, env []string, dir string) bool {
 	if fork == nil {
 		return false
 	}
-	if len(fork.ProbeArgs) == 0 {
+	probeArgs := fork.Meta().ProbeArgs
+	if len(probeArgs) == 0 {
 		return true
 	}
 	if program == "" {
@@ -420,9 +429,9 @@ func (c *cycle) forkSupportedForProgram(target string, fork *harness.HeadlessFor
 			return v.(bool)
 		}
 	}
-	argv := make([]string, 1+len(fork.ProbeArgs))
+	argv := make([]string, 1+len(probeArgs))
 	argv[0] = program
-	copy(argv[1:], fork.ProbeArgs)
+	copy(argv[1:], probeArgs)
 	_, code := forkCheck(argv, env, dir)
 	supported := code == 0
 	if cacheable {
@@ -433,11 +442,11 @@ func (c *cycle) forkSupportedForProgram(target string, fork *harness.HeadlessFor
 
 // forkSessionExists reports whether sessionID exists on disk in the child
 // CLI's session store.
-func (c *cycle) forkSessionExists(fork *harness.HeadlessFork, env []string, workspace, sessionID string) bool {
+func (c *cycle) forkSessionExists(fork harness.Forker, env []string, workspace, sessionID string) bool {
 	if sessionID == "" {
 		return false
 	}
-	if fork == nil || fork.SessionExists == nil {
+	if fork == nil {
 		return true
 	}
 	if c != nil && c.e != nil && c.e.skipForkSessionVerify {

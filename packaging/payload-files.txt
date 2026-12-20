@@ -47,6 +47,7 @@ docs/proposals/go-api/form/form.go
 docs/proposals/go-api/form/formtest/formtest.go
 docs/proposals/go-api/form/kinds.go
 docs/proposals/go-api/form/label.go
+docs/proposals/go-api/form/mcp.go
 docs/proposals/go-api/form/paths.go
 docs/proposals/go-api/form/revs.go
 docs/proposals/go-api/form/rewind.go
@@ -67,6 +68,8 @@ docs/proposals/go-api/harness/agy_headless.go
 docs/proposals/go-api/harness/agy_identity.go
 docs/proposals/go-api/harness/agy_transcript.go
 docs/proposals/go-api/harness/agytest/agytest.go
+docs/proposals/go-api/harness/codex_mcp.go
+docs/proposals/go-api/harness/codex_preflight.go
 docs/proposals/go-api/harness/exec_claim.go
 docs/proposals/go-api/harness/fanout.go
 docs/proposals/go-api/harness/harness.go
@@ -109,6 +112,7 @@ docs/proposals/go-api/sink/markdown.go
 docs/proposals/go-api/sink/path.go
 docs/proposals/go-api/sink/shell.go
 docs/proposals/go-api/sink/sink.go
+docs/proposals/go-api/sink/toml.go
 docs/proposals/go-api/wf/adapters.go
 docs/proposals/go-api/wf/adopt_bindings.go
 docs/proposals/go-api/wf/agent_output.go
@@ -129,7 +133,6 @@ docs/proposals/go-api/wf/child_claim.go
 docs/proposals/go-api/wf/child_log.go
 docs/proposals/go-api/wf/cli_debug.go
 docs/proposals/go-api/wf/cli_identity.go
-docs/proposals/go-api/wf/codex_project.go
 docs/proposals/go-api/wf/command_workspace.go
 docs/proposals/go-api/wf/context_mode.go
 docs/proposals/go-api/wf/coordinator_lock.go

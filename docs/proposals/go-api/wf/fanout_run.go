@@ -221,8 +221,8 @@ func collectFanoutEvidence(result *fanoutResult, records []JournalRecord, after 
 	total, known := 0, len(children) > 0
 	for _, child := range children {
 		n, ok := 0, false
-		if t, has := harness.For(child.harness).(harness.Telemetry); has {
-			n, ok = t.Usage(child.path)
+		if tr := harness.For(child.harness).Transcripts(); tr != nil && tr.Telemetry() != nil {
+			n, ok = tr.Telemetry().Usage(child.path)
 		}
 		if !ok {
 			known = false
@@ -237,7 +237,8 @@ func collectFanoutEvidence(result *fanoutResult, records []JournalRecord, after 
 	result.Coordinator = harness.CoordinatorEvidence{Known: len(coordinators) > 0, ChildVerbs: map[string]int{}}
 	for coordinator := range coordinators {
 		path, n, ok := "", 0, false
-		if t, has := harness.For(coordinator.harness).(harness.Telemetry); has {
+		if tr := harness.For(coordinator.harness).Transcripts(); tr != nil && tr.Telemetry() != nil {
+			t := tr.Telemetry()
 			path = t.CoordinatorTranscript(coordinator.root, coordinator.session)
 			n, ok = t.Usage(path)
 		}

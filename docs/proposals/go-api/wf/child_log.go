@@ -197,8 +197,7 @@ func cutLine(l string, max int) string {
 	return l[:n] + ell
 }
 
-// startLogOf is the one StartLog assertion: a's StartLog, or nil.
-func startLogOf(a harness.Adapter) harness.StartLog {
-	sl, _ := a.(harness.StartLog)
-	return sl
+// startLogOf returns a's Coordinator().StartLog renderer, or nil.
+func startLogOf(a harness.Adapter) func(string) string {
+	return a.Coordinator().StartLog
 }

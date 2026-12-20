@@ -1208,9 +1208,19 @@ const (
 	// direct upstream fork or a fresh launch (FORKED=false).
 	DegradedForkSessionMissing DegradedKind = "fork session missing"
 	// DegradedMCPFailed: a headless child's byte-0 initialization event
-	// reported one or more failed MCP server connections; the child was
-	// terminated and its attempt lost for re-offer without spending retry budget.
+	// reported one or more failed MCP server connections or violated
+	// RequireMCPTools; the child was terminated and its attempt lost for
+	// re-offer without spending retry budget.
 	DegradedMCPFailed DegradedKind = "mcp init failed"
+	// DegradedHarnessCapability: a headless child launch requested an option or
+	// capability that the target harness does not support or enforces only
+	// partially; the launch continued with the supported subset.
+	DegradedHarnessCapability DegradedKind = "harness capability"
+	// DegradedForkMCPMismatch: a forked headless child's byte-0 initialization
+	// event reported a different set of connected MCP servers or tools than its
+	// parent session; the child was terminated and its attempt lost so the unit
+	// retries as a fresh non-forked launch without spending retry budget.
+	DegradedForkMCPMismatch DegradedKind = "fork mcp mismatch"
 )
 
 // DegradedData is the payload of degraded: one recovered failure or
@@ -1835,9 +1845,11 @@ type HeadlessSeedData struct {
 	// NoMCP, MCPConfig, and DisallowedTools pin the prompt-prefix MCP and
 	// denied-tool configuration of the bridge seed so siblings with distinct
 	// tool prefixes never share a mismatched bridge.
-	NoMCP           bool     `json:",omitempty"`
-	MCPConfig       string   `json:",omitempty"`
-	DisallowedTools []string `json:",omitempty"`
+	NoMCP           bool                  `json:",omitempty"`
+	MCPConfig       string                `json:",omitempty"`
+	DisallowedTools []string              `json:",omitempty"`
+	MinMCPTools     map[string]int        `json:",omitempty"`
+	Init            *harness.InitSnapshot `json:"init,omitempty"`
 }
 
 // HandOutSpawn is the model and effort a hand-out spawned its child with.
@@ -1972,9 +1984,15 @@ const (
 	// counted toward the lost cap.
 	LostCauseStopped = "run stopped"
 	// LostCauseMCPFailed is a headless child terminated at startup because its
-	// byte-0 initialization event reported failed MCP server connections. It
-	// spends no retry budget and counts toward the lost cap.
+	// byte-0 initialization event reported failed MCP server connections or
+	// violated RequireMCPTools. It spends no retry budget and counts toward the
+	// lost cap.
 	LostCauseMCPFailed = "mcp init failed"
+	// LostCauseForkMCPMismatch is a forked headless child terminated at startup
+	// because its byte-0 initialization event diverged from its parent session's
+	// observed MCP servers or tools. It spends no retry budget, counts toward
+	// the lost cap, and causes the re-offered attempt to fall back to a fresh launch.
+	LostCauseForkMCPMismatch = "fork mcp mismatch"
 )
 
 // WithdrawnData is the payload of withdrawn: a pending or handed unit that left

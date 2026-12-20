@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 )
 
@@ -207,7 +208,7 @@ func (c *cli) turnHookFlags(row Subcommand, args []string) (string, string, int)
 	fs := flag.NewFlagSet(row.Name, flag.ContinueOnError)
 	fs.SetOutput(c.stderr)
 	var hook, workspace string
-	fs.StringVar(&hook, "hook", "", "native harness name (claude or codex)")
+	fs.StringVar(&hook, "hook", "", "native harness name")
 	fs.StringVar(&workspace, "workspace", "", "absolute workspace for the binding")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -215,8 +216,8 @@ func (c *cli) turnHookFlags(row Subcommand, args []string) (string, string, int)
 		}
 		return "", "", exitUsage
 	}
-	if fs.NArg() != 0 || (hook != "claude" && hook != "codex") || !filepath.IsAbs(workspace) {
-		return "", "", c.failf(exitUsage, "%s: use --hook claude|codex and an absolute --workspace", row.Name)
+	if fs.NArg() != 0 || harness.For(hook).Coordinator().StopHook == nil || !filepath.IsAbs(workspace) {
+		return "", "", c.failf(exitUsage, "%s: use a supported --hook harness and an absolute --workspace", row.Name)
 	}
 	return hook, filepath.Clean(workspace), exitOK
 }

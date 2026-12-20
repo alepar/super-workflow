@@ -9,20 +9,21 @@ import (
 // UnitUsageSnapshot records harvested transcript/stream usage and resolved
 // labels for a settled or held agent unit.
 type UnitUsageSnapshot struct {
-	Unit              string          `json:"unit"`
-	Instance          string          `json:"instance,omitempty"`
-	State             string          `json:"state"`
-	Effort            string          `json:"effort,omitempty"`
-	Attempt           int             `json:"attempt,omitempty"`
-	SessionID         string          `json:"sessionId,omitempty"`
-	Labels            []string        `json:"labels,omitempty"`
-	Usage             harness.Usage   `json:"usage,omitzero"`
-	CumulativeUsage   *harness.Usage  `json:"cumulativeUsage,omitempty"`
-	HasUsage          bool            `json:"hasUsage,omitempty"`
-	HeadlessFinal     bool            `json:"headlessFinal,omitempty"`
-	Partial           bool            `json:"partial,omitempty"`
-	ForkCacheStatus   ForkCacheStatus `json:"forkCacheStatus,omitempty"`
-	ForkParentContext int64           `json:"forkParentContext,omitempty"`
+	Unit              string                `json:"unit"`
+	Instance          string                `json:"instance,omitempty"`
+	State             string                `json:"state"`
+	Effort            string                `json:"effort,omitempty"`
+	Attempt           int                   `json:"attempt,omitempty"`
+	SessionID         string                `json:"sessionId,omitempty"`
+	Labels            []string              `json:"labels,omitempty"`
+	Usage             harness.Usage         `json:"usage,omitzero"`
+	CumulativeUsage   *harness.Usage        `json:"cumulativeUsage,omitempty"`
+	HasUsage          bool                  `json:"hasUsage,omitempty"`
+	HeadlessFinal     bool                  `json:"headlessFinal,omitempty"`
+	Partial           bool                  `json:"partial,omitempty"`
+	ForkCacheStatus   ForkCacheStatus       `json:"forkCacheStatus,omitempty"`
+	ForkParentContext int64                 `json:"forkParentContext,omitempty"`
+	Init              *harness.InitSnapshot `json:"init,omitempty"`
 }
 
 // CoordinatorUsageSnapshot records a baseline or final transcript reading for

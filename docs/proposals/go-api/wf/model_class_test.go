@@ -596,9 +596,13 @@ type countingClassifierAdapter struct {
 }
 
 func (a countingClassifierAdapter) Name() string { return "modelclass-probe" }
-func (a countingClassifierAdapter) ModelClass(model string) string {
-	a.calls.Add(1)
-	return ha.ModelClassCompact
+func (a countingClassifierAdapter) Models() ha.ModelSpec {
+	return ha.ModelSpec{
+		Classify: func(string) string {
+			a.calls.Add(1)
+			return ha.ModelClassCompact
+		},
+	}
 }
 
 var modelClassProbeCalls atomic.Int32

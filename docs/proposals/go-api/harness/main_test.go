@@ -19,9 +19,7 @@ import (
 func harnessEnvVars() []string {
 	vars := []string{"CODEX_SESSION_ID", "BASH_DEFAULT_TIMEOUT_MS", "TERMINAL_TIMEOUT", "HERMES_DELEGATED_CHILD_CONTEXT", "HERMES_KANBAN_TASK", "OPENCODE_PARENT_SESSION_ID", "OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS"}
 	for _, n := range Names() {
-		if d, ok := For(n).(Detector); ok {
-			vars = append(vars, d.Markers()...)
-		}
+		vars = append(vars, For(n).Identity().Markers...)
 	}
 	for _, kv := range os.Environ() {
 		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "ANTIGRAVITY_") {

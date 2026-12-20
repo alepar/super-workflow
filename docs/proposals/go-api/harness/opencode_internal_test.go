@@ -191,8 +191,7 @@ func TestOpencodeResumeLine(t *testing.T) {
 	if got["task_id"] != "ses_c" || got["prompt"] != "finish with done" || got["subagent_type"] != "general" || got["description"] == "" {
 		t.Fatalf("ResumeLine = %s", line)
 	}
-	n, ok := a.(ResumeNote)
-	if !ok || !strings.Contains(n.ResumeNote(), "task_id") {
+	if note := a.Coordinator().ResumeNote; !strings.Contains(note, "task_id") {
 		t.Fatal("opencode says what an unknown task_id does")
 	}
 }
@@ -202,29 +201,30 @@ func TestOpencodeModelsAndLimits(t *testing.T) {
 	if a.Tiers() != nil {
 		t.Fatal("opencode has no tier table: the task tool takes no model")
 	}
-	if _, ok := a.(ModelChecker); ok {
+	if a.Models().Check != nil {
 		t.Fatal("opencode refuses no model value: none is applied")
 	}
-	if nm, ok := a.(NoModelSpawn); !ok || !strings.Contains(nm.NoModel(), "coordinator's model") {
+	if nm := a.Coordinator().NoModelReason; !strings.Contains(nm, "coordinator's model") {
 		t.Fatal("opencode says its children run on the coordinator's model")
 	}
-	if b, l := a.OutputLimit(envMap(nil)); b != 51200 || l != 2000 {
-		t.Fatalf("OutputLimit = %d, %d", b, l)
+	lim := a.Limits(envMap(nil), "")
+	if lim.OutputBytes != 51200 || lim.OutputLines != 2000 {
+		t.Fatalf("OutputLimit = %d, %d", lim.OutputBytes, lim.OutputLines)
 	}
-	if d := a.ToolLimit(envMap(nil)); d != 120*time.Second {
-		t.Fatalf("ToolLimit = %v", d)
+	if lim.ToolTimeout != 120*time.Second {
+		t.Fatalf("ToolLimit = %v", lim.ToolTimeout)
 	}
-	if d := a.ToolLimit(envMap(map[string]string{"OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS": "600000"})); d != 10*time.Minute {
+	if d := a.Limits(envMap(map[string]string{"OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS": "600000"}), "").ToolTimeout; d != 10*time.Minute {
 		t.Fatalf("ToolLimit with the variable = %v", d)
 	}
-	if d := a.ToolLimit(envMap(map[string]string{"OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS": "soon"})); d != 120*time.Second {
+	if d := a.Limits(envMap(map[string]string{"OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS": "soon"}), "").ToolTimeout; d != 120*time.Second {
 		t.Fatalf("ToolLimit with a bad value = %v", d)
 	}
-	if !a.ChildrenDieWithCoordinator() {
+	if !a.Coordinator().ChildrenDieWithCoordinator {
 		t.Fatal("opencode children are sessions inside the coordinator's process")
 	}
-	if n, src := a.Limit(envMap(nil), t.TempDir()); n != 0 || src != "" {
-		t.Fatalf("Limit = %d %q", n, src)
+	if lim := a.Limits(envMap(nil), t.TempDir()); lim.Concurrency != 0 || lim.ConcurrencySource != "" {
+		t.Fatalf("Limit = %d %q", lim.Concurrency, lim.ConcurrencySource)
 	}
 }
 
@@ -243,25 +243,13 @@ func TestOpencodeReadsNoRecordsAndRunsNothing(t *testing.T) {
 	env := envMap(map[string]string{"HOME": home, "XDG_DATA_HOME": filepath.Join(home, "data"), "OPENCODE": "1", "OPENCODE_SESSION_ID": "ses_r"})
 
 	a := For(Detect(env))
-	c := a.Caller(env)
-	want := Want{Token: "0a1b2c3d", After: time.Now().Add(-time.Hour)}
-	if got := a.Resolve(c.Root, c.Session, []Want{want}); len(got) != 0 {
-		t.Fatalf("Resolve = %v", got)
-	}
-	if a.Ended(filepath.Join(home, "x")) {
-		t.Fatal("Ended reads nothing")
-	}
-	if _, known := a.ReadAny(filepath.Join(home, "x"), []string{"/etc/hosts"}); known {
-		t.Fatal("ReadAny reads nothing")
-	}
-	if _, ok := a.(Telemetry); ok {
-		t.Fatal("opencode reads no telemetry")
+	_ = a.Caller(env)
+	if a.Transcripts() != nil {
+		t.Fatal("opencode reads no transcripts or telemetry")
 	}
 	_ = a.SpawnLine(Spawn{Brief: "b", AgentType: a.AgentType()})
 	_ = a.ResumeLine("ses_c", "m")
-	a.OutputLimit(env)
-	a.ToolLimit(env)
-	a.Limit(env, home)
+	_ = a.Limits(env, home)
 	if _, err := os.Stat(tripped); err == nil {
 		t.Fatal("an adapter path ran opencode")
 	}
@@ -324,8 +312,8 @@ func TestOpencodeHints(t *testing.T) {
 	if got := WeakHints(envMap(map[string]string{"OPENCODE": "1", "OPENCODE_SESSION_ID": "s"})); len(got) != 0 {
 		t.Fatalf("WeakHints with the plugin = %v", got)
 	}
-	sh := For("opencode").(SessionHinter)
-	if sh.SessionHint(envMap(map[string]string{"OPENCODE_SESSION_ID": "s", "OPENCODE_PARENT_SESSION_ID": "unknown"})) == "" || sh.SessionHint(envMap(map[string]string{"OPENCODE_SESSION_ID": "s"})) != "" {
+	sh := For("opencode").Identity().SessionHint
+	if sh == nil || sh(envMap(map[string]string{"OPENCODE_SESSION_ID": "s", "OPENCODE_PARENT_SESSION_ID": "unknown"})) == "" || sh(envMap(map[string]string{"OPENCODE_SESSION_ID": "s"})) != "" {
 		t.Fatal("SessionHint fires only for a failed parent lookup")
 	}
 }

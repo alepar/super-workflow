@@ -422,20 +422,22 @@ func TestBuildersReadByTheAdapter(t *testing.T) {
 	if who := a.Caller(tr.Env(coord)); who.Is != harness.IsSelf || who.Session != coord {
 		t.Errorf("Caller(coordinator) = %+v, want self", who)
 	}
-	if got := a.(harness.Telemetry).CoordinatorTranscript(tr.Root, coord); got != tr.Transcript(coord) {
+	trReader := a.Transcripts()
+	tel := trReader.Telemetry()
+	if got := tel.CoordinatorTranscript(tr.Root, coord); got != tr.Transcript(coord) {
 		t.Errorf("CoordinatorTranscript = %q, want %q", got, tr.Transcript(coord))
 	}
 
 	tr.Respond(childA, at.Add(5*time.Second), "model-x", 100, 7, "", runCmd)
 	tr.Respond(childA, at.Add(6*time.Second), "model-y", 30, 3, "all done")
-	if got, ok := a.(harness.Telemetry).Usage(tr.Transcript(childA)); !ok || got != 140 {
+	if got, ok := tel.Usage(tr.Transcript(childA)); !ok || got != 140 {
 		t.Errorf("Usage = %d, %v, want 140 (input plus output of both responses)", got, ok)
 	}
-	if !a.Ended(tr.Transcript(childA)) {
+	if trReader.EndVerdict(tr.Transcript(childA)) != harness.EndYes {
 		t.Error("a log ending with a content-only response must be Ended")
 	}
 	tr.CommandResult(childA, at.Add(7*time.Second), "ok")
-	if a.Ended(tr.Transcript(childA)) {
+	if trReader.EndVerdict(tr.Transcript(childA)) == harness.EndYes {
 		t.Error("a log ending with a command result must not be Ended")
 	}
 
@@ -448,7 +450,7 @@ func TestBuildersReadByTheAdapter(t *testing.T) {
 	p.StartPartial(coord, at, 1, la, lb)
 	found := func(tok string) bool {
 		w := harness.Want{Token: tok, After: after}
-		_, f := a.Resolve(p.Root, coord, []harness.Want{w})[w]
+		_, f := trReader.Resolve(p.Root, coord, []harness.Want{w})[w]
 		return f
 	}
 	if !found("ta") || found("tb") {

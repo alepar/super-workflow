@@ -262,7 +262,7 @@ func TestAgyModelMapAndResume(t *testing.T) {
 
 func TestAgyBlockingNextWaitsWithoutToolLimit(t *testing.T) {
 	tr := agyEnv(t)
-	if got := hn.For("agy").ToolLimit(os.Getenv); got != 0 {
+	if got := hn.For("agy").Limits(os.Getenv, "").ToolTimeout; got != 0 {
 		t.Fatalf("agy ToolLimit = %v, want 0 (no cut-off)", got)
 	}
 	t.Setenv(wf.NextWaitCapEnv, "2s")

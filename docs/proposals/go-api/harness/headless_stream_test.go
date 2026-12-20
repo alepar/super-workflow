@@ -42,9 +42,9 @@ const (
 )
 
 func TestClaudeHeadlessRead(t *testing.T) {
-	prof := harness.HeadlessProfileFor("claude")
-	read := prof.ReadStream
-	readTail := prof.ReadTailStream
+	hl := harness.HeadlessFor("claude")
+	read := hl.ReadStream
+	readTail := hl.ReadTail
 	resets := time.Unix(1796731200, 0).UTC()
 	for name, c := range map[string]struct {
 		lines []string
@@ -151,9 +151,9 @@ func TestClaudeHeadlessRead(t *testing.T) {
 // (codex-rs exec_events.rs): the event's type, an item with its own type
 // and fields beside it, a turn's error message.
 func TestCodexHeadlessRead(t *testing.T) {
-	prof := harness.HeadlessProfileFor("codex")
-	read := prof.ReadStream
-	readTail := prof.ReadTailStream
+	hl := harness.HeadlessFor("codex")
+	read := hl.ReadStream
+	readTail := hl.ReadTail
 	const (
 		started    = `{"type":"thread.started","thread_id":"t"}`
 		turn       = `{"type":"turn.started"}`
@@ -277,7 +277,7 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 	t.Run("claude", func(t *testing.T) {
 		toolResult := `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"` + huge + `"}]}}`
 		p := stream(t, claudeInit, claudeTool, toolResult, claudeWithUsage)
-		got := harness.HeadlessProfileFor("claude").ReadStream(p)
+		got := harness.HeadlessFor("claude").ReadStream(p)
 		want := harness.HeadlessReading{
 			End:             harness.HeadlessEndTurn,
 			Detail:          "success completed",
@@ -311,7 +311,7 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 			LastMessage:     want.LastMessage,
 			ResponseStarted: true,
 		}
-		if gotTail := harness.HeadlessProfileFor("claude").ReadTailStream(p); gotTail != wantTail {
+		if gotTail := harness.HeadlessFor("claude").ReadTail(p); gotTail != wantTail {
 			t.Fatalf("claude ReadTailStream with >256KiB tool_result:\n got %+v\nwant %+v", gotTail, wantTail)
 		}
 		midTurn := stream(t, claudeInit, claudeTool, toolResult)
@@ -320,12 +320,12 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 			LastMessage:     want.LastMessage,
 			ResponseStarted: true,
 		}
-		if gotTail := harness.HeadlessProfileFor("claude").ReadTailStream(midTurn); gotTail != wantMidTail {
+		if gotTail := harness.HeadlessFor("claude").ReadTail(midTurn); gotTail != wantMidTail {
 			t.Fatalf("claude ReadTailStream mid-turn with >256KiB tool_result:\n got %+v\nwant %+v", gotTail, wantMidTail)
 		}
 		hugeResult := `{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"` + huge + `"}`
 		pHugeResult := stream(t, claudeInit, claudeTool, hugeResult)
-		if gotTail := harness.HeadlessProfileFor("claude").ReadTailStream(pHugeResult); gotTail != wantTail {
+		if gotTail := harness.HeadlessFor("claude").ReadTail(pHugeResult); gotTail != wantTail {
 			t.Fatalf("claude ReadTailStream with >256KiB result line:\n got %+v\nwant %+v", gotTail, wantTail)
 		}
 	})
@@ -340,7 +340,7 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 			hugeCmd,
 			`{"type":"turn.completed","usage":{"input_tokens":80,"cached_input_tokens":20,"output_tokens":15}}`,
 		)
-		got := harness.HeadlessProfileFor("codex").ReadStream(p)
+		got := harness.HeadlessFor("codex").ReadStream(p)
 		want := harness.HeadlessReading{
 			End:                harness.HeadlessEndTurn,
 			LastTool:           "cat big.log",
@@ -371,7 +371,7 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 			LastMessage:     want.LastMessage,
 			ResponseStarted: true,
 		}
-		if gotTail := harness.HeadlessProfileFor("codex").ReadTailStream(p); gotTail != wantTail {
+		if gotTail := harness.HeadlessFor("codex").ReadTail(p); gotTail != wantTail {
 			t.Fatalf("codex ReadTailStream with >256KiB command_execution:\n got %+v\nwant %+v", gotTail, wantTail)
 		}
 		midTurn := stream(t,
@@ -385,7 +385,7 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 			LastMessage:     want.LastMessage,
 			ResponseStarted: true,
 		}
-		if gotTail := harness.HeadlessProfileFor("codex").ReadTailStream(midTurn); gotTail != wantMidTail {
+		if gotTail := harness.HeadlessFor("codex").ReadTail(midTurn); gotTail != wantMidTail {
 			t.Fatalf("codex ReadTailStream mid-turn with >256KiB command_execution:\n got %+v\nwant %+v", gotTail, wantMidTail)
 		}
 	})
@@ -393,7 +393,7 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 
 func TestClaudeHeadlessUsageAndCostR1R2(t *testing.T) {
 	t.Parallel()
-	read := harness.HeadlessProfileFor("claude").ReadStream
+	read := harness.HeadlessFor("claude").ReadStream
 	huge := strings.Repeat("x", 300<<10)
 
 	t.Run("resume fork-session prefers model_usage_since_last_result deltas over seed total_cost_usd", func(t *testing.T) {
@@ -581,7 +581,7 @@ func TestClaudeHeadlessUsageAndCostR1R2(t *testing.T) {
 
 func TestCodexHeadlessUsageAndHugeMidTurnR2(t *testing.T) {
 	t.Parallel()
-	read := harness.HeadlessProfileFor("codex").ReadStream
+	read := harness.HeadlessFor("codex").ReadStream
 	huge := strings.Repeat("y", 300<<10)
 
 	t.Run("decodes cache_write_input_tokens and reasoning_output_tokens with CostReported false", func(t *testing.T) {
@@ -664,7 +664,7 @@ func TestHeadlessReadTailStreamWindowAndBoundedAllocs(t *testing.T) {
 	padChunk := strings.Repeat("p", 4096)
 
 	t.Run("claude reads only 256KiB tail window with O(1) allocs while ReadStream scans byte 0", func(t *testing.T) {
-		prof := harness.HeadlessProfileFor("claude")
+		hl := harness.HeadlessFor("claude")
 		padLine := `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"` + padChunk + `"}]}}`
 		toolOnlyTail := `{"type":"assistant","message":{"id":"tail-1","content":[{"type":"tool_use","name":"Bash","input":{"command":"go test ./..."}}]}}`
 
@@ -687,7 +687,7 @@ func TestHeadlessReadTailStreamWindowAndBoundedAllocs(t *testing.T) {
 		p512K := buildStream(120)
 		p4M := buildStream(960)
 
-		gotTail := prof.ReadTailStream(p4M)
+		gotTail := hl.ReadTail(p4M)
 		wantTail := harness.HeadlessReading{
 			LastTool:        `Bash {"command":"go test ./..."}`,
 			ResponseStarted: true,
@@ -696,7 +696,7 @@ func TestHeadlessReadTailStreamWindowAndBoundedAllocs(t *testing.T) {
 			t.Fatalf("claude ReadTailStream on 4MiB tool-only tail:\n got %+v\nwant %+v", gotTail, wantTail)
 		}
 
-		gotFull := prof.ReadStream(p4M)
+		gotFull := hl.ReadStream(p4M)
 		if gotFull.LastTool != wantTail.LastTool || gotFull.LastMessage != "Early byte-0 message." ||
 			gotFull.Tokens != 390 || gotFull.Usage.Model != "claude-sonnet-4-6" ||
 			!gotFull.Usage.CostReported || gotFull.Usage.TotalTokens != 390 {
@@ -704,12 +704,12 @@ func TestHeadlessReadTailStreamWindowAndBoundedAllocs(t *testing.T) {
 		}
 
 		allocs512K := testing.AllocsPerRun(5, func() {
-			if r := prof.ReadTailStream(p512K); r != wantTail {
+			if r := hl.ReadTail(p512K); r != wantTail {
 				t.Fatal(r)
 			}
 		})
 		allocs4M := testing.AllocsPerRun(5, func() {
-			if r := prof.ReadTailStream(p4M); r != wantTail {
+			if r := hl.ReadTail(p4M); r != wantTail {
 				t.Fatal(r)
 			}
 		})
@@ -719,7 +719,7 @@ func TestHeadlessReadTailStreamWindowAndBoundedAllocs(t *testing.T) {
 	})
 
 	t.Run("codex reads only 256KiB tail window with O(1) allocs while ReadStream scans byte 0", func(t *testing.T) {
-		prof := harness.HeadlessProfileFor("codex")
+		hl := harness.HeadlessFor("codex")
 		// Non-tool/non-message item lines carrying 4 KiB output so LastMessage from byte 0 falls outside 256 KiB.
 		padLine := `{"type":"item.completed","item":{"id":"p","type":"command_execution","command":"echo step","aggregated_output":"` + padChunk + `"}}`
 		tailCmd := `{"type":"item.completed","item":{"id":"tail","type":"command_execution","command":"go vet ./..."}}`
@@ -743,7 +743,7 @@ func TestHeadlessReadTailStreamWindowAndBoundedAllocs(t *testing.T) {
 		p512K := buildStream(120)
 		p4M := buildStream(960)
 
-		gotTail := prof.ReadTailStream(p4M)
+		gotTail := hl.ReadTail(p4M)
 		wantTail := harness.HeadlessReading{
 			LastTool:        "go vet ./...",
 			ResponseStarted: true,
@@ -752,19 +752,19 @@ func TestHeadlessReadTailStreamWindowAndBoundedAllocs(t *testing.T) {
 			t.Fatalf("codex ReadTailStream on 4MiB tool-only tail:\n got %+v\nwant %+v", gotTail, wantTail)
 		}
 
-		gotFull := prof.ReadStream(p4M)
+		gotFull := hl.ReadStream(p4M)
 		if gotFull.LastTool != wantTail.LastTool || gotFull.LastMessage != "Early codex message." ||
 			gotFull.Tokens != 180 || gotFull.Usage.TotalTokens != 180 {
 			t.Fatalf("codex ReadStream lost byte-0 fields: %+v", gotFull)
 		}
 
 		allocs512K := testing.AllocsPerRun(5, func() {
-			if r := prof.ReadTailStream(p512K); r != wantTail {
+			if r := hl.ReadTail(p512K); r != wantTail {
 				t.Fatal(r)
 			}
 		})
 		allocs4M := testing.AllocsPerRun(5, func() {
-			if r := prof.ReadTailStream(p4M); r != wantTail {
+			if r := hl.ReadTail(p4M); r != wantTail {
 				t.Fatal(r)
 			}
 		})
@@ -782,7 +782,7 @@ func TestClaudeSeedLaunchRefusesEveryToolCall(t *testing.T) {
 	h := harness.HeadlessFor("claude")
 	want := []string{"--allowedTools", "Grep(//wf-seed-none/**)", "Glob(//wf-seed-none/**)"}
 	for _, writable := range []bool{false, true} {
-		argv := h.HeadlessArgv(harness.HeadlessSpawn{Seed: true, Writable: writable, Session: "s", StateDir: "/state", WF: "/bin/wf", Workspace: "/ws"})
+		argv := buildArgv(t, h, harness.HeadlessSpawn{Seed: true, Writable: writable, Session: "s", StateDir: "/state", WF: "/bin/wf", Workspace: "/ws"})
 		mode, settings, input := "", "", ""
 		for i, a := range argv[:len(argv)-1] {
 			switch a {
@@ -812,11 +812,12 @@ func TestClaudeSeedLaunchRefusesEveryToolCall(t *testing.T) {
 }
 
 func TestClaudeBridgePromptAndBridgeOK(t *testing.T) {
-	fork := harness.HeadlessProfileFor("claude").Fork
-	if fork == nil || fork.BridgePrompt == nil || fork.BridgeOK == nil {
-		t.Fatal("claude profile lacks BridgePrompt or BridgeOK")
+	fork := harness.HeadlessFor("claude").Fork()
+	if fork == nil || fork.Bridge() == nil {
+		t.Fatal("claude Fork().Bridge() is nil")
 	}
-	lines := strings.Split(strings.TrimSpace(fork.BridgePrompt()), "\n")
+	bridge := fork.Bridge()
+	lines := strings.Split(strings.TrimSpace(bridge.Prompt()), "\n")
 	if len(lines) != 1 {
 		t.Fatalf("claude BridgePrompt line count = %d, want 1", len(lines))
 	}
@@ -835,22 +836,22 @@ func TestClaudeBridgePromptAndBridgeOK(t *testing.T) {
 		toolMsg   = `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}`
 		resOK     = `{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"READY"}`
 	)
-	if !fork.BridgeOK(stream(t, hookGuard, initLine, readyMsg, resOK)) {
+	if !bridge.VerifyStream(stream(t, hookGuard, initLine, readyMsg, resOK)) {
 		t.Error("valid 1-turn guarded claude bridge stream was rejected")
 	}
-	if !fork.BridgeOK(stream(t, "[wrapper] activating toolbox", hookGuard, "direnv: loading .envrc", initLine, readyMsg, resOK, "[wrapper] exit 0")) {
+	if !bridge.VerifyStream(stream(t, "[wrapper] activating toolbox", hookGuard, "direnv: loading .envrc", initLine, readyMsg, resOK, "[wrapper] exit 0")) {
 		t.Error("valid 1-turn guarded claude bridge stream with stray non-JSON wrapper stdout lines was rejected")
 	}
-	if fork.BridgeOK(stream(t, "[wrapper] activating toolbox", "not json at all")) {
+	if bridge.VerifyStream(stream(t, "[wrapper] activating toolbox", "not json at all")) {
 		t.Error("stray-only non-JSON stdout stream must be rejected")
 	}
-	if fork.BridgeOK("testdata/seed/claude-ready.jsonl") {
+	if bridge.VerifyStream("testdata/seed/claude-ready.jsonl") {
 		t.Error("2-turn seed stream must be rejected by 1-turn BridgeOK")
 	}
-	if fork.BridgeOK(stream(t, "[wrapper] banner", hookGuard, initLine, toolMsg, resOK)) {
+	if bridge.VerifyStream(stream(t, "[wrapper] banner", hookGuard, initLine, toolMsg, resOK)) {
 		t.Error("bridge stream with tool_use must be rejected")
 	}
-	if fork.BridgeOK(stream(t, "[wrapper] banner", initLine, readyMsg, resOK)) {
+	if bridge.VerifyStream(stream(t, "[wrapper] banner", initLine, readyMsg, resOK)) {
 		t.Error("bridge stream without SessionStart guard hook must be rejected")
 	}
 	for name, badEvent := range map[string]string{
@@ -858,7 +859,7 @@ func TestClaudeBridgePromptAndBridgeOK(t *testing.T) {
 		"indented malformed json object": `  {"type":"assistant","message":`,
 		"type-mismatched message field":  `{"type":"assistant","message":"not-an-object"}`,
 	} {
-		if fork.BridgeOK(stream(t, "[wrapper] entering container", hookGuard, initLine, badEvent, readyMsg, resOK)) {
+		if bridge.VerifyStream(stream(t, "[wrapper] entering container", hookGuard, initLine, badEvent, readyMsg, resOK)) {
 			t.Errorf("claude BridgeOK accepted %s", name)
 		}
 	}
@@ -866,18 +867,19 @@ func TestClaudeBridgePromptAndBridgeOK(t *testing.T) {
 	if err := os.WriteFile(trunc, []byte(strings.Join([]string{hookGuard, initLine, readyMsg, resOK}, "\n")), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if fork.BridgeOK(trunc) {
+	if bridge.VerifyStream(trunc) {
 		t.Error("unterminated trailing line without newline must be rejected by claude BridgeOK")
 	}
 }
 
 func TestCodexBridgeVerification(t *testing.T) {
-	fork := harness.HeadlessProfileFor("codex").Fork
-	if fork == nil || fork.BridgePrompt == nil || fork.BridgeOK == nil {
-		t.Fatal("codex profile lacks Fork bridge callbacks")
+	fork := harness.HeadlessFor("codex").Fork()
+	if fork == nil || fork.Bridge() == nil {
+		t.Fatal("codex Fork().Bridge() is nil")
 	}
-	if !strings.Contains(fork.BridgePrompt(), "READY") {
-		t.Errorf("unexpected codex BridgePrompt: %q", fork.BridgePrompt())
+	bridge := fork.Bridge()
+	if !strings.Contains(bridge.Prompt(), "READY") {
+		t.Errorf("unexpected codex BridgePrompt: %q", bridge.Prompt())
 	}
 
 	const (
@@ -895,13 +897,13 @@ func TestCodexBridgeVerification(t *testing.T) {
 		topErr    = `{"type":"error","message":"boom"}`
 	)
 
-	if !fork.BridgeOK(stream(t, started, turnStart, reason, msg, turnDone)) {
+	if !bridge.VerifyStream(stream(t, started, turnStart, reason, msg, turnDone)) {
 		t.Fatal("valid 1-turn codex bridge stream was rejected")
 	}
-	if !fork.BridgeOK(stream(t, started, turnStart, msg, turnDone)) {
+	if !bridge.VerifyStream(stream(t, started, turnStart, msg, turnDone)) {
 		t.Fatal("valid 1-turn codex bridge stream was rejected")
 	}
-	if !fork.BridgeOK(stream(t, "[wrapper] entering container", started, "nvm: using node v22", turnStart, reason, msg, turnDone, "[wrapper] done")) {
+	if !bridge.VerifyStream(stream(t, "[wrapper] entering container", started, "nvm: using node v22", turnStart, reason, msg, turnDone, "[wrapper] done")) {
 		t.Fatal("valid 1-turn codex bridge stream with stray non-JSON wrapper stdout lines was rejected")
 	}
 
@@ -923,7 +925,7 @@ func TestCodexBridgeVerification(t *testing.T) {
 		"duplicate thread.started":        {started, started, turnStart, msg, turnDone},
 	}
 	for name, lines := range rejects {
-		if fork.BridgeOK(stream(t, lines...)) {
+		if bridge.VerifyStream(stream(t, lines...)) {
 			t.Errorf("%s was accepted by codexBridgeOK", name)
 		}
 	}
@@ -934,7 +936,7 @@ func TestCodexBridgeVerification(t *testing.T) {
 	if err := os.WriteFile(trunc, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if fork.BridgeOK(trunc) {
+	if bridge.VerifyStream(trunc) {
 		t.Error("truncated trailing line without newline was accepted by codexBridgeOK")
 	}
 }
@@ -968,7 +970,7 @@ func TestHeadlessReadingResponseStartedAndHasResponse(t *testing.T) {
 	}
 
 	t.Run("claude", func(t *testing.T) {
-		prof := harness.HeadlessProfileFor("claude")
+		hl := harness.HeadlessFor("claude")
 		for _, tc := range []struct {
 			name string
 			raw  string
@@ -990,8 +992,8 @@ func TestHeadlessReadingResponseStartedAndHasResponse(t *testing.T) {
 			{"error event", claudeInit + "\n" + claudeTopError + "\n", true, true},
 		} {
 			p := writeRaw(t, tc.raw)
-			full := prof.ReadStream(p)
-			tail := prof.ReadTailStream(p)
+			full := hl.ReadStream(p)
+			tail := hl.ReadTail(p)
 			if full.ResponseStarted != tc.want || full.HasResponse() != tc.has {
 				t.Errorf("%s (ReadStream): ResponseStarted=%v HasResponse=%v, want (%v, %v)", tc.name, full.ResponseStarted, full.HasResponse(), tc.want, tc.has)
 			}
@@ -1019,7 +1021,7 @@ func TestHeadlessReadingResponseStartedAndHasResponse(t *testing.T) {
 			`{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":40,"cache_creation_input_tokens":10,"cache_read_input_tokens":8000,"output_tokens":25},"content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}},{"type":"text","text":"Done."}]}}`,
 			`{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","total_cost_usd":0.05,"usage":{"input_tokens":40,"cache_creation_input_tokens":10,"cache_read_input_tokens":8000,"output_tokens":25},"model_usage_since_last_result":{"claude-sonnet-4-6":{"costUSD":0.05}}}`,
 		)...)
-		gotCompleted := prof.ReadStream(pCompleted)
+		gotCompleted := hl.ReadStream(pCompleted)
 		wantCompleted := harness.HeadlessReading{
 			End:             harness.HeadlessEndTurn,
 			Detail:          "success completed",
@@ -1047,7 +1049,7 @@ func TestHeadlessReadingResponseStartedAndHasResponse(t *testing.T) {
 		if gotCompleted != wantCompleted {
 			t.Fatalf("claude ReadStream with partial stream_event chunks:\n got %+v\nwant %+v", gotCompleted, wantCompleted)
 		}
-		gotCompletedTail := prof.ReadTailStream(pCompleted)
+		gotCompletedTail := hl.ReadTail(pCompleted)
 		wantCompletedTail := harness.HeadlessReading{
 			End:             wantCompleted.End,
 			Detail:          wantCompleted.Detail,
@@ -1065,14 +1067,14 @@ func TestHeadlessReadingResponseStartedAndHasResponse(t *testing.T) {
 			`{"type":"system","subtype":"init","session_id":"s-mid","model":"claude-sonnet-4-6"}`,
 			`{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":40,"cache_creation_input_tokens":10,"cache_read_input_tokens":8000,"output_tokens":25},"content":[{"type":"text","text":"Step 1."}]}}`,
 		}, partialChunks...)...)
-		gotMid := prof.ReadStream(pMid)
+		gotMid := hl.ReadStream(pMid)
 		if gotMid.End != harness.HeadlessEndNone || !gotMid.ResponseStarted || gotMid.Tokens != 75 || gotMid.Usage.TotalTokens != 75 || gotMid.LastMessage != "Step 1." {
 			t.Fatalf("claude mid-turn ReadStream with partial stream_event chunks = %+v", gotMid)
 		}
 	})
 
 	t.Run("codex", func(t *testing.T) {
-		prof := harness.HeadlessProfileFor("codex")
+		hl := harness.HeadlessFor("codex")
 		const started = `{"type":"thread.started","thread_id":"t"}`
 		const turn = `{"type":"turn.started"}`
 		for _, tc := range []struct {
@@ -1091,8 +1093,8 @@ func TestHeadlessReadingResponseStartedAndHasResponse(t *testing.T) {
 			{"error", started + "\n" + turn + "\n" + `{"type":"error","message":"err"}` + "\n", true},
 		} {
 			p := writeRaw(t, tc.raw)
-			full := prof.ReadStream(p)
-			tail := prof.ReadTailStream(p)
+			full := hl.ReadStream(p)
+			tail := hl.ReadTail(p)
 			if full.ResponseStarted != tc.want || full.HasResponse() != tc.want {
 				t.Errorf("%s (ReadStream): ResponseStarted=%v HasResponse=%v, want %v", tc.name, full.ResponseStarted, full.HasResponse(), tc.want)
 			}
@@ -1105,8 +1107,8 @@ func TestHeadlessReadingResponseStartedAndHasResponse(t *testing.T) {
 
 func TestHeadlessTurnCacheTelemetryAndDropFlagging(t *testing.T) {
 	t.Parallel()
-	claudeRead := harness.HeadlessProfileFor("claude").ReadStream
-	codexRead := harness.HeadlessProfileFor("codex").ReadStream
+	claudeRead := harness.HeadlessFor("claude").ReadStream
+	codexRead := harness.HeadlessFor("codex").ReadStream
 
 	t.Run("claude multi-turn cache drops, arrival order, synthetic skips, and result-only multi-turn guard", func(t *testing.T) {
 		// 1. Turn-1 cacheWrite -> turn-2 cacheRead bust (>5000), exact 5000 threshold (no drop),
@@ -1220,23 +1222,23 @@ func TestHeadlessTurnCacheTelemetryAndDropFlagging(t *testing.T) {
 }
 
 func TestClaudeHeadlessReadInit(t *testing.T) {
-	prof := harness.HeadlessProfileFor("claude")
-	if prof.ReadInit == nil {
-		t.Fatal("claude profile ReadInit is nil")
+	hl := harness.HeadlessFor("claude")
+	if !hl.Capabilities().InitMCPStatus.Supported() || !hl.Capabilities().InitToolList.Supported() {
+		t.Fatal("claude must declare InitMCPStatus and InitToolList supported")
 	}
 	for _, h := range []string{"codex", "agy"} {
-		hp := harness.HeadlessProfileFor(h)
-		if hp.ReadInit != nil {
-			t.Errorf("%s profile ReadInit != nil", h)
+		hp := harness.HeadlessFor(h)
+		if hp.Capabilities().InitMCPStatus.Supported() || hp.Capabilities().InitToolList.Supported() {
+			t.Errorf("%s unexpectedly claims InitMCPStatus or InitToolList", h)
 		}
-		if got := hp.ReadInitStream("/no/such/file"); got.Observed || got.FailedMCP() != nil {
-			t.Errorf("%s ReadInitStream = %+v, want zero", h, got)
+		if got := hp.ReadInit("/no/such/file"); got.Observed || got.FailedMCP() != nil {
+			t.Errorf("%s ReadInit = %+v, want zero", h, got)
 		}
 	}
 
 	t.Run("all connected", func(t *testing.T) {
 		p := stream(t, `{"type":"system","subtype":"init","session_id":"s1","mcp_servers":[{"name":"github","status":"connected"},{"name":"herdr","status":"connected"}]}`)
-		got := prof.ReadInitStream(p)
+		got := hl.ReadInit(p)
 		if !got.Observed || len(got.MCPServers) != 2 || got.FailedMCP() != nil {
 			t.Fatalf("got = %+v, failed = %+v", got, got.FailedMCP())
 		}
@@ -1244,7 +1246,7 @@ func TestClaudeHeadlessReadInit(t *testing.T) {
 
 	t.Run("connected and disabled", func(t *testing.T) {
 		p := stream(t, `{"type":"system","subtype":"init","mcp_servers":[{"name":"github","status":"connected"},{"name":"unused","status":"disabled"}]}`)
-		got := prof.ReadInitStream(p)
+		got := hl.ReadInit(p)
 		if !got.Observed || got.FailedMCP() != nil {
 			t.Fatalf("got = %+v, failed = %+v, want nil failed", got, got.FailedMCP())
 		}
@@ -1252,7 +1254,7 @@ func TestClaudeHeadlessReadInit(t *testing.T) {
 
 	t.Run("empty mcp_servers array under strict no-mcp", func(t *testing.T) {
 		p := stream(t, `{"type":"system","subtype":"init","mcp_servers":[]}`)
-		got := prof.ReadInitStream(p)
+		got := hl.ReadInit(p)
 		if !got.Observed || got.FailedMCP() != nil {
 			t.Fatalf("got = %+v, failed = %+v", got, got.FailedMCP())
 		}
@@ -1260,7 +1262,7 @@ func TestClaudeHeadlessReadInit(t *testing.T) {
 
 	t.Run("failed needs-auth pending and empty status", func(t *testing.T) {
 		p := stream(t, `{"type":"system","subtype":"init","mcp_servers":[{"name":"ok","status":"connected"},{"name":"gh","status":"failed"},{"name":"dis","status":"disabled"},{"name":"herdr","status":"needs-auth"},{"name":"slow","status":"pending"},{"name":"blank","status":""}]}`)
-		got := prof.ReadInitStream(p)
+		got := hl.ReadInit(p)
 		want := []harness.HeadlessMCPServer{
 			{Name: "gh", Status: "failed"},
 			{Name: "herdr", Status: "needs-auth"},
@@ -1280,7 +1282,7 @@ func TestClaudeHeadlessReadInit(t *testing.T) {
 			`{"type":"system","subtype":"init","mcp_servers":[{"name":"my-mcp","status":"failed"}]}`,
 			claudeText,
 		)
-		got := prof.ReadInitStream(p)
+		got := hl.ReadInit(p)
 		want := []harness.HeadlessMCPServer{{Name: "my-mcp", Status: "failed"}}
 		if !got.Observed || !slices.Equal(got.FailedMCP(), want) {
 			t.Fatalf("Observed=%v FailedMCP=%+v, want %+v", got.Observed, got.FailedMCP(), want)
@@ -1292,21 +1294,21 @@ func TestClaudeHeadlessReadInit(t *testing.T) {
 			claudeText,
 			`{"type":"system","subtype":"init","mcp_servers":[{"name":"late","status":"failed"}]}`,
 		)
-		got := prof.ReadInitStream(p)
+		got := hl.ReadInit(p)
 		if got.Observed || got.FailedMCP() != nil {
 			t.Fatalf("got = %+v, want zero when assistant precedes init", got)
 		}
 	})
 
 	t.Run("missing empty and partial unterminated JSON line", func(t *testing.T) {
-		if got := prof.ReadInitStream(filepath.Join(t.TempDir(), "missing.stdout")); got.Observed || got.FailedMCP() != nil {
+		if got := hl.ReadInit(filepath.Join(t.TempDir(), "missing.stdout")); got.Observed || got.FailedMCP() != nil {
 			t.Fatalf("missing file: %+v", got)
 		}
 		empty := filepath.Join(t.TempDir(), "empty.stdout")
 		if err := os.WriteFile(empty, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := prof.ReadInitStream(empty); got.Observed || got.FailedMCP() != nil {
+		if got := hl.ReadInit(empty); got.Observed || got.FailedMCP() != nil {
 			t.Fatalf("empty file: %+v", got)
 		}
 		partial := filepath.Join(t.TempDir(), "partial.stdout")
@@ -1314,7 +1316,7 @@ func TestClaudeHeadlessReadInit(t *testing.T) {
 		if err := os.WriteFile(partial, []byte(`{"type":"system","subtype":"init","mcp_servers":[{"name":"x","status":"failed"}]}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := prof.ReadInitStream(partial); got.Observed || got.FailedMCP() != nil {
+		if got := hl.ReadInit(partial); got.Observed || got.FailedMCP() != nil {
 			t.Fatalf("partial unterminated line must wait for newline: %+v", got)
 		}
 	})
@@ -1330,10 +1332,44 @@ func TestClaudeHeadlessReadInit(t *testing.T) {
 		if err := os.WriteFile(huge, []byte(b.String()), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		got := prof.ReadInitStream(huge)
+		got := hl.ReadInit(huge)
 		want := []harness.HeadlessMCPServer{{Name: "db", Status: "disconnected"}}
 		if !got.Observed || !slices.Equal(got.FailedMCP(), want) {
 			t.Fatalf("huge file: Observed=%v FailedMCP=%+v, want %+v", got.Observed, got.FailedMCP(), want)
+		}
+	})
+
+	t.Run("tools inventory per-server counts snapshot minToolViolations and parity", func(t *testing.T) {
+		p := stream(t, `{"type":"system","subtype":"init","mcp_servers":[{"name":"github","status":"connected"},{"name":"empty_srv","status":"connected"},{"name":"srv__v2","status":"connected"},{"name":"off","status":"disabled"}],"tools":["Bash","Read","mcp__github__get_issue","mcp__github__list_prs","mcp__srv__v2__ping"]}`)
+		got := hl.ReadInit(p)
+		if !got.Observed || !got.ToolsObserved || len(got.Tools) != 5 {
+			t.Fatalf("got = %+v", got)
+		}
+		if got.MCPToolCounts["github"] != 2 || got.MCPToolCounts["empty_srv"] != 0 || got.MCPToolCounts["srv__v2"] != 1 {
+			t.Fatalf("MCPToolCounts = %+v", got.MCPToolCounts)
+		}
+		if _, hasOff := got.MCPToolCounts["off"]; hasOff {
+			t.Fatalf("disabled server without tools should not be seeded in MCPToolCounts: %+v", got.MCPToolCounts)
+		}
+		if viols := got.MinToolViolations(map[string]int{"github": 2, "srv__v2": 1}); len(viols) != 0 {
+			t.Fatalf("unexpected MinToolViolations: %+v", viols)
+		}
+		viols := got.MinToolViolations(map[string]int{"github": 3, "empty_srv": 1, "off": 1, "missing_srv": 1})
+		if len(viols) != 4 {
+			t.Fatalf("MinToolViolations = %+v, want 4 violations", viols)
+		}
+
+		snap := got.Snapshot()
+		if diff := got.CompareParity(snap); diff != nil {
+			t.Fatalf("CompareParity against own Snapshot() = %+v, want nil", diff)
+		}
+
+		// Forked child missing srv__v2 and exposing only 1 github tool:
+		childP := stream(t, `{"type":"system","subtype":"init","mcp_servers":[{"name":"github","status":"connected"},{"name":"empty_srv","status":"connected"}],"tools":["Bash","Read","mcp__github__get_issue"]}`)
+		childInit := hl.ReadInit(childP)
+		diff := childInit.CompareParity(snap)
+		if diff == nil || !slices.Equal(diff.MissingServers, []string{"srv__v2"}) || len(diff.ToolCountDiffs) != 2 || !diff.ToolsDigestDiff {
+			t.Fatalf("CompareParity diff = %+v", diff)
 		}
 	})
 }
@@ -1356,7 +1392,7 @@ func writeCodexRolloutFile(t *testing.T, codexHome, sessionID string, lines ...s
 }
 
 func TestCodexEnrichUsage(t *testing.T) {
-	prof := harness.HeadlessProfileFor("codex")
+	hl := harness.HeadlessFor("codex")
 
 	t.Run("multi-call parent and multi-call forked child recover exact Call-1 and final context", func(t *testing.T) {
 		codexHome := t.TempDir()
@@ -1374,7 +1410,7 @@ func TestCodexEnrichUsage(t *testing.T) {
 			`{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"ls"}}`,
 			`{"type":"turn.completed","usage":{"input_tokens":54913,"cached_input_tokens":36000,"output_tokens":420,"reasoning_output_tokens":180}}`,
 		)
-		parentR := prof.ReadStream(parentOut)
+		parentR := hl.ReadStream(parentOut)
 		if !parentR.Usage.FirstTurnAggregated || !parentR.LastTurnAggregated || parentR.PerCallTurnUsage {
 			t.Fatalf("pre-enrich parent reading = %+v", parentR)
 		}
@@ -1387,7 +1423,7 @@ func TestCodexEnrichUsage(t *testing.T) {
 			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":24000,"cached_input_tokens":12000,"output_tokens":200,"reasoning_output_tokens":80,"total_tokens":24200},"last_token_usage":{"input_tokens":24000,"cached_input_tokens":12000,"output_tokens":200,"reasoning_output_tokens":80,"total_tokens":24200}}}}`,
 			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":54913,"cached_input_tokens":36000,"output_tokens":420,"reasoning_output_tokens":180,"total_tokens":55333},"last_token_usage":{"input_tokens":30913,"cached_input_tokens":24000,"output_tokens":220,"reasoning_output_tokens":100,"total_tokens":31133}}}}`,
 		)
-		prof.EnrichReading(env, parentR.Session, &parentR)
+		hl.EnrichUsage(env, parentR.Session, &parentR)
 		if !parentR.PerCallTurnUsage || parentR.LastTurnAggregated || parentR.Usage.FirstTurnAggregated || parentR.Usage.LastTurnAggregated {
 			t.Fatalf("enriched parent flags = %+v", parentR)
 		}
@@ -1403,13 +1439,13 @@ func TestCodexEnrichUsage(t *testing.T) {
 			`{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"git status"}}`,
 			`{"type":"turn.completed","usage":{"input_tokens":132822,"cached_input_tokens":102720,"output_tokens":750,"reasoning_output_tokens":310}}`,
 		)
-		childR := prof.ReadStream(childOut)
+		childR := hl.ReadStream(childOut)
 		writeCodexRolloutFile(t, codexHome, "thread-child-1",
 			`{"type":"turn_context","payload":{"model":{"id":"gpt-6.2-astra"}}}`,
 			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":90822,"cached_input_tokens":66720,"output_tokens":570,"reasoning_output_tokens":230,"total_tokens":91392},"last_token_usage":{"input_tokens":35909,"cached_input_tokens":30720,"output_tokens":150,"reasoning_output_tokens":50,"total_tokens":36059}}}}`,
 			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":132822,"cached_input_tokens":102720,"output_tokens":750,"reasoning_output_tokens":310,"total_tokens":133572},"last_token_usage":{"input_tokens":42000,"cached_input_tokens":36000,"output_tokens":180,"reasoning_output_tokens":80,"total_tokens":42180}}}}`,
 		)
-		prof.EnrichReading(env, childR.Session, &childR)
+		hl.EnrichUsage(env, childR.Session, &childR)
 		if !childR.PerCallTurnUsage || childR.Usage.FirstTurnAggregated || childR.Usage.LastTurnAggregated {
 			t.Fatalf("enriched child flags = %+v", childR)
 		}
@@ -1444,7 +1480,7 @@ func TestCodexEnrichUsage(t *testing.T) {
 			`{"type":"turn.started"}`,
 			`{"type":"turn.completed","usage":{"input_tokens":4000,"cached_input_tokens":2000,"output_tokens":50}}`,
 		)
-		r := prof.ReadStream(out)
+		r := hl.ReadStream(out)
 		if r.Usage.CacheDropCount != 1 || r.Usage.CacheDropLostTokens != 10000 {
 			t.Fatalf("pre-enrich stdout drops = (%d, %d), want (1, 10000)", r.Usage.CacheDropCount, r.Usage.CacheDropLostTokens)
 		}
@@ -1454,7 +1490,7 @@ func TestCodexEnrichUsage(t *testing.T) {
 			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":13000,"cached_input_tokens":12000,"output_tokens":50,"total_tokens":13050},"last_token_usage":{"input_tokens":13000,"cached_input_tokens":12000,"output_tokens":50,"total_tokens":13050}}}}`,
 			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":17000,"cached_input_tokens":14000,"output_tokens":100,"total_tokens":17100},"last_token_usage":{"input_tokens":4000,"cached_input_tokens":2000,"output_tokens":50,"total_tokens":4050}}}}`,
 		)
-		prof.EnrichReading(env, "thread-drop-1", &r)
+		hl.EnrichUsage(env, "thread-drop-1", &r)
 		// Drop count must be 1 (10000 lost), NOT double-counted to 2 (20000 lost), and existing Model is preserved.
 		if r.Usage.CacheDropCount != 1 || r.Usage.CacheDropLostTokens != 10000 || r.Usage.Model != "explicit-model" {
 			t.Fatalf("post-enrich drops/model = (count=%d, lost=%d, model=%q), want (1, 10000, explicit-model)",
@@ -1477,9 +1513,9 @@ func TestCodexEnrichUsage(t *testing.T) {
 			`{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":9000,"cached_input_tokens":8000,"output_tokens":50}}}}`,
 		)
 		zeroOut := stream(t, `{"type":"thread.started","thread_id":"thread-zero"}`, `{"type":"turn.started"}`)
-		zeroR := prof.ReadStream(zeroOut)
+		zeroR := hl.ReadStream(zeroOut)
 		beforeZero := zeroR
-		prof.EnrichReading(env, "thread-zero", &zeroR)
+		hl.EnrichUsage(env, "thread-zero", &zeroR)
 		if zeroR != beforeZero || !zeroR.Usage.IsZero() || zeroR.PerCallTurnUsage {
 			t.Fatalf("zero-usage reading was mutated: %+v", zeroR)
 		}
@@ -1491,11 +1527,11 @@ func TestCodexEnrichUsage(t *testing.T) {
 			`{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"pwd"}}`,
 			`{"type":"turn.completed","usage":{"input_tokens":10000,"cached_input_tokens":8000,"output_tokens":50}}`,
 		)
-		orig := prof.ReadStream(baseOut)
+		orig := hl.ReadStream(baseOut)
 
 		// 2. Missing rollout file.
 		rMissing := orig
-		prof.EnrichReading(env, "thread-missing", &rMissing)
+		hl.EnrichUsage(env, "thread-missing", &rMissing)
 		if rMissing != orig {
 			t.Fatalf("missing rollout mutated reading: %+v", rMissing)
 		}
@@ -1503,7 +1539,7 @@ func TestCodexEnrichUsage(t *testing.T) {
 		// 3. Empty rollout file.
 		writeCodexRolloutFile(t, codexHome, "thread-empty")
 		rEmpty := orig
-		prof.EnrichReading(env, "thread-empty", &rEmpty)
+		hl.EnrichUsage(env, "thread-empty", &rEmpty)
 		if rEmpty != orig {
 			t.Fatalf("empty rollout mutated reading: %+v", rEmpty)
 		}
@@ -1514,7 +1550,7 @@ func TestCodexEnrichUsage(t *testing.T) {
 			`{"type":"event_msg","payload":{"type":"token_count","info":null}}`,
 		)
 		rNull := orig
-		prof.EnrichReading(env, "thread-null", &rNull)
+		hl.EnrichUsage(env, "thread-null", &rNull)
 		if rNull != orig {
 			t.Fatalf("info-null rollout mutated reading: %+v", rNull)
 		}
@@ -1529,28 +1565,28 @@ func TestCodexEnrichUsage(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
 			rUnreadable := orig
-			prof.EnrichReading(env, "thread-unreadable", &rUnreadable)
+			hl.EnrichUsage(env, "thread-unreadable", &rUnreadable)
 			if rUnreadable != orig {
 				t.Fatalf("unreadable rollout mutated reading: %+v", rUnreadable)
 			}
 		}
 
-		// 6. Invalid session IDs (glob metacharacters / path traversal) and non-codex profiles.
+		// 6. Invalid session IDs (glob metacharacters / path traversal) and non-codex harnesses.
 		writeCodexRolloutFile(t, codexHome, "thread-glob-target",
 			`{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":9000,"cached_input_tokens":8000,"output_tokens":50}}}}`,
 		)
 		for _, badID := range []string{"", ".", "..", "../thread-glob-target", "a/b", `a\b`, "thread-*", "thread-?", "thread-[g]lob-target"} {
 			rBad := orig
-			prof.EnrichReading(env, badID, &rBad)
+			hl.EnrichUsage(env, badID, &rBad)
 			if rBad != orig {
 				t.Fatalf("bad sessionID %q mutated reading: %+v", badID, rBad)
 			}
 		}
-		for _, h := range []string{"claude", "agy", "unknown"} {
+		for _, h := range []string{"claude", "agy"} {
 			rOther := orig
-			harness.HeadlessProfileFor(h).EnrichReading(env, "thread-glob-target", &rOther)
+			harness.HeadlessFor(h).EnrichUsage(env, "thread-glob-target", &rOther)
 			if rOther != orig {
-				t.Fatalf("profile %q EnrichReading mutated reading: %+v", h, rOther)
+				t.Fatalf("headless %q EnrichUsage mutated reading: %+v", h, rOther)
 			}
 		}
 	})
@@ -1576,8 +1612,8 @@ func TestCodexEnrichUsage(t *testing.T) {
 		)
 
 		// Unset CODEX_HOME falls back to $HOME/.codex.
-		rHome := prof.ReadStream(out)
-		prof.EnrichReading(func(k string) string {
+		rHome := hl.ReadStream(out)
+		hl.EnrichUsage(func(k string) string {
 			if k == "HOME" {
 				return fakeHome
 			}
@@ -1588,8 +1624,8 @@ func TestCodexEnrichUsage(t *testing.T) {
 		}
 
 		// Explicit CODEX_HOME takes precedence over $HOME/.codex.
-		rOverride := prof.ReadStream(out)
-		prof.EnrichReading(func(k string) string {
+		rOverride := hl.ReadStream(out)
+		hl.EnrichUsage(func(k string) string {
 			switch k {
 			case "CODEX_HOME":
 				return overrideCodex
@@ -1638,10 +1674,10 @@ func TestCodexEnrichUsage(t *testing.T) {
 					`{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"ls"}}`,
 					`{"type":"turn.completed","usage":{"input_tokens":50000,"cached_input_tokens":30000,"output_tokens":200}}`,
 				)
-				before := prof.ReadStream(out)
+				before := hl.ReadStream(out)
 				r := before
 				writeCodexRolloutFile(t, home, "thread-boundary", tc.records...)
-				prof.EnrichReading(env, r.Session, &r)
+				hl.EnrichUsage(env, r.Session, &r)
 				if tc.lagged {
 					if r != before {
 						t.Fatalf("lagging/diverged rollout mutated reading:\nbefore=%+v\nafter =%+v", before, r)
@@ -1682,12 +1718,12 @@ func TestCodexEnrichUsage(t *testing.T) {
 				`{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"git diff"}}`,
 				`{"type":"turn.completed","usage":{"input_tokens":80000,"cached_input_tokens":55000,"cache_write_input_tokens":50,"output_tokens":350}}`,
 			)
-			before := prof.ReadStream(fkOut)
+			before := hl.ReadStream(fkOut)
 
 			// Lagging forked rollout (only fkCall1 flushed).
 			writeCodexRolloutFile(t, home, "thread-fk-bound", tc1, fkCall1)
 			rLag := before
-			prof.EnrichReading(env, "thread-fk-bound", &rLag)
+			hl.EnrichUsage(env, "thread-fk-bound", &rLag)
 			if rLag != before {
 				t.Fatalf("lagging forked rollout mutated reading: %+v", rLag)
 			}
@@ -1695,7 +1731,7 @@ func TestCodexEnrichUsage(t *testing.T) {
 			// Ahead forked rollout (fkCall1, fkCall2, tc2, fkFuture).
 			writeCodexRolloutFile(t, home, "thread-fk-bound", tc1, fkCall1, fkCall2, tc2, fkFuture)
 			rAhead := before
-			prof.EnrichReading(env, "thread-fk-bound", &rAhead)
+			hl.EnrichUsage(env, "thread-fk-bound", &rAhead)
 			if !rAhead.PerCallTurnUsage || rAhead.Usage.FirstTurnInputTokens != 10000 ||
 				rAhead.Usage.FirstTurnCacheReadTokens != 10000 || rAhead.Usage.FirstTurnCacheWriteTokens != 10 ||
 				rAhead.Usage.LastTurnContextTokens != 30000 || rAhead.Usage.CacheDropCount != 0 ||
@@ -1727,8 +1763,8 @@ func TestCodexEnrichUsage(t *testing.T) {
 				`{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"ls"}}`,
 				`{"type":"turn.completed","usage":{"input_tokens":50000,"cached_input_tokens":30000,"output_tokens":200}}`,
 			)
-			r1 := prof.ReadStream(launch1Out)
-			prof.EnrichReading(env, "thread-resumed-shared", &r1)
+			r1 := hl.ReadStream(launch1Out)
+			hl.EnrichUsage(env, "thread-resumed-shared", &r1)
 			if !r1.PerCallTurnUsage || r1.Usage.LastTurnContextTokens != 30000 ||
 				r1.Usage.CacheDropCount != 0 || r1.Usage.Model != "gpt-6.2-launch1" {
 				t.Fatalf("Launch 1 reading leaked Launch 2 records: %+v", r1.Usage)
@@ -1740,8 +1776,8 @@ func TestCodexEnrichUsage(t *testing.T) {
 				`{"type":"item.completed","item":{"id":"i2","type":"command_execution","command":"make"}}`,
 				`{"type":"turn.completed","usage":{"input_tokens":90000,"cached_input_tokens":31000,"output_tokens":300}}`,
 			)
-			r2 := prof.ReadStream(launch2Out)
-			prof.EnrichReading(env, "thread-resumed-shared", &r2)
+			r2 := hl.ReadStream(launch2Out)
+			hl.EnrichUsage(env, "thread-resumed-shared", &r2)
 			if !r2.PerCallTurnUsage || r2.Usage.LastTurnContextTokens != 40000 ||
 				r2.Usage.CacheDropCount != 1 || r2.Usage.CacheDropLostTokens != 19000 ||
 				r2.Usage.Model != "gpt-6.2-launch2" {
@@ -1772,8 +1808,8 @@ func TestCodexEnrichUsage(t *testing.T) {
 				`{"type":"turn.started"}`,
 				`{"type":"item.completed","item":{"id":"i3","type":"command_execution","command":"still-running"}}`,
 			)
-			rMT := prof.ReadStream(mtOut)
-			prof.EnrichReading(env, "thread-multiturn", &rMT)
+			rMT := hl.ReadStream(mtOut)
+			hl.EnrichUsage(env, "thread-multiturn", &rMT)
 			if !rMT.PerCallTurnUsage || rMT.End != harness.HeadlessEndNone ||
 				rMT.Usage.LastTurnContextTokens != 30000 || rMT.Usage.CacheDropCount != 0 ||
 				rMT.Usage.Model != "gpt-6.2-astra" {

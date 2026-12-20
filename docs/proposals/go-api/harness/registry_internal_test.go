@@ -1,7 +1,6 @@
 package harness
 
 import (
-	"maps"
 	"slices"
 	"testing"
 )
@@ -49,9 +48,12 @@ type fakeAdapter struct {
 	markers []string
 }
 
-func (f fakeAdapter) Markers() []string { return f.markers }
-
-func (fakeAdapter) SameChild(owner, caller Caller) bool { return owner.Agent == caller.Agent }
+func (f fakeAdapter) Identity() IdentitySpec {
+	return IdentitySpec{
+		Markers:   f.markers,
+		SameChild: func(owner, caller Caller) bool { return owner.Agent == caller.Agent },
+	}
+}
 
 // withFreshRegistry runs f against the built-in registry, not yet read, and
 // restores the registry afterwards.
@@ -108,7 +110,7 @@ func TestRegisterRefusesAndKeepsTheRegistry(t *testing.T) {
 		if Detect(envMap(map[string]string{"CODEX_THREAD_ID": "c"})) != "codex" {
 			t.Fatal("codex detection must survive a refused registration")
 		}
-		if _, ok := For("codex").(ChildMatcher); !ok {
+		if For("codex").Identity().SameChild == nil {
 			t.Fatal("codex keeps its own same-child rule")
 		}
 		if err := Register(fakeAdapter{Generic{name: "late"}, []string{"LATE"}}); err == nil {
@@ -163,67 +165,101 @@ func TestCanonicalNames(t *testing.T) {
 	}
 }
 
-// fakeHeadless is fakeAdapter with the Headless method set as adapters have
-// always implemented it.
-type fakeHeadless struct{ fakeAdapter }
+type fakeHeadlessImpl struct{}
 
-func (fakeHeadless) HeadlessArgv(HeadlessSpawn) []string { return []string{"fake"} }
-func (fakeHeadless) HeadlessSession(string) string       { return "" }
-func (fakeHeadless) HeadlessIdentity() []string          { return []string{"FAKE_SESSION"} }
-func (fakeHeadless) HeadlessHome() string                { return "FAKE_HOME" }
-func (fakeHeadless) HeadlessLogin() ([]string, func([]byte, int) bool) {
-	return []string{"fake", "login"}, func([]byte, int) bool { return true }
+func (fakeHeadlessImpl) EnvSpec() HeadlessEnvSpec {
+	return HeadlessEnvSpec{
+		DefaultBin:   "fake",
+		IdentityVars: []string{"FAKE_SESSION"},
+		BillingVars:  []string{"FAKE_API_KEY"},
+		LoginHomeVar: "FAKE_HOME",
+	}
 }
 
-// An adapter a binary registers with the original Headless methods is
-// still found by HeadlessFor, with or without a profile. Its profile adds
-// the billing names a subscription-only run scrubs; with none it proves no
-// subscription and reads no stream.
-func TestRegisteredHeadlessAdapterKeepsItsLaunchAndTakesAProfile(t *testing.T) {
+func (fakeHeadlessImpl) Capabilities() HeadlessCapabilities {
+	return HeadlessCapabilities{
+		NoMCP:              Unsupported("fake CLI has no MCP support"),
+		MCPConfig:          Unsupported("fake CLI has no MCP support"),
+		AllowedTools:       Unsupported("fake CLI has no tool allowlist"),
+		DisallowedTools:    Unsupported("fake CLI has no tool denylist"),
+		RequiredMCP:        Unsupported("fake CLI has no MCP support"),
+		SkillIsolation:     Unsupported("fake CLI has no skill isolation"),
+		Sandbox:            Unsupported("fake CLI has no sandbox flag"),
+		Profile:            Unsupported("fake CLI has no profile flag"),
+		CapabilityHints:    Unsupported("fake CLI has no capability hints"),
+		InitMCPStatus:      Unsupported("fake CLI emits no init MCP status"),
+		InitToolList:       Unsupported("fake CLI emits no init tool list"),
+		SessionFork:        Unsupported("fake CLI has no session fork"),
+		CrossModelFork:     Unsupported("fake CLI has no cross-model fork"),
+		EphemeralLeafForks: Unsupported("fake CLI has no ephemeral fork"),
+		SessionResume:      Unsupported("fake CLI has no session resume"),
+		LoginHomeEnv:       Native("FAKE_HOME"),
+		SubscriptionProof:  Unsupported("fake login does not distinguish subscription vs API key"),
+	}
+}
+
+func (fakeHeadlessImpl) CheckVersion([]byte, int) error { return nil }
+func (fakeHeadlessImpl) LoginCheck(bin string) HeadlessLoginSpec {
+	exe := "fake"
+	if bin != "" {
+		exe = bin
+	}
+	return HeadlessLoginSpec{
+		Argv:     []string{exe, "login"},
+		LoggedIn: func([]byte, int) bool { return true },
+	}
+}
+func (fakeHeadlessImpl) ValidateModel(model string) error        { return validateBasicHeadlessModel(model) }
+func (fakeHeadlessImpl) ValidateToolRule(rule string) error      { return validateBasicToolRule(rule) }
+func (fakeHeadlessImpl) EffortLadder() []string                  { return nil }
+func (fakeHeadlessImpl) PromptDelivery() PromptDeliverySpec      { return PromptDeliverySpec{} }
+func (fakeHeadlessImpl) SessionID(string) string                 { return "" }
+func (fakeHeadlessImpl) ToolPrefixKey(HeadlessToolPolicy) string { return "" }
+func (fakeHeadlessImpl) BuildLaunch(LaunchContext, HeadlessSpawn) (LaunchPlan, error) {
+	return LaunchPlan{Argv: []string{"fake"}}, nil
+}
+func (fakeHeadlessImpl) ReadStream(string) HeadlessReading         { return HeadlessReading{} }
+func (fakeHeadlessImpl) ReadTail(string) HeadlessReading           { return HeadlessReading{} }
+func (fakeHeadlessImpl) ReadInit(string) HeadlessInit              { return HeadlessInit{} }
+func (fakeHeadlessImpl) EnrichUsage(Env, string, *HeadlessReading) {}
+func (fakeHeadlessImpl) Fork() Forker                              { return nil }
+func (fakeHeadlessImpl) Resume() Resumer                           { return nil }
+
+type fakeHeadlessAdapter struct{ fakeAdapter }
+
+func (fakeHeadlessAdapter) Headless() Headless { return fakeHeadlessImpl{} }
+
+type incompleteHeadlessImpl struct{ fakeHeadlessImpl }
+
+func (incompleteHeadlessImpl) Capabilities() HeadlessCapabilities {
+	var caps HeadlessCapabilities // SupportUndeclared (0)
+	return caps
+}
+
+type incompleteHeadlessAdapter struct{ fakeAdapter }
+
+func (incompleteHeadlessAdapter) Headless() Headless { return incompleteHeadlessImpl{} }
+
+func TestRegisteredHeadlessAdapterValidatesCapabilitiesAndBilling(t *testing.T) {
 	withFreshRegistry(t, func() {
-		savedProfiles := maps.Clone(headlessProfiles)
-		t.Cleanup(func() { headlessProfiles = savedProfiles })
-		if err := Register(fakeHeadless{fakeAdapter{Generic{name: "fake"}, []string{"FAKE_SESSION"}}}); err != nil {
+		if err := Register(incompleteHeadlessAdapter{fakeAdapter{Generic{name: "incomplete"}, []string{"INC_SESSION"}}}); err == nil {
+			t.Fatal("Register must refuse a Headless implementation with SupportUndeclared capabilities")
+		}
+		if err := Register(fakeHeadlessAdapter{fakeAdapter{Generic{name: "fake"}, []string{"FAKE_SESSION"}}}); err != nil {
 			t.Fatal(err)
 		}
-		for name, why := range map[string]string{"claude": "a built-in's profile is never replaced", "pi": "pi has no headless launch", "Fake": "the name is not canonical"} {
-			if err := RegisterHeadlessProfile(name, HeadlessProfile{}); err == nil {
-				t.Errorf("RegisterHeadlessProfile(%q) must be refused: %s", name, why)
-			}
-		}
-		if err := RegisterHeadlessProfile("fake", HeadlessProfile{Billing: []string{"FAKE_API_KEY"}}); err != nil {
-			t.Fatal(err)
-		}
-		if err := RegisterHeadlessProfile("fake", HeadlessProfile{}); err == nil {
-			t.Error("a second profile for the same adapter must be refused")
-		}
-		if HeadlessFor("fake") == nil {
+		hl := HeadlessFor("fake")
+		if hl == nil {
 			t.Fatal("the registered adapter lost its headless launch")
 		}
 		if got := HeadlessBilling(); !slices.Contains(got, "FAKE_API_KEY") || !slices.Contains(got, "ANTHROPIC_API_KEY") || !slices.Contains(got, "OPENAI_API_KEY") {
 			t.Errorf("HeadlessBilling = %v", got)
 		}
-		p := HeadlessProfileFor("fake")
-		if p.SubscriptionLogin != nil || p.ReadStream("/nonexistent") != (HeadlessReading{}) || p.ReadTailStream("/nonexistent") != (HeadlessReading{}) {
-			t.Errorf("a profile that sets neither proves a login or reads a stream: %+v", p)
+		if got := HeadlessReserved(); !slices.Contains(got, "FAKE_HOME") {
+			t.Errorf("HeadlessReserved = %v, want FAKE_HOME", got)
 		}
-		fallbackOnly := HeadlessProfile{
-			Read: func(stdout string) HeadlessReading {
-				return HeadlessReading{LastMessage: "full:" + stdout, Tokens: 7}
-			},
-		}
-		if got := fallbackOnly.ReadTailStream("s"); got.LastMessage != "full:s" || got.Tokens != 7 {
-			t.Errorf("ReadTailStream without ReadTail must fall back to Read: %+v", got)
-		}
-		split := HeadlessProfile{
-			Read:     func(string) HeadlessReading { return HeadlessReading{LastMessage: "full", Tokens: 7} },
-			ReadTail: func(string) HeadlessReading { return HeadlessReading{LastMessage: "tail"} },
-		}
-		if split.ReadStream("s").LastMessage != "full" || split.ReadTailStream("s").LastMessage != "tail" || split.ReadTailStream("s").Tokens != 0 {
-			t.Errorf("split profile dispatch mismatch: full=%+v tail=%+v", split.ReadStream("s"), split.ReadTailStream("s"))
-		}
-		if err := RegisterHeadlessProfile("codex", HeadlessProfile{}); err == nil {
-			t.Error("RegisterHeadlessProfile after the registry was read must be refused")
+		if hl.LoginCheck("").SubscriptionOK != nil || hl.ReadStream("/nonexistent") != (HeadlessReading{}) || hl.ReadTail("/nonexistent") != (HeadlessReading{}) {
+			t.Errorf("fake Headless unexpectedly proved subscription or read a stream")
 		}
 	})
 }

@@ -15,18 +15,122 @@ type CoordinatorEvidence struct {
 	ChildVerbs map[string]int
 }
 
-// InspectCoordinator reads Claude/Codex JSONL transcripts. Hermes coordinator
-// storage has no supported transcript schema here. Executable names identify the
-// workflow CLI; absent an explicit list, wf, super and workflow are recognized.
-// Only literal command forms are interpreted; no shell or JavaScript is run.
+// InspectCoordinator reads coordinator JSONL transcripts through the named
+// harness's Telemetry.InspectCoordinator implementation. Executable names
+// identify the workflow CLI; absent an explicit list, wf, super and workflow
+// are recognized. Only literal command forms are interpreted; no shell or
+// JavaScript is run.
 func InspectCoordinator(transcript, harnessName string, executableNames ...string) CoordinatorEvidence {
-	r := CoordinatorEvidence{ChildVerbs: map[string]int{}}
-	if harnessName != "claude" && harnessName != "codex" {
-		return r
+	a := For(Canonical(harnessName))
+	for range maxUnwrapDepth {
+		if a == nil {
+			break
+		}
+		if tr := a.Transcripts(); tr != nil {
+			if tel := tr.Telemetry(); tel != nil {
+				return tel.InspectCoordinator(transcript, executableNames)
+			}
+		}
+		u, ok := a.(adapterUnwrapper)
+		if !ok {
+			break
+		}
+		a = u.Unwrap()
 	}
+	return CoordinatorEvidence{ChildVerbs: map[string]int{}}
+}
+
+func defaultCoordinatorExecutables(executableNames []string) []string {
 	if len(executableNames) == 0 {
-		executableNames = []string{"wf", "super", "workflow"}
+		return []string{"wf", "super", "workflow"}
 	}
+	return executableNames
+}
+
+func (claude) InspectCoordinator(transcript string, executableNames []string) CoordinatorEvidence {
+	r := CoordinatorEvidence{ChildVerbs: map[string]int{}}
+	executableNames = defaultCoordinatorExecutables(executableNames)
+	seen := map[string]bool{}
+	recognized, valid := false, true
+	command := func(argv []string) {
+		verb, ok := coordinatorChildVerb(argv, executableNames)
+		if !ok {
+			valid = false
+		}
+		if verb != "" {
+			r.ChildVerbs[verb]++
+		}
+	}
+	call := func(id, name, arguments string) {
+		if id != "" && seen[id] {
+			return
+		}
+		if id != "" {
+			seen[id] = true
+		}
+		r.Calls++
+		if name == "" {
+			valid = false
+			return
+		}
+		if name == "Bash" {
+			var args struct{ Command string }
+			if json.Unmarshal([]byte(arguments), &args) != nil || args.Command == "" {
+				valid = false
+				return
+			}
+			argv, ok := literalShellArgv(args.Command)
+			if !ok {
+				valid = false
+				return
+			}
+			command(argv)
+		}
+	}
+	ok := eachLine(transcript, func(line []byte) {
+		if len(strings.TrimSpace(string(line))) == 0 {
+			return
+		}
+		var row struct {
+			Type    string
+			Message struct {
+				Role    string
+				Content json.RawMessage
+			}
+		}
+		if json.Unmarshal(line, &row) != nil {
+			valid = false
+			return
+		}
+		switch row.Type {
+		case "assistant":
+			var content []struct {
+				Type, ID, Name string
+				Input          json.RawMessage
+			}
+			if json.Unmarshal(row.Message.Content, &content) != nil {
+				valid = false
+				return
+			}
+			recognized = true
+			for _, c := range content {
+				if c.Type == "tool_use" {
+					call(c.ID, c.Name, string(c.Input))
+				}
+			}
+		case "user", "system", "progress", "summary", "file-history-snapshot", "queue-operation":
+			recognized = true
+		default:
+			valid = false
+		}
+	})
+	r.Known = ok && recognized && valid
+	return r
+}
+
+func (codex) InspectCoordinator(transcript string, executableNames []string) CoordinatorEvidence {
+	r := CoordinatorEvidence{ChildVerbs: map[string]int{}}
+	executableNames = defaultCoordinatorExecutables(executableNames)
 	seen := map[string]bool{}
 	recognized, valid := false, true
 	command := func(argv []string) {
@@ -50,19 +154,7 @@ func InspectCoordinator(transcript, harnessName string, executableNames ...strin
 			valid = false
 			return
 		}
-		if harnessName == "claude" && name == "Bash" {
-			var args struct{ Command string }
-			if json.Unmarshal([]byte(arguments), &args) != nil || args.Command == "" {
-				valid = false
-				return
-			}
-			argv, ok := literalShellArgv(args.Command)
-			if !ok {
-				valid = false
-				return
-			}
-			command(argv)
-		} else if harnessName == "codex" && (name == "exec" || name == "exec_command") {
+		if name == "exec" || name == "exec_command" {
 			commands := codexExecArgv(name, input, arguments)
 			if len(commands) == 0 {
 				valid = false
@@ -78,10 +170,6 @@ func InspectCoordinator(transcript, harnessName string, executableNames ...strin
 		}
 		var row struct {
 			Type    string
-			Message struct {
-				Role    string
-				Content json.RawMessage
-			}
 			Payload struct {
 				Type, Name, Input, Arguments string
 				CallID                       string `json:"call_id"`
@@ -91,43 +179,19 @@ func InspectCoordinator(transcript, harnessName string, executableNames ...strin
 			valid = false
 			return
 		}
-		if harnessName == "codex" {
-			switch row.Type {
-			case "session_meta", "turn_context", "event_msg":
+		switch row.Type {
+		case "session_meta", "turn_context", "event_msg":
+			recognized = true
+		case "response_item":
+			switch row.Payload.Type {
+			case "function_call", "custom_tool_call":
 				recognized = true
-			case "response_item":
-				switch row.Payload.Type {
-				case "function_call", "custom_tool_call":
-					recognized = true
-					call(row.Payload.CallID, row.Payload.Name, row.Payload.Input, row.Payload.Arguments)
-				case "message", "agent_message", "reasoning", "function_call_output", "custom_tool_call_output":
-					recognized = true
-				default:
-					valid = false
-				}
+				call(row.Payload.CallID, row.Payload.Name, row.Payload.Input, row.Payload.Arguments)
+			case "message", "agent_message", "reasoning", "function_call_output", "custom_tool_call_output":
+				recognized = true
 			default:
 				valid = false
 			}
-			return
-		}
-		switch row.Type {
-		case "assistant":
-			var content []struct {
-				Type, ID, Name string
-				Input          json.RawMessage
-			}
-			if json.Unmarshal(row.Message.Content, &content) != nil {
-				valid = false
-				return
-			}
-			recognized = true
-			for _, c := range content {
-				if c.Type == "tool_use" {
-					call(c.ID, c.Name, "", string(c.Input))
-				}
-			}
-		case "user", "system", "progress", "summary", "file-history-snapshot", "queue-operation":
-			recognized = true
 		default:
 			valid = false
 		}

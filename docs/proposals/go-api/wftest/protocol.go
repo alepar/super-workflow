@@ -328,10 +328,14 @@ func (c *protocolCase) authorize(verb string) error {
 	if protocolNoRecords[c.harness] {
 		// A harness without records: nothing is discovered, and the claim
 		// token alone admits the child.
-		if got := harness.For(c.harness).Resolve(c.records, "protocol-parent-canary", []harness.Want{want}); len(got) != 0 {
-			return fmt.Errorf("a no-records adapter discovered a child: %v", got)
+		if tr := harness.For(c.harness).Transcripts(); tr != nil {
+			if got := tr.Resolve(c.records, "protocol-parent-canary", []harness.Want{want}); len(got) != 0 {
+				return fmt.Errorf("a no-records adapter discovered a child: %v", got)
+			}
 		}
-	} else if _, ok := harness.For(c.harness).Resolve(c.records, "protocol-parent-canary", []harness.Want{want})[want]; !ok {
+	} else if tr := harness.For(c.harness).Transcripts(); tr == nil {
+		return fmt.Errorf("adapter has no transcript reader")
+	} else if _, ok := tr.Resolve(c.records, "protocol-parent-canary", []harness.Want{want})[want]; !ok {
 		return fmt.Errorf("adapter did not discover positive child record")
 	}
 	if verb == "prompt" {
@@ -619,9 +623,7 @@ const (
 func protocolMarkers() []string {
 	var out []string
 	for _, n := range harness.Names() {
-		if d, ok := harness.For(n).(harness.Detector); ok {
-			out = append(out, d.Markers()...)
-		}
+		out = append(out, harness.For(n).Identity().Markers...)
 	}
 	return out
 }

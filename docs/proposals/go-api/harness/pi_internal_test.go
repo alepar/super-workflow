@@ -50,37 +50,38 @@ func TestPiRecordedProbe(t *testing.T) {
 		}
 		writeFile(t, filepath.Join(dir, dst), string(b))
 	}
-	a := For("pi")
+	tr := For("pi").Transcripts()
+	tel := tr.Telemetry()
 	w := Want{Token: token}
 	const errLog = "/nonexistent/child-logs/example/wf-1011121314151617.stderr"
-	if _, ok := a.Resolve(root, coord, []Want{{Token: token, ErrLog: errLog}})[Want{Token: token, ErrLog: errLog}]; !ok {
+	if _, ok := tr.Resolve(root, coord, []Want{{Token: token, ErrLog: errLog}})[Want{Token: token, ErrLog: errLog}]; !ok {
 		t.Fatal("the recorded launch writes the engine's stderr path: found")
 	}
-	if wrong := (Want{Token: token, ErrLog: "/elsewhere/child-logs/probe-run/wf-1011121314151617.stderr"}); len(a.Resolve(root, coord, []Want{wrong})) != 0 {
+	if wrong := (Want{Token: token, ErrLog: "/elsewhere/child-logs/probe-run/wf-1011121314151617.stderr"}); len(tr.Resolve(root, coord, []Want{wrong})) != 0 {
 		t.Fatal("a different recorded stderr path must not find the child")
 	}
-	got := a.Resolve(root, coord, []Want{w})[w]
+	got := tr.Resolve(root, coord, []Want{w})[w]
 	if got.Agent != kid || !strings.HasSuffix(got.Transcript, "_"+kid+".jsonl") {
 		t.Fatalf("Resolve = %+v", got)
 	}
-	if v := a.(SettlingEnd).EndVerdict(got.Transcript); v != EndIfSettled {
+	if v := tr.EndVerdict(got.Transcript); v != EndIfSettled {
 		t.Fatalf("EndVerdict = %v: the recorded child stopped with no tool call, so it ends after the settle (EndIfSettled)", v)
 	}
-	if n, ok := a.(Telemetry).Usage(got.Transcript); !ok || n <= 0 {
+	if n, ok := tel.Usage(got.Transcript); !ok || n <= 0 {
 		t.Fatalf("Usage = %d, %v", n, ok)
 	}
-	if a.(Telemetry).CoordinatorTranscript(root, coord) == "" {
+	if tel.CoordinatorTranscript(root, coord) == "" {
 		t.Fatal("CoordinatorTranscript")
 	}
 	readChild := filepath.Join(dir, "2025-01-01T00-00-00-000Z_wf-0123456789abcdef.jsonl")
 	body := "/work/fixture/runs/sample/prompt/0123456789abcdef/prompt.md"
-	if read, known := a.ReadAny(readChild, []string{body}); !read || !known {
+	if read, known := tr.ReadAny(readChild, []string{body}); !read || !known {
 		t.Fatalf("ReadAny = %v, %v", read, known)
 	}
-	if read, known := a.ReadAny(readChild, []string{"/elsewhere/prompt.md"}); read || !known {
+	if read, known := tr.ReadAny(readChild, []string{"/elsewhere/prompt.md"}); read || !known {
 		t.Fatalf("ReadAny(other) = %v, %v", read, known)
 	}
-	tool, msg := a.(Telemetry).Tail(readChild)
+	tool, msg := tel.Tail(readChild)
 	if !strings.HasPrefix(tool, "read ") || msg != "DONE" {
 		t.Fatalf("Tail = %q, %q", tool, msg)
 	}

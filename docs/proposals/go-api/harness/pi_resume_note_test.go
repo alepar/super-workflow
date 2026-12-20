@@ -6,11 +6,10 @@ import (
 )
 
 func TestPiResumeNoteNamesTheDirectoryAndTheFallback(t *testing.T) {
-	n, ok := For("pi").(ResumeNote)
-	if !ok {
-		t.Fatal("pi does not implement ResumeNote")
+	got := For("pi").Coordinator().ResumeNote
+	if got == "" {
+		t.Fatal("pi does not supply Coordinator().ResumeNote")
 	}
-	got := n.ResumeNote()
 	for _, want := range []string{"own working directory", "new session", "restart"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("ResumeNote = %q, want it to say %q", got, want)
@@ -20,8 +19,8 @@ func TestPiResumeNoteNamesTheDirectoryAndTheFallback(t *testing.T) {
 		t.Errorf("ResumeNote = %q, want one line", got)
 	}
 	for _, h := range []string{"claude", "generic"} {
-		if _, ok := For(h).(ResumeNote); ok {
-			t.Errorf("%s must not implement ResumeNote", h)
+		if For(h).Coordinator().ResumeNote != "" {
+			t.Errorf("%s must not set Coordinator().ResumeNote", h)
 		}
 	}
 }

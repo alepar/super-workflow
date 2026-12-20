@@ -3,6 +3,7 @@ package wf
 import (
 	"fmt"
 	"io/fs"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
@@ -52,19 +54,27 @@ type ToolPolicy struct {
 	// DisallowedTools are tool permission rules explicitly denied, merged
 	// additively onto lower layers (kept on Seed launches for cache parity).
 	DisallowedTools []string `json:"disallowedTools,omitempty"`
+	// MinMCPTools maps an MCP server name to the minimum number of tools that
+	// server must expose in the child's initialization event (where supported).
+	MinMCPTools map[string]int `json:"minMCPTools,omitempty"`
 }
 
 // IsZero reports whether p declares no MCP or tool overrides.
 func (p ToolPolicy) IsZero() bool {
-	return !p.NoMCP && p.MCPConfig == "" && len(p.AllowedTools) == 0 && len(p.DisallowedTools) == 0
+	return !p.NoMCP && p.MCPConfig == "" && len(p.AllowedTools) == 0 && len(p.DisallowedTools) == 0 && len(p.MinMCPTools) == 0
 }
 
 func (p ToolPolicy) clone() ToolPolicy {
+	var minMCP map[string]int
+	if len(p.MinMCPTools) > 0 {
+		minMCP = maps.Clone(p.MinMCPTools)
+	}
 	return ToolPolicy{
 		NoMCP:           p.NoMCP,
 		MCPConfig:       p.MCPConfig,
 		AllowedTools:    slices.Clone(p.AllowedTools),
 		DisallowedTools: slices.Clone(p.DisallowedTools),
+		MinMCPTools:     minMCP,
 	}
 }
 
@@ -85,12 +95,29 @@ func canonicalToolList(in []string) []string {
 	return slices.Clip(slices.Compact(filtered))
 }
 
+func canonicalMinMCPTools(in map[string]int) map[string]int {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(in))
+	for k, v := range in {
+		if k != "" && v > 0 {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (p ToolPolicy) canonical() ToolPolicy {
 	return ToolPolicy{
 		NoMCP:           p.NoMCP,
 		MCPConfig:       p.MCPConfig,
 		AllowedTools:    canonicalToolList(p.AllowedTools),
 		DisallowedTools: canonicalToolList(p.DisallowedTools),
+		MinMCPTools:     canonicalMinMCPTools(p.MinMCPTools),
 	}
 }
 
@@ -131,7 +158,38 @@ func (p ToolPolicy) String() string {
 	}
 	writeQuotedSlice("allowed-tools", c.AllowedTools)
 	writeQuotedSlice("disallowed-tools", c.DisallowedTools)
+	if len(c.MinMCPTools) > 0 {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString("min-mcp-tools=[")
+		for i, srv := range slices.Sorted(maps.Keys(c.MinMCPTools)) {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.Quote(srv))
+			b.WriteByte('=')
+			b.WriteString(strconv.Itoa(c.MinMCPTools[srv]))
+		}
+		b.WriteByte(']')
+	}
 	return b.String()
+}
+
+func (p ToolPolicy) toHeadless() harness.HeadlessToolPolicy {
+	return harness.HeadlessToolPolicy{
+		NoMCP:           p.NoMCP,
+		MCPConfig:       p.MCPConfig,
+		AllowedTools:    p.AllowedTools,
+		DisallowedTools: p.DisallowedTools,
+	}
+}
+
+func (p ToolPolicy) prefixKeyFor(hl harness.Headless) string {
+	if hl == nil {
+		return p.prefixKey()
+	}
+	return hl.ToolPrefixKey(p.toHeadless())
 }
 
 // prefixKey returns a canonical signature of the fields of p that alter a
@@ -190,6 +248,7 @@ func mergeToolPolicy(base, overlay ToolPolicy) ToolPolicy {
 	case overlay.NoMCP && overlay.MCPConfig == "":
 		out.NoMCP = true
 		out.MCPConfig = ""
+		out.MinMCPTools = nil
 	case overlay.NoMCP && overlay.MCPConfig != "":
 		out.NoMCP = true
 		out.MCPConfig = overlay.MCPConfig
@@ -198,6 +257,17 @@ func mergeToolPolicy(base, overlay ToolPolicy) ToolPolicy {
 	}
 	out.AllowedTools = appendUniqueTools(out.AllowedTools, overlay.AllowedTools)
 	out.DisallowedTools = appendUniqueTools(out.DisallowedTools, overlay.DisallowedTools)
+	for _, srv := range slices.Sorted(maps.Keys(overlay.MinMCPTools)) {
+		if n := overlay.MinMCPTools[srv]; n > 0 {
+			if out.MinMCPTools == nil {
+				out.MinMCPTools = map[string]int{}
+			}
+			out.MinMCPTools[srv] = n
+		}
+	}
+	if len(out.MinMCPTools) == 0 {
+		out.MinMCPTools = nil
+	}
 	return out
 }
 
@@ -285,6 +355,17 @@ func validateToolPolicy(p ToolPolicy, allowRelative bool) string {
 		if slices.Contains(p.DisallowedTools, r) {
 			return fmt.Sprintf("tool rule %q cannot appear in both allowedTools and disallowedTools", r)
 		}
+	}
+	for _, srv := range slices.Sorted(maps.Keys(p.MinMCPTools)) {
+		if err := form.CheckMCPServerName(srv); err != nil {
+			return fmt.Sprintf("minMCPTools: %v", err)
+		}
+		if p.MinMCPTools[srv] <= 0 {
+			return fmt.Sprintf("minMCPTools[%q]: count must be positive (got %d)", srv, p.MinMCPTools[srv])
+		}
+	}
+	if p.NoMCP && p.MCPConfig == "" && len(p.MinMCPTools) > 0 {
+		return "minMCPTools cannot be combined with noMCP without mcpConfig"
 	}
 	return ""
 }
@@ -403,6 +484,7 @@ const (
 	dispatchMCPConfig
 	dispatchAllowedTools
 	dispatchDisallowedTools
+	dispatchMinMCPTools
 )
 
 // Tier is an abstract model tier.
@@ -425,6 +507,7 @@ type DispatchOption struct {
 	field    dispatchField
 	value    string
 	list     []string
+	count    int
 	dur      time.Duration
 	forkFrom *node
 }
@@ -533,6 +616,16 @@ func DisallowedTools(rules ...string) DispatchOption {
 	return DispatchOption{field: dispatchDisallowedTools, list: slices.Clone(rules)}
 }
 
+// RequireMCPTools asserts that server is connected and exposes at least
+// minCount tools in this agent state's headless initialization event. May be
+// repeated for distinct servers on one Agent.Dispatch call. On harnesses
+// without initialization tool-inventory visibility, the engine logs a
+// DegradedHarnessCapability warning (and passes native server-required flags
+// where supported) rather than failing the workflow.
+func RequireMCPTools(server string, minCount int) DispatchOption {
+	return DispatchOption{field: dispatchMinMCPTools, value: server, count: minCount}
+}
+
 // hintsOf folds the options; a repeated option is a lint problem, so which of
 // its values wins does not matter.
 func hintsOf(opts []DispatchOption) DispatchHints {
@@ -581,6 +674,13 @@ func toolPolicyOf(opts []DispatchOption) ToolPolicy {
 			p.AllowedTools = append(p.AllowedTools, o.list...)
 		case dispatchDisallowedTools:
 			p.DisallowedTools = append(p.DisallowedTools, o.list...)
+		case dispatchMinMCPTools:
+			if o.value != "" && o.count > 0 {
+				if p.MinMCPTools == nil {
+					p.MinMCPTools = map[string]int{}
+				}
+				p.MinMCPTools[o.value] = o.count
+			}
 		}
 	}
 	return p.canonical()
@@ -627,6 +727,8 @@ func dispatchOptionText(o DispatchOption) string {
 		return "allowed-tools"
 	case dispatchDisallowedTools:
 		return "disallowed-tools"
+	case dispatchMinMCPTools:
+		return "min-mcp-tools"
 	default:
 		return "zero"
 	}
@@ -640,9 +742,10 @@ var dispatchEfforts = []string{"low", "medium", "high", "xhigh", "max"}
 func lintDispatch(n *node, opts []DispatchOption) []Problem {
 	var out []Problem
 	seen := map[dispatchField]bool{}
+	seenMinServers := map[string]bool{}
 	var allowed, disallowed []string
 	for _, o := range opts {
-		if seen[o.field] {
+		if o.field != dispatchMinMCPTools && seen[o.field] {
 			out = append(out, n.problem(RuleDispatchHint, "dispatch option repeated: %s", dispatchOptionText(o)))
 		}
 		seen[o.field] = true
@@ -700,6 +803,17 @@ func lintDispatch(n *node, opts []DispatchOption) []Problem {
 				}
 				disallowed = append(disallowed, r)
 			}
+		case dispatchMinMCPTools:
+			if err := form.CheckMCPServerName(o.value); err != nil {
+				out = append(out, n.problem(RuleDispatchHint, "RequireMCPTools: %v", err))
+			} else if seenMinServers[o.value] {
+				out = append(out, n.problem(RuleDispatchHint, "RequireMCPTools server repeated: %q", o.value))
+			} else {
+				seenMinServers[o.value] = true
+			}
+			if o.count <= 0 {
+				out = append(out, n.problem(RuleDispatchHint, "RequireMCPTools(%q): minCount must be positive (got %d)", o.value, o.count))
+			}
 		case dispatchForkFrom:
 			if o.forkFrom == nil {
 				out = append(out, n.problem(RuleDispatchHint, "nil ForkFrom upstream state"))
@@ -711,6 +825,23 @@ func lintDispatch(n *node, opts []DispatchOption) []Problem {
 	for _, r := range canonicalToolList(allowed) {
 		if slices.Contains(disallowed, r) {
 			out = append(out, n.problem(RuleDispatchHint, "tool rule %q cannot appear in both AllowedTools and DisallowedTools", r))
+		}
+	}
+	if seen[dispatchNoMCP] && !seen[dispatchMCPConfig] && seen[dispatchMinMCPTools] {
+		out = append(out, n.problem(RuleDispatchHint, "RequireMCPTools cannot be combined with NoMCP without MCPConfig"))
+	}
+	if fam := hintsOf(opts).Family; fam != "" && fam != FamilyOther {
+		if hl := harness.HeadlessFor(string(fam)); hl != nil {
+			for _, r := range canonicalToolList(allowed) {
+				if err := hl.ValidateToolRule(r); err != nil {
+					out = append(out, n.problem(RuleDispatchHint, "AllowedTools for %s: %v", fam, err))
+				}
+			}
+			for _, r := range canonicalToolList(disallowed) {
+				if err := hl.ValidateToolRule(r); err != nil {
+					out = append(out, n.problem(RuleDispatchHint, "DisallowedTools for %s: %v", fam, err))
+				}
+			}
 		}
 	}
 	return out

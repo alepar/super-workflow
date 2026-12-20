@@ -131,11 +131,11 @@ func TestResolveWithRecordedErrLog(t *testing.T) {
 	session(kid, at.Add(11*time.Second), kick(brief))
 	// A wanted child of the same claim resolves only with the recorded path.
 	w := harness.Want{Token: claim, After: at, ErrLog: recorded}
-	if _, ok := pi.Resolve(root, coord, []harness.Want{w})[w]; ok {
+	if _, ok := pi.Transcripts().Resolve(root, coord, []harness.Want{w})[w]; ok {
 		t.Error("Resolve found a child launched with another stderr directory")
 	}
 	w.ErrLog = elsewhere
-	if _, ok := pi.Resolve(root, coord, []harness.Want{w})[w]; !ok {
+	if _, ok := pi.Transcripts().Resolve(root, coord, []harness.Want{w})[w]; !ok {
 		t.Error("Resolve did not find the child launched with the recorded stderr path")
 	}
 }

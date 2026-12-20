@@ -85,6 +85,11 @@ call	harness/agy_transcript.go	agyWrapper	strings.CutPrefix	1	H-G transcript rea
 call	harness/agy_transcript.go	agyWrapper	strings.HasSuffix	1	H-G transcript reader
 call	harness/agytest/agytest.go	Tree.nextIndex	bytes.Split	1	seed, unclassified
 call	harness/agytest/agytest.go	Tree.spawnCall	strings.Cut	1	seed, unclassified
+call	harness/codex_preflight.go	-	regexp.MustCompile	2	F12 line-based TOML reader
+call	harness/codex_preflight.go	CodexTrustedProjects	strings.HasPrefix	1	F12 line-based TOML reader
+call	harness/codex_preflight.go	CodexTrustedProjects	strings.Split	1	F12 line-based TOML reader
+call	harness/codex_preflight.go	mainCheckout	strings.CutPrefix	1	F12 line-based TOML reader
+call	harness/codex_preflight.go	unquoteTOMLKey	strings.HasPrefix	1	F12 line-based TOML reader
 call	harness/exec_claim.go	-	regexp.MustCompile	1	H-D literal shell reader
 call	harness/exec_claim.go	codexExecArgv	strings.Join	3	H-D literal shell reader
 call	harness/exec_claim.go	codexExecArgv	strings.TrimSuffix	1	H-D literal shell reader
@@ -193,11 +198,6 @@ call	wf/child_log.go	makeChildLogDir	strings.Split	1	F11 relative paths
 call	wf/cli_identity.go	callerEnv	strings.Cut	1	seed, unclassified
 call	wf/cli_identity.go	mismatchNoSession	strings.Join	1	seed, unclassified
 call	wf/cli_identity.go	mismatchOtherHarness	strings.Join	1	seed, unclassified
-call	wf/codex_project.go	-	regexp.MustCompile	2	F12 line-based TOML reader
-call	wf/codex_project.go	mainCheckout	strings.CutPrefix	1	F12 line-based TOML reader
-call	wf/codex_project.go	trustedProjects	strings.HasPrefix	1	F12 line-based TOML reader
-call	wf/codex_project.go	trustedProjects	strings.Split	1	F12 line-based TOML reader
-call	wf/codex_project.go	unquoteTOMLKey	strings.HasPrefix	1	F12 line-based TOML reader
 call	wf/coordinator_stop_native.go	-	regexp.MustCompile	1	seed, unclassified
 call	wf/coordinator_stop_native.go	coordinatorHookWithin	strings.HasPrefix	1	seed, unclassified
 call	wf/coordinator_stop_native.go	installCoordinatorStop	strings.Join	1	seed, unclassified
@@ -344,12 +344,8 @@ call	wf/lint_output_path.go	ruleAgentOutputPath	strings.HasPrefix	1	seed, unclas
 call	wf/lint_sound.go	scriptCommands	strings.HasPrefix	1	F14 author-script shell lexer
 call	wf/lint_sound.go	scriptCommands	strings.IndexByte	2	F14 author-script shell lexer
 call	wf/lint_sound.go	soundGraph.names	strings.Join	1	F14 author-script shell lexer
-call	wf/main_headless.go	cli.codexRuleCheck	strings.Join	2	F7 headless spawn rules
-call	wf/main_headless.go	cli.codexRuleCheck	strings.SplitN	1	F7 headless spawn rules
 call	wf/main_headless.go	cli.headlessCheck	strings.Cut	1	F7 headless spawn rules
 call	wf/main_headless.go	cli.headlessCheck	strings.Join	1	F7 headless spawn rules
-call	wf/main_headless.go	cli.setupCodexRules	strings.Split	1	F7 headless spawn rules
-call	wf/main_headless.go	cli.setupCodexRules	strings.SplitN	1	F7 headless spawn rules
 call	wf/main_headless.go	defineHeadlessFlags	strings.Cut	1	F7 headless spawn rules
 call	wf/main_headless.go	defineHeadlessFlags	strings.Join	2	F7 headless spawn rules
 call	wf/main_manufacture.go	cli.manufacture	strings.HasPrefix	1	dev synthetic-run tool (audit: skimmed)

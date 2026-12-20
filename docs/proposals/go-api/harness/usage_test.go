@@ -480,27 +480,26 @@ type detailerTestAdapter struct {
 	ok bool
 }
 
+func (d detailerTestAdapter) Transcripts() TranscriptReader               { return d }
+func (detailerTestAdapter) Resolve(string, string, []Want) map[Want]Child { return nil }
+func (detailerTestAdapter) EndVerdict(string) EndVerdict                  { return EndNo }
+func (detailerTestAdapter) ChildLive(string) (bool, error)                { return false, nil }
+func (detailerTestAdapter) ReadAny(string, []string) (bool, bool)         { return false, false }
+func (d detailerTestAdapter) Telemetry() Telemetry                        { return d }
+
 func (d detailerTestAdapter) UsageDetail(string) (Usage, bool) {
 	return d.u, d.ok
 }
 
 func (d detailerTestAdapter) Usage(string) (int, bool) {
-	// Should never be called by ReadUsage when UsageDetailer is implemented.
-	return 999999, true
+	return int(d.u.TotalTokens), d.ok
 }
 
 func (detailerTestAdapter) Tail(string) (string, string)                { return "", "" }
 func (detailerTestAdapter) CoordinatorTranscript(string, string) string { return "" }
-
-type telemetryOnlyTestAdapter struct {
-	Generic
-	tokens int
-	ok     bool
+func (detailerTestAdapter) InspectCoordinator(string, []string) CoordinatorEvidence {
+	return CoordinatorEvidence{ChildVerbs: map[string]int{}}
 }
-
-func (t telemetryOnlyTestAdapter) Usage(string) (int, bool)                  { return t.tokens, t.ok }
-func (telemetryOnlyTestAdapter) Tail(string) (string, string)                { return "", "" }
-func (telemetryOnlyTestAdapter) CoordinatorTranscript(string, string) string { return "" }
 
 type unwrapTestDecorator struct {
 	Adapter
@@ -515,7 +514,8 @@ func (u unwrapTestDecorator) Name() string {
 	return u.Adapter.Name()
 }
 
-func (u unwrapTestDecorator) Unwrap() Adapter { return u.Adapter }
+func (u unwrapTestDecorator) Transcripts() TranscriptReader { return nil }
+func (u unwrapTestDecorator) Unwrap() Adapter               { return u.Adapter }
 
 type cyclicUsageAdapter struct {
 	Generic
@@ -587,23 +587,6 @@ func TestReadUsageAndHeadlessReadingComparable(t *testing.T) {
 	cycA.next = cycB
 	if u, ok := ReadUsage(cycA, "t.jsonl"); ok || !u.IsZero() {
 		t.Fatalf("ReadUsage(cyclic) = (%+v, %v), want (zero, false)", u, ok)
-	}
-
-	// Telemetry fallback when no layer implements UsageDetailer.
-	tel := unwrapTestDecorator{
-		Adapter:      telemetryOnlyTestAdapter{Generic: Generic{name: "tel-inner"}, tokens: 320, ok: true},
-		overrideName: "tel-outer",
-	}
-	if got, ok := ReadUsage(tel, "t.jsonl"); !ok || got != (Usage{TotalTokens: 320, UnpricedTurns: 1, Harness: "tel-outer"}) {
-		t.Fatalf("ReadUsage(telemetry fallback >0) = (%+v, %v)", got, ok)
-	}
-	telZero := telemetryOnlyTestAdapter{Generic: Generic{name: "tel-zero"}, tokens: 0, ok: true}
-	if got, ok := ReadUsage(telZero, "t.jsonl"); !ok || got != (Usage{TotalTokens: 0, UnpricedTurns: 0, Harness: "tel-zero"}) {
-		t.Fatalf("ReadUsage(telemetry fallback 0) = (%+v, %v)", got, ok)
-	}
-	telFail := telemetryOnlyTestAdapter{Generic: Generic{name: "tel-fail"}, ok: false}
-	if got, ok := ReadUsage(telFail, "t.jsonl"); ok || !got.IsZero() {
-		t.Fatalf("ReadUsage(telemetry fail) = (%+v, %v), want (zero, false)", got, ok)
 	}
 
 	// HeadlessReading embeds Usage and stays comparable via ==.

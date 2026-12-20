@@ -94,156 +94,8 @@ type Spawn struct {
 	ErrLog    string // the absolute path the child's stderr is written to, chosen by the engine; only an adapter with StartLog uses it
 }
 
-// Telemetry is an adapter's optional reading of its own transcripts. No run
-// transition or budget depends on it (rule 5): the budget counts only usage
-// children report through the verbs, and a recovery offer reads without a
-// Tail. The dev fanout tool reads it for its own verdict: a count it cannot
-// read is unknown, and child verbs found in the coordinator's transcript fail
-// the tool's run (exit 8). An adapter without it, Generic among them, reads
-// nothing.
-type Telemetry interface {
-	// Usage is the tokens a child spent, read from its transcript: input
-	// (uncached and cache writes) plus output, cache reads not counted. ok
-	// is false when the transcript is unreadable or records no usage.
-	Usage(transcript string) (tokens int, ok bool)
-	// Tail is a short reading of where a child's transcript stopped: its
-	// last tool call and its last message, each cut to one line; "" for
-	// what it cannot find (F1).
-	Tail(transcript string) (lastTool, lastMessage string)
-	// CoordinatorTranscript is the coordinator session's own transcript
-	// under root, the most recently written when several match; "" when
-	// none is found or the harness has no known layout.
-	CoordinatorTranscript(root, session string) string
-}
-
-// The adapters whose transcript layout is known read telemetry.
-var _ = []Telemetry{claude{}, codex{}, pi{}, agy{}}
-
-// Adapter is one harness.
-type Adapter interface {
-	// Name is the harness name the journal records.
-	Name() string
-	// Caller identifies the process whose environment env is.
-	Caller(env Env) Caller
-	// OutputLimit is the most one tool call's output may hold before the
-	// harness cuts it, in bytes and in lines (0: no such limit, or unknown).
-	// A blocking next offers no more units than fit under it.
-	OutputLimit(env Env) (bytes, lines int)
-	// Resolve finds the children of session under root: each Want whose
-	// child is found exactly once maps to it. A child not found yet (its
-	// transcript not flushed) is absent; the engine asks again later.
-	Resolve(root, session string, wants []Want) map[Want]Child
-	// Tiers is the tier -> model table; nil when the harness has none.
-	Tiers() map[string]Tier
-	// AgentType is the subagent type an instruction names when its state
-	// sets none; "" when the harness takes none.
-	AgentType() string
-	// SpawnLine is the literal tool call that starts one unit.
-	SpawnLine(s Spawn) string
-	// ChildrenDieWithCoordinator reports whether a child runs inside its
-	// coordinator's process (a subagent, a thread), so a coordinator session
-	// that is replaced leaves no live child, whatever its last write.
-	ChildrenDieWithCoordinator() bool
-	// Ended reports whether the child's transcript ends on the harness's
-	// explicit end marker: its turn is over and it will write no more. A
-	// transcript that stops mid-turn has not ended (E2).
-	Ended(transcript string) bool
-	// Limit is the harness's own limit on concurrent subagents as its
-	// configuration for a coordinator working in dir sets it, and where it
-	// was read; 0 when the adapter cannot read one (E3). It is the
-	// harness's number, never a framework cap.
-	Limit(env Env, dir string) (limit int, source string)
-	// ResumeLine is the literal call that continues the finished child agent
-	// with message appended to its session; "" when this harness cannot
-	// resume a child, so a recovery offers restart and give up only (F1).
-	ResumeLine(agent, message string) string
-	// ReadAny reports whether the child's transcript holds a tool call that
-	// read one of paths (F2). known is false when the harness's transcript
-	// format is unknown or the transcript cannot be read.
-	ReadAny(transcript string, paths []string) (read, known bool)
-	// ToolLimit is how long one tool call of this harness may run before the
-	// harness cuts it off, as env configures it; 0 when the adapter cannot
-	// tell (H2). A blocking call stays under it.
-	ToolLimit(env Env) time.Duration
-}
-
-// Detector is an adapter whose harness sets environment variables of its
-// own: a process with any of them set is that harness's agent, or runs in
-// its shell.
-type Detector interface {
-	// Markers are the variables, in the order Detect reports them.
-	Markers() []string
-}
-
-// WeakDetector is a Detector some of whose markers every process started
-// from its shell inherits, whatever harness that process is (opencode's
-// OPENCODE). Detect names it by one of those only when no registered
-// adapter's other markers are set.
-type WeakDetector interface {
-	Detector
-	// WeakMarkers are the markers, a subset of Markers, that count last.
-	WeakMarkers() []string
-}
-
-// ChildMatcher is an adapter that decides itself whether caller is the child
-// that owns a claim (owner, the caller recorded at the claim's first fetch).
-// An adapter without one matches by session, and by agent when the owner
-// has one.
-type ChildMatcher interface {
-	SameChild(owner, caller Caller) bool
-}
-
-// ModelChecker is an adapter whose harness takes only some model values: a
-// --model-map value it refuses is a bad map, never written into a spawn line.
-// An adapter without one takes any value. It knows nothing of --model-map
-// keys, tiers or precedence (package wf owns those).
-type ModelChecker interface {
-	// CheckModel is nil for a value the harness takes, else an error naming
-	// the values it takes.
-	CheckModel(model string) error
-}
-
-// WeakHinter is a WeakDetector that can say what its weak marker alone
-// most likely means (opencode without its plugin), whichever harness
-// Detect names: the engine journals the sentence once at a run's start.
-type WeakHinter interface {
-	// WeakHint is that sentence for env; "" when it does not apply.
-	WeakHint(env Env) string
-}
-
-// WeakHints are every registered adapter's WeakHint for env, in detection
-// order, empty ones left out.
-func WeakHints(env Env) []string {
-	registryRead.Store(true)
-	var out []string
-	for _, a := range registry {
-		if w, ok := a.(WeakHinter); ok {
-			if s := w.WeakHint(env); s != "" {
-				out = append(out, s)
-			}
-		}
-	}
-	return out
-}
-
-// SessionHinter is an adapter that can say why its shell names no session
-// when it can tell (opencode: the plugin's parent lookup failed). The
-// engine appends the sentence to a no-session refusal.
-type SessionHinter interface {
-	// SessionHint is that sentence for env; "" when it does not apply.
-	SessionHint(env Env) string
-}
-
-// NoModelSpawn is an adapter whose spawn tool takes no model: a child runs on
-// its coordinator's model whatever the tier or --model-map, so the engine
-// resolves no tier for it and applies no map value, and says so once per run.
-// It owns the sentence that says where its children's model comes from.
-type NoModelSpawn interface {
-	NoModel() string
-}
-
 // EndVerdict is an adapter's reading of whether a child's transcript has
-// ended, for an adapter whose harness can still write after its last turn.
+// ended, including harnesses that can still write after a turn that looks final.
 type EndVerdict int
 
 // End verdicts.
@@ -253,62 +105,136 @@ const (
 	EndIfSettled                   // ended once nothing more is written and no process of the child is live
 )
 
-// SettlingEnd is an adapter whose harness may still write a child's
-// transcript, or keep its process running, after a turn that looks final (pi
-// retries a failed turn and compacts after a stop). It owns the three-way
-// reading of the transcript and the check that a process of the child is
-// still live. It does not keep a clock or decide when to look: the engine
-// owns the settle time (loseEndedChildren). ChildLive counts the child's own
-// launched process only, not a process it started; its error means unknown
-// (the scan could not see every process that could be the child), which the
-// engine never reads as ended. Adapters that write a final end record keep
-// Ended alone.
-type SettlingEnd interface {
+// IdentitySpec describes a harness's environment markers, child-session
+// matching, and environment diagnostic hints.
+type IdentitySpec struct {
+	Markers                   []string
+	WeakMarkers               []string
+	ChildReportsParentSession bool
+	LegacyAgentWasResolved    bool
+	SameChild                 func(owner, caller Caller) bool // nil => DefaultSameChild
+	WeakHint                  func(env Env) string
+	SessionHint               func(env Env) string
+}
+
+// ModelSpec describes a harness's model classification, alias catalog, and
+// interactive --model-map validator.
+type ModelSpec struct {
+	Classify func(model string) string // required; non-nil validated at Register and completeness tests
+	Aliases  map[string]ModelTarget
+	Check    func(model string) error // nil means any model is accepted
+}
+
+// Limits describes tool-output, tool-timeout, and subagent concurrency caps.
+type Limits struct {
+	OutputBytes       int
+	OutputLines       int
+	ToolTimeout       time.Duration
+	Concurrency       int
+	ConcurrencySource string
+}
+
+// StopHookSpec describes how a native coordinator Stop hook is installed and parsed.
+type StopHookSpec struct {
+	ConfigDir       string
+	ConfigFile      string
+	ConflictFile    string
+	HasNativeTurnID bool
+	EscapeArg       func(string) string
+}
+
+// SpawnPreflightContext supplies the environment, directory, printed spawn
+// command, and subprocess check runner for CoordinatorSpec.SpawnPreflight.
+type SpawnPreflightContext struct {
+	Env         Env
+	Cwd         string
+	SpawnLine   string
+	SpawnPrefix []string
+	RunCheck    func(argv, env []string) ([]byte, int)
+}
+
+// CoordinatorSpec describes interactive coordinator dispatch, preflight,
+// sandbox guidance, and Stop-hook capabilities.
+type CoordinatorSpec struct {
+	ChildrenDieWithCoordinator bool
+	UnchainedCommands          bool
+	NoModelReason              string
+	BootstrapAdvice            string
+	SpawnNote                  string
+	ResumeNote                 string
+	GitWritableRemedy          string
+	DefaultPeerHarness         string
+	SpawnSandboxFix            func(ruled bool) string
+	SpawnSession               func(claim string) string
+	StartLog                   func(errLog string) string
+	CheckBrief                 func(brief string) error
+	StopHook                   *StopHookSpec
+	SpawnPreflight             func(ctx SpawnPreflightContext) (why, fix string)
+}
+
+// TranscriptReader resolves children and inspects session transcripts.
+type TranscriptReader interface {
+	Resolve(root, session string, wants []Want) map[Want]Child
 	EndVerdict(transcript string) EndVerdict
 	ChildLive(child string) (bool, error)
+	ReadAny(transcript string, paths []string) (read, known bool)
+	Telemetry() Telemetry // nil when the harness reads transcripts without token/tail telemetry (hermes)
 }
 
-// StartLog is an adapter whose launch line writes the child's stderr to the
-// engine-chosen file Spawn.ErrLog. It owns the not-started sentence that
-// points the coordinator at that file, and it is the one signal that the
-// engine should choose ErrLog and create its directory. It does not choose or
-// create the path. Other adapters ignore ErrLog.
-type StartLog interface {
-	StartLog(errLog string) string
+// Telemetry is an adapter's structured reading of its own transcripts.
+// No run transition or budget depends on it (rule 5).
+type Telemetry interface {
+	Usage(transcript string) (tokens int, ok bool)
+	UsageDetail(transcript string) (Usage, bool)
+	Tail(transcript string) (lastTool, lastMessage string)
+	CoordinatorTranscript(root, session string) string
+	InspectCoordinator(transcript string, executables []string) CoordinatorEvidence
 }
 
-// BriefChecker is an adapter that can refuse a spawn brief its launch line
-// cannot carry verbatim. It owns what makes a brief quotable for its harness
-// and the refusal text; the engine calls it once, before a hand-out is
-// journaled, and never escapes or rewrites a brief to fit. It does not know
-// where a bad character in the brief came from: the engine names that.
-type BriefChecker interface {
-	CheckBrief(brief string) error
+// Adapter is the complete contract for one harness. Built-in harnesses
+// implement every method directly without embedding Generic, so adding a new
+// method is a compile-time error across all built-in harnesses.
+type Adapter interface {
+	Name() string
+	Identity() IdentitySpec
+	Caller(env Env) Caller
+	Coordinator() CoordinatorSpec
+	Tiers() map[string]Tier
+	AgentType() string
+	Models() ModelSpec
+	SpawnLine(s Spawn) string
+	ResumeLine(agent, message string) string
+	Limits(env Env, dir string) Limits
+	Transcripts() TranscriptReader // nil when the harness reads no transcripts (opencode, Generic)
+	Headless() Headless            // nil for interactive-only harnesses (hermes, pi, opencode, Generic)
 }
 
-// ResumeNote supplies a harness-specific condition or fallback for a resume.
-// The engine prints it beside the recovery offer's harness call.
-type ResumeNote interface {
-	ResumeNote() string
+var _ = []Telemetry{claude{}, codex{}, pi{}, agy{}}
+
+// WeakHints are every registered adapter's Identity().WeakHint for env, in
+// detection order, empty ones left out.
+func WeakHints(env Env) []string {
+	registryRead.Store(true)
+	var out []string
+	for _, a := range registry {
+		if fn := a.Identity().WeakHint; fn != nil {
+			if s := fn(env); s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
 }
 
-// SpawnNote supplies what a harness's own spawn refusal means and what the
-// coordinator does next. The engine prints it once, under the header of an
-// offer of native spawns. It is guidance: the engine never reads the
-// refusal.
-type SpawnNote interface {
-	SpawnNote() string
+// DefaultSameChild matches caller against owner by session, and by agent when
+// owner recorded one.
+func DefaultSameChild(owner, caller Caller) bool {
+	return owner.Session == caller.Session && (owner.Agent == "" || owner.Agent == caller.Agent)
 }
 
-// registry is every known adapter in detection order: a process started
-// from another harness's shell inherits that harness's variables, so the
-// harness most likely to be the inner one comes first: Hermes, then pi
-// (whose bash commands, run from a Claude or Codex tab, carry that tab's
-// variables too), then agy (it precedes Codex and Claude because an agy
-// started from their tabs inherits their variables), then opencode (for the
-// same reason; its bare OPENCODE marker is weak, see WeakDetector), then
-// Codex and Claude.
-var registry = []Adapter{hermes{Generic{name: "hermes"}}, pi{Generic{name: "pi"}}, agy{Generic{name: "agy"}}, opencode{Generic{name: "opencode"}}, codex{}, claude{}}
+// registry is every known adapter in detection order: Hermes, pi, agy,
+// opencode, Codex, and Claude. Built-in adapters never embed Generic.
+var registry = []Adapter{hermes{}, pi{}, agy{}, opencode{}, codex{}, claude{}}
 
 // registryRead is set by the first lookup (For, Known, Names, Detect,
 // Markers): Register is for package initialization only, and the registry
@@ -333,15 +259,28 @@ func Canonical(name string) string {
 	return name
 }
 
+func validateAdapter(a Adapter) error {
+	name := a.Name()
+	id := a.Identity()
+	for _, wm := range id.WeakMarkers {
+		if !slices.Contains(id.Markers, wm) {
+			return fmt.Errorf("harness: %q WeakMarker %q is not in Identity().Markers", name, wm)
+		}
+	}
+	if a.Models().Classify == nil {
+		return fmt.Errorf("harness: %q Models().Classify is nil", name)
+	}
+	if hl := a.Headless(); hl != nil {
+		if err := validateHeadless(name, hl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Register adds a new adapter, detected before the built-in ones, so a
 // binary that links the engine can supply one the engine module does not
-// carry (its dependencies). It refuses, leaving the registry as it was, an
-// adapter whose name is not canonical (Canonical: an alias or a variant of
-// another adapter's name), or is taken or reserved (a built-in is never replaced: a
-// wrapper would lose its detection and its same-child rule), one whose
-// markers overlap a registered adapter's (detection order would pick it in
-// that harness's environment), and any call after the registry was first
-// read. Call it from an init function.
+// carry. Call it from an init function.
 func Register(a Adapter) error {
 	if registryRead.Load() {
 		return fmt.Errorf("harness: Register(%q) after the registry was read; register from an init function", a.Name())
@@ -353,19 +292,17 @@ func Register(a Adapter) error {
 	if reservedNames[name] {
 		return fmt.Errorf("harness: the name %q is reserved", name)
 	}
-	var own []string
-	if d, ok := a.(Detector); ok {
-		own = d.Markers()
+	if err := validateAdapter(a); err != nil {
+		return err
 	}
+	own := a.Identity().Markers
 	for _, b := range registry {
 		if b.Name() == name {
 			return fmt.Errorf("harness: an adapter named %q is already registered", name)
 		}
-		if d, ok := b.(Detector); ok {
-			for _, m := range d.Markers() {
-				if slices.Contains(own, m) {
-					return fmt.Errorf("harness: %q's marker %s is %q's", name, m, b.Name())
-				}
+		for _, m := range b.Identity().Markers {
+			if slices.Contains(own, m) {
+				return fmt.Errorf("harness: %q's marker %s is %q's", name, m, b.Name())
 			}
 		}
 	}
@@ -388,8 +325,8 @@ func For(name string) Adapter {
 // the adapter assigns one in advance. It uses no harness records.
 func SpawnSession(name, claim string) string {
 	if claim != "" {
-		if a, ok := For(name).(interface{ SpawnSession(string) string }); ok {
-			return a.SpawnSession(claim)
+		if fn := For(name).Coordinator().SpawnSession; fn != nil {
+			return fn(claim)
 		}
 	}
 	return ""
@@ -418,21 +355,17 @@ func Names() []string {
 
 // Detect names the harness whose environment env is: the first registered
 // adapter, in detection order, with a marker set that is not weak; else the
-// first with a weak marker set (WeakDetector); otherwise generic.
+// first with a weak marker set; otherwise generic.
 func Detect(env Env) string {
 	registryRead.Store(true)
 	for _, weak := range []bool{false, true} {
 		for _, a := range registry {
-			d, ok := a.(Detector)
-			if !ok {
+			id := a.Identity()
+			if len(id.Markers) == 0 {
 				continue
 			}
-			var weakOnes []string
-			if w, ok := a.(WeakDetector); ok {
-				weakOnes = w.WeakMarkers()
-			}
-			for _, v := range d.Markers() {
-				if slices.Contains(weakOnes, v) == weak && env(v) != "" {
+			for _, v := range id.Markers {
+				if slices.Contains(id.WeakMarkers, v) == weak && env(v) != "" {
 					return a.Name()
 				}
 			}
@@ -452,9 +385,7 @@ func MarkerNames() []string {
 	registryRead.Store(true)
 	var out []string
 	for _, a := range registry {
-		if d, ok := a.(Detector); ok {
-			out = append(out, d.Markers()...)
-		}
+		out = append(out, a.Identity().Markers...)
 	}
 	return out
 }
@@ -464,11 +395,10 @@ func markersExcept(env Env, skip string) []string {
 	registryRead.Store(true)
 	var out []string
 	for _, a := range registry {
-		d, ok := a.(Detector)
-		if !ok || a.Name() == skip {
+		if a.Name() == skip {
 			continue
 		}
-		for _, v := range d.Markers() {
+		for _, v := range a.Identity().Markers {
 			if env(v) != "" {
 				out = append(out, v)
 			}
@@ -478,17 +408,16 @@ func markersExcept(env Env, skip string) []string {
 }
 
 // SameChild reports whether caller is the child recorded as owner: never
-// across harnesses or transcript roots; then by the owner's harness adapter,
-// its ChildMatcher, else the same session and, when the owner has an agent
-// id, the same agent.
+// across harnesses or transcript roots; then by the owner's harness adapter
+// Identity().SameChild, else DefaultSameChild.
 func SameChild(owner, caller Caller) bool {
 	if owner.Harness != caller.Harness || owner.Root != caller.Root {
 		return false
 	}
-	if m, ok := For(owner.Harness).(ChildMatcher); ok {
-		return m.SameChild(owner, caller)
+	if fn := For(owner.Harness).Identity().SameChild; fn != nil {
+		return fn(owner, caller)
 	}
-	return owner.Session == caller.Session && (owner.Agent == "" || owner.Agent == caller.Agent)
+	return DefaultSameChild(owner, caller)
 }
 
 // Contradicts is why a --harness value is refused: the environment shows
@@ -549,9 +478,37 @@ type claude struct{}
 
 func (claude) Name() string { return "claude" }
 
-// Markers: Claude Code's own variables.
-func (claude) Markers() []string {
-	return []string{"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID"}
+func (claude) Identity() IdentitySpec {
+	return IdentitySpec{
+		Markers:                []string{"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID"},
+		LegacyAgentWasResolved: true,
+	}
+}
+
+func escapeClaudeHookArg(arg string) string {
+	// Claude expands its path placeholders before the shell sees quotes.
+	// Keep literal placeholder text across itself in quotes.
+	return strings.ReplaceAll(arg, "${CLAUDE_", "$''{CLAUDE_")
+}
+
+func (claude) Coordinator() CoordinatorSpec {
+	return CoordinatorSpec{
+		ChildrenDieWithCoordinator: true,
+		DefaultPeerHarness:         "codex",
+		StopHook: &StopHookSpec{
+			ConfigDir:    ".claude",
+			ConfigFile:   "settings.local.json",
+			ConflictFile: "settings.json",
+			EscapeArg:    escapeClaudeHookArg,
+		},
+	}
+}
+
+func (c claude) Models() ModelSpec {
+	return ModelSpec{
+		Classify: c.modelClass,
+		Aliases:  claudeModelAliases,
+	}
 }
 
 // Caller: a Claude Code shell's session. A headless claude -p child started
@@ -566,12 +523,10 @@ func (claude) Caller(env Env) Caller {
 	return c
 }
 
-// OutputLimit: Claude Code shows a Bash command's output inline up to its
+// outputLimit: Claude Code shows a Bash command's output inline up to its
 // bashOutputMaxChars setting, 30000 characters by default, clamped to
-// 4000..128000; longer output goes to a file and the model sees a preview
-// (Claude Code 2.1.325; BASH_MAX_OUTPUT_LENGTH now only sizes the read-back
-// window). The setting is read from the user's settings.json.
-func (claude) OutputLimit(env Env) (int, int) {
+// 4000..128000; longer output goes to a file and the model sees a preview.
+func (claude) outputLimit(env Env) (int, int) {
 	n := 30000
 	if b, err := os.ReadFile(filepath.Join(home(env, "CLAUDE_CONFIG_DIR", ".claude"), "settings.json")); err == nil {
 		var s struct{ BashOutputMaxChars *int }
@@ -581,6 +536,28 @@ func (claude) OutputLimit(env Env) (int, int) {
 	}
 	return n, 0
 }
+
+func (c claude) Limits(env Env, _ string) Limits {
+	bytesLimit, linesLimit := c.outputLimit(env)
+	return Limits{
+		OutputBytes: bytesLimit,
+		OutputLines: linesLimit,
+		ToolTimeout: c.toolLimit(env),
+	}
+}
+
+func (c claude) Transcripts() TranscriptReader { return c }
+func (c claude) Telemetry() Telemetry          { return c }
+func (claude) Headless() Headless              { return claudeHeadless{} }
+
+func (c claude) EndVerdict(transcript string) EndVerdict {
+	if c.Ended(transcript) {
+		return EndYes
+	}
+	return EndNo
+}
+
+func (claude) ChildLive(string) (bool, error) { return false, nil }
 
 func (claude) Resolve(root, session string, wants []Want) map[Want]Child {
 	if root == "" || len(wants) == 0 {
@@ -659,12 +636,56 @@ type codex struct{}
 
 func (codex) Name() string { return "codex" }
 
-// Markers: a Codex shell's thread id.
-func (codex) Markers() []string { return []string{"CODEX_THREAD_ID"} }
-
 // SameChild: a Codex child is its own thread under the same session.
 func (codex) SameChild(owner, caller Caller) bool {
 	return owner.Agent == caller.Agent && owner.Session == caller.Session
+}
+
+func (c codex) Identity() IdentitySpec {
+	return IdentitySpec{
+		Markers:                   []string{"CODEX_THREAD_ID"},
+		ChildReportsParentSession: true,
+		SameChild:                 c.SameChild,
+	}
+}
+
+const codexBootstrapAdvice = "codex: next blocks up to 100 s. If exec_command returns while next runs, wait on that same session with write_stdin (empty input, your longest yield_time_ms); never start a second next."
+
+const codexGitWritableRemedy = "under Codex sandbox_mode = \"workspace-write\" the agent sandbox keeps .git read-only; " +
+	"make the repo's git dir writable by adding it as an extra writable root in the run repo's " +
+	".codex/config.toml: [sandbox_workspace_write] writable_roots = [\"<repo>/.git\"]. " +
+	"For a linked worktree add the common git dir instead (`git rev-parse --git-common-dir`). " +
+	"Caveat: a writable git dir also lets the sandboxed agent write .git/hooks and .git/config, " +
+	"which run outside the sandbox on the host's next git command"
+
+func codexSpawnSandboxFix(ruled bool) string {
+	if ruled {
+		return "a Codex rule lets the spawn command run outside the sandbox only as next printed it (the run's preflight checked that form), so this one was most likely run chained or altered (a cd or another command before it, a pipe, changed arguments): run the printed spawn command again exactly as printed, alone"
+	}
+	return "install the Codex rule that lets the spawn verb run outside the sandbox (run the setup-codex-rules verb and follow it), then run the printed spawn command again as printed"
+}
+
+func (c codex) Coordinator() CoordinatorSpec {
+	return CoordinatorSpec{
+		ChildrenDieWithCoordinator: true,
+		BootstrapAdvice:            codexBootstrapAdvice,
+		SpawnNote:                  c.SpawnNote(),
+		ResumeNote:                 c.ResumeNote(),
+		GitWritableRemedy:          codexGitWritableRemedy,
+		DefaultPeerHarness:         "claude",
+		SpawnSandboxFix:            codexSpawnSandboxFix,
+		StopHook: &StopHookSpec{
+			ConfigDir:       ".codex",
+			ConfigFile:      "hooks.json",
+			ConflictFile:    "config.toml",
+			HasNativeTurnID: true,
+		},
+		SpawnPreflight: codexSpawnPreflight,
+	}
+}
+
+func (c codex) Models() ModelSpec {
+	return ModelSpec{Classify: c.modelClass}
 }
 
 func (codex) Caller(env Env) Caller {
@@ -709,11 +730,30 @@ func (codex) Resolve(root, _ string, wants []Want) map[Want]Child {
 	return out
 }
 
-// OutputLimit: Codex's exec output cap, about 10 KiB or 256 lines (head and
-// tail). Newer Codex versions count a tool_output_token_limit or a model's
-// truncation policy in tokens instead; 10 KiB stays under those, so it is the
-// conservative number: fewer offers per call, none lost.
-func (codex) OutputLimit(Env) (int, int) { return 10 << 10, 256 }
+// Limits: Codex's exec output cap, about 10 KiB or 256 lines (head and tail),
+// and [agents] max_threads from the nearest .codex/config.toml.
+func (c codex) Limits(env Env, dir string) Limits {
+	conc, src := c.limit(env, dir)
+	return Limits{
+		OutputBytes:       10 << 10,
+		OutputLines:       256,
+		Concurrency:       conc,
+		ConcurrencySource: src,
+	}
+}
+
+func (c codex) Transcripts() TranscriptReader { return c }
+func (c codex) Telemetry() Telemetry          { return c }
+func (codex) Headless() Headless              { return codexHeadless{} }
+
+func (c codex) EndVerdict(transcript string) EndVerdict {
+	if c.Ended(transcript) {
+		return EndYes
+	}
+	return EndNo
+}
+
+func (codex) ChildLive(string) (bool, error) { return false, nil }
 
 func (codex) Tiers() map[string]Tier {
 	return map[string]Tier{
@@ -751,21 +791,21 @@ func (g Generic) Name() string {
 	return g.name
 }
 
+func (Generic) Identity() IdentitySpec { return IdentitySpec{} }
+
 // Caller is empty: nothing in the environment is known, not even a harness
 // to put on a claim, so a manual started may still name one (A4).
 func (g Generic) Caller(Env) Caller { return Caller{FromEnv: true} }
 
-// Resolve finds nothing.
-func (Generic) Resolve(string, string, []Want) map[Want]Child { return nil }
-
-// OutputLimit: unknown for a generic harness.
-func (Generic) OutputLimit(Env) (int, int) { return 0, 0 }
+func (Generic) Coordinator() CoordinatorSpec { return CoordinatorSpec{} }
 
 // Tiers is none.
 func (Generic) Tiers() map[string]Tier { return nil }
 
 // AgentType is none.
 func (Generic) AgentType() string { return "" }
+
+func (Generic) Models() ModelSpec { return ModelSpec{Classify: genericModelClass} }
 
 // SpawnLine describes the spawn in words: the harness's own tool is unknown.
 func (Generic) SpawnLine(s Spawn) string {
@@ -778,6 +818,10 @@ func (Generic) SpawnLine(s Spawn) string {
 	}
 	return fmt.Sprintf("spawn a subagent with fresh context%s, its whole prompt being: %s", extra, s.Brief)
 }
+
+func (Generic) Limits(Env, string) Limits     { return Limits{} }
+func (Generic) Transcripts() TranscriptReader { return nil }
+func (Generic) Headless() Headless            { return nil }
 
 // byToken reads each file once and maps every Want whose token is in exactly
 // one file to that file, the agent id named by agent.
@@ -1002,19 +1046,6 @@ func (c codex) Usage(transcript string) (int, bool) {
 	return int(u.TotalTokens), ok
 }
 
-// Usage reads nothing: the generic harness knows no transcript format.
-
-// ChildrenDieWithCoordinator: a Claude Code subagent runs inside its
-// coordinator's process.
-func (claude) ChildrenDieWithCoordinator() bool { return true }
-
-// ChildrenDieWithCoordinator: a Codex child is a thread of its coordinator's
-// process.
-func (codex) ChildrenDieWithCoordinator() bool { return true }
-
-// ChildrenDieWithCoordinator: nothing is known of a generic child's process.
-func (Generic) ChildrenDieWithCoordinator() bool { return false }
-
 // tailWindow is how much of a transcript's end Ended reads: its last records
 // are all it looks at.
 const tailWindow = 256 << 10
@@ -1105,9 +1136,6 @@ func (codex) Ended(transcript string) bool {
 		}
 	}) && ended
 }
-
-// Ended: no end marker is known for a generic child.
-func (Generic) Ended(string) bool { return false }
 
 // tailCut is how much of a last tool call or message Tail keeps.
 const tailCut = 240
@@ -1231,13 +1259,10 @@ func (codex) ResumeNote() string {
 // ResumeLine: a generic harness resumes nothing.
 func (Generic) ResumeLine(string, string) string { return "" }
 
-// Limit: Claude Code exposes no subagent limit the adapter can read.
-func (claude) Limit(Env, string) (int, string) { return 0, "" }
-
-// Limit: Codex's [agents] max_threads, from the nearest .codex/config.toml at
+// limit: Codex's [agents] max_threads, from the nearest .codex/config.toml at
 // or above dir (a project's own), else $CODEX_HOME/config.toml (~/.codex when
 // unset). A config that sets none leaves the limit unknown.
-func (codex) Limit(env Env, dir string) (int, string) {
+func (codex) limit(env Env, dir string) (int, string) {
 	homeInfo, _ := os.Stat(env("HOME"))
 	for d := dir; d != ""; {
 		// HOME/.codex is the global fallback, never a project override.
@@ -1305,9 +1330,6 @@ func tomlMaxThreads(path string) (int, bool) {
 	}
 	return 0, false
 }
-
-// Limit: a generic harness's limit is unknown.
-func (Generic) Limit(Env, string) (int, string) { return 0, "" }
 
 // newest is the most recently modified of paths; "" for none.
 func newest(paths []string) string {
@@ -1540,17 +1562,56 @@ func (codex) ReadAny(transcript string, paths []string) (bool, bool) {
 	return read, ok && (read || calls > 0)
 }
 
-// ReadAny: a generic transcript's format is unknown.
-func (Generic) ReadAny(string, []string) (bool, bool) { return false, false }
-
 // hermes is Hermes Agent: its children are delegate_task subagents, each
 // with a live transcript log under <root>/cache/delegation/live/<delegation>/
 // task-<n>.log whose goal line carries the brief (and so the claim token).
 // The adapter reads only those logs: no usage (Hermes keeps it in its own
 // database, which the engine does not read), and no claim that children die
-// with their coordinator until that is shown. Tiers, agent type and the
-// spawn line are the generic adapter's.
-type hermes struct{ Generic }
+// with their coordinator until that is shown.
+type hermes struct{}
+
+func (hermes) Name() string { return "hermes" }
+
+const hermesBootstrapAdvice = "hermes: smart approvals may deny a delegated child without prompting. Have it report the exact action with failed --class approval --reason. Use the normal prompt or leave it parked."
+
+func (h hermes) Identity() IdentitySpec {
+	return IdentitySpec{
+		Markers:   []string{"HERMES_SESSION_ID"},
+		SameChild: h.SameChild,
+	}
+}
+
+func (hermes) Coordinator() CoordinatorSpec {
+	return CoordinatorSpec{
+		BootstrapAdvice: hermesBootstrapAdvice,
+	}
+}
+
+func (hermes) Tiers() map[string]Tier           { return nil }
+func (hermes) AgentType() string                { return "" }
+func (hermes) Models() ModelSpec                { return ModelSpec{Classify: genericModelClass} }
+func (hermes) SpawnLine(s Spawn) string         { return (Generic{}).SpawnLine(s) }
+func (hermes) ResumeLine(string, string) string { return "" }
+
+func (h hermes) Limits(env Env, _ string) Limits {
+	return Limits{
+		OutputBytes: 50000,
+		ToolTimeout: h.toolLimit(env),
+	}
+}
+
+func (h hermes) Transcripts() TranscriptReader { return h }
+func (hermes) Telemetry() Telemetry            { return nil }
+func (hermes) Headless() Headless              { return nil }
+
+func (h hermes) EndVerdict(transcript string) EndVerdict {
+	if h.Ended(transcript) {
+		return EndYes
+	}
+	return EndNo
+}
+
+func (hermes) ChildLive(string) (bool, error) { return false, nil }
 
 // Caller: a Hermes process's session and its home (HERMES_HOME, else
 // ~/.hermes). Hermes stamps HERMES_DELEGATED_CHILD_CONTEXT into every
@@ -1579,17 +1640,8 @@ func (hermes) Caller(env Env) Caller {
 	return c
 }
 
-// Markers: a Hermes process's session.
-func (hermes) Markers() []string { return []string{"HERMES_SESSION_ID"} }
-
 // SameChild: a Hermes child has its own session, the one it fetched with.
 func (hermes) SameChild(owner, caller Caller) bool { return owner.Session == caller.Session }
-
-// OutputLimit: Hermes's terminal keeps tool_output.max_bytes characters of a
-// command's output, 50000 by default (tools/tool_output_limits.py), head and
-// tail. A config.yaml that lowers it is not read: such a user sees a long
-// next cut.
-func (hermes) OutputLimit(Env) (int, int) { return 50000, 0 }
 
 // hermesLogs are the delegation logs under root.
 func hermesLogs(root string) []string {
@@ -1822,25 +1874,19 @@ func numberLines(text string) string {
 // collapseSpace joins s's words with single spaces, as Hermes's log lines do.
 func collapseSpace(s string) string { return strings.Join(strings.Fields(s), " ") }
 
-// ToolLimit: Claude Code's Bash tool stops a command after 120 s unless the
+// toolLimit: Claude Code's Bash tool stops a command after 120 s unless the
 // call asks for more (BASH_DEFAULT_TIMEOUT_MS sets that default).
-func (claude) ToolLimit(env Env) time.Duration {
+func (claude) toolLimit(env Env) time.Duration {
 	if ms, err := strconv.Atoi(env("BASH_DEFAULT_TIMEOUT_MS")); err == nil && ms > 0 {
 		return time.Duration(ms) * time.Millisecond
 	}
 	return 120 * time.Second
 }
 
-// ToolLimit: Codex's limit on one exec call is not one the adapter can read.
-func (codex) ToolLimit(Env) time.Duration { return 0 }
-
-// ToolLimit: Hermes's terminal tool times a command out after the timeout
+// toolLimit: Hermes's terminal tool times a command out after the timeout
 // the model passes on that call, TERMINAL_TIMEOUT seconds (180 when unset)
-// only when it passes none (tools/terminal_tool.py). The adapter cannot see
-// the call's own value, and models pass short ones: deepseek-v4-flash passed
-// 30 s on 41 of 45 next calls in FANOUT-2 run B, and next was cut off at
-// 30 s. The limit is therefore the shorter of the default and hermesCallLimit.
-func (hermes) ToolLimit(env Env) time.Duration {
+// only when it passes none (tools/terminal_tool.py).
+func (hermes) toolLimit(env Env) time.Duration {
 	if s, err := strconv.Atoi(env("TERMINAL_TIMEOUT")); err == nil && s > 0 {
 		return min(time.Duration(s)*time.Second, hermesCallLimit)
 	}
@@ -1850,9 +1896,6 @@ func (hermes) ToolLimit(env Env) time.Duration {
 // hermesCallLimit is the shortest per-call terminal timeout Hermes models
 // were seen to pass to a workflow command.
 const hermesCallLimit = 30 * time.Second
-
-// ToolLimit: a generic harness's limit is unknown.
-func (Generic) ToolLimit(Env) time.Duration { return 0 }
 
 // otherAgent reports whether env shows an agent harness other than Hermes.
 func otherAgent(env Env) bool {
@@ -1864,11 +1907,11 @@ func otherAgent(env Env) bool {
 	return false
 }
 
-// weakMarker reports whether m is a registered adapter's weak marker
-// (WeakDetector): one a process inherits whatever harness it is.
+// weakMarker reports whether m is a registered adapter's weak marker:
+// one a process inherits whatever harness it is.
 func weakMarker(m string) bool {
 	for _, a := range registry {
-		if w, ok := a.(WeakDetector); ok && slices.Contains(w.WeakMarkers(), m) {
+		if slices.Contains(a.Identity().WeakMarkers, m) {
 			return true
 		}
 	}

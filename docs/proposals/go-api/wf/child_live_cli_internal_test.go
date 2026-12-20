@@ -76,9 +76,6 @@ func TestCLIEngineChildLiveNilSafe(t *testing.T) {
 		t.Fatal("the CLI-built engine has no ChildLive")
 	}
 	for _, h := range []string{"claude", "codex", "generic", ""} {
-		if _, ok := harness.For(h).(harness.SettlingEnd); ok {
-			t.Fatalf("%q now implements SettlingEnd: pick a harness that does not", h)
-		}
 		if live, err := opts.ChildLive(h, "wf-anything"); err != nil || live {
 			t.Errorf("%q: ChildLive = %v, %v; want false, nil", h, live, err)
 		}

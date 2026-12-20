@@ -2,20 +2,19 @@ package wf
 
 import (
 	"bytes"
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
-	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
@@ -45,7 +44,7 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		if !ok || hl == nil || !filepath.IsAbs(dir) {
 			return fmt.Errorf("want harness=absolute-dir for a harness with a headless launch, got %q", v)
 		}
-		if hl.HeadlessHome() == "" {
+		if hl.EnvSpec().LoginHomeVar == "" {
 			return fmt.Errorf("harness %s has no login home environment variable (--family-home is not supported)", h)
 		}
 		if f.headless.Homes == nil {
@@ -111,6 +110,17 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		f.headless.DisallowedTools = append(f.headless.DisallowedTools, v)
 		return nil
 	})
+	fs.Func("headless-min-mcp-tools", "server=N: require MCP server to connect and expose at least N tools on headless children where supported; repeatable", func(v string) error {
+		srv, n, err := form.ParseMinMCPToolFlag(v)
+		if err != nil {
+			return err
+		}
+		if f.headless.MinMCPTools == nil {
+			f.headless.MinMCPTools = map[string]int{}
+		}
+		f.headless.MinMCPTools[srv] = n
+		return nil
+	})
 	ensureRole := func(role string) (ToolPolicy, error) {
 		if !validRoleSelector(role) {
 			return ToolPolicy{}, fmt.Errorf("invalid role selector %q", role)
@@ -157,8 +167,10 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		if why := validateToolRule(rule); why != "" {
 			return errors.New(why)
 		}
-		if slices.Contains(tp.DisallowedTools, rule) {
-			return fmt.Errorf("tool rule %q cannot appear in both allowed and disallowed tools for role %q", rule, role)
+		for _, existing := range tp.DisallowedTools {
+			if existing == rule {
+				return fmt.Errorf("tool rule %q cannot appear in both allowed and disallowed tools for role %q", rule, role)
+			}
 		}
 		tp.AllowedTools = append(tp.AllowedTools, rule)
 		f.headless.RoleTools[role] = tp
@@ -176,10 +188,28 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		if why := validateToolRule(rule); why != "" {
 			return errors.New(why)
 		}
-		if slices.Contains(tp.AllowedTools, rule) {
-			return fmt.Errorf("tool rule %q cannot appear in both allowed and disallowed tools for role %q", rule, role)
+		for _, existing := range tp.AllowedTools {
+			if existing == rule {
+				return fmt.Errorf("tool rule %q cannot appear in both allowed and disallowed tools for role %q", rule, role)
+			}
 		}
 		tp.DisallowedTools = append(tp.DisallowedTools, rule)
+		f.headless.RoleTools[role] = tp
+		return nil
+	})
+	fs.Func("headless-role-min-mcp-tools", "role=server=N: require MCP server to connect and expose at least N tools for states matching label or qualified state name role; repeatable", func(v string) error {
+		role, srv, n, err := form.ParseRoleMinMCPToolFlag(v)
+		if err != nil {
+			return err
+		}
+		tp, err := ensureRole(role)
+		if err != nil {
+			return err
+		}
+		if tp.MinMCPTools == nil {
+			tp.MinMCPTools = map[string]int{}
+		}
+		tp.MinMCPTools[srv] = n
 		f.headless.RoleTools[role] = tp
 		return nil
 	})
@@ -218,7 +248,7 @@ func (cfg HeadlessConfig) orNil() *HeadlessConfig {
 	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.Bins) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 &&
 		!cfg.SubscriptionOnly && cfg.All == "" && cfg.HandleEnv == "" &&
 		!cfg.NoMCP && cfg.MCPConfig == "" && len(cfg.ExtraAllowedTools) == 0 && len(cfg.DisallowedTools) == 0 &&
-		len(cfg.RoleTools) == 0 && !cfg.SkipMCPCheck && !cfg.PersistLeafForks &&
+		len(cfg.MinMCPTools) == 0 && len(cfg.RoleTools) == 0 && !cfg.SkipMCPCheck && !cfg.PersistLeafForks &&
 		cfg.Sandbox == "" && cfg.Profile == "" {
 		return nil
 	}
@@ -282,20 +312,17 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 		d.Why = "it has no headless launch"
 		return d
 	}
-	argv := hl.HeadlessArgv(cfg.applySpawn(child, harness.HeadlessSpawn{}))
-	if b := cfg.bin(child); b != "" && len(argv) > 0 {
-		argv[0] = b
-	}
+	prog := cmp.Or(cfg.bin(child), hl.EnvSpec().DefaultBin)
 	custom := cfg != nil && len(cfg.Cmd[child]) > 0
 	if custom {
-		argv = cfg.Cmd[child]
+		prog = cfg.Cmd[child][0]
 	}
-	bin, err := exec.LookPath(argv[0])
+	bin, err := exec.LookPath(prog)
 	if err != nil {
-		if filepath.IsAbs(argv[0]) {
-			d.Why, d.Fix = fmt.Sprintf("%s is not an executable file", argv[0]), fmt.Sprintf("check the path passed to --family-bin %s=..., or install the %s CLI", child, child)
+		if filepath.IsAbs(prog) {
+			d.Why, d.Fix = fmt.Sprintf("%s is not an executable file", prog), fmt.Sprintf("check the path passed to --family-bin %s=..., or install the %s CLI", child, child)
 		} else {
-			d.Why, d.Fix = fmt.Sprintf("%s is not on PATH", argv[0]), fmt.Sprintf("install the %s CLI, or pass run --family-bin %s=<path>", child, child)
+			d.Why, d.Fix = fmt.Sprintf("%s is not on PATH", prog), fmt.Sprintf("install the %s CLI, or pass run --family-bin %s=<path>", child, child)
 		}
 		return d
 	}
@@ -311,30 +338,28 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 	if custom {
 		// A launch of the user's own (a wrapper, a container) takes no
 		// --version or login check of the harness's: its program exists.
-		if why, fix := c.codexRuleIfCoordinator(coord, spawn); why != "" {
+		if why, fix := c.coordinatorSpawnPreflight(coord, spawn); why != "" {
 			d.Why, d.Fix = why, fix
 			return d
 		}
-		d.Available, d.Version = true, "custom launch "+argv[0]
+		d.Available, d.Version = true, "custom launch "+prog
 		return d
 	}
 	verOut, verCode := runCheck([]string{bin, "--version"}, env)
 	if verCode == 0 {
 		d.Version, _, _ = strings.Cut(strings.TrimSpace(string(verOut)), "\n")
 	}
-	if checkVer := harness.HeadlessProfileFor(child).CheckVersion; checkVer != nil {
-		if err := checkVer(verOut, verCode); err != nil {
-			d.Why = err.Error()
-			d.Fix = fmt.Sprintf("upgrade the %s CLI, or pass run --family-bin %s=<path> to a supported binary", child, child)
-			return d
-		}
+	if err := hl.CheckVersion(verOut, verCode); err != nil {
+		d.Why = err.Error()
+		d.Fix = fmt.Sprintf("upgrade the %s CLI, or pass run --family-bin %s=<path> to a supported binary", child, child)
+		return d
 	}
-	login, ok := harness.HeadlessLoginArgv(hl, bin)
-	ran := strings.Join(login, " ")
-	out, code := runCheckCombinedIn(login, env, "")
-	if !ok(out, code) {
+	loginSpec := hl.LoginCheck(bin)
+	ran := strings.Join(loginSpec.Argv, " ")
+	out, code := runCheckCombinedIn(loginSpec.Argv, env, "")
+	if loginSpec.LoggedIn == nil || !loginSpec.LoggedIn(out, code) {
 		d.Why = fmt.Sprintf("%s is not logged in (%s exited %d)", child, ran, code)
-		if hl.HeadlessHome() != "" {
+		if hl.EnvSpec().LoginHomeVar != "" {
 			d.Fix = fmt.Sprintf("log in to %s yourself (its own login command), or pass run --family-home %s=<its login home>", child, child)
 		} else {
 			d.Fix = fmt.Sprintf("log in to %s yourself (its own login command)", child)
@@ -344,14 +369,14 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 	if subscriptionOnly {
 		// Strict mode fails closed: a login whose kind the CLI's public
 		// check does not prove is refused, never assumed a subscription.
-		switch proves := harness.HeadlessProfileFor(child).SubscriptionLogin; {
-		case proves == nil:
+		switch proves := loginSpec.SubscriptionOK; {
+		case !hl.Capabilities().SubscriptionProof.Supported() || proves == nil:
 			d.Why = fmt.Sprintf("the run asked for --subscription-only, and %s's login check (%s) does not say which kind of login it found", child, ran)
 			d.Fix = fmt.Sprintf("start the run with --subscription-only=false to run %s children on the login it has", child)
 			return d
 		case !proves(out, code):
 			d.Why = fmt.Sprintf("%s is logged in, but not with a subscription (%s), and the run asked for --subscription-only", child, ran)
-			if hl.HeadlessHome() != "" {
+			if hl.EnvSpec().LoginHomeVar != "" {
 				d.Fix = fmt.Sprintf("log in to %s with your subscription, pass run --family-home %s=<a login home that is>, or start the run with --subscription-only=false", child, child)
 			} else {
 				d.Fix = fmt.Sprintf("log in to %s with your subscription, or start the run with --subscription-only=false", child)
@@ -359,7 +384,7 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 			return d
 		}
 	}
-	if why, fix := c.codexRuleIfCoordinator(coord, spawn); why != "" {
+	if why, fix := c.coordinatorSpawnPreflight(coord, spawn); why != "" {
 		d.Why, d.Fix = why, fix
 		return d
 	}
@@ -367,13 +392,21 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 	return d
 }
 
-// codexRuleIfCoordinator is codexRuleCheck for a Codex coordinator, whose
-// sandbox would confine the launch; "" for any other.
-func (c *cli) codexRuleIfCoordinator(coord, spawn string) (why, fix string) {
-	if normalizeHarness(coord) != "codex" {
+// coordinatorSpawnPreflight runs CoordinatorSpec.SpawnPreflight when the
+// coordinator harness requires sandbox or rule verification for spawn.
+func (c *cli) coordinatorSpawnPreflight(coord, spawn string) (why, fix string) {
+	fn := harness.For(normalizeHarness(coord)).Coordinator().SpawnPreflight
+	if fn == nil {
 		return "", ""
 	}
-	return c.codexRuleCheck(spawn)
+	cwd, _ := os.Getwd()
+	return fn(harness.SpawnPreflightContext{
+		Env:         c.env,
+		Cwd:         cwd,
+		SpawnLine:   spawn,
+		SpawnPrefix: c.spawnPrefix(),
+		RunCheck:    runCheck,
+	})
 }
 
 // spawnPrefix is the spawn verb's command as next prints it, up to and
@@ -416,108 +449,25 @@ func setupCodexRulesRow() Subcommand {
 		}}
 }
 
-// codexRulesName is the rules file the engine writes, in the Codex home's
-// rules directory and in a project's .codex/rules.
-const codexRulesName = "super-workflow.rules"
-
-// codexHome is the Codex home: CODEX_HOME, else ~/.codex.
-func codexHome(env harness.Env) string {
-	if home := env("CODEX_HOME"); home != "" {
-		return home
+// CodexProjectRule is the Codex execpolicy rule for the binary a client
+// installs into repo at InstalledBinary: file is where Codex loads it as
+// repo's project rules (repo/.codex/rules), and rule lets that binary's spawn
+// verb run outside Codex's sandbox. ok is false when cfg names no
+// InstalledBinary.
+func (cfg MainConfig) CodexProjectRule(repo string) (file, rule string, ok bool, err error) {
+	if cfg.InstalledBinary == "" {
+		return "", "", false, nil
 	}
-	return filepath.Join(env("HOME"), ".codex")
-}
-
-// codexRulesFile is where setup-codex-rules writes the rule: the Codex
-// home's rules directory, as herdr-threads keeps its own.
-func codexRulesFile(env harness.Env) string {
-	return filepath.Join(codexHome(env), "rules", codexRulesName)
-}
-
-// codexRule is the execpolicy rule that lets Codex run prefix outside its
-// sandbox without asking.
-func codexRule(prefix []string) string {
-	b, _ := json.Marshal(prefix)
-	return "# super-workflow: the spawn verb starts a headless child of another harness outside Codex's sandbox\n" +
-		"prefix_rule(pattern = " + string(b) + ", decision = \"allow\", justification = \"workflow engine child dispatch\")\n"
-}
-
-// codexRuleCheck asks Codex whether spawn, the spawn verb's command as next
-// prints it, is allowed outside its sandbox by the rules Codex loads: those
-// in its home and the project rules of a session in this process's working
-// directory (codexProjectLayers). Codex matches its rules against the argv
-// of each command a shell line runs, so the check takes the printed line's
-// words as they are, and a line that ran another command first would fail
-// it. why and fix are empty when it is allowed.
-func (c *cli) codexRuleCheck(spawn string) (why, fix string) {
-	prefix := c.spawnPrefix()
-	if len(prefix) == 0 {
-		return "", ""
-	}
-	env := c.env
-	if env == nil {
-		env = os.Getenv
-	}
-	dirs := []string{filepath.Dir(codexRulesFile(env))}
-	var skipped []string // project rules Codex skips: it does not trust root
-	cwd, _ := os.Getwd()
-	layers, root, trusted := codexProjectLayers(env, cwd)
-	if trusted {
-		dirs = append(dirs, layers...)
-	} else {
-		skipped = rulesFiles(layers)
-	}
-	files := rulesFiles(dirs)
-	fix = fmt.Sprintf("run %s and confirm it: it writes %s with the one rule %s",
-		strings.Join([]string{prefix[0], "setup-codex-rules"}, " "), codexRulesFile(env), strings.TrimSpace(strings.SplitN(codexRule(prefix), "\n", 2)[1]))
-	untrusted := func() (string, string) {
-		return fmt.Sprintf("Codex does not trust the project %s, so it skips its rules (%s): no rule it loads lets the spawn verb run outside its sandbox", root, strings.Join(skipped, ", ")),
-			fmt.Sprintf("trust %s in Codex (it asks when a session starts there), or %s", root, fix)
-	}
-	if len(files) == 0 {
-		if len(skipped) > 0 {
-			return untrusted()
-		}
-		return "no Codex rule lets the spawn verb run outside Codex's sandbox (no rules files)", fix
-	}
-	argv := []string{"codex", "execpolicy", "check"}
-	for _, f := range files {
-		argv = append(argv, "--rules", f)
-	}
-	cmds, err := sink.SplitCommands(spawn)
+	repo, err = filepath.Abs(repo)
 	if err != nil {
-		return fmt.Sprintf("the spawn line is not literal shell words (%v), so Codex's rules cannot be checked against it", err), fix
+		return "", "", false, err
 	}
-	for i, words := range cmds {
-		if i > 0 {
-			argv = append(argv, "&&") // a line that runs another command first fails the check
-		}
-		argv = append(argv, words...)
+	bin := filepath.Join(repo, filepath.FromSlash(cfg.InstalledBinary))
+	file, rule, err = harness.CodexProjectRule(repo, spawnPrefixFor(cfg, bin))
+	if err != nil {
+		return "", "", false, err
 	}
-	out, code := runCheck(argv, os.Environ())
-	var res struct {
-		Decision string `json:"decision"`
-	}
-	if code != 0 || json.Unmarshal(out, &res) != nil {
-		return fmt.Sprintf("codex execpolicy check did not answer (exit %d)", code), fix
-	}
-	if res.Decision != "allow" {
-		if len(skipped) > 0 {
-			return untrusted()
-		}
-		return "no Codex rule lets the spawn verb run outside Codex's sandbox: a sandboxed child has no network and hangs", fix
-	}
-	return "", ""
-}
-
-// rulesFiles are the *.rules files in dirs, in order.
-func rulesFiles(dirs []string) []string {
-	var files []string
-	for _, d := range dirs {
-		m, _ := filepath.Glob(filepath.Join(d, "*.rules"))
-		files = append(files, m...)
-	}
-	return files
+	return file, rule, true, nil
 }
 
 // setupCodexRules prints, or with write writes, the Codex rule for the
@@ -527,30 +477,8 @@ func (c *cli) setupCodexRules(write bool) int {
 	if len(prefix) == 0 {
 		return c.failf(exitInfra, "setup-codex-rules: cannot tell the spawn verb's command")
 	}
-	env := c.env
-	if env == nil {
-		env = os.Getenv
-	}
-	file, rule := codexRulesFile(env), codexRule(prefix)
-	if !write {
-		fmt.Fprintf(c.stdout, "%s would hold:\n%s\nrun again with --write to write it (a person's confirmation: it lets Codex run this command outside its sandbox).\n", file, rule)
-		return exitOK
-	}
-	if b, err := os.ReadFile(file); err == nil && slices.Contains(strings.Split(string(b), "\n"), strings.TrimSpace(strings.SplitN(rule, "\n", 2)[1])) {
-		fmt.Fprintf(c.stdout, "%s already holds the rule.\n", file)
-		return exitOK
-	}
-	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+	if err := harness.CodexSetupRules(c.env, prefix, write, c.stdout); err != nil {
 		return c.failf(exitInfra, "setup-codex-rules: %v", err)
 	}
-	fh, err := os.OpenFile(file, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return c.failf(exitInfra, "setup-codex-rules: %v", err)
-	}
-	defer fh.Close()
-	if _, err := fh.WriteString(rule); err != nil {
-		return c.failf(exitInfra, "setup-codex-rules: %v", err)
-	}
-	fmt.Fprintf(c.stdout, "wrote the rule to %s\n", file)
 	return exitOK
 }

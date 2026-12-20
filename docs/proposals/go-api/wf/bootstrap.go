@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 )
 
@@ -50,13 +51,8 @@ func bootstrap(rs RunStatus, stateDir, nextLine string) string {
 		b.WriteString(line + "\n")
 	}
 	b.WriteString(toolWorkdirAdvice(rs.Workspace))
-	switch rs.Harness {
-	case "codex":
-		b.WriteString(codexWaitAdvice + "\n")
-	case "pi":
-		b.WriteString(piSpawnAdvice + "\n")
-	case "hermes":
-		b.WriteString(hermesApprovalAdvice + "\n")
+	if adv := harness.For(normalizeHarness(rs.Harness)).Coordinator().BootstrapAdvice; adv != "" {
+		b.WriteString(adv + "\n")
 	}
 	if rs.Detach == DetachNone {
 		b.WriteString(detachNoneAdvice + "\n")
@@ -131,19 +127,6 @@ const coordinatorRulesTail = " " + RulesForCoordinators +
 // first line, so a coordinator that remembers an older loop sees that this
 // one replaces it (G2).
 const ProtocolVersion = "coordinator protocol 4 (next blocks)"
-
-// codexWaitAdvice is the bootstrap's line for a Codex coordinator: Codex's
-// exec_command hands back after its yield time with the command still
-// running, so the
-// loop's one call is kept by waiting on that same session (H2).
-const codexWaitAdvice = "codex: next blocks up to 100 s. If exec_command returns while next runs, wait on that same session with write_stdin (empty input, your longest yield_time_ms); never start a second next."
-
-// piSpawnAdvice is the bootstrap's line for a pi coordinator: pi has no
-// sub-agent tool, so the rules' "your harness's sub-agent tool" is the
-// background pi -p line each offer prints, not "another agent CLI".
-const piSpawnAdvice = "pi: no sub-agent tool; run the background pi -p command each offer prints with bash, the brief pasted unchanged in place of <the text between the lines> (a here-document)."
-
-const hermesApprovalAdvice = "hermes: smart approvals may deny a delegated child without prompting. Have it report the exact action with failed --class approval --reason. Use the normal prompt or leave it parked."
 
 // detachNoneAdvice is the bootstrap's line for a run at detach none; an
 // instruction of a run that stepped down to none mid-run carries it too.

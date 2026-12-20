@@ -233,14 +233,15 @@ func checkModelValues(h string, modelMap map[string]string, headless ...bool) er
 	norm := normalizeHarness(h)
 	var check func(string) error
 	if len(headless) > 0 && headless[0] {
-		check = harness.HeadlessProfileFor(norm).CheckModel
+		if hl := harness.HeadlessFor(norm); hl != nil {
+			check = hl.ValidateModel
+		}
 	}
 	if check == nil {
-		mc, ok := harness.For(norm).(harness.ModelChecker)
-		if !ok {
-			return nil
-		}
-		check = mc.CheckModel
+		check = harness.For(norm).Models().Check
+	}
+	if check == nil {
+		return nil
 	}
 	keys := make([]string, 0, len(modelMap))
 	for k := range modelMap {
@@ -379,16 +380,13 @@ func resumeHarnessMatches(id RunID, d RunStartedData, opts EngineOptions) error 
 }
 
 // noModelHarness is harness h's sentence on where its children's model comes
-// from, when its spawn tool takes no model (harness.NoModelSpawn).
+// from, when its spawn tool takes no model (CoordinatorSpec.NoModelReason).
 func noModelHarness(h string) (string, bool) {
 	if h == "" {
 		return "", false
 	}
-	nm, ok := harness.For(normalizeHarness(h)).(harness.NoModelSpawn)
-	if !ok {
-		return "", false
-	}
-	return nm.NoModel(), true
+	reason := harness.For(normalizeHarness(h)).Coordinator().NoModelReason
+	return reason, reason != ""
 }
 
 // unresolvedTiersNote is the degraded tiers record for a segment of harness h

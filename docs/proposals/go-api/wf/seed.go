@@ -65,24 +65,29 @@ func (u *unit) firstChild(claim string) bool {
 }
 
 // forks reports whether a child of harness target can be started as a copy
-// of a seed session: the adapter's own launch, where its profile says so.
+// of a seed session: the adapter's own launch, where its Forker says so.
 // A launch of the user's own, and a paged run, never fork.
-func (c *cycle) forks(target string) *harness.HeadlessFork {
+func (c *cycle) forks(target string) harness.Forker {
 	if c.st.started.PagedPrompts || c.headless().customCmd(target) != nil {
 		return nil
 	}
-	return harness.HeadlessProfileFor(target).Fork
+	if hl := harness.HeadlessFor(normalizeHarness(target)); hl != nil {
+		return hl.Fork()
+	}
+	return nil
 }
 
 // seedLaunch is a reserved seed session, started under the lock that
 // reserved it.
 type seedLaunch struct {
-	data     HeadlessSeedData
-	fork     *harness.HeadlessFork
-	env      []string
-	dir      string
-	mcpCheck bool
-	proc     HeadlessStartedData // "" Status: its start failed, and data.Detail says how
+	data         HeadlessSeedData
+	fork         harness.Forker
+	env          []string
+	dir          string
+	expectedInit *harness.InitSnapshot
+	crossModel   bool
+	mcpCheck     bool
+	proc         HeadlessStartedData // "" Status: its start failed, and data.Detail says how
 }
 
 // withRunBy is withRun whose wait for the run's lock ends at by, where the
@@ -170,7 +175,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			first  seedLaunch
 			labels []string
 		}
-		addGroup := func(groups []*group, data HeadlessSeedData, fork *harness.HeadlessFork, env []string, dir string, unitLabels []string) []*group {
+		addGroup := func(groups []*group, data HeadlessSeedData, fork harness.Forker, env []string, dir string, expectedInit *harness.InitSnapshot, crossModel bool, unitLabels []string) []*group {
 			if _, reserved := c.st.seedOf(data); reserved {
 				return groups
 			}
@@ -184,7 +189,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			}
 			return append(groups, &group{
 				n:      1,
-				first:  seedLaunch{data: data, fork: fork, env: env, dir: dir},
+				first:  seedLaunch{data: data, fork: fork, env: env, dir: dir, expectedInit: expectedInit, crossModel: crossModel},
 				labels: unitLabels,
 			})
 		}
@@ -211,7 +216,8 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			if d.Effort != "" && !slices.Contains(dispatchEfforts, d.Effort) {
 				continue
 			}
-			hasForkFrom := effectiveForkFromNode(c.st, in) != nil && (!d.Writable || fork.WritableFork)
+			forkMeta := fork.Meta()
+			hasForkFrom := effectiveForkFromNode(c.st, in) != nil && (!d.Writable || forkMeta.WritableFork)
 			if !hasForkFrom {
 				continue
 			}
@@ -219,7 +225,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			if err != nil {
 				continue
 			}
-			toolSig := eff.prefixKey()
+			toolSig := eff.prefixKeyFor(hl)
 			dir := c.workspace()
 			if dir == "" {
 				dir = c.e.opts.StateRoot
@@ -244,13 +250,18 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			if program == "" || !c.forkSupportedForProgram(target, fork, program, env, dir) {
 				continue
 			}
-			home := envValue(env, hl.HeadlessHome())
+			home := envValue(env, hl.EnvSpec().LoginHomeVar)
 			_, _, unitLabels := c.st.pinnedUnitIdentity(in, u.Name, in.Cur)
 			if up, upOK := c.resolveForkUpstream(in); upOK && up.matchesContext(target, c.workspace(), program, home) {
 				if d.Model == up.Model && d.Effort == up.Effort && toolSig == up.ToolSig {
 					continue // same model, effort, and tool prefix: SpawnWith forks upstream directly
 				}
-				if fork.CrossModel && fork.BridgePrompt != nil && fork.BridgeOK != nil && c.forkSessionExists(fork, env, c.workspace(), up.Session) {
+				if forkMeta.CrossModel && fork.Bridge() != nil && c.forkSessionExists(fork, env, c.workspace(), up.Session) {
+					var expInit *harness.InitSnapshot
+					if toolSig == up.ToolSig && up.Init.Observed {
+						snap := up.Init
+						expInit = &snap
+					}
 					data := HeadlessSeedData{
 						ForkOf:          up.Session,
 						ForkBaseline:    up.CumulativeUsage,
@@ -263,8 +274,9 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 						NoMCP:           eff.NoMCP,
 						MCPConfig:       eff.MCPConfig,
 						DisallowedTools: canonicalToolList(eff.DisallowedTools),
+						MinMCPTools:     canonicalMinMCPTools(eff.MinMCPTools),
 					}
-					groups = addGroup(groups, data, fork, env, dir, unitLabels)
+					groups = addGroup(groups, data, fork, env, dir, expInit, d.Model != up.Model || d.Effort != up.Effort, unitLabels)
 				}
 			}
 		}
@@ -278,7 +290,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			l := g.first
 			l.data.Labels = g.labels
 			hl := harness.HeadlessFor(l.data.Harness)
-			l.data.Session = hl.HeadlessSession("")
+			l.data.Session = hl.SessionID("")
 			stem := l.data.Session
 			if stem == "" {
 				stem = newHandle()
@@ -287,14 +299,12 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				NoMCP:           l.data.NoMCP,
 				MCPConfig:       l.data.MCPConfig,
 				DisallowedTools: l.data.DisallowedTools,
+				MinMCPTools:     l.data.MinMCPTools,
 			}
-			l.mcpCheck = mcpCheckEnabled(c.headless(), l.data.Harness, seedPolicy)
-			mcpHarness := ""
-			if l.mcpCheck {
-				mcpHarness = l.data.Harness
-			}
-			seedProc := e.headlessProcessFor(mcpHarness)
-			argv := hl.HeadlessArgv(c.headless().applySpawnWithPolicy(l.data.Harness, seedPolicy, harness.HeadlessSpawn{
+			initPol := buildInitPolicy(c.headless(), l.data.Harness, hl, seedPolicy, l.expectedInit, "fork", l.crossModel)
+			l.mcpCheck = initPol.active()
+			launchCtx := makeLaunchContext(c.headless(), l.data.Harness, hl, l.data.Program, l.env, l.dir, c.e.opts.HeadlessProcess != nil)
+			plan, err := headlessLaunch(c.headless(), l.data.Harness, hl, launchCtx, c.headless().applySpawnWithPolicy(l.data.Harness, seedPolicy, harness.HeadlessSpawn{
 				Model:     l.data.Model,
 				Effort:    l.data.Effort,
 				Session:   l.data.Session,
@@ -303,7 +313,11 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				WF:        c.e.opts.Binary,
 				Seed:      true,
 				ForkOf:    l.data.ForkOf,
-			}))
+			}), c.run, "")
+			if err != nil {
+				continue
+			}
+			argv := plan.Argv
 			argv[0] = l.data.Program
 			l.data.Argv = boundHeadlessArgv(argv)
 			sharedDir := filepath.Join(runDir(c.run), "prompt", "shared")
@@ -316,22 +330,39 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			// Started under the lock that reserved it: nothing stops the
 			// run between the two.
 			launches = append(launches, &l)
-			err := makeChildLogDir(runDir(c.run), sharedDir)
+			err = makeChildLogDir(runDir(c.run), sharedDir)
 			var stdin string
 			if err == nil {
-				stdin = l.fork.BridgePrompt()
+				stdin = l.fork.Bridge().Prompt()
 			}
 			if err == nil {
 				err = os.WriteFile(base+".brief", []byte(stdin), 0o600)
+			}
+			policyPath := ""
+			if err == nil && initPol.active() {
+				if werr := writeInitPolicy(base+".status", initPol); werr != nil {
+					err = werr
+				} else {
+					policyPath = headlessInitPolicyPath(base + ".status")
+				}
+			} else if err == nil {
+				_ = os.Remove(headlessInitPolicyPath(base + ".status"))
 			}
 			if err != nil {
 				l.data.Detail = err.Error()
 				continue
 			}
-			pid, start, err := seedProc.Start(argv, l.env, l.dir, base+".brief", l.data.Out, l.data.ErrLog, base+".status")
+			seedProc := e.headlessProcessForPolicy(initPol.Harness, policyPath)
+			launchEnv := mergeLaunchEnv(l.env, plan.Env)
+			pid, start, err := seedProc.Start(argv, launchEnv, l.dir, base+".brief", l.data.Out, l.data.ErrLog, base+".status")
 			if err != nil {
 				l.data.Detail = fmt.Sprintf("start %s: %v", argv[0], err)
 				continue
+			}
+			if len(plan.Unsupported) > 0 {
+				if err := c.emitUnsupportedCapabilities(nil, "", l.data.Harness, plan.Unsupported); err != nil {
+					return err
+				}
 			}
 			l.proc = HeadlessStartedData{Harness: l.data.Harness, Pid: pid, Start: start, Session: l.data.Session, ErrLog: l.data.ErrLog, Out: l.data.Out, Status: base + ".status", SingleShot: true, MCPCheck: l.mcpCheck}
 			if seedAfterStart != nil {
@@ -387,7 +418,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			}
 			state := p.State(l.proc)
 			if l.mcpCheck && state != HeadlessExited && !stopped[i] {
-				if len(seedFailedMCP(l.data.Harness, l.data.Out, l.proc.Status)) > 0 {
+				if readLaunchInitEval(l.data.Harness, l.data.Out, l.proc.Status).hasFault() {
 					_ = p.Stop(l.proc)
 					stopped[i] = true
 					state = p.State(l.proc)
@@ -459,17 +490,23 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				l.data.Usage = &delta
 				l.data.CumulativeUsage = &raw
 			}
-			var failedMCP []harness.HeadlessMCPServer
+			if hl := harness.HeadlessFor(normalizeHarness(l.data.Harness)); hl != nil && hl.Capabilities().InitMCPStatus.Supported() {
+				if snap := hl.ReadInit(l.data.Out).Snapshot(); snap.Observed {
+					l.data.Init = &snap
+				}
+			}
+			var initEval initEvalResult
 			if l.mcpCheck {
-				failedMCP = seedFailedMCP(l.data.Harness, l.data.Out, l.proc.Status)
+				initEval = readLaunchInitEval(l.data.Harness, l.data.Out, l.proc.Status)
 			}
 			switch {
-			case len(failedMCP) > 0:
+			case initEval.hasFault():
 				l.data.OK = false
-				l.data.Detail = "mcp init failed: " + formatFailedMCP(failedMCP)
+				l.data.Detail = "mcp init failed: " + formatInitEvalFault("fork", initEval)
 			case !timedOut:
 				l.data.Detail = reading.Detail
-				okStream := l.fork.BridgeOK != nil && l.fork.BridgeOK(l.data.Out)
+				bridgeDrv := l.fork.Bridge()
+				okStream := bridgeDrv != nil && bridgeDrv.VerifyStream(l.data.Out)
 				l.data.OK = l.data.Session != "" && okStream
 				if !l.data.OK && (l.data.Detail == "" || reading.End == harness.HeadlessEndTurn) {
 					exitCode, exitedNonZero := 0, false
@@ -483,7 +520,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 						} else {
 							l.data.Detail = "bridge stream reported no session id"
 						}
-					case l.fork.BridgeOK == nil:
+					case bridgeDrv == nil:
 						l.data.Detail = "harness has no bridge verifier"
 					case !okStream:
 						if exitedNonZero {

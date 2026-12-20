@@ -368,10 +368,8 @@ func TestDetachedMaxDurationSettlesRed(t *testing.T) {
 
 func TestMainWithPutsResultsUnderRunDir(t *testing.T) {
 	for _, n := range harness.Names() {
-		if det, ok := harness.For(n).(harness.Detector); ok {
-			for _, k := range det.Markers() {
-				t.Setenv(k, "")
-			}
+		for _, k := range harness.For(n).Identity().Markers {
+			t.Setenv(k, "")
 		}
 	}
 	stateDir := t.TempDir()

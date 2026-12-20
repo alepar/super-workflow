@@ -25,7 +25,7 @@ func TestRecoveryResumeNoteBesideTheResumeLine(t *testing.T) {
 		if len(got) != 1 || got[0].Recovery == nil || got[0].Recovery.Resume == "" {
 			t.Fatalf("offers = %+v, want one with a resume line", got)
 		}
-		v, note := got[0].Recovery, hn.For("pi").(hn.ResumeNote).ResumeNote()
+		v, note := got[0].Recovery, hn.For("pi").Coordinator().ResumeNote
 		want := "\n  " + v.Resume + "\n" + note + "\nthen run:\n  " + v.Commands[wf.RecoveryResume]
 		if !strings.Contains(got[0].Prompt, want) {
 			t.Errorf("prompt = %q\nwant it to hold %q", got[0].Prompt, want)
@@ -70,7 +70,7 @@ func TestCodexRecoveryOfferUsesClaimAgent(t *testing.T) {
 	if recovery.Commands[wf.RecoveryResume] == "" || recovery.Commands[wf.RecoveryRestart] == "" {
 		t.Errorf("commands = %v, want resume and restart", recovery.Commands)
 	}
-	resumeBlock := "\n  " + recovery.Resume + "\n" + hn.For("codex").(hn.ResumeNote).ResumeNote() +
+	resumeBlock := "\n  " + recovery.Resume + "\n" + hn.For("codex").Coordinator().ResumeNote +
 		"\nthen run:\n  " + recovery.Commands[wf.RecoveryResume]
 	if !strings.Contains(got[0].Prompt, resumeBlock) {
 		t.Errorf("offer prompt does not print the harness call and note before the resume command: %q", got[0].Prompt)

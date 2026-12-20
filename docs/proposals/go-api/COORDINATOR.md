@@ -608,21 +608,35 @@ variable set to a handle of its own, new at every start and shown as
 by a name in its environment (herdr-threads reads `HERDR_THREADS_SEAT_NAME`;
 drop the coordinator's own pane identity with `--child-env-drop` when you
 use it); `run --headless-no-mcp`, `run --headless-mcp-config <abs-path>`,
-`run --headless-allow-tool <rule>` and `run --headless-disallow-tool <rule>`
-set run-wide headless MCP and tool-permission defaults, while
+`run --headless-allow-tool <rule>`, `run --headless-disallow-tool <rule>` and
+`run --headless-min-mcp-tools <server=N>`
+set run-wide headless MCP, minimum per-server MCP tool count and tool-permission defaults, while
 `run --headless-role-no-mcp <role>`,
 `run --headless-role-mcp-config <role=abs-path>`,
-`run --headless-role-allow-tool <role=rule>` and
-`run --headless-role-disallow-tool <role=rule>` (each repeatable) layer
+`run --headless-role-allow-tool <role=rule>`,
+`run --headless-role-disallow-tool <role=rule>` and
+`run --headless-role-min-mcp-tools <role=server=N>` (each repeatable) layer
 per-role overrides onto units matching `<role>` (a state or inherited label, or
 a qualified state name such as `child/State` or `State`, with qualified state
 names taking precedence over label matches, layered over static
 `Agent.Dispatch` options and `SpawnGraph` `NodeSpec.Tools`; setting `noMCP`
-without `mcpConfig` on a higher layer clears any inherited `mcpConfig` so a
-reasoning or judge role loads zero MCP servers, while allow and deny tool rules
-merge additively with deny overriding allow); `run --headless-persist-leaf-forks`
+without `mcpConfig` on a higher layer clears any inherited `mcpConfig` and
+`minMCPTools` so a reasoning or judge role loads zero MCP servers, while allow,
+deny and `minMCPTools` entries merge additively; Codex translates `noMCP` and
+`mcpConfig` `{"disabled": true}` entries via
+`codex [-p <profile>] mcp list --json` into per-server
+`-c mcp_servers.<name>.enabled=false`, stdio/HTTP `mcpConfig` JSON into
+`-c mcp_servers.<name>={...}` TOML overrides with `env_vars` /
+`env_http_headers` environment indirection (redacted as
+`mcp_servers.<name>={<redacted>}` in journaled `argv`), MCP-scoped tool rules into
+`enabled_tools`/`disabled_tools`, and `minMCPTools` into
+`-c mcp_servers.<name>.required=true` for active servers, while unsupported or
+partial options on any harness record deduplicated `DegradedHarnessCapability`
+entries and byte-0 supervisor `--init-policy` checks verify failed MCP servers,
+`minMCPTools` counts, and fork/resume `InitSnapshot` parity where supported);
+`run --headless-persist-leaf-forks`
 disables default `--ephemeral` leaf forks on harnesses whose
-`HeadlessFork.EphemeralLeafForks` is true (Codex), persisting leaf rollout files
+`ForkMeta.EphemeralLeafForks` is true (Codex), persisting leaf rollout files
 for post-run debugging, per-call rollout telemetry and in-place resume at the
 cost of Call-1 prompt-cache-key preservation; `run --subscription-only` scrubs the variables that switch a
 child's CLI to metered billing (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
@@ -761,7 +775,7 @@ exit code. Your verbs read that file and never the child's pid, which your
 sandbox may not see (Codex runs each command in its own PID namespace). When
 the child exits without `done` or `failed`, its unit's recovery offer
 (section 7a) comes at once, quoting the end of its stderr. Where the child's
-harness and launch support in-place session resume (`harness.HeadlessProfile.Resume`)
+harness and launch support in-place session resume (`harness.Headless.Resume()`)
 and a session id was recorded, the offer includes `resume` (and
 `recovery.resumeSession`): answering `workflow recover <run> <unit> resume
 [--resume-text '<guidance>']` keeps the same unit, attempt, bound claim and

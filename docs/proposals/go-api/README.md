@@ -164,13 +164,13 @@ mid-session cache drops (`> 5,000` cached tokens lost between consecutive
 comparable per-call turns). For Codex headless launches, leaf forked children
 (forked launches that are neither downstream `ForkFrom` targets nor
 retry/`SendBack`/auto-`Reject`-forkable) pass `--ephemeral` by default
-(`HeadlessFork.EphemeralLeafForks`) so Codex preserves the parent session's
+(`ForkMeta.EphemeralLeafForks`) so Codex preserves the parent session's
 `prompt_cache_key` on Call 1; pass `run --headless-persist-leaf-forks`
 (`HeadlessConfig.PersistLeafForks`) to persist leaf rollouts for post-run
 debugging, per-call rollout telemetry, and in-place resume at the cost of
 Call-1 cache-key preservation. For non-ephemeral Codex launches (fresh
 parents, `SeedShared` bridges, `ForkFrom` targets, retry-forkable states,
-resumes, and persisted leaves), `HeadlessProfile.EnrichUsage` enriches the
+resumes, and persisted leaves), `Headless.EnrichUsage` enriches the
 stdout reading from the session's rollout
 (`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<threadID>.jsonl` `event_msg`
 `token_count` `info.last_token_usage`, bounded to the completed stdout usage
@@ -483,8 +483,8 @@ the `OnFailure` default or an `OnFailureAs` alias.
 By default, every agent state offers coordinator recovery (`InstructionRecovery`,
 up to `wf.RecoveryRestarts` restarts per unit in a run) before taking an
 exhausted, stalled, lost-cap or class-routed failure edge. When a headless child
-exits without `done` or `failed` on a harness whose `harness.HeadlessProfile.Resume`
-is set and a session ID is available, the ended-child recovery offer also enables
+exits without `done` or `failed` on a harness whose `harness.Headless.Resume()`
+is non-nil and a session ID is available, the ended-child recovery offer also enables
 in-place headless session resume (`recover <run> <unit> resume [--resume-text ...]`,
 relaunched via the next `spawn --claim <token>` while accumulating per-unit usage
 deltas across launches). When a workflow
@@ -657,7 +657,7 @@ units run a 1-turn read-only bridge fork first), `wf.Forked()` evaluates to
 `true` in the delivered prompt (`FORKED` `Flag` in `PromptTemplate` for
 `{{#if FORKED}}...{{else}}...{{/if}}`) while `PromptHash` stays pinned to the
 `FORKED=false` full prompt and any incompatible launch falls back cleanly to a
-fresh session with `FORKED=false`. Harnesses whose `HeadlessFork.EphemeralLeafForks`
+fresh session with `FORKED=false`. Harnesses whose `ForkMeta.EphemeralLeafForks`
 is `true` (Codex) launch leaf forked children with `--ephemeral` by default to
 preserve the parent's prompt-cache routing key (Claude leaves remain persisted
 and resumable); `HeadlessConfig.PersistLeafForks` (`run --headless-persist-leaf-forks`)
@@ -665,28 +665,49 @@ opts a run into persisting leaf rollouts for rollout debugging and resume.
 
 Per-role MCP and tool-permission policies (`wf.ToolPolicy`) layer across four
 sources in precedence order: run-wide `HeadlessConfig` (`--headless-no-mcp`,
-`--headless-mcp-config`, `--headless-allow-tool`, `--headless-disallow-tool`),
-static `Agent.Dispatch(...)` options (`wf.NoMCP()`, `wf.MCPConfig(path)` taking
-an absolute or clean workspace-relative path, `wf.AllowedTools(rules...)`, and
-`wf.DisallowedTools(rules...)`, included in `Inspect`, `Render`, `Def.Hash()`,
-and `Lint`), dynamic `SpawnGraph` `NodeSpec.Tools` (journaled for resume and
-`wf.Replay`), and runtime `HeadlessConfig.RoleTools`
+`--headless-mcp-config`, `--headless-allow-tool`, `--headless-disallow-tool`,
+`--headless-min-mcp-tools <server=N>`), static `Agent.Dispatch(...)` options
+(`wf.NoMCP()`, `wf.MCPConfig(path)` taking an absolute or clean
+workspace-relative path, `wf.AllowedTools(rules...)`,
+`wf.DisallowedTools(rules...)`, and repeatable
+`wf.RequireMCPTools(server, minCount)`, included in `Inspect`, `Render`,
+`Def.Hash()`, and `Lint`), dynamic `SpawnGraph` `NodeSpec.Tools` (journaled for
+resume and `wf.Replay`), and runtime `HeadlessConfig.RoleTools`
 (`--headless-role-no-mcp <role>`, `--headless-role-mcp-config <role=abs-path>`,
 `--headless-role-allow-tool <role=rule>`,
-`--headless-role-disallow-tool <role=rule>`, matching state/inherited labels
+`--headless-role-disallow-tool <role=rule>`,
+`--headless-role-min-mcp-tools <role=server=N>`, matching state/inherited labels
 first and higher-precedence qualified state names last). Setting `NoMCP` with
-no `MCPConfig` on an overlay clears any inherited `MCPConfig` so pure reasoning
-or judge states load zero MCP servers; `AllowedTools` and `DisallowedTools`
-merge additively, the resolved non-zero policy surfaces on `Instruction.Tools`,
-and bridge seeds (`SeedShared`) plus cold-wave stagger group siblings by
-prompt-prefix tool signature (`NoMCP`, `MCPConfig`, and `DisallowedTools`).
-When a built-in headless child expects MCP servers on a harness whose profile
-implements `ReadInit` (Claude's byte-0 `system/init` `mcp_servers` status) and
+no `MCPConfig` on an overlay clears any inherited `MCPConfig` and `MinMCPTools`
+so pure reasoning or judge states load zero MCP servers; `AllowedTools`,
+`DisallowedTools`, and `MinMCPTools` merge additively, the resolved non-zero
+policy surfaces on `Instruction.Tools`, and bridge seeds (`SeedShared`) plus
+cold-wave stagger group siblings by the target harness's prompt-prefix tool
+signature (`Headless.ToolPrefixKey`, excluding `MinMCPTools`). Each built-in
+harness (`harness.Adapter` and `harness.Headless`, registered via
+`harness.Register(a)` with exhaustive `HeadlessCapabilities`) translates
+supported controls natively — including Codex's cached `codex [-p <profile>] mcp list --json`
+per-server `-c mcp_servers.<name>.enabled=false` for `NoMCP` and `MCPConfig`
+`{"disabled": true}` entries, stdio/HTTP `MCPConfig` JSON-to-TOML translation
+(using `LaunchPlan.Env` + `env_vars` / `env_http_headers` indirection for
+server credentials and redacting `mcp_servers.<name>={<redacted>}` in journaled
+`Argv`), MCP-scoped `enabled_tools`/`disabled_tools`,
+and `-c mcp_servers.<name>.required=true` for configured/injected servers in
+`MinMCPTools` — and reports unsupported or partial knobs in
+`LaunchPlan.Unsupported`, which `spawn` and `SeedShared` record once per run as
+deduplicated `DegradedHarnessCapability` entries without failing multi-harness
+workflows. On harnesses with byte-0 init stream observation (`InitMCPStatus` /
+`InitToolList`, such as Claude's `system/init` `mcp_servers` and `tools`) when
 `HeadlessConfig.SkipMCPCheck` (`--headless-skip-mcp-check`) is false, the
-supervisor terminates the child's process group immediately if any MCP server
-failed to connect and the engine records `DegradedMCPFailed` +
-`AttemptLost(LostCauseMCPFailed)` to re-offer the unit automatically without
-spending retry budget, up to `LostCap`.
+supervisor enforces `<status>.init-policy.json` (`--init-policy`) at byte 0 for
+failed MCP servers, `MinMCPTools` per-server tool counts, and fork/resume
+`InitSnapshot` parity against the parent or prior session: fresh/forked MCP or
+tool-count failures record `DegradedMCPFailed` + `AttemptLost(LostCauseMCPFailed)`,
+forked parity drift records `DegradedForkMCPMismatch` +
+`AttemptLost(LostCauseForkMCPMismatch)` and retries automatically as a fresh
+non-forked launch, bridge seeds with init faults settle `OK: false`, and resumed
+launches (`ResumeOf`) route any init fault to `offerEnded` (`InstructionRecovery`)
+so prior turns are preserved.
 
 Verifier-driven retry escalation and headless retry-forking are enabled by
 default on every run. Attempt 1 always runs at the state's declared `Dispatch`
@@ -698,7 +719,7 @@ and never on transient aborts, lost leases, `Stale`, `Unavailable`, or `Blocked`
 faults — the engine steps reasoning effort up the target harness's effort ladder
 (`harness.EffortLadder`) or advances along `.Escalate(...)`, clamping at the
 ceiling, and single-shot headless launches fork the prior cleanly-settled
-attempt's session (honoring `HeadlessFork.WritableFork`, subtracting
+attempt's session (honoring `ForkMeta.WritableFork`, subtracting
 `ForkBaseline` usage deltas, setting `wf.Forked()` to `true`, and taking
 precedence over `wf.ForkFrom(upstream)`). Opt out per state with `.NoEscalate()`
 and `.NoForkRetry()` on `RetryPolicy[S]`, or per run with

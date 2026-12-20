@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 )
 
 // agy is the adapter for the Antigravity CLI, agy 1.5.12. A child is a
@@ -21,11 +20,28 @@ import (
 // agy-specific engine answer is a method on agy and nowhere else; callers
 // never branch on the name agy. The readers it does not override are
 // Generic's: they read nothing.
-type agy struct{ Generic }
+type agy struct{}
 
 func (agy) Name() string { return "agy" }
 
-var _ ModelChecker = agy{}
+func (a agy) Identity() IdentitySpec {
+	return IdentitySpec{
+		Markers:   []string{"ANTIGRAVITY_CONVERSATION_ID"},
+		SameChild: a.SameChild,
+	}
+}
+
+func (agy) Coordinator() CoordinatorSpec {
+	// ChildrenDieWithCoordinator: a child is a conversation inside the
+	// coordinator's agy process.
+	// UnchainedCommands: agy Default-mode permissions approve a command only
+	// by a command(<leading words>) allow rule, which refuses chained commands,
+	// so agy callers get one unchained engine command per line.
+	return CoordinatorSpec{
+		ChildrenDieWithCoordinator: true,
+		UnchainedCommands:          true,
+	}
+}
 
 // CheckModel: invoke_subagent's Model takes only agy's tier names
 // (agyTiers); a model id is refused before any spawn line names it.
@@ -36,13 +52,13 @@ func (agy) CheckModel(model string) error {
 	return fmt.Errorf("agy takes only %s", strings.Join(agyTiers, ", "))
 }
 
-// Markers: agy sets ANTIGRAVITY_CONVERSATION_ID in every command it runs.
-func (agy) Markers() []string { return []string{"ANTIGRAVITY_CONVERSATION_ID"} }
-
-// UnchainedCommands: agy 1.5.12 Default-mode permissions approve a command
-// only by a command(<leading words>) allow rule, which refuses chained
-// commands, so agy callers get one unchained engine command per line.
-func (agy) UnchainedCommands() bool { return true }
+func (a agy) Models() ModelSpec {
+	return ModelSpec{
+		Classify: a.modelClass,
+		Aliases:  agyModelAliases,
+		Check:    a.CheckModel,
+	}
+}
 
 // agyInherit is the tier value that runs a child on its coordinator's model.
 const agyInherit = "inherit"
@@ -115,22 +131,14 @@ func (agy) ResumeLine(agent, message string) string {
 	}{agent, message})
 }
 
-// ChildrenDieWithCoordinator: a child is a conversation inside the
-// coordinator's agy process (probe 2's ps showed one agy process per run; no
-// kill test was run).
-func (agy) ChildrenDieWithCoordinator() bool { return true }
+// Limits: a tool result keeps 9,838 bytes (head and tail, the middle cut; no
+// line limit). agy exposes no subagent concurrency limit and cuts no command
+// off (long commands are backgrounded after WaitMsBeforeAsync).
+func (agy) Limits(Env, string) Limits {
+	return Limits{
+		OutputBytes: 9 << 10,
+	}
+}
 
-// Limit: agy exposes no subagent limit the adapter can read.
-func (agy) Limit(Env, string) (int, string) { return 0, "" }
-
-// OutputLimit: a tool result keeps 9,838 bytes, head and tail, the middle
-// cut; no line
-// limit. The task-<n> completion message's own cut was not measured and is
-// assumed equal; when the engine's output looks cut, the coordinator runs the
-// engine's read-only status command, never the blocking command again.
-func (agy) OutputLimit(Env) (int, int) { return 9 << 10, 0 }
-
-// ToolLimit: agy cuts no command off. One still running at its call's
-// WaitMsBeforeAsync is backgrounded and its output delivered later by a
-// task-<n> message.
-func (agy) ToolLimit(Env) time.Duration { return 0 }
+func (a agy) Transcripts() TranscriptReader { return a }
+func (agy) Headless() Headless              { return agyHeadless{} }

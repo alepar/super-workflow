@@ -148,7 +148,7 @@ func piLaunchCase(t *testing.T, rewrite func(line, state string) string) (found 
 	writePiSession(t, root, "coord", h.now, piUser("run the workflow"), piBash(line, h.now.Add(10*time.Second)))
 	writePiSession(t, root, kid, h.now.Add(11*time.Second), piUser(ins[0].Brief))
 	want := hn.Want{Token: claim, After: h.now.Add(-time.Minute)}
-	_, found = hn.For("pi").Resolve(root, "coord", []hn.Want{want})[want]
+	_, found = hn.For("pi").Transcripts().Resolve(root, "coord", []hn.Want{want})[want]
 	_, fetch = e.PromptFetchAs(run, ins[0].Name, claim, hn.Caller{Harness: "pi", Session: "coord", Agent: kid, Root: root, Is: hn.IsChild, FromEnv: true})
 	return found, fetch
 }
@@ -228,7 +228,7 @@ func TestNotStartedPointsAtTheEarlierErrLog(t *testing.T) {
 	}
 	out := piRender(again, "pi", false)
 	cut := strings.Repeat("x", 197) + "…"
-	for _, want := range []string{hn.For("pi").(hn.StartLog).StartLog(p1), "its last lines:\n  two\n  " + cut + "\n  four\n"} {
+	for _, want := range []string{hn.For("pi").Coordinator().StartLog(p1), "its last lines:\n  two\n  " + cut + "\n  four\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the re-offer does not hold %q:\n%s", want, out)
 		}
@@ -247,7 +247,7 @@ func TestNotStartedPointsAtTheEarlierErrLog(t *testing.T) {
 		t.Fatalf("re-offer without a stderr file = %+v", again)
 	}
 	out = piRender(again, "pi", false)
-	if !strings.Contains(out, hn.For("pi").(hn.StartLog).StartLog(first[0].ErrLog)) || strings.Contains(out, "its last lines") {
+	if !strings.Contains(out, hn.For("pi").Coordinator().StartLog(first[0].ErrLog)) || strings.Contains(out, "its last lines") {
 		t.Errorf("want the sentence alone:\n%s", out)
 	}
 }
@@ -276,7 +276,7 @@ func TestRelistSetsNotStarted(t *testing.T) {
 			t.Errorf("%s: the relisted offer lacks the not-started wording:\n%s", name, out)
 		}
 		if name == "pi" {
-			if got[0].PrevErrLog != first[0].ErrLog || !strings.Contains(out, hn.For("pi").(hn.StartLog).StartLog(first[0].ErrLog)) || !strings.Contains(out, "its last lines:\n  boom\n") {
+			if got[0].PrevErrLog != first[0].ErrLog || !strings.Contains(out, hn.For("pi").Coordinator().StartLog(first[0].ErrLog)) || !strings.Contains(out, "its last lines:\n  boom\n") {
 				t.Errorf("pi relist = %+v; want the earlier file named with its last line:\n%s", got[0], out)
 			}
 			continue
