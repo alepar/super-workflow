@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.29.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.29.0`. GitHub installs use `plugin-v0.29.0`.
+
+### What changed
+
+- Usage telemetry records session IDs, effort, attempt numbers, bounded launch arguments and Claude's 5-minute and 1-hour cache-write token counts. SQLite fold caches upgrade automatically to version 8.
+- Model-class and fork controls are omitted from generated input sections. Graph nodes can override model and effort, and wftest supports harness, model-map and model-class options.
+- Claude headless launches check MCP initialization health. Tool policies support MCP configuration and allowed or disallowed tools at global, dispatch, graph-node and role levels, with validation before launch and fork compatibility checks.
+- Recovery offers can resume an existing headless session in place on Claude, Codex and AGY. Usage accounting preserves prior work, including cache-write splits, across resumed launches.
+
 ## v0.28.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
