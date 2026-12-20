@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.33.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.33.0`. GitHub installs use `plugin-v0.33.0`.
+
+### What changed
+
+- Codex headless children use a per-child app-server driver when available, with an exec fallback. Operators can select the transport through `SUPER_WF_CODEX_TRANSPORT`.
+- The driver observes MCP startup and tool inventories before starting a model turn, checks required tools and fork/resume parity synchronously, and rejects interactive server requests.
+- App-server notifications provide exact per-call cache telemetry for ephemeral forks and partial usage for interrupted turns. Thread and turn identifiers scope accounting to the active launch.
+- Headless adapters implement the driver contract for protocol-driven launch plans.
+
 ## v0.32.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
