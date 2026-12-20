@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.30.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.30.0`. GitHub installs use `plugin-v0.30.0`.
+
+### What changed
+
+- Headless Codex forks persist their session rollouts and can resume in place. Historical ephemeral launches retain their original recovery restrictions.
+- Codex rollout token-count events provide per-call cache telemetry through the matching completed stdout boundary, including accurate first-call and final-context usage for multi-call turns. Missing or inconsistent rollout data preserves the stdout fallback.
+- Fork-cache parity misses report warnings in usage and status while subsequent forks remain available. SQLite fold caches upgrade automatically to version 9.
+
 ## v0.29.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
