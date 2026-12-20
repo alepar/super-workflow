@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.31.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.31.0`. GitHub installs use `plugin-v0.31.0`.
+
+### What changed
+
+- Codex leaf forks default to ephemeral launches to inherit the parent's prompt-cache routing key. Fork targets and retry-forkable sessions remain persistent. Use `--headless-persist-leaf-forks` for persisted leaf rollouts and in-place recovery.
+- Fork-cache parity warnings detect misses when aggregate child cache reads establish an upper bound below the required threshold. Persistent sessions retain per-call rollout enrichment.
+- Added an opt-in live fan-out cache smoke test and offline launch-policy regression coverage.
+
 ## v0.30.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
