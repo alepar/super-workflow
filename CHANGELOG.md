@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.32.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.32.0`. GitHub installs use `plugin-v0.32.0`.
+
+### What changed
+
+- Harness adapters implement unified, compile-time-complete contracts with declared capabilities and structured launch degradation diagnostics. Custom adapters must migrate to the new registration and launch interfaces.
+- Codex launch plans translate MCP configuration and MCP-specific tool rules to native overrides, disable configured servers individually, and support skill exclusions. Environment and HTTP header values are passed through environment indirection, with sensitive MCP transport overrides redacted from journaled launch arguments.
+- Workflow authors and operators can require minimum MCP tool counts. Supported harnesses compare observed startup server and tool inventories across forks and resumes, with recovery when parity fails.
+- SQLite fold caches upgrade automatically to version 10.
+
 ## v0.31.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
