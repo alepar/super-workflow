@@ -391,10 +391,19 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				if u.firstOfferOfAttempt(claim) {
 					if prev, ok := c.resolveForkUnit(retryCand); ok && prev.matchesContext(target, c.workspace(), program, home) {
 						if (d.Model == prev.Model && d.Effort == prev.Effort) || fork.CrossModel {
-							forkOf = prev.Session
-							forkBaseline = prev.CumulativeUsage
-							started.ForkCrossModel = d.Model != prev.Model || d.Effort != prev.Effort
-							forkedSession = true
+							if c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
+								forkOf = prev.Session
+								forkBaseline = prev.CumulativeUsage
+								started.ForkCrossModel = d.Model != prev.Model || d.Effort != prev.Effort
+								forkedSession = true
+							} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
+								Unit:   u.Name,
+								Kind:   DegradedForkSessionMissing,
+								Cause:  fmt.Sprintf("retry parent %s session %s not found on disk", target, prev.Session),
+								Action: "launched fresh (FORKED=false)",
+							}); err != nil {
+								return err
+							}
 						}
 					}
 				}
@@ -402,9 +411,18 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				if up, ok := c.resolveForkUpstream(in); ok && up.matchesContext(target, c.workspace(), program, home) {
 					switch {
 					case d.Model == up.Model && d.Effort == up.Effort:
-						forkOf = up.Session
-						forkBaseline = up.CumulativeUsage
-						forkedSession = true
+						if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
+							forkOf = up.Session
+							forkBaseline = up.CumulativeUsage
+							forkedSession = true
+						} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
+							Unit:   u.Name,
+							Kind:   DegradedForkSessionMissing,
+							Cause:  fmt.Sprintf("upstream %s session %s not found on disk", target, up.Session),
+							Action: "launched fresh (FORKED=false)",
+						}); err != nil {
+							return err
+						}
 					case fork.CrossModel:
 						wantBridge := HeadlessSeedData{
 							ForkOf:    up.Session,
@@ -416,15 +434,44 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 							Home:      home,
 						}
 						if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridge.Session != "" && slices.Contains(o.Seeds, bridge.Session) {
-							forkOf = bridge.Session
-							started.Seed = bridge.Session
-							forkBaseline = bridge.CumulativeUsage
-							forkedSession = true
-						} else {
+							if c.forkSessionExists(fork, env, c.workspace(), bridge.Session) {
+								forkOf = bridge.Session
+								started.Seed = bridge.Session
+								forkBaseline = bridge.CumulativeUsage
+								forkedSession = true
+							} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
+								if err := c.emit(in, JournalDegraded, 0, DegradedData{
+									Unit:   u.Name,
+									Kind:   DegradedForkSessionMissing,
+									Cause:  fmt.Sprintf("bridge %s session %s not found on disk", target, bridge.Session),
+									Action: "fell back to direct fork of upstream session",
+								}); err != nil {
+									return err
+								}
+								forkOf = up.Session
+								forkBaseline = up.CumulativeUsage
+								started.ForkCrossModel = true
+								forkedSession = true
+							} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
+								Unit:   u.Name,
+								Kind:   DegradedForkSessionMissing,
+								Cause:  fmt.Sprintf("bridge %s session %s and upstream session %s not found on disk", target, bridge.Session, up.Session),
+								Action: "launched fresh (FORKED=false)",
+							}); err != nil {
+								return err
+							}
+						} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
 							forkOf = up.Session
 							forkBaseline = up.CumulativeUsage
 							started.ForkCrossModel = true
 							forkedSession = true
+						} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
+							Unit:   u.Name,
+							Kind:   DegradedForkSessionMissing,
+							Cause:  fmt.Sprintf("upstream %s session %s not found on disk", target, up.Session),
+							Action: "launched fresh (FORKED=false)",
+						}); err != nil {
+							return err
 						}
 					}
 				}
@@ -556,6 +603,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 		ok      bool
 		program string
 		home    string
+		env     []string
 		fork    *harness.HeadlessFork
 	}
 	var out map[string]warmKey
@@ -591,6 +639,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 			}
 			tc.program = c.resolveHeadlessProgram(target, hl, env, verified)
 			tc.home = envValue(env, hl.HeadlessHome())
+			tc.env = env
 			if fk := c.forks(target); fk != nil && c.forkSupportedForProgram(target, fk, tc.program, env, dir) {
 				tc.fork = fk
 			}
@@ -621,12 +670,13 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 			needForkCtx := retryCand != "" || effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0
 			var fork *harness.HeadlessFork
 			var program, home string
+			var env []string
 			if needForkCtx {
 				tc := resolveTarget(target, hl, parent, claim)
 				if !tc.ok {
 					continue
 				}
-				fork, program, home = tc.fork, tc.program, tc.home
+				fork, program, home, env = tc.fork, tc.program, tc.home, tc.env
 				if c.st.isForkDisabled(target, program, d.Model) {
 					fork = nil
 				}
@@ -639,7 +689,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 				case retryCand != "":
 					if u.firstOfferOfAttempt(claim) {
 						if prev, ok := c.resolveForkUnitPreview(retryCand); ok && prev.matchesContext(target, c.workspace(), program, home) {
-							if (d.Model == prev.Model && d.Effort == prev.Effort) || fork.CrossModel {
+							if ((d.Model == prev.Model && d.Effort == prev.Effort) || fork.CrossModel) && c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
 								forkOf = prev.Session
 							}
 						}
@@ -648,7 +698,9 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 					if up, ok := c.resolveForkUpstreamPreview(in); ok && up.matchesContext(target, c.workspace(), program, home) {
 						switch {
 						case d.Model == up.Model && d.Effort == up.Effort:
-							forkOf = up.Session
+							if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
+								forkOf = up.Session
+							}
 						case fork.CrossModel:
 							wantBridge := HeadlessSeedData{
 								ForkOf:    up.Session,
@@ -659,10 +711,10 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 								Program:   program,
 								Home:      home,
 							}
-							if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridge.Session != "" && slices.Contains(o.Seeds, bridge.Session) {
+							if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridge.Session != "" && slices.Contains(o.Seeds, bridge.Session) && c.forkSessionExists(fork, env, c.workspace(), bridge.Session) {
 								forkOf = bridge.Session
 								seeded = true
-							} else {
+							} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
 								forkOf = up.Session
 							}
 						}

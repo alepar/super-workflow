@@ -310,8 +310,8 @@ type Submission struct {
 	// the result file was not JSON.
 	textWrapped bool
 	// keepAttemptOpen, when set (done --stdin), keeps a validation refusal
-	// fixable under the same settlement lock without journaling or spending
-	// the attempt.
+	// fixable under the same settlement lock by emitting only
+	// JournalSubmissionRefused without spending the attempt.
 	keepAttemptOpen bool
 	// writeAllocated and rawInput, when set (done --stdin), write rawInput to
 	// the unit's allocated output file only under the settlement lock after
@@ -327,14 +327,16 @@ type Submission struct {
 // A Refused result is a validation refusal of the output, and the CLI exits 5
 // for it. From file-based done it spends the attempt (C5): the engine issues a
 // fresh attempt while retry remains, else the state takes its failure route.
-// From validate or done --stdin (AttemptOpen=true) nothing is recorded and the
-// child fixes its output.
+// From validate nothing is recorded; from done --stdin (AttemptOpen=true)
+// JournalSubmissionRefused is recorded while leaving the attempt open so the
+// child fixes its output (or fails as Refused if the attempt is later lost).
 type SubmitResult struct {
 	Class   OutcomeClass
 	Refusal []string // check refusals shown to the agent
 	Next    string   // name of the instance's next state
-	// AttemptOpen is true when a Refused result recorded nothing and left the
-	// attempt open for the child to fix and re-submit (done --stdin).
+	// AttemptOpen is true when a Refused result recorded only
+	// JournalSubmissionRefused and left the attempt open for the child to fix
+	// and re-submit (done --stdin).
 	AttemptOpen bool `json:",omitempty"`
 	// Failure is set when an accepted Failed/Fail says what happens next; the
 	// CLI renders its text and exit code from it alone.
@@ -1100,11 +1102,12 @@ const (
 
 // SubmissionRefusedData is the payload of submission_refused: a refusal of
 // the submission of Token that left the attempt open, so the same child fixes
-// its output and submits again. The engine journals it for the first done of
-// an attempt with no output file; an engine before C5 journaled it for every
-// validation refusal. Left is the re-submits left on the attempt after this
-// refusal. Fingerprint is the one the refusing branch computed, which a later
-// loss of the still-open attempt fails it with.
+// its output and submits again. The engine journals it for a fixable done
+// --stdin validation refusal and for the first done of an attempt with no
+// output file; an engine before C5 journaled it for every validation refusal.
+// Left is the re-submits left on the attempt after this refusal. Fingerprint
+// is the one the refusing branch computed, which a later loss of the
+// still-open attempt fails it with.
 type SubmissionRefusedData struct {
 	Token       string
 	Reasons     []string
@@ -1194,6 +1197,10 @@ const (
 	// recovery offer (GraphRecovery, a non-agent state, or the visit's offer and
 	// the unit's restarts already spent): an unrecovered failure.
 	DegradedExhausted DegradedKind = "exhausted"
+	// DegradedForkSessionMissing: a candidate parent or bridge session for a
+	// forked headless child was not found on disk; the child fell back to a
+	// direct upstream fork or a fresh launch (FORKED=false).
+	DegradedForkSessionMissing DegradedKind = "fork session missing"
 )
 
 // DegradedData is the payload of degraded: one recovered failure or

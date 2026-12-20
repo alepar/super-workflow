@@ -1045,6 +1045,7 @@ func TestSeedSharedLabelIntersectionAndUsageFolding(t *testing.T) {
 			return HarnessCheckedData{Available: true}
 		},
 	}).(*Engine)
+	e.skipForkSessionVerify = true
 
 	run, err := e.Run(def, nil, nil)
 	if err != nil {
@@ -1112,6 +1113,7 @@ func TestSeedSharedLabelIntersectionAndUsageFolding(t *testing.T) {
 			return HarnessCheckedData{Available: true}
 		},
 	}).(*Engine)
+	e2.skipForkSessionVerify = true
 	timeoutProc.setAsyncStop(t, func(_ int, out string) {
 		_ = os.MkdirAll(filepath.Dir(out), 0o755)
 		_ = os.WriteFile(out, []byte(`{"type":"result","subtype":"error_during_execution","is_error":true,"usage":{"input_tokens":30,"cache_creation_input_tokens":70,"output_tokens":15}}`+"\n"), 0o600)
@@ -5431,7 +5433,7 @@ func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	mkEngine := func() *Engine {
-		return NewEngine(FileJournal(stateDir), reg, EngineOptions{
+		eng := NewEngine(FileJournal(stateDir), reg, EngineOptions{
 			Defs:            []*Def{d},
 			RunID:           "sq-v4",
 			StateRoot:       stateDir,
@@ -5444,6 +5446,8 @@ func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
 			},
 			RunDir: func(r RunID) string { return filepath.Join(stateDir, "runs", string(r)) },
 		}).(*Engine)
+		eng.skipForkSessionVerify = true
+		return eng
 	}
 	e := mkEngine()
 	run, err := e.Run(d, nil, nil)
@@ -5985,7 +5989,7 @@ func TestUsageSQLitePartialAndUnavailableColumnsAndV5SelfHealUpgrade(t *testing.
 	if err := dbCheck.QueryRow(`SELECT cache_schema_version FROM store_meta WHERE id = 1`).Scan(&gotCacheVer); err != nil {
 		t.Fatal(err)
 	}
-	if gotCacheVer != sqliteCacheVersion || sqliteCacheVersion != 6 {
-		t.Fatalf("cache_schema_version = %d, want %d (6)", gotCacheVer, sqliteCacheVersion)
+	if gotCacheVer != sqliteCacheVersion || sqliteCacheVersion != 7 {
+		t.Fatalf("cache_schema_version = %d, want %d (7)", gotCacheVer, sqliteCacheVersion)
 	}
 }

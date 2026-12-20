@@ -199,6 +199,7 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 		Defs: []*Def{d}, RunID: "r1", Clock: func() time.Time { return now }, StateRoot: root, RunDir: runDir,
 		Harness: "codex", Headless: cfg, HeadlessProcess: proc,
 	}).(*Engine)
+	e.skipForkSessionVerify = true
 	id, err := e.Run(d, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -460,6 +461,7 @@ func TestSeedSharedWrapperNoiseAndFailureDetail(t *testing.T) {
 			Headless:        &HeadlessConfig{Bins: map[string]string{childHarness: binPath}},
 			HeadlessProcess: proc,
 		}).(*Engine)
+		e.skipForkSessionVerify = true
 		id, err := e.Run(d, nil, nil)
 		if err != nil {
 			t.Fatal(err)

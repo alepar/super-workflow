@@ -160,6 +160,11 @@ type HeadlessFork struct {
 	// reported CostUSD (when HeadlessReading.CumulativeCost is true)
 	// includes cost accumulated by its parent lineage.
 	CumulativeForkCost bool
+	// SessionExists, when non-nil, reports whether sessionID exists on disk in
+	// the CLI's session store for the child environment env and workspace.
+	// Checked before launching a forked child or cross-model bridge so a missing
+	// parent session falls back to a fresh launch (FORKED=false).
+	SessionExists func(env Env, workspace, sessionID string) bool
 }
 
 // Headless is an adapter whose CLI can run one unit as a separate headless
@@ -260,6 +265,7 @@ var headlessProfiles = map[string]HeadlessProfile{
 			WritableFork:         true,
 			CumulativeForkTokens: false,
 			CumulativeForkCost:   true,
+			SessionExists:        claudeSessionExists,
 		},
 		NoReadOnlyHeredoc: true,
 	},
@@ -279,6 +285,7 @@ var headlessProfiles = map[string]HeadlessProfile{
 			WritableFork:         true,
 			CumulativeForkTokens: true,
 			CumulativeForkCost:   false,
+			SessionExists:        codexSessionExists,
 		},
 	},
 }

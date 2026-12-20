@@ -163,3 +163,24 @@ var (
 	SeedWait       = &seedWait
 	SeedAfterStart = &seedAfterStart
 )
+
+// SkipForkSessionVerify makes e skip on-disk parent session verification
+// for in-memory HeadlessProcess test doubles that do not populate CLI
+// session directories on disk, for tests.
+func SkipForkSessionVerify(e Executor) { e.(*Engine).skipForkSessionVerify = true }
+
+// PreviewWarmForkIDs returns the warmFork session IDs resolved by
+// previewWarmKeys by claim, for tests.
+func PreviewWarmForkIDs(e *Engine, run RunID, claims []string, co Coordinator, environ []string, o SpawnOptions) map[string]string {
+	keys := e.previewWarmKeys(run, claims, co, environ, o)
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(keys))
+	for claim, k := range keys {
+		if k.Kind == warmFork {
+			out[claim] = k.ID
+		}
+	}
+	return out
+}

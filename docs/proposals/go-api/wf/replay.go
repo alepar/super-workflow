@@ -276,12 +276,14 @@ func (r ReplayReport) String() string {
 
 type replayAction struct {
 	promptHash, promptShapeHash string
-	kind                        string // "submit", "validate", "fail", "lost", "missing"
+	kind                        string // "submit", "validate", "fail", "lost", "missing", "lost-refusal"
 	issue                       int    // the unit's issue (attempt) the action was recorded on
 	output                      json.RawMessage
 	artifacts                   map[string]ArtifactRef
 	class                       FailureClass
 	reason                      string
+	reasons                     []string
+	fingerprint                 string
 }
 
 type replayStep struct{ to, label string }
@@ -396,10 +398,14 @@ func (r *replay) index() {
 				continue
 			}
 			if d.Submitted {
-				// The engine's refusal of a done. One with no output file has
-				// no submitted record to replay, and spent the attempt.
+				// The engine's refusal of a done. One with no output file or an
+				// unfixed open done --stdin refusal that was later lost has no
+				// submitted record to replay, and spent the attempt.
 				if d.Fingerprint == missingOutputFP {
 					r.actions[key] = append(r.actions[key], replayAction{kind: "missing", issue: issues[key], reason: strings.Join(d.Reasons, "; ")})
+					running[rec.Instance] = false
+				} else {
+					r.actions[key] = append(r.actions[key], replayAction{kind: "lost-refusal", issue: issues[key], reasons: d.Reasons, fingerprint: d.Fingerprint})
 					running[rec.Instance] = false
 				}
 				continue
@@ -949,6 +955,17 @@ func (r *replay) act(in Instruction, a replayAction) (bool, error) {
 			}
 			err = nil
 		}
+	case "lost-refusal":
+		err = r.engine.withRun(r.run, func(c *cycle) error {
+			inst, _, err := c.claimedUnit("done", in.Name)
+			if err != nil {
+				return err
+			}
+			if err := c.failSubmitted(inst, inst.node(), a.reasons, a.fingerprint); err != nil {
+				return err
+			}
+			return c.drive()
+		})
 	case "fail":
 		_, err = r.engine.FailedAs(r.run, in.Name, a.reason, a.class)
 	case "lost":

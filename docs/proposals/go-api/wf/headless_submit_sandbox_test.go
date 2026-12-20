@@ -369,6 +369,7 @@ func TestReadOnlyClaudeHeadlessForkedAndFileSubmission(t *testing.T) {
 				},
 				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 			}).(*wf.Engine)
+			wf.SkipForkSessionVerify(e)
 
 			run, err := e.Run(dClaude, nil, nil)
 			if err != nil {

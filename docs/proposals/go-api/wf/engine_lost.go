@@ -52,7 +52,7 @@ func (c *cycle) loseUnit(in *instance, cause string, noted bool) error {
 	if in.Refusals > 0 {
 		// The child was refused and never fixed its output: its attempt fails
 		// as the refusal it left open, spending a retry, not lost for free.
-		return c.failSubmitted(in, in.node(), in.LastRefusal, in.RefusalFP)
+		return c.failSubmitted(in, in.node(), in.OpenRefusal, in.RefusalFP)
 	}
 	name, state := u.Name, u.State.String()
 	count := in.Lost[state] + 1

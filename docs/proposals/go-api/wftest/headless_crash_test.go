@@ -178,15 +178,18 @@ func seedRun(t *testing.T, crash bool) *drv {
 func init() {
 	crashPoints[wf.JournalHeadlessSeeded] = scenario(wf.JournalHeadlessSeeded, seedRun, func(h *drv) {
 		e := func() *wf.Engine { return h.e.(*wf.Engine) }
-		bin := h.t.TempDir()
+		bin, claudeDir := h.t.TempDir(), h.t.TempDir()
 		h.must(os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\n"), 0o755))
-		env := []string{"PATH=" + bin}
+		env := []string{"PATH=" + bin, "CLAUDE_CONFIG_DIR=" + claudeDir}
 		// Complete scout first so its session is recorded for ForkFrom bridge seeding.
 		scoutWave, err := e().HandOutAs(h.id, 1, crCodex)
 		h.must(err)
 		scoutUnit := agentUnits(scoutWave)[0]
-		_, err = e().SpawnWith(h.id, claimOf(h.t, scoutUnit), crCodex, env, wf.SpawnOptions{SingleShot: true})
+		scoutSpawn, err := e().SpawnWith(h.id, claimOf(h.t, scoutUnit), crCodex, env, wf.SpawnOptions{SingleShot: true})
 		h.must(err)
+		projDir := filepath.Join(claudeDir, "projects", "-ws")
+		h.must(os.MkdirAll(projDir, 0o755))
+		h.must(os.WriteFile(filepath.Join(projDir, scoutSpawn.Session+".jsonl"), []byte(`{"type":"user"}`+"\n"), 0o600))
 		_, err = e().Done(h.id, scoutUnit.Name, wf.Submission{Output: []byte(`{"OK":true}`)})
 		h.must(err)
 

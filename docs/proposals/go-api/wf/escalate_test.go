@@ -877,6 +877,7 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
 
 		run, err := e.Run(d, nil, nil)
 		if err != nil {
@@ -1011,6 +1012,7 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
 		run, err := e.Run(d, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -1108,6 +1110,7 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 				},
 				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 			}).(*wf.Engine)
+			wf.SkipForkSessionVerify(e)
 			run, err := e.Run(d, nil, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -1194,6 +1197,7 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
 		run, err := e.Run(d, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -1274,6 +1278,7 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
 		run, err := e.Run(d, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -1334,7 +1339,7 @@ func TestEscalationOptOutsSQLiteFoldcheckAndReplay(t *testing.T) {
 			_ = os.WriteFile(out, []byte(codexTurnStream(fmt.Sprintf("t-opt-%d", idx), 200, 0, 20)), 0o600)
 		}
 		mkEng := func() *wf.Engine {
-			return wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			eng := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
 				Defs:              []*wf.Def{d},
 				RunID:             "r-opt",
 				StateRoot:         state,
@@ -1348,6 +1353,8 @@ func TestEscalationOptOutsSQLiteFoldcheckAndReplay(t *testing.T) {
 				},
 				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 			}).(*wf.Engine)
+			wf.SkipForkSessionVerify(eng)
+			return eng
 		}
 		e1 := mkEng()
 		run, err := e1.Run(d, nil, nil)
@@ -1491,6 +1498,7 @@ func TestEscalationRetryForkParityAndDisableInteraction(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
 		run, err := e.Run(d, nil, nil)
 		if err != nil {
 			t.Fatal(err)

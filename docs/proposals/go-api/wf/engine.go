@@ -212,6 +212,9 @@ type Engine struct {
 	// journal (recordedEventModels): the models of the recorded issue,
 	// fetch or hand-out a replayed one stands for.
 	replayModels *recordedModels
+	// skipForkSessionVerify is set only by tests (SkipForkSessionVerify) for
+	// in-memory HeadlessProcess doubles that write no CLI session files.
+	skipForkSessionVerify bool
 
 	j    Journal
 	reg  *Adapters

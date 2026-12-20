@@ -481,7 +481,8 @@ func (c *cycle) artifactsBlock(in *instance, n *node) (string, error) {
 // submit takes a submission for the open attempt: journal submitted, then
 // decide it. When s.keepAttemptOpen is true (done --stdin), validation runs
 // under the same lock before journaling JournalSubmitted so a Refused outcome
-// leaves the attempt open with zero journal writes and no double validation.
+// emits only JournalSubmissionRefused (no JournalSubmitted, JournalObserved,
+// or JournalDegraded), leaving the attempt open with no double validation.
 func (o agentOps[S, O]) submit(c *cycle, in *instance, n *node, s Submission) (SubmitResult, error) {
 	arts := map[string]ArtifactRef{}
 	for name, p := range s.Artifacts {
@@ -598,6 +599,14 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 	refuse := func(reasons []string, fp string) (SubmitResult, error) {
 		if !committed {
 			restoreObs()
+			if err := c.emit(in, JournalSubmissionRefused, Refused, SubmissionRefusedData{
+				Token:       s.Token,
+				Reasons:     reasons,
+				Left:        1,
+				Fingerprint: fp,
+			}); err != nil {
+				return SubmitResult{}, err
+			}
 			return SubmitResult{Class: Refused, Refusal: reasons, AttemptOpen: true}, nil
 		}
 		return c.refuse(in, n, reasons, fp)

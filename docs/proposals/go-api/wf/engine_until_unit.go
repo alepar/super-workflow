@@ -152,7 +152,7 @@ func (c *cycle) untilUnitStatus() UntilUnitStatus {
 	result := UntilUnitStatus{Bound: true, Target: b.Target, Unit: b.Unit, Attempt: b.Attempt, Visit: b.Visit}
 	for _, rec := range c.queryInstanceKinds(b.Target.Instance,
 		JournalAccepted, JournalCompletedByObservation, JournalGateAnswered, JournalAutoAnswered,
-		JournalRefused, JournalSubmissionRefused, JournalRouteOffCandidates, JournalPromptOffCandidates,
+		JournalRefused, JournalRouteOffCandidates, JournalPromptOffCandidates,
 		JournalBudgetStopped, JournalAttemptLost, JournalWithdrawn, JournalBackoffScheduled,
 		JournalRecoveryOffered, JournalLeaseExpired, JournalHeartbeat,
 	) {
@@ -162,7 +162,7 @@ func (c *cycle) untilUnitStatus() UntilUnitStatus {
 		switch rec.Kind {
 		case JournalAccepted, JournalCompletedByObservation, JournalGateAnswered, JournalAutoAnswered:
 			result.Settled, result.Class = true, Accepted
-		case JournalRefused, JournalSubmissionRefused, JournalRouteOffCandidates, JournalPromptOffCandidates, JournalBudgetStopped, JournalAttemptLost, JournalWithdrawn, JournalBackoffScheduled, JournalRecoveryOffered, JournalLeaseExpired:
+		case JournalRefused, JournalRouteOffCandidates, JournalPromptOffCandidates, JournalBudgetStopped, JournalAttemptLost, JournalWithdrawn, JournalBackoffScheduled, JournalRecoveryOffered, JournalLeaseExpired:
 			result.Settled, result.Class = true, rec.Class
 			if result.Class == 0 {
 				result.Class = Blocked

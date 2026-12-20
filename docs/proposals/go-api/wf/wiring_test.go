@@ -1049,6 +1049,7 @@ func TestStatusSchemaRoundTrips(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(fkState, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(fkEng)
 		fkRun, err := fkEng.Run(fkDef, nil, nil)
 		if err != nil {
 			t.Fatal(err)

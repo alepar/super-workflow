@@ -2,6 +2,7 @@ package harness_test
 
 import (
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -730,4 +731,99 @@ func TestHeadlessProfileNoReadOnlyHeredoc(t *testing.T) {
 			t.Errorf("HeadlessProfileFor(%q).NoReadOnlyHeredoc = %v, want %v", tc.name, got, tc.want)
 		}
 	}
+}
+
+func TestHeadlessForkSessionExists(t *testing.T) {
+	claudeFork := harness.HeadlessProfileFor("claude").Fork
+	if claudeFork == nil || claudeFork.SessionExists == nil {
+		t.Fatal("claude Fork.SessionExists is nil")
+	}
+	codexFork := harness.HeadlessProfileFor("codex").Fork
+	if codexFork == nil || codexFork.SessionExists == nil {
+		t.Fatal("codex Fork.SessionExists is nil")
+	}
+
+	envOf := func(kv map[string]string) harness.Env {
+		return func(k string) string { return kv[k] }
+	}
+
+	t.Run("claude", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		homeDir := t.TempDir()
+		projCfg := filepath.Join(cfgDir, "projects", "-tmp-ws")
+		projHome := filepath.Join(homeDir, ".claude", "projects", "-tmp-ws")
+		if err := os.MkdirAll(projCfg, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(projHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(projCfg, "sess-cfg.jsonl"), []byte(`{"type":"user"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(projHome, "sess-home.jsonl"), []byte(`{"type":"user"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(projCfg, "sess-empty.jsonl"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(projCfg, "sess-dir.jsonl"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		envCfg := envOf(map[string]string{"CLAUDE_CONFIG_DIR": cfgDir, "HOME": homeDir})
+		envHome := envOf(map[string]string{"HOME": homeDir})
+
+		if !claudeFork.SessionExists(envCfg, "/tmp/ws", "sess-cfg") {
+			t.Error("expected true for non-empty session under CLAUDE_CONFIG_DIR")
+		}
+		if !claudeFork.SessionExists(envHome, "/tmp/ws", "sess-home") {
+			t.Error("expected true for non-empty session under HOME/.claude when CLAUDE_CONFIG_DIR unset")
+		}
+		for _, bad := range []string{"missing", "sess-empty", "sess-dir", "", ".", "..", "../sess-cfg", "a/b", `a\b`, "*", "sess-*", "sess-cf?", "[s]ess-cfg"} {
+			if claudeFork.SessionExists(envCfg, "/tmp/ws", bad) {
+				t.Errorf("SessionExists(%q) = true, want false", bad)
+			}
+		}
+	})
+
+	t.Run("codex", func(t *testing.T) {
+		codexDir := t.TempDir()
+		homeDir := t.TempDir()
+		dayCodex := filepath.Join(codexDir, "sessions", "2026", "12", "19")
+		dayHome := filepath.Join(homeDir, ".codex", "sessions", "2026", "12", "19")
+		if err := os.MkdirAll(dayCodex, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dayHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dayCodex, "rollout-2026-12-19T10-00-00-thread-cfg.jsonl"), []byte(`{"type":"session_meta"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dayHome, "rollout-2026-12-19T10-00-00-thread-home.jsonl"), []byte(`{"type":"session_meta"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dayCodex, "rollout-2026-12-19T10-00-00-thread-empty.jsonl"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dayCodex, "rollout-2026-12-19T10-00-00-thread-dir.jsonl"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		envCfg := envOf(map[string]string{"CODEX_HOME": codexDir, "HOME": homeDir})
+		envHome := envOf(map[string]string{"HOME": homeDir})
+
+		if !codexFork.SessionExists(envCfg, "/tmp/ws", "thread-cfg") {
+			t.Error("expected true for non-empty rollout under CODEX_HOME")
+		}
+		if !codexFork.SessionExists(envHome, "/tmp/ws", "thread-home") {
+			t.Error("expected true for non-empty rollout under HOME/.codex when CODEX_HOME unset")
+		}
+		for _, bad := range []string{"missing", "thread-empty", "thread-dir", "", ".", "..", "../thread-cfg", "a/b", `a\b`, "*", "thread-*", "thread-cf?", "[t]hread-cfg"} {
+			if codexFork.SessionExists(envCfg, "/tmp/ws", bad) {
+				t.Errorf("SessionExists(%q) = true, want false", bad)
+			}
+		}
+	})
 }

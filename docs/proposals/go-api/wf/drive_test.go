@@ -508,6 +508,7 @@ func TestDriveWaveWarmUpHoldOnFirstResponseEvent(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(stateDir, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(eng)
 		run, err := eng.Run(def, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -587,6 +588,7 @@ func TestDriveWaveWarmUpHoldOnFirstResponseEvent(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(stateDir, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(eng)
 		run, err := eng.Run(def, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -642,6 +644,7 @@ func TestDriveWaveWarmUpHoldOnFirstResponseEvent(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(stateDir, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(eng)
 		run, err := eng.Run(def, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -714,6 +717,7 @@ func TestDriveWaveWarmUpHoldOnFirstResponseEvent(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(stateDir, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(eng)
 		run, err := eng.Run(def, nil, nil)
 		if err != nil {
 			t.Fatal(err)

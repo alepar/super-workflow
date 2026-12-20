@@ -236,7 +236,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				if d.Model == up.Model && d.Effort == up.Effort {
 					continue // same model/effort: SpawnWith forks upstream directly
 				}
-				if fork.CrossModel && fork.BridgePrompt != nil && fork.BridgeOK != nil {
+				if fork.CrossModel && fork.BridgePrompt != nil && fork.BridgeOK != nil && c.forkSessionExists(fork, env, c.workspace(), up.Session) {
 					data := HeadlessSeedData{
 						ForkOf:       up.Session,
 						ForkBaseline: up.CumulativeUsage,

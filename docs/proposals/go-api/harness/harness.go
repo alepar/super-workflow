@@ -1317,6 +1317,36 @@ func (codex) CoordinatorTranscript(root, session string) string {
 	return newest(all)
 }
 
+// validSessionID rejects empty strings, path separators, dot segments, and
+// glob metacharacters before passing a session ID to filepath.Glob.
+func validSessionID(id string) bool {
+	return id != "" && id != "." && id != ".." && !strings.ContainsAny(id, `/\*?[]`)
+}
+
+func nonEmptyFile(path string) bool {
+	if path == "" {
+		return false
+	}
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir() && fi.Size() > 0
+}
+
+func claudeSessionExists(env Env, _ string, sessionID string) bool {
+	if !validSessionID(sessionID) {
+		return false
+	}
+	root := home(env, "CLAUDE_CONFIG_DIR", ".claude")
+	return nonEmptyFile((claude{}).CoordinatorTranscript(root, sessionID))
+}
+
+func codexSessionExists(env Env, _ string, sessionID string) bool {
+	if !validSessionID(sessionID) {
+		return false
+	}
+	root := home(env, "CODEX_HOME", ".codex")
+	return nonEmptyFile((codex{}).CoordinatorTranscript(root, sessionID))
+}
+
 // namesIn reports whether s, a command run in directory dir, names one of
 // paths: namesAny, or a path relative to dir that resolves to one (cat
 // prompt.md run from the body's directory, sed -n 1,200p prompt/<h>/prompt.md

@@ -518,6 +518,7 @@ FULL-STANDALONE-CONTEXT for {{item}}.
 		},
 		RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 	}).(*wf.Engine)
+	wf.SkipForkSessionVerify(e)
 
 	run, err := e.Run(def, nil, nil)
 	if err != nil {
@@ -722,6 +723,7 @@ func TestForkFromCrossModelBridgeDirectBelowMinAndRetryFallback(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
 		run, err := e.Run(def, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -891,6 +893,7 @@ func TestForkFromDrainsRunningUpstreamOutsideLock(t *testing.T) {
 		},
 		RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 	}).(*wf.Engine)
+	wf.SkipForkSessionVerify(e)
 	run, err := e.Run(d, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -975,6 +978,7 @@ func TestForkFromGracefulFallbacks(t *testing.T) {
 				},
 				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 			}).(*wf.Engine)
+			wf.SkipForkSessionVerify(e)
 			run, _ := e.Run(d, nil, nil)
 			co := wf.Coordinator{Harness: "pi", Session: "c1"}
 			env := []string{"PATH=" + bin}
@@ -1022,6 +1026,7 @@ func TestForkFromGracefulFallbacks(t *testing.T) {
 				},
 				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 			}).(*wf.Engine)
+			wf.SkipForkSessionVerify(e)
 			run, _ := e.Run(d, nil, nil)
 			co := wf.Coordinator{Harness: "claude", Session: "c1"}
 			env1 := []string{"PATH=" + bin, "CODEX_HOME=/home/a"}
@@ -1088,6 +1093,7 @@ func TestForkFromGracefulFallbacks(t *testing.T) {
 				},
 				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 			}).(*wf.Engine)
+			wf.SkipForkSessionVerify(e)
 			run, _ := e.Run(d, nil, nil)
 			co := wf.Coordinator{Harness: "codex", Session: "c1"}
 			env := []string{"PATH=" + bin}
@@ -1180,7 +1186,7 @@ func TestForkFromCumulativeUsageSubtractionBudgetAndSQLiteCache(t *testing.T) {
 
 		j := wf.FileJournal(state)
 		mkEngine := func(jr wf.Journal) *wf.Engine {
-			return wf.NewEngine(jr, wf.NewAdapters(), wf.EngineOptions{
+			eng := wf.NewEngine(jr, wf.NewAdapters(), wf.EngineOptions{
 				Defs:            []*wf.Def{d},
 				RunID:           "r-u-cx",
 				StateRoot:       state,
@@ -1193,6 +1199,8 @@ func TestForkFromCumulativeUsageSubtractionBudgetAndSQLiteCache(t *testing.T) {
 				},
 				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 			}).(*wf.Engine)
+			wf.SkipForkSessionVerify(eng)
+			return eng
 		}
 		e := mkEngine(j)
 		// RunBudget.Tokens = 2000: true agent unit deltas = 1100 + 280 + 280 + 0 = 1660 (<= 2000).
@@ -1289,6 +1297,7 @@ func TestForkFromCumulativeUsageSubtractionBudgetAndSQLiteCache(t *testing.T) {
 				},
 				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 			}).(*wf.Engine)
+			wf.SkipForkSessionVerify(e)
 			run, _ := e.Run(d, nil, nil)
 			co := wf.Coordinator{Harness: "codex", Session: "c1"}
 			env := []string{"PATH=" + bin}
@@ -1389,6 +1398,7 @@ func TestForkFromInterruptedSpawnPreservesBaselineOnRecovery(t *testing.T) {
 		},
 		RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 	}).(*wf.Engine)
+	wf.SkipForkSessionVerify(e)
 
 	run, err := e.Run(d, nil, nil)
 	if err != nil {
@@ -1492,6 +1502,7 @@ func TestOlderCodexWithoutForkSubcommandFallsBackToFreshExec(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
 		run, err := e.Run(d, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -1558,6 +1569,7 @@ func TestOlderCodexWithoutForkSubcommandFallsBackToFreshExec(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
 		run, err := e.Run(d, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -1667,6 +1679,7 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
 		run, err := e.Run(d, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -1780,6 +1793,7 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
 		run, err := e.Run(d, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -1927,6 +1941,7 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
 		run, err := e.Run(d, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -2037,6 +2052,7 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 			},
 			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
 		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
 		run, err := e.Run(d, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -2106,4 +2122,619 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestForkFromSessionExistsVerification(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+
+	writeClaudeSession := func(t *testing.T, claudeDir, sessionID string) {
+		t.Helper()
+		dir := filepath.Join(claudeDir, "projects", "-ws")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, sessionID+".jsonl"), []byte(`{"type":"user"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCodexRollout := func(t *testing.T, codexDir, sessionID string) {
+		t.Helper()
+		dir := filepath.Join(codexDir, "sessions", "2026", "12", "19")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "rollout-2026-12-19T10-00-00-"+sessionID+".jsonl"), []byte(`{"type":"session_meta"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	countForkMissingDegraded := func(t *testing.T, state string, run wf.RunID) []wf.DegradedData {
+		t.Helper()
+		recs, err := wf.ReadJournal(state, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []wf.DegradedData
+		for _, r := range recs {
+			if r.Kind != wf.JournalDegraded {
+				continue
+			}
+			var dg wf.DegradedData
+			if err := json.Unmarshal(r.Data, &dg); err == nil && dg.Kind == wf.DegradedForkSessionMissing {
+				out = append(out, dg)
+			}
+		}
+		return out
+	}
+
+	buildPairDef := func(t *testing.T, name, childHarness string, scoutTier, revTier wf.Tier) *wf.Def {
+		t.Helper()
+		assets := t.TempDir()
+		const tmpl = `{{#if FORKED}}FORKED-DELTA-CONTEXT{{else}}FULL-STANDALONE-CONTEXT{{/if}}` + "\n"
+		if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte(tmpl), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(assets, "scout.tmpl.md"), []byte("Scout.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		d := wf.New(name)
+		scout := wf.NewAgent[ffScout, ffOut](d)
+		rev := wf.NewAgent[ffReview, ffOut](d)
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+		scout.Spec(wf.PromptTemplate("{assets}/scout.tmpl.md"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Dispatch(wf.ModelTier(scoutTier), wf.OnFamily(wf.FamilyNamed(childHarness)))
+		scout.Then(scout.To(rev, "next"))
+		rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+		rev.Dispatch(wf.ModelTier(revTier), wf.OnFamily(wf.FamilyNamed(childHarness)), wf.ForkFrom(scout))
+		rev.Then(rev.To(done, "ok"))
+		d.Assets(assets)
+		return d
+	}
+
+	t.Run("claude_missing_and_present_parent_session_and_warm_keys", func(t *testing.T) {
+		for _, present := range []bool{false, true} {
+			name := "missing"
+			if present {
+				name = "present"
+			}
+			t.Run(name, func(t *testing.T) {
+				d := buildPairDef(t, "ff-sess-cl-"+name, "claude", wf.TierTop, wf.TierTop)
+				state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+				claudeDir, homeDir := t.TempDir(), t.TempDir()
+				proc := newFFProc()
+				proc.onStart = func(_, _ int, _ []string, out string) {
+					_ = os.WriteFile(out, []byte(drTurnEnded), 0o600)
+				}
+				e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+					Defs:            []*wf.Def{d},
+					RunID:           wf.RunID("r-cl-" + name),
+					StateRoot:       state,
+					Workspace:       ws,
+					Harness:         "codex",
+					HeadlessProcess: proc,
+					HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+						return wf.HarnessCheckedData{Available: true}
+					},
+					RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+				}).(*wf.Engine)
+				run, err := e.Run(d, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				co := wf.Coordinator{Harness: "codex", Session: "c-cl"}
+				environ := []string{"PATH=" + bin, "CLAUDE_CONFIG_DIR=" + claudeDir, "HOME=" + homeDir}
+				ins1, err := e.HandOutAs(run, 1, co)
+				if err != nil || len(ins1) != 1 {
+					t.Fatalf("HandOut scout = %+v, %v", ins1, err)
+				}
+				srScout, err := e.SpawnWith(run, ins1[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if present {
+					writeClaudeSession(t, claudeDir, srScout.Session)
+				}
+				if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+					t.Fatal(err)
+				}
+				ins2, err := e.HandOutAs(run, 1, co)
+				if err != nil || len(ins2) != 1 {
+					t.Fatalf("HandOut rev = %+v, %v", ins2, err)
+				}
+				warmIDs := wf.PreviewWarmForkIDs(e, run, []string{ins2[0].Claim}, co, environ, wf.SpawnOptions{SingleShot: true})
+				srRev, err := e.SpawnWith(run, ins2[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				dgs := countForkMissingDegraded(t, state, run)
+				if !present {
+					if len(warmIDs) != 0 {
+						t.Fatalf("PreviewWarmForkIDs = %+v, want empty when parent session missing", warmIDs)
+					}
+					if srRev.ForkOf != "" {
+						t.Fatalf("srRev.ForkOf = %q, want empty", srRev.ForkOf)
+					}
+					if slices.Contains(proc.argvs[1], "--resume") || slices.Contains(proc.argvs[1], "--fork-session") {
+						t.Fatalf("missing parent session must omit --resume/--fork-session: %q", proc.argvs[1])
+					}
+					if !strings.Contains(proc.stdins[1], "FULL-STANDALONE-CONTEXT") || strings.Contains(proc.stdins[1], "FORKED-DELTA-CONTEXT") {
+						t.Fatalf("missing parent session must render FORKED=false:\n%s", proc.stdins[1])
+					}
+					if len(dgs) != 1 || dgs[0].Action != "launched fresh (FORKED=false)" || !strings.Contains(dgs[0].Cause, srScout.Session) {
+						t.Fatalf("DegradedForkSessionMissing = %+v, want 1 record naming %s", dgs, srScout.Session)
+					}
+				} else {
+					if warmIDs[ins2[0].Claim] != srScout.Session {
+						t.Fatalf("PreviewWarmForkIDs = %+v, want %s", warmIDs, srScout.Session)
+					}
+					if srRev.ForkOf != srScout.Session {
+						t.Fatalf("srRev.ForkOf = %q, want %q", srRev.ForkOf, srScout.Session)
+					}
+					if argAfter(proc.argvs[1], "--resume") != srScout.Session || !slices.Contains(proc.argvs[1], "--fork-session") {
+						t.Fatalf("present parent session argv = %q, want --resume %s --fork-session", proc.argvs[1], srScout.Session)
+					}
+					if !strings.Contains(proc.stdins[1], "FORKED-DELTA-CONTEXT") || strings.Contains(proc.stdins[1], "FULL-STANDALONE-CONTEXT") {
+						t.Fatalf("present parent session must render FORKED=true:\n%s", proc.stdins[1])
+					}
+					if len(dgs) != 0 {
+						t.Fatalf("unexpected DegradedForkSessionMissing = %+v", dgs)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("codex_missing_parent_rollout_skips_bridge_and_falls_back_fresh", func(t *testing.T) {
+		assets := t.TempDir()
+		const childTmpl = `{{#if FORKED}}FORKED-DELTA-CONTEXT{{else}}FULL-STANDALONE-CONTEXT{{/if}}` + "\n"
+		if err := os.WriteFile(filepath.Join(assets, "child.tmpl.md"), []byte(childTmpl), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(assets, "scout.tmpl.md"), []byte("Scout.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cd := wf.New("cx-miss-item")
+		rev := wf.NewAgent[ffReview, ffOut](cd)
+		cok := wf.NewTerminal[ffDone](cd, wf.Success)
+		cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
+		cd.OnFailure(wf.Blocked, cstop)
+		cd.OnFailure(wf.Unavailable, cstop)
+		rev.Spec(wf.PromptTemplate("{assets}/child.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
+		rev.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed("codex")))
+		rev.Then(rev.To(cok, "ok"))
+		wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
+		wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
+		cd.Assets(assets)
+
+		def := wf.New("ff-cx-missing")
+		scout := wf.NewAgent[ffScout, ffOut](def)
+		fan := wf.NewMap[ffMap](def, wf.FromValues("a", "b", "c"), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
+		done := wf.NewTerminal[ffDone](def, wf.Success)
+		stop := wf.NewTerminal[ffStop](def, wf.Stopped)
+		def.OnFailure(wf.Blocked, stop)
+		def.OnFailure(wf.Unavailable, stop)
+		scout.Spec(wf.PromptTemplate("{assets}/scout.tmpl.md"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+		scout.Then(scout.To(fan, "fan"))
+		fan.Dispatch(wf.ForkFrom(scout))
+		fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
+		def.Assets(assets)
+
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		codexDir, homeDir := t.TempDir(), t.TempDir()
+		proc := newFFProc()
+		proc.onStart = func(idx, _ int, _ []string, out string) {
+			tid := "cx-scout-missing"
+			if idx > 1 {
+				tid = "cx-child-" + jsonNumber(int64(idx))
+			}
+			_ = os.WriteFile(out, []byte(codexTurnStream(tid, 200, 0, 20)), 0o600)
+		}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{def},
+			RunID:           "r-cx-miss",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         "claude",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(def, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drv := &wf.RunDriver{
+			Run:         run,
+			Coordinator: wf.Coordinator{Harness: "claude", Session: "c-cx"},
+			Environ:     []string{"PATH=" + bin, "CODEX_HOME=" + codexDir, "HOME=" + homeDir},
+			SingleShot:  true,
+			ForkMin:     3,
+			Out:         &bytes.Buffer{},
+		}
+		if _, err := drv.Step(e); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		// Do NOT write rollout for cx-scout-missing -> SeedShared skips bridge (starts == 1 + 3 = 4, not 5),
+		// and all 3 children launch fresh without fork/--ephemeral and with FORKED=false.
+		if _, err := drv.Step(e); err != nil {
+			t.Fatal(err)
+		}
+		if proc.starts != 4 {
+			t.Fatalf("starts = %d, want 4 (1 scout + 3 fresh children, 0 bridge)", proc.starts)
+		}
+		for i := 1; i < 4; i++ {
+			if slices.Contains(proc.argvs[i], "fork") || slices.Contains(proc.argvs[i], "--ephemeral") {
+				t.Fatalf("child %d argv must not fork or pass --ephemeral: %q", i, proc.argvs[i])
+			}
+			if !strings.Contains(proc.stdins[i], "FULL-STANDALONE-CONTEXT") || strings.Contains(proc.stdins[i], "FORKED-DELTA-CONTEXT") {
+				t.Fatalf("child %d stdin must render FORKED=false:\n%s", i, proc.stdins[i])
+			}
+		}
+		dgs := countForkMissingDegraded(t, state, run)
+		if len(dgs) != 3 {
+			t.Fatalf("DegradedForkSessionMissing count = %d, want 3: %+v", len(dgs), dgs)
+		}
+	})
+
+	t.Run("cross_model_missing_bridge_falls_back_to_existing_upstream", func(t *testing.T) {
+		assets := t.TempDir()
+		const childTmpl = `{{#if FORKED}}FORKED-DELTA-CONTEXT{{else}}FULL-STANDALONE-CONTEXT{{/if}}` + "\n"
+		if err := os.WriteFile(filepath.Join(assets, "child.tmpl.md"), []byte(childTmpl), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(assets, "scout.tmpl.md"), []byte("Scout.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cd := wf.New("cx-br-item")
+		rev := wf.NewAgent[ffReview, ffOut](cd)
+		cok := wf.NewTerminal[ffDone](cd, wf.Success)
+		cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
+		cd.OnFailure(wf.Blocked, cstop)
+		cd.OnFailure(wf.Unavailable, cstop)
+		rev.Spec(wf.PromptTemplate("{assets}/child.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
+		rev.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed("codex")))
+		rev.Then(rev.To(cok, "ok"))
+		wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
+		wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
+		cd.Assets(assets)
+
+		def := wf.New("ff-cx-bridge-miss")
+		scout := wf.NewAgent[ffScout, ffOut](def)
+		fan := wf.NewMap[ffMap](def, wf.FromValues("a", "b", "c"), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
+		done := wf.NewTerminal[ffDone](def, wf.Success)
+		stop := wf.NewTerminal[ffStop](def, wf.Stopped)
+		def.OnFailure(wf.Blocked, stop)
+		def.OnFailure(wf.Unavailable, stop)
+		scout.Spec(wf.PromptTemplate("{assets}/scout.tmpl.md"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+		scout.Then(scout.To(fan, "fan"))
+		fan.Dispatch(wf.ForkFrom(scout))
+		fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
+		def.Assets(assets)
+
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		codexDir, homeDir := t.TempDir(), t.TempDir()
+		proc := newFFProc()
+		proc.onStart = func(idx, _ int, _ []string, out string) {
+			switch idx {
+			case 1:
+				writeCodexRollout(t, codexDir, "cx-scout-present")
+				_ = os.WriteFile(out, []byte(codexTurnStream("cx-scout-present", 200, 0, 20)), 0o600)
+			case 2:
+				// Bridge succeeds on stdout stream, but its rollout file is NOT written to disk.
+				_ = os.WriteFile(out, []byte(codexTurnStream("cx-bridge-missing", 210, 0, 10)), 0o600)
+			default:
+				_ = os.WriteFile(out, []byte(codexTurnStream("cx-child-"+jsonNumber(int64(idx)), 220, 0, 20)), 0o600)
+			}
+		}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{def},
+			RunID:           "r-br-miss",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         "claude",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(def, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := wf.Coordinator{Harness: "claude", Session: "c-br"}
+		environ := []string{"PATH=" + bin, "CODEX_HOME=" + codexDir, "HOME=" + homeDir}
+		ins1, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins1) != 1 {
+			t.Fatalf("HandOut scout = %+v, %v", ins1, err)
+		}
+		if _, err := e.SpawnWith(run, ins1[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		fanIns, err := e.HandOutAs(run, 3, co)
+		if err != nil || len(fanIns) != 3 {
+			t.Fatalf("HandOut fan = %+v, %v", fanIns, err)
+		}
+		claims := []string{fanIns[0].Claim, fanIns[1].Claim, fanIns[2].Claim}
+		seeds, err := e.SeedShared(run, claims, 3, co, environ)
+		if err != nil || len(seeds) != 1 || seeds[0] != "cx-bridge-missing" {
+			t.Fatalf("SeedShared = (%v, %v), want [cx-bridge-missing]", seeds, err)
+		}
+		// Bridge rollout is missing while upstream exists -> previewWarmKeys falls back to warmFork of upstream,
+		// and SpawnWith falls back to direct cross-model fork of cx-scout-present with ForkCrossModel=true and FORKED=true.
+		warmIDs := wf.PreviewWarmForkIDs(e, run, claims, co, environ, wf.SpawnOptions{SingleShot: true, Seeds: seeds})
+		if warmIDs[claims[0]] != "cx-scout-present" {
+			t.Fatalf("PreviewWarmForkIDs on missing bridge = %+v, want cx-scout-present", warmIDs)
+		}
+		sr0, err := e.SpawnWith(run, claims[0], co, environ, wf.SpawnOptions{SingleShot: true, Seeds: seeds})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sr0.ForkOf != "cx-scout-present" || sr0.Seed != "" {
+			t.Fatalf("sr0 = %+v, want ForkOf=cx-scout-present Seed=\"\"", sr0)
+		}
+		if !slices.Contains(proc.argvs[2], "fork") || !slices.Contains(proc.argvs[2], "cx-scout-present") {
+			t.Fatalf("child 0 argv = %q, want direct fork of cx-scout-present", proc.argvs[2])
+		}
+		if !strings.Contains(proc.stdins[2], "FORKED-DELTA-CONTEXT") {
+			t.Fatalf("child 0 stdin missing FORKED-DELTA-CONTEXT:\n%s", proc.stdins[2])
+		}
+		recs, err := wf.ReadJournal(state, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sawCrossModel := false
+		for _, r := range recs {
+			if r.Kind != wf.JournalHeadlessStarted {
+				continue
+			}
+			var hs wf.HeadlessStartedData
+			if json.Unmarshal(r.Data, &hs) == nil && hs.Claim == claims[0] && hs.Pid != 0 && hs.ForkCrossModel {
+				sawCrossModel = true
+			}
+		}
+		if !sawCrossModel {
+			t.Fatal("expected ForkCrossModel=true on fallback to direct upstream fork")
+		}
+		dgs := countForkMissingDegraded(t, state, run)
+		if len(dgs) != 1 || dgs[0].Action != "fell back to direct fork of upstream session" {
+			t.Fatalf("DegradedForkSessionMissing = %+v, want 'fell back to direct fork of upstream session'", dgs)
+		}
+
+		// Now remove the upstream rollout too: claims[1] has neither bridge nor upstream on disk -> fresh fallback (FORKED=false).
+		if err := os.RemoveAll(filepath.Join(codexDir, "sessions")); err != nil {
+			t.Fatal(err)
+		}
+		if warmIDs2 := wf.PreviewWarmForkIDs(e, run, claims[1:2], co, environ, wf.SpawnOptions{SingleShot: true, Seeds: seeds}); len(warmIDs2) != 0 {
+			t.Fatalf("PreviewWarmForkIDs when both bridge and upstream missing = %+v, want empty", warmIDs2)
+		}
+		sr1, err := e.SpawnWith(run, claims[1], co, environ, wf.SpawnOptions{SingleShot: true, Seeds: seeds})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sr1.ForkOf != "" || sr1.Seed != "" || slices.Contains(proc.argvs[3], "fork") {
+			t.Fatalf("child 1 must launch fresh when both bridge and upstream missing: sr1=%+v argv=%q", sr1, proc.argvs[3])
+		}
+		if !strings.Contains(proc.stdins[3], "FULL-STANDALONE-CONTEXT") || strings.Contains(proc.stdins[3], "FORKED-DELTA-CONTEXT") {
+			t.Fatalf("child 1 stdin must render FORKED=false:\n%s", proc.stdins[3])
+		}
+		dgs2 := countForkMissingDegraded(t, state, run)
+		if len(dgs2) != 2 || dgs2[1].Action != "launched fresh (FORKED=false)" || !strings.Contains(dgs2[1].Cause, "and upstream session cx-scout-present not found on disk") {
+			t.Fatalf("DegradedForkSessionMissing after both missing = %+v", dgs2)
+		}
+	})
+
+	t.Run("retry_fork_missing_previous_attempt_session_falls_back_fresh", func(t *testing.T) {
+		assets := t.TempDir()
+		const tmpl = `{{#if FORKED}}FORKED-RETRY{{else}}FRESH-RETRY{{/if}}` + "\n"
+		if err := os.WriteFile(filepath.Join(assets, "work.tmpl.md"), []byte(tmpl), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		d := wf.New("ff-retry-miss")
+		w := wf.NewAgent[ffScout, ffOut](d)
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+		w.Spec(
+			wf.PromptTemplate("{assets}/work.tmpl.md", wf.Forked()),
+			wf.Retry[ffScout](wf.Const(2), w.To(stop, "x")),
+			wf.Checkf("nonempty", func(o ffOut, _ wf.Ctx) error {
+				if o.Summary == "" {
+					return errors.New("empty summary")
+				}
+				return nil
+			}),
+		)
+		w.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed("codex")))
+		w.Then(w.To(done, "ok"))
+		d.Assets(assets)
+
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		codexDir, homeDir := t.TempDir(), t.TempDir()
+		proc := newFFProc()
+		proc.onStart = func(idx, _ int, _ []string, out string) {
+			_ = os.WriteFile(out, []byte(codexTurnStream("cx-attempt-"+jsonNumber(int64(idx)), 200, 0, 20)), 0o600)
+		}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{d},
+			RunID:           "r-retry-miss",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         "claude",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := wf.Coordinator{Harness: "claude", Session: "c-ret"}
+		environ := []string{"PATH=" + bin, "CODEX_HOME=" + codexDir, "HOME=" + homeDir}
+		ins1, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins1) != 1 {
+			t.Fatalf("HandOut 1 = %+v, %v", ins1, err)
+		}
+		if _, err := e.SpawnWith(run, ins1[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true}); err != nil {
+			t.Fatal(err)
+		}
+		// Spend attempt 1 via submitted validation refusal, leaving cx-attempt-1 rollout absent on disk.
+		res, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":""}`)})
+		if err != nil || res.Class != wf.Refused {
+			t.Fatalf("attempt 1 Done = %+v, %v, want Refused", res, err)
+		}
+		ins2, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins2) != 1 {
+			t.Fatalf("HandOut 2 = %+v, %v", ins2, err)
+		}
+		if warmIDs := wf.PreviewWarmForkIDs(e, run, []string{ins2[0].Claim}, co, environ, wf.SpawnOptions{SingleShot: true}); len(warmIDs) != 0 {
+			t.Fatalf("PreviewWarmForkIDs for missing retry parent = %+v, want empty", warmIDs)
+		}
+		sr2, err := e.SpawnWith(run, ins2[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sr2.ForkOf != "" || slices.Contains(proc.argvs[1], "fork") {
+			t.Fatalf("attempt 2 must launch fresh when retry parent rollout missing: ForkOf=%q argv=%q", sr2.ForkOf, proc.argvs[1])
+		}
+		if !strings.Contains(proc.stdins[1], "FRESH-RETRY") || strings.Contains(proc.stdins[1], "FORKED-RETRY") {
+			t.Fatalf("attempt 2 stdin must render FORKED=false:\n%s", proc.stdins[1])
+		}
+		dgs := countForkMissingDegraded(t, state, run)
+		if len(dgs) != 1 || dgs[0].Action != "launched fresh (FORKED=false)" || !strings.Contains(dgs[0].Cause, "retry parent") {
+			t.Fatalf("DegradedForkSessionMissing = %+v, want 1 retry parent record", dgs)
+		}
+	})
+}
+
+type customHostAdapterProc struct {
+	nextPid int
+	argvs   [][]string
+	stdins  []string
+}
+
+func (p *customHostAdapterProc) Start(argv, _ []string, _, stdin, stdout, _, _ string) (int, uint64, error) {
+	raw, _ := os.ReadFile(stdin)
+	if err := os.MkdirAll(filepath.Dir(stdout), 0o755); err != nil {
+		return 0, 0, err
+	}
+	p.nextPid++
+	pid := 9100 + p.nextPid
+	p.argvs = append(p.argvs, slices.Clone(argv))
+	p.stdins = append(p.stdins, string(raw))
+	_ = os.WriteFile(stdout, []byte(codexTurnStream("custom-thread-"+jsonNumber(int64(p.nextPid)), 200, 0, 20)), 0o600)
+	return pid, uint64(pid), nil
+}
+
+func (p *customHostAdapterProc) State(wf.HeadlessStartedData) wf.HeadlessState {
+	return wf.HeadlessExited
+}
+
+func (p *customHostAdapterProc) Stop(wf.HeadlessStartedData) error { return nil }
+func (p *customHostAdapterProc) Sandboxed() string                 { return "" }
+
+func TestCustomInjectedHeadlessProcessVerifiesSessionExistsByDefault(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+	assets := t.TempDir()
+	if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED-CUSTOM{{else}}FRESH-CUSTOM{{/if}}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := wf.New("ff-custom-proc")
+	scout := wf.NewAgent[ffScout, ffOut](d)
+	rev := wf.NewAgent[ffReview, ffOut](d)
+	done := wf.NewTerminal[ffDone](d, wf.Success)
+	stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+	d.OnFailure(wf.Blocked, stop)
+	d.OnFailure(wf.Unavailable, stop)
+	scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+	scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
+	scout.Then(scout.To(rev, "next"))
+	rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+	rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
+	rev.Then(rev.To(done, "ok"))
+	d.Assets(assets)
+
+	state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+	codexDir, homeDir := t.TempDir(), t.TempDir()
+	customProc := &customHostAdapterProc{}
+	// Plain EngineOptions{HeadlessProcess: customProc} with zero test seams must still enforce SessionExists!
+	e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+		Defs:            []*wf.Def{d},
+		RunID:           "r-custom-proc",
+		StateRoot:       state,
+		Workspace:       ws,
+		Harness:         "claude",
+		HeadlessProcess: customProc,
+		HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+			return wf.HarnessCheckedData{Available: true}
+		},
+		RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+	}).(*wf.Engine)
+
+	run, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := wf.Coordinator{Harness: "claude", Session: "c-cust"}
+	environ := []string{"PATH=" + bin, "CODEX_HOME=" + codexDir, "HOME=" + homeDir}
+	ins1, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(ins1) != 1 {
+		t.Fatalf("HandOut scout = %+v, %v", ins1, err)
+	}
+	if _, err := e.SpawnWith(run, ins1[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	ins2, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(ins2) != 1 {
+		t.Fatalf("HandOut rev = %+v, %v", ins2, err)
+	}
+	// Rollout for custom-thread-1 is absent on disk -> PreviewWarmForkIDs is empty and SpawnWith falls back to FORKED=false with DegradedForkSessionMissing.
+	if warm := wf.PreviewWarmForkIDs(e, run, []string{ins2[0].Claim}, co, environ, wf.SpawnOptions{SingleShot: true}); len(warm) != 0 {
+		t.Fatalf("PreviewWarmForkIDs with missing session on custom HeadlessProcess = %+v, want empty", warm)
+	}
+	sr2, err := e.SpawnWith(run, ins2[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sr2.ForkOf != "" || slices.Contains(customProc.argvs[1], "fork") {
+		t.Fatalf("custom HeadlessProcess unexpectedly bypassed SessionExists: ForkOf=%q argv=%q", sr2.ForkOf, customProc.argvs[1])
+	}
+	if !strings.Contains(customProc.stdins[1], "FRESH-CUSTOM") || strings.Contains(customProc.stdins[1], "FORKED-CUSTOM") {
+		t.Fatalf("custom HeadlessProcess stdin did not fall back to FORKED=false:\n%s", customProc.stdins[1])
+	}
+	st, err := e.Status(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawMissing := false
+	for _, dg := range st.Degraded {
+		if dg.Kind == wf.DegradedForkSessionMissing && strings.Contains(dg.Cause, "custom-thread-1") {
+			sawMissing = true
+		}
+	}
+	if !sawMissing {
+		t.Fatalf("expected DegradedForkSessionMissing in Status.Degraded, got %+v", st.Degraded)
+	}
 }

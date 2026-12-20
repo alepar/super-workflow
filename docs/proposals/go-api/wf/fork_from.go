@@ -429,6 +429,22 @@ func (c *cycle) forkSupportedForProgram(target string, fork *harness.HeadlessFor
 	return supported
 }
 
+// forkSessionExists reports whether sessionID exists on disk in the child
+// CLI's session store.
+func (c *cycle) forkSessionExists(fork *harness.HeadlessFork, env []string, workspace, sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	if fork == nil || fork.SessionExists == nil {
+		return true
+	}
+	if c != nil && c.e != nil && c.e.skipForkSessionVerify {
+		return true
+	}
+	envFn := func(k string) string { return envValue(env, k) }
+	return fork.SessionExists(envFn, workspace, sessionID)
+}
+
 const forkParityMinParentContext int64 = 4096
 
 // ForkCacheStatus classifies a same-model forked headless launch's turn-1

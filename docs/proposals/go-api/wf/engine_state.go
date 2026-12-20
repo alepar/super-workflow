@@ -212,14 +212,16 @@ type instance struct {
 	// without an agent session).
 	AcceptedUnits map[string]string `json:",omitempty"`
 
-	// Refusals counts the submission_refused records of the open instruction
-	// and RefusalFP is the last one's fingerprint: every new token (an
-	// instruction_issued, so every new attempt and every backoff re-issue)
-	// starts at 0, and a token closed with its unit still claimed (a backoff, a
-	// budget stop) leaves no refusal open. LastRefusal is the reasons of the last
-	// validation refusal of a submission on this state visit: kept across
+	// Refusals counts the submission_refused records of the open instruction,
+	// OpenRefusal is the last one's reasons, and RefusalFP is its fingerprint:
+	// every new token (an instruction_issued, so every new attempt and every
+	// backoff re-issue) starts at 0, and a token closed with its unit still
+	// claimed (a backoff, a budget stop) or ended leaves no refusal open.
+	// LastRefusal is the reasons of the last attempt-ending validation refusal
+	// of a submission on this state visit (RefusedData.Submitted): kept across
 	// reissue, halt and retried, cleared on state entry and acceptance.
 	Refusals          int      `json:",omitempty"`
+	OpenRefusal       []string `json:",omitempty"`
 	RefusalFP         string   `json:",omitempty"`
 	LastRefusal       []string `json:",omitempty"`
 	SubmittedRefusals int      `json:",omitempty"`
@@ -577,7 +579,7 @@ func (st *runState) apply(r JournalRecord) error {
 		st.untilUnit, st.untilUnitSeq = d, r.Seq
 	case *InstructionIssuedData:
 		in.Phase, in.Token, in.Issued = phaseIssued, d.Token, d
-		in.Refusals, in.RefusalFP = 0, ""
+		in.Refusals, in.OpenRefusal, in.RefusalFP = 0, nil, ""
 		in.Tokens[d.Token] = tokenInfo{State: in.Cur, Attempt: in.Attempt}
 		st.turns++
 	case *SubmittedData:
@@ -592,6 +594,7 @@ func (st *runState) apply(r JournalRecord) error {
 			in.Artifacts[name] = a
 		}
 	case *AcceptedData:
+		in.Refusals, in.OpenRefusal, in.RefusalFP = 0, nil, ""
 		in.LastRefusal, in.LastFailure, in.LastBlocked = nil, nil, nil
 		in.SubmittedRefusals, in.LastRefusedUnit = 0, ""
 		in.RecoveryNote, in.RecoveryClass = "", ""
@@ -618,6 +621,7 @@ func (st *runState) apply(r JournalRecord) error {
 		in.endUnit(st, UnitDone)
 		in.chose(d.Plan)
 	case *CompletedByObservationData:
+		in.Refusals, in.OpenRefusal, in.RefusalFP = 0, nil, ""
 		in.SubmittedRefusals, in.LastRefusedUnit = 0, ""
 		in.acceptUnit(r.State, "")
 		in.chose(d.Plan)
@@ -630,7 +634,12 @@ func (st *runState) apply(r JournalRecord) error {
 		}
 		in.Undecided = nil
 		in.Refusals++
-		in.RefusalFP, in.LastRefusal = d.Fingerprint, d.Reasons
+		if len(d.Reasons) > 0 {
+			in.OpenRefusal = slices.Clone(d.Reasons)
+		} else {
+			in.OpenRefusal = nil
+		}
+		in.RefusalFP = d.Fingerprint
 	case *RefusedData:
 		in.failed(st, r.Class, *d, r.State, r.At)
 	case *RouteOffCandidatesData:
@@ -755,7 +764,7 @@ func (st *runState) apply(r JournalRecord) error {
 		in.Cur = d.To
 		in.Visits[d.To]++
 		in.Attempt, in.Spent, in.FPs = 1, 0, nil
-		in.Refusals, in.RefusalFP, in.LastRefusal, in.LastFailure = 0, "", nil, nil
+		in.Refusals, in.OpenRefusal, in.RefusalFP, in.LastRefusal, in.LastFailure = 0, nil, "", nil, nil
 		in.SubmittedRefusals, in.LastRefusedUnit = 0, ""
 		in.LastBlocked = nil
 		in.RecoveryNote, in.RecoveryClass = "", ""
@@ -804,7 +813,7 @@ func (st *runState) apply(r JournalRecord) error {
 		// journal from before Reasons) shows none, never an earlier one.
 		in.Backoff, in.Phase, in.LastFailure = d, phaseBackoff, d.Reasons
 		in.Token, in.Issued, in.Cmd, in.Undecided = "", nil, nil, nil
-		in.Refusals, in.RefusalFP = 0, ""
+		in.Refusals, in.OpenRefusal, in.RefusalFP = 0, nil, ""
 	case *MigratedData:
 		st.started.renameBreakpoints(d.States)
 		if st.breakpoint != nil {
@@ -1007,7 +1016,7 @@ func (st *runState) apply(r JournalRecord) error {
 	case *BudgetStoppedData:
 		in.Phase, in.Reason, in.BudgetStopped = phaseBudgetStoped, d.Reason, true
 		in.Token, in.Issued, in.Undecided = "", nil, nil
-		in.Refusals, in.RefusalFP = 0, ""
+		in.Refusals, in.OpenRefusal, in.RefusalFP = 0, nil, ""
 		in.LastRefusedUnit = ""
 		st.markBudgetStop(in)
 		if in.ID == "" {
@@ -1367,7 +1376,7 @@ func (in *instance) offerOpen() bool {
 
 func (in *instance) reissue() {
 	in.Attempt++
-	in.Refusals, in.RefusalFP = 0, ""
+	in.Refusals, in.OpenRefusal, in.RefusalFP = 0, nil, ""
 	in.Phase, in.Token, in.Issued, in.Cmd, in.Undecided = phaseReady, "", nil, nil, nil
 	in.Pending = nil // a re-issue after a failed or halted edge starts the state over
 }
@@ -1524,6 +1533,7 @@ var settledRunResult = json.RawMessage(`{"Exit":0,"Stdout":"","Stderr":""}`)
 // failed folds a failed attempt the Engine already decided: a fallback edge, a
 // halt or a re-issue.
 func (in *instance) failed(st *runState, class OutcomeClass, d RefusedData, state string, at time.Time) {
+	in.Refusals, in.OpenRefusal, in.RefusalFP = 0, nil, ""
 	in.LastFail = class
 	in.CapPending = ""
 	blocked := in.LastBlocked
