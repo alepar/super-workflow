@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,8 +10,10 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
@@ -38,6 +41,9 @@ type SpawnResult struct {
 	Writable   bool   // dispatch Writable flag
 	Seed       string // HeadlessStartedData.Seed
 	ForkOf     string // HeadlessStartedData.ForkOf
+	ToolSig    string // HeadlessStartedData.ToolSig
+	MCPCheck   bool   // HeadlessStartedData.MCPCheck
+	ResumeOf   string // HeadlessStartedData.ResumeOf
 }
 
 // HeadlessProcess starts and checks the processes of headless children.
@@ -100,10 +106,12 @@ const (
 
 // osProcess is the HeadlessProcess of the host: the spawn verb starts this
 // binary as the supervisor (HeadlessSupervisorVerb), which owns the child.
-type osProcess struct{}
+type osProcess struct {
+	mcpHarness string
+}
 
-func (osProcess) Start(argv, env []string, dir, stdin, stdout, stderr, status string) (int, uint64, error) {
-	return startSupervised(argv, env, dir, stdin, stdout, stderr, status)
+func (p osProcess) Start(argv, env []string, dir, stdin, stdout, stderr, status string) (int, uint64, error) {
+	return startSupervisedWithMCP(argv, env, dir, stdin, stdout, stderr, status, p.mcpHarness)
 }
 
 // State reads the supervisor's files. A record from before the supervisor
@@ -186,10 +194,24 @@ func (osProcess) Sandboxed() string {
 // headlessProcess is the engine's HeadlessProcess: the option's, else the
 // host's.
 func (e *Engine) headlessProcess() HeadlessProcess {
+	return e.headlessProcessFor("")
+}
+
+func (e *Engine) headlessProcessFor(mcpHarness string) HeadlessProcess {
 	if e.opts.HeadlessProcess != nil {
 		return e.opts.HeadlessProcess
 	}
-	return osProcess{}
+	return osProcess{mcpHarness: mcpHarness}
+}
+
+func mcpCheckEnabled(cfg *HeadlessConfig, target string, eff ToolPolicy) bool {
+	if eff.NoMCP && eff.MCPConfig == "" {
+		return false
+	}
+	if cfg != nil && (cfg.SkipMCPCheck || cfg.customCmd(target) != nil) {
+		return false
+	}
+	return harness.HeadlessProfileFor(target).ReadInit != nil
 }
 
 // spawnSandboxFix is what a coordinator inside a per-command sandbox does
@@ -280,12 +302,13 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		}
 		name := c.unitByClaim(claim)
 		in, u, ok := c.st.unitByName(name)
+		resuming := ok && u.PendingResume != nil && u.State.claimed() && u.ResumeClaim == claim
 		switch {
 		case !ok || in.Settled:
 			return fmt.Errorf("%w: spawn: no live unit of run %s was handed out with claim %s", ErrRejected, c.run, claim)
 		case u.ChildHarness == "":
 			return fmt.Errorf("%w: spawn: unit %s runs on the coordinator's own harness: start it with the call next printed", ErrRejected, u.Name)
-		case u.State != UnitHanded:
+		case u.State != UnitHanded && !resuming:
 			return fmt.Errorf("%w: spawn: unit %s is %s: its child already claimed it", ErrRejected, u.Name, u.State)
 		case len(u.Offered) == 0 || u.Offered[len(u.Offered)-1] != claim:
 			return fmt.Errorf("%w: spawn: claim %s is not unit %s's latest offer: run next and use the command it prints", ErrRejected, claim, u.Name)
@@ -318,13 +341,30 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if cfg := c.headless(); cfg != nil && cfg.HandleEnv != "" {
 			handle = newHandle()
 		}
+		childClaim := claim
+		if resuming {
+			childClaim = cmp.Or(unitFinishClaim(u), claim)
+		}
 		// Everything the child will have, its bindings and handle included:
 		// the checks below see what the child gets, and only TMPDIR is set
 		// after them once the child's state directories are created.
-		env := append(childEnv(environ, c.headless(), target, hl, handle), harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent, harness.ClaimVar+"="+claim)
+		env := append(childEnv(environ, c.headless(), target, hl, handle), harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent, harness.ClaimVar+"="+childClaim)
 		dir := c.workspace()
 		if dir == "" {
 			dir = c.e.opts.StateRoot
+		}
+		d := c.dispatchForOffer(in, u, claim)
+		if d.Model != "" {
+			if why := validateModelName(d.Model); why != "" {
+				return fmt.Errorf("%w: spawn: invalid model %q: %s", ErrRejected, d.Model, why)
+			}
+		}
+		if d.Effort != "" && !slices.Contains(dispatchEfforts, d.Effort) {
+			return fmt.Errorf("%w: spawn: invalid effort %q", ErrRejected, d.Effort)
+		}
+		eff, err := c.effectiveToolPolicy(in, true)
+		if err != nil {
+			return fmt.Errorf("spawn: %w", err)
 		}
 		verifiedVer, err := versionLaunch(c.headless(), target, hl, env, dir, c.e.opts.HeadlessProcess != nil)
 		if err != nil {
@@ -337,7 +377,13 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if verified == "" {
 			verified = verifiedVer
 		}
-		d := c.dispatchForOffer(in, u, claim)
+		toolSig := eff.prefixKey()
+		mcpCheck := mcpCheckEnabled(c.headless(), target, eff)
+		mcpHarness := ""
+		if mcpCheck {
+			mcpHarness = target
+		}
+		p = e.headlessProcessFor(mcpHarness)
 		errLog := u.errLogOf(claim)
 		if errLog == "" {
 			errLog = c.childErrLog(claim)
@@ -356,9 +402,12 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		}
 		env = append(harness.ScrubbedEnv(env, []string{"TMPDIR"}), "TMPDIR="+tmpDir)
 		program := c.resolveHeadlessProgram(target, hl, env, verified)
-		retryCand := c.retryForkCandidateUnit(in)
+		retryCand := ""
+		if !resuming {
+			retryCand = c.retryForkCandidateUnit(in)
+		}
 		var fork *harness.HeadlessFork
-		if o.SingleShot {
+		if !resuming && o.SingleShot {
 			if fk := c.forks(target); fk != nil && (retryCand != "" || effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0) && !c.st.isForkDisabled(target, program, d.Model) && c.forkSupportedForProgram(target, fk, program, env, dir) {
 				fork = fk
 			}
@@ -378,6 +427,8 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			Workspace: c.workspace(),
 			Program:   program,
 			Home:      home,
+			MCPCheck:  mcpCheck,
+			ToolSig:   toolSig,
 		}
 		c.commandHarness = target
 		defer func() { c.commandHarness = "" }()
@@ -385,69 +436,120 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		forkOf := ""
 		var forkBaseline *harness.Usage
 		forkedSession := false
-		if o.SingleShot && fork != nil && (!d.Writable || fork.WritableFork) {
+		ephemeral := false
+		if resuming {
+			pendingResume := *u.PendingResume
+			session = pendingResume.Session
+			resumeBaseline, resumeAccum := c.computeResumeUsage(pendingResume.Prior)
+			started.Session = session
+			started.ResumeOf = session
+			started.ResumeBaseline = resumeBaseline
+			started.ResumeAccumulated = resumeAccum
+			started.SingleShot = o.SingleShot
+			if lease := c.mapLeaseOf(in); lease > 0 {
+				started.LeaseExpires = c.now().Add(lease)
+			}
+			var compatErr error
+			prof := harness.HeadlessProfileFor(target)
 			switch {
-			case retryCand != "":
-				if u.firstOfferOfAttempt(claim) {
-					if prev, ok := c.resolveForkUnit(retryCand); ok && prev.matchesContext(target, c.workspace(), program, home) {
-						if (d.Model == prev.Model && d.Effort == prev.Effort) || fork.CrossModel {
-							if c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
-								forkOf = prev.Session
-								forkBaseline = prev.CumulativeUsage
-								started.ForkCrossModel = d.Model != prev.Model || d.Effort != prev.Effort
+			case prof.Resume == nil:
+				compatErr = fmt.Errorf("%w: spawn: harness %s does not support headless session resume", ErrRejected, target)
+			case c.headless().customCmd(target) != nil:
+				compatErr = fmt.Errorf("%w: spawn: harness %s uses a custom --headless-cmd launch and cannot be resumed in place", ErrRejected, target)
+			case pendingResume.Prior.Workspace != c.workspace():
+				compatErr = fmt.Errorf("%w: spawn: workspace changed from %s to %s; session %s cannot be resumed in place", ErrRejected, pendingResume.Prior.Workspace, c.workspace(), session)
+			case pendingResume.Prior.Home != home:
+				compatErr = fmt.Errorf("%w: spawn: %s login home changed; session %s cannot be resumed in place", ErrRejected, target, session)
+			case !c.resumeSupportedForProgram(target, prof.Resume, program, env, dir):
+				compatErr = fmt.Errorf("%w: spawn: %s (%s) does not support headless session resume", ErrRejected, target, program)
+			}
+			if err := c.emit(in, JournalHeadlessStarted, 0, started); err != nil {
+				return err
+			}
+			if compatErr != nil {
+				return c.spawnFailed(in, o, started, compatErr)
+			}
+			brief = c.headlessResumePrompt(in, u, pendingResume.ResumeText)
+		} else {
+			if o.SingleShot && fork != nil && (!d.Writable || fork.WritableFork) {
+				switch {
+				case retryCand != "":
+					if u.firstOfferOfAttempt(claim) {
+						if prev, ok := c.resolveForkUnit(retryCand); ok && prev.matchesContext(target, c.workspace(), program, home) {
+							if (d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || fork.CrossModel {
+								if c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
+									forkOf = prev.Session
+									forkBaseline = prev.CumulativeUsage
+									started.ForkCrossModel = d.Model != prev.Model || d.Effort != prev.Effort || toolSig != prev.ToolSig
+									forkedSession = true
+								} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
+									Unit:   u.Name,
+									Kind:   DegradedForkSessionMissing,
+									Cause:  fmt.Sprintf("retry parent %s session %s not found on disk", target, prev.Session),
+									Action: "launched fresh (FORKED=false)",
+								}); err != nil {
+									return err
+								}
+							}
+						}
+					}
+				case u.firstChild(claim):
+					if up, ok := c.resolveForkUpstream(in); ok && up.matchesContext(target, c.workspace(), program, home) {
+						switch {
+						case d.Model == up.Model && d.Effort == up.Effort && toolSig == up.ToolSig:
+							if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
+								forkOf = up.Session
+								forkBaseline = up.CumulativeUsage
 								forkedSession = true
 							} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
 								Unit:   u.Name,
 								Kind:   DegradedForkSessionMissing,
-								Cause:  fmt.Sprintf("retry parent %s session %s not found on disk", target, prev.Session),
+								Cause:  fmt.Sprintf("upstream %s session %s not found on disk", target, up.Session),
 								Action: "launched fresh (FORKED=false)",
 							}); err != nil {
 								return err
 							}
-						}
-					}
-				}
-			case u.firstChild(claim):
-				if up, ok := c.resolveForkUpstream(in); ok && up.matchesContext(target, c.workspace(), program, home) {
-					switch {
-					case d.Model == up.Model && d.Effort == up.Effort:
-						if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
-							forkOf = up.Session
-							forkBaseline = up.CumulativeUsage
-							forkedSession = true
-						} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
-							Unit:   u.Name,
-							Kind:   DegradedForkSessionMissing,
-							Cause:  fmt.Sprintf("upstream %s session %s not found on disk", target, up.Session),
-							Action: "launched fresh (FORKED=false)",
-						}); err != nil {
-							return err
-						}
-					case fork.CrossModel:
-						wantBridge := HeadlessSeedData{
-							ForkOf:    up.Session,
-							Harness:   target,
-							Model:     d.Model,
-							Effort:    d.Effort,
-							Workspace: c.workspace(),
-							Program:   program,
-							Home:      home,
-						}
-						if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridge.Session != "" && slices.Contains(o.Seeds, bridge.Session) {
-							if c.forkSessionExists(fork, env, c.workspace(), bridge.Session) {
-								forkOf = bridge.Session
-								started.Seed = bridge.Session
-								forkBaseline = bridge.CumulativeUsage
-								forkedSession = true
-							} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
-								if err := c.emit(in, JournalDegraded, 0, DegradedData{
+						case fork.CrossModel:
+							wantBridge := HeadlessSeedData{
+								ForkOf:          up.Session,
+								Harness:         target,
+								Model:           d.Model,
+								Effort:          d.Effort,
+								Workspace:       c.workspace(),
+								Program:         program,
+								Home:            home,
+								NoMCP:           eff.NoMCP,
+								MCPConfig:       eff.MCPConfig,
+								DisallowedTools: canonicalToolList(eff.DisallowedTools),
+							}
+							if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridge.Session != "" && slices.Contains(o.Seeds, bridge.Session) {
+								if c.forkSessionExists(fork, env, c.workspace(), bridge.Session) {
+									forkOf = bridge.Session
+									started.Seed = bridge.Session
+									forkBaseline = bridge.CumulativeUsage
+									forkedSession = true
+								} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
+									if err := c.emit(in, JournalDegraded, 0, DegradedData{
+										Unit:   u.Name,
+										Kind:   DegradedForkSessionMissing,
+										Cause:  fmt.Sprintf("bridge %s session %s not found on disk", target, bridge.Session),
+										Action: "fell back to direct fork of upstream session",
+									}); err != nil {
+										return err
+									}
+									forkOf = up.Session
+									forkBaseline = up.CumulativeUsage
+									started.ForkCrossModel = true
+									forkedSession = true
+								} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
 									Unit:   u.Name,
 									Kind:   DegradedForkSessionMissing,
-									Cause:  fmt.Sprintf("bridge %s session %s not found on disk", target, bridge.Session),
-									Action: "fell back to direct fork of upstream session",
+									Cause:  fmt.Sprintf("bridge %s session %s and upstream session %s not found on disk", target, bridge.Session, up.Session),
+									Action: "launched fresh (FORKED=false)",
 								}); err != nil {
 									return err
 								}
+							} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
 								forkOf = up.Session
 								forkBaseline = up.CumulativeUsage
 								started.ForkCrossModel = true
@@ -455,65 +557,54 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 							} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
 								Unit:   u.Name,
 								Kind:   DegradedForkSessionMissing,
-								Cause:  fmt.Sprintf("bridge %s session %s and upstream session %s not found on disk", target, bridge.Session, up.Session),
+								Cause:  fmt.Sprintf("upstream %s session %s not found on disk", target, up.Session),
 								Action: "launched fresh (FORKED=false)",
 							}); err != nil {
 								return err
 							}
-						} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
-							forkOf = up.Session
-							forkBaseline = up.CumulativeUsage
-							started.ForkCrossModel = true
-							forkedSession = true
-						} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
-							Unit:   u.Name,
-							Kind:   DegradedForkSessionMissing,
-							Cause:  fmt.Sprintf("upstream %s session %s not found on disk", target, up.Session),
-							Action: "launched fresh (FORKED=false)",
-						}); err != nil {
-							return err
 						}
 					}
 				}
 			}
-		}
-		if o.NoUserTurn && forkOf == "" {
-			o.SingleShot, forkedSession = false, false
-		}
-		started.SingleShot = o.SingleShot
-		started.ForkOf = forkOf
-		started.ForkBaseline = forkBaseline
-		if o.SingleShot {
-			// The launch is recorded before the claim, with no process yet:
-			// its status file does not exist, which reads as an exited
-			// child. So a spawn that ends anywhere between the claim and
-			// the record of the started process (a failed write, a killed
-			// verb) leaves a claimed unit whose child is gone, and the next
-			// cycle gives the launch up and offers its recovery
-			// (loseGoneHeadless) instead of waiting out its lease. A verb
-			// killed after the child started leaves the same record, and it
-			// names the status file the child's supervisor keeps: the child
-			// is read as running, and stopped, through it, though its pid
-			// was never journaled. A failure this call still sees is
-			// offered at once (spawnFailed). The seed is recorded with the
-			// started process, while ForkOf and ForkBaseline stay on the
-			// pre-launch record so an interrupted launch still subtracts
-			// inherited fork usage.
-			pending := started
-			pending.Seed = ""
-			if err := c.emit(in, JournalHeadlessStarted, 0, pending); err != nil {
-				return err
+			if o.NoUserTurn && forkOf == "" {
+				o.SingleShot, forkedSession = false, false
 			}
-			var err error
-			if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}, forkedSession); err != nil {
-				return c.spawnFailed(in, o, started, err)
+			ephemeral = forkOf != "" && !isForkTarget(c.st.def, in.node()) && !canBeForkedOnRetry(c.st, in, in.node(), d, fork)
+			started.SingleShot = o.SingleShot
+			started.ForkOf = forkOf
+			started.ForkBaseline = forkBaseline
+			started.Ephemeral = ephemeral
+			if o.SingleShot {
+				// The launch is recorded before the claim, with no process yet:
+				// its status file does not exist, which reads as an exited
+				// child. So a spawn that ends anywhere between the claim and
+				// the record of the started process (a failed write, a killed
+				// verb) leaves a claimed unit whose child is gone, and the next
+				// cycle gives the launch up and offers its recovery
+				// (loseGoneHeadless) instead of waiting out its lease. A verb
+				// killed after the child started leaves the same record, and it
+				// names the status file the child's supervisor keeps: the child
+				// is read as running, and stopped, through it, though its pid
+				// was never journaled. A failure this call still sees is
+				// offered at once (spawnFailed). The seed is recorded with the
+				// started process, while ForkOf and ForkBaseline stay on the
+				// pre-launch record so an interrupted launch still subtracts
+				// inherited fork usage.
+				pending := started
+				pending.Seed = ""
+				if err := c.emit(in, JournalHeadlessStarted, 0, pending); err != nil {
+					return err
+				}
+				var err error
+				if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}, forkedSession); err != nil {
+					return c.spawnFailed(in, o, started, err)
+				}
 			}
 		}
 		if err := os.WriteFile(briefFile, []byte(brief), 0o600); err != nil {
 			return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write the brief: %w", err))
 		}
-		ephemeral := forkOf != "" && !isForkTarget(c.st.def, in.node()) && !canBeForkedOnRetry(c.st, in, in.node(), d, fork)
-		hs := c.headless().applySpawn(target, harness.HeadlessSpawn{
+		hsSpawn := harness.HeadlessSpawn{
 			Model:     d.Model,
 			Effort:    d.Effort,
 			Session:   session,
@@ -521,9 +612,19 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			StateDir:  c.e.opts.StateRoot,
 			WF:        c.e.opts.Binary,
 			Writable:  d.Writable,
+			Network:   d.Network,
+			Shell:     d.Shell,
+			Browser:   d.Browser,
 			ForkOf:    forkOf,
 			Ephemeral: ephemeral,
-		})
+		}
+		if resuming {
+			hsSpawn.ResumeOf = session
+			hsSpawn.Session = ""
+			hsSpawn.ForkOf = ""
+			hsSpawn.Ephemeral = false
+		}
+		hs := c.headless().applySpawnWithPolicy(target, eff, hsSpawn)
 		argv, err := headlessArgv(c.headless(), target, hl, hs, c.run, u.Name)
 		if err != nil {
 			return c.spawnFailed(in, o, started, err)
@@ -537,8 +638,9 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			return c.spawnFailed(in, o, started, fmt.Errorf("%w: spawn: start %s: %v", ErrRejected, argv[0], err))
 		}
 		started.Pid, started.Start = pid, start
+		started.Argv = boundHeadlessArgv(argv)
 		if err := c.emit(in, JournalHeadlessStarted, 0, started); err != nil {
-			if !o.SingleShot {
+			if !o.SingleShot && !resuming {
 				_ = p.Stop(started) // unrecorded, it would run unwatched
 			}
 			return c.spawnFailed(in, o, started, err)
@@ -558,6 +660,9 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			Writable:   d.Writable,
 			Seed:       started.Seed,
 			ForkOf:     started.ForkOf,
+			ToolSig:    started.ToolSig,
+			MCPCheck:   started.MCPCheck,
+			ResumeOf:   started.ResumeOf,
 		}
 		return nil
 	})
@@ -662,6 +767,11 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 				continue
 			}
 			d := c.dispatchForOffer(in, u, claim)
+			eff, err := c.effectiveToolPolicy(in, true)
+			if err != nil {
+				continue
+			}
+			toolSig := eff.prefixKey()
 			parent := u.HandSession
 			if parent == "" {
 				parent = "wf-" + claim
@@ -689,7 +799,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 				case retryCand != "":
 					if u.firstOfferOfAttempt(claim) {
 						if prev, ok := c.resolveForkUnitPreview(retryCand); ok && prev.matchesContext(target, c.workspace(), program, home) {
-							if ((d.Model == prev.Model && d.Effort == prev.Effort) || fork.CrossModel) && c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
+							if ((d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || fork.CrossModel) && c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
 								forkOf = prev.Session
 							}
 						}
@@ -697,19 +807,22 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 				case u.firstChild(claim):
 					if up, ok := c.resolveForkUpstreamPreview(in); ok && up.matchesContext(target, c.workspace(), program, home) {
 						switch {
-						case d.Model == up.Model && d.Effort == up.Effort:
+						case d.Model == up.Model && d.Effort == up.Effort && toolSig == up.ToolSig:
 							if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
 								forkOf = up.Session
 							}
 						case fork.CrossModel:
 							wantBridge := HeadlessSeedData{
-								ForkOf:    up.Session,
-								Harness:   target,
-								Model:     d.Model,
-								Effort:    d.Effort,
-								Workspace: c.workspace(),
-								Program:   program,
-								Home:      home,
+								ForkOf:          up.Session,
+								Harness:         target,
+								Model:           d.Model,
+								Effort:          d.Effort,
+								Workspace:       c.workspace(),
+								Program:         program,
+								Home:            home,
+								NoMCP:           eff.NoMCP,
+								MCPConfig:       eff.MCPConfig,
+								DisallowedTools: canonicalToolList(eff.DisallowedTools),
 							}
 							if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridge.Session != "" && slices.Contains(o.Seeds, bridge.Session) && c.forkSessionExists(fork, env, c.workspace(), bridge.Session) {
 								forkOf = bridge.Session
@@ -733,6 +846,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 					Model:    d.Model,
 					Effort:   d.Effort,
 					Writable: d.Writable,
+					ToolSig:  toolSig,
 					Kind:     warmFork,
 					ID:       forkOf,
 				}
@@ -772,7 +886,7 @@ var wholePromptEnvelope = harness.PromptEnvelope{Bytes: 1 << 30, Lines: 1 << 30,
 // the offer cannot be written, nothing is offered here: the launch record
 // has a later cycle offer it then.
 func (c *cycle) spawnFailed(in *instance, o SpawnOptions, launch HeadlessStartedData, err error) error {
-	if !o.SingleShot {
+	if !o.SingleShot && launch.ResumeOf == "" {
 		return err
 	}
 	p := c.e.headlessProcess()
@@ -791,6 +905,73 @@ func (c *cycle) spawnFailed(in *instance, o SpawnOptions, launch HeadlessStarted
 		return errors.Join(err, e)
 	}
 	return err
+}
+
+var resumeProbeCache sync.Map // forkProbeCacheKey -> bool
+
+// resumeCheck runs a headless resume capability probe (a var: a test seam).
+var resumeCheck = runCheckCombinedIn
+
+// resumeSupportedForProgram reports whether target's headless session resume
+// capability is supported by the resolved CLI executable program (running
+// resume.ProbeArgs once per binary version when ProbeArgs is non-empty).
+func (c *cycle) resumeSupportedForProgram(target string, resume *harness.HeadlessResume, program string, env []string, dir string) bool {
+	if resume == nil {
+		return false
+	}
+	if len(resume.ProbeArgs) == 0 {
+		return true
+	}
+	if program == "" {
+		return false
+	}
+	var key forkProbeCacheKey
+	var cacheable bool
+	if st, err := os.Stat(program); err == nil {
+		key = forkProbeCacheKey{
+			target:      normalizeHarness(target),
+			program:     program,
+			modUnixNano: st.ModTime().UnixNano(),
+			size:        st.Size(),
+		}
+		cacheable = true
+		if v, ok := resumeProbeCache.Load(key); ok {
+			return v.(bool)
+		}
+	}
+	argv := make([]string, 1+len(resume.ProbeArgs))
+	argv[0] = program
+	copy(argv[1:], resume.ProbeArgs)
+	_, code := resumeCheck(argv, env, dir)
+	supported := code == 0
+	if cacheable {
+		resumeProbeCache.Store(key, supported)
+	}
+	return supported
+}
+
+// computeResumeUsage extracts the prior launch's raw cumulative session
+// lineage baseline and the unit's accumulated delta usage up through prior.
+func (c *cycle) computeResumeUsage(prior HeadlessStartedData) (baseline, accum *harness.Usage) {
+	if c != nil && !c.e.recordedReplay && c.st.hasReadableHeadlessStream(prior) {
+		r := readHeadlessStream(prior.Harness, prior.Out)
+		if delta, raw, ok := normalizeHeadlessLaunchUsage(r, prior, prior.Harness, prior.Model); ok {
+			dCopy, rCopy := delta, raw
+			return &rCopy, &dCopy
+		}
+	}
+	if prior.ResumeAccumulated != nil {
+		aCopy := *prior.ResumeAccumulated
+		accum = &aCopy
+	}
+	if prior.ResumeBaseline != nil {
+		bCopy := *prior.ResumeBaseline
+		baseline = &bCopy
+	} else if accum != nil {
+		bCopy := *accum
+		baseline = &bCopy
+	}
+	return baseline, accum
 }
 
 // spawnStopWait is how long a failed single-shot spawn waits for the child
@@ -1054,4 +1235,71 @@ func envValue(environ []string, name string) string {
 		}
 	}
 	return ""
+}
+
+const (
+	maxJournalArgvArgs       = 256
+	maxJournalArgvElemBytes  = 4096
+	maxJournalArgvTotalBytes = 16384
+)
+
+func truncateHeadlessArg(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	const ellipsis = "..."
+	if maxBytes <= len(ellipsis) {
+		return ellipsis[:maxBytes]
+	}
+	cut := maxBytes - len(ellipsis)
+	for range utf8.UTFMax - 1 {
+		if cut == 0 || utf8.RuneStart(s[cut]) {
+			break
+		}
+		cut--
+	}
+	for cut > 0 {
+		r, size := utf8.DecodeLastRuneInString(s[:cut])
+		if r != utf8.RuneError || size != 1 {
+			break
+		}
+		if fullR, fullSize := utf8.DecodeRuneInString(s[cut-1:]); fullR == utf8.RuneError && fullSize == 1 {
+			break
+		}
+		cut--
+	}
+	return s[:cut] + ellipsis
+}
+
+// boundHeadlessArgv returns a defensive bounded copy of argv suitable for
+// journaling on HeadlessStartedData and HeadlessSeedData, or nil when argv is
+// empty so json:"argv,omitempty" round-trips identically under foldcheck.
+func boundHeadlessArgv(argv []string) []string {
+	if len(argv) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(argv), maxJournalArgvArgs+1))
+	totalBytes := 0
+	for i, arg := range argv {
+		if i >= maxJournalArgvArgs {
+			out = append(out, fmt.Sprintf("...(+%d args)", len(argv)-i))
+			return out
+		}
+		elem := truncateHeadlessArg(arg, maxJournalArgvElemBytes)
+		if totalBytes+len(elem) > maxJournalArgvTotalBytes {
+			remBudget := maxJournalArgvTotalBytes - totalBytes
+			if remBudget > 3 && len(out) == 0 {
+				out = append(out, truncateHeadlessArg(elem, remBudget))
+				if len(argv) > 1 {
+					out = append(out, fmt.Sprintf("...(+%d args)", len(argv)-1))
+				}
+				return out
+			}
+			out = append(out, fmt.Sprintf("...(+%d args)", len(argv)-i))
+			return out
+		}
+		out = append(out, elem)
+		totalBytes += len(elem)
+	}
+	return out
 }

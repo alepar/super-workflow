@@ -143,7 +143,7 @@ func (c *cycle) settleChild(parent, ch *instance, class OutcomeClass) error {
 		ID:        ch.ID,
 		State:     ch.Spawner,
 		Class:     class,
-		UnitUsage: c.captureUnitUsage(ch, ch.Unit, 0, true),
+		UnitUsage: c.captureUnitUsage(ch, ch.Unit, 0, captureEnded),
 	})
 }
 
@@ -189,7 +189,7 @@ func (c *cycle) cancelTree(parent, ch *instance) error {
 		State:     ch.Spawner,
 		Class:     Rejected,
 		Cancelled: true,
-		UnitUsage: c.captureUnitUsageWithPartial(ch, ch.Unit, 0, true, killed),
+		UnitUsage: c.captureUnitUsageWithPartial(ch, ch.Unit, 0, captureEnded, killed),
 	})
 }
 
@@ -558,7 +558,7 @@ func (c *cycle) withdrawSettledUnit(in *instance, reason string) error {
 	return c.emit(in, JournalWithdrawn, 0, WithdrawnData{
 		Name:      u.Name,
 		Reason:    reason,
-		UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, false, killed),
+		UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, captureRetired, killed),
 	})
 }
 

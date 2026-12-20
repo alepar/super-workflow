@@ -658,3 +658,253 @@ func TestModelClassNonConsumerNeverCallsClassifier(t *testing.T) {
 		}
 	})
 }
+
+type (
+	mcSecItem struct {
+		Section string
+		Topic   string `prompt:"label"`
+	}
+	mcSecOut   struct{ OK bool }
+	mcSecRoot  struct{}
+	mcSecAgent struct{}
+	mcSecDone  struct{}
+	mcSecBad   struct{}
+)
+
+func TestControlInputsNeverLeakIntoInputsBlock(t *testing.T) {
+	buildTemplateForRoot := func(t *testing.T, name, tmpl string, inputs ...wf.Input) (*wf.Def, string) {
+		t.Helper()
+		assetsDir := t.TempDir()
+		writeFile(t, assetsDir, "multi.tmpl.md", tmpl)
+
+		child := wf.New(name + "-child")
+		child.Assets(assetsDir)
+		a := wf.NewAgent[mcSecAgent, mcSecOut](child)
+		cDone, cBad := twoTerminals(child)
+		child.OnFailure(wf.Blocked, cBad)
+		a.Spec(
+			wf.PromptTemplateFor(func(it mcSecItem) string { return it.Section }, "{assets}/multi.tmpl.md", []string{"secA", "secB"}, inputs...),
+			wf.Retry[mcSecAgent](wf.Const(1), a.To(cBad, "exhausted")),
+		)
+		a.Dispatch(wf.ModelTier(wf.TierLight))
+		a.Then(a.To(cDone, "ok"))
+		wf.Yield(cDone, func(c wf.Ctx) mcSecOut { return wf.OutputOf(c, a) })
+		wf.Yield(cBad, func(wf.Ctx) mcSecOut { return mcSecOut{} })
+		typedChild := wf.Typed[mcSecItem, mcSecOut](child)
+
+		root := wf.New(name)
+		root.Assets(assetsDir)
+		m := wf.NewMap[mcSecRoot](root, wf.FromValues(
+			mcSecItem{Section: "secA", Topic: "alpha"},
+			mcSecItem{Section: "secB", Topic: "beta"},
+		), func(it mcSecItem) string { return it.Section }, typedChild)
+		rDone, rBad := twoTerminals(root)
+		m.Join(wf.AllOK(), m.To(rDone, "met"), m.To(rBad, "partial"))
+		return root, assetsDir
+	}
+
+	t.Run("PromptTemplateFor without @inputs", func(t *testing.T) {
+		const tmpl = `{{#section secA}}
+Topic {{item.Topic}}.
+{{#if MODEL_CLASS is compact}}
+COMPACT_BRANCH
+{{/if}}
+{{#if FORKED}}
+FORKED_BRANCH
+{{/if}}
+{{/section}}
+{{#section secB}}
+Plain section for {{item.Topic}}.
+{{/section}}
+`
+		d, _ := buildTemplateForRoot(t, "mc-no-inputs", tmpl,
+			wf.As("item", wf.ChildInput()),
+			wf.ModelClass(),
+			wf.Forked(),
+		)
+		if ps := d.Lint(); len(ps) != 0 {
+			t.Fatalf("Lint: %v", ps)
+		}
+		if ps := wf.CheckTemplates(d); len(ps) != 0 {
+			t.Fatalf("CheckTemplates: %v", ps)
+		}
+
+		h := newHarnessOpts(t, d, nil, wf.EngineOptions{Harness: "claude"})
+		run := h.run(d, nil)
+		ins := h.next(run)
+		if len(ins) != 2 {
+			t.Fatalf("Next len = %d, want 2", len(ins))
+		}
+		byKey := map[string]wf.Instruction{}
+		for _, in := range ins {
+			if strings.Contains(in.Prompt, "alpha") {
+				byKey["secA"] = in
+			} else if strings.Contains(in.Prompt, "beta") {
+				byKey["secB"] = in
+			}
+		}
+		secA, okA := byKey["secA"]
+		secB, okB := byKey["secB"]
+		if !okA || !okB {
+			t.Fatalf("missing section prompts: got %+v", ins)
+		}
+		if !strings.Contains(secA.Prompt, "COMPACT_BRANCH") {
+			t.Errorf("secA missing COMPACT_BRANCH:\n%s", secA.Prompt)
+		}
+		for _, bad := range []string{"## Inputs", "MODEL_CLASS", "FORKED"} {
+			if strings.Contains(secB.Prompt, bad) {
+				t.Errorf("secB leaked %q:\n%s", bad, secB.Prompt)
+			}
+		}
+		if _, evaluated := secB.Inputs["MODEL_CLASS"]; evaluated {
+			t.Errorf("secB unexpectedly evaluated MODEL_CLASS into Instruction.Inputs: %+v", secB.Inputs)
+		}
+
+		// Offline wf prompt render --section secB omits MODEL_CLASS/FORKED; secA renders compact guidance.
+		renderSec := func(sec string, extra ...string) string {
+			inPath := filepath.Join(t.TempDir(), "inputs.json")
+			if err := os.WriteFile(inPath, []byte(`{"item":{"Section":"`+sec+`","Topic":"preview"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			args := append([]string{"prompt", "render", "--state", "mcSecAgent", "--section", sec, "--inputs", inPath}, extra...)
+			var out, errb bytes.Buffer
+			if code := wf.CLI(wf.MainConfig{Defs: []wf.Registration{{Def: d}}}, args, &out, &errb); code != 0 {
+				t.Fatalf("prompt render %v exit %d: %s%s", args, code, out.String(), errb.String())
+			}
+			var res struct {
+				Prompt string `json:"prompt"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+				t.Fatal(err)
+			}
+			return res.Prompt
+		}
+		pB := renderSec("secB")
+		for _, bad := range []string{"## Inputs", "MODEL_CLASS", "FORKED"} {
+			if strings.Contains(pB, bad) {
+				t.Errorf("offline render secB leaked %q:\n%s", bad, pB)
+			}
+		}
+		pA := renderSec("secA", "--model", "haiku", "--harness", "claude")
+		if !strings.Contains(pA, "COMPACT_BRANCH") {
+			t.Errorf("offline render secA missing COMPACT_BRANCH:\n%s", pA)
+		}
+	})
+
+	t.Run("PromptTemplateFor with @inputs and unused domain input", func(t *testing.T) {
+		const tmpl = `{{#section secA}}
+Topic {{item.Topic}} ({{extra}}).
+{{#if mc is compact}}
+COMPACT_ALIAS
+{{/if}}
+{{/section}}
+{{#section secB}}
+Plain section for {{item.Topic}}.
+
+{{@inputs}}
+{{/section}}
+`
+		d, _ := buildTemplateForRoot(t, "mc-with-inputs", tmpl,
+			wf.As("item", wf.ChildInput()),
+			wf.AuthorText("extra", wf.Bound("extra", "domain-note")),
+			wf.As("mc", wf.ModelClass()),
+			wf.As("fk", wf.Forked()),
+		)
+		if ps := d.Lint(); len(ps) != 0 {
+			t.Fatalf("Lint: %v", ps)
+		}
+		h := newHarnessOpts(t, d, nil, wf.EngineOptions{Harness: "claude"})
+		run := h.run(d, nil)
+		ins := h.next(run)
+		var secB wf.Instruction
+		for _, in := range ins {
+			if strings.Contains(in.Prompt, "beta") {
+				secB = in
+			}
+		}
+		if !strings.Contains(secB.Prompt, "## Inputs") || !strings.Contains(secB.Prompt, "### extra") || !strings.Contains(secB.Prompt, "domain-note") {
+			t.Fatalf("secB missing domain ## Inputs for extra:\n%s", secB.Prompt)
+		}
+		for _, bad := range []string{"### mc", "### fk", "MODEL_CLASS", "FORKED"} {
+			if strings.Contains(secB.Prompt, bad) {
+				t.Errorf("secB leaked control input %q into ## Inputs:\n%s", bad, secB.Prompt)
+			}
+		}
+	})
+
+	t.Run("Legacy PromptFor omits unreferenced ModelClass and Forked", func(t *testing.T) {
+		assetsDir := t.TempDir()
+		writeFile(t, assetsDir, "a.md", "Candidate A: class={{MODEL_CLASS}} forked={{FORKED}} extra={{extra}}\n")
+		writeFile(t, assetsDir, "b.md", "Candidate B only.\n")
+
+		child := wf.New("mc-legacy-child")
+		child.Assets(assetsDir)
+		a := wf.NewAgent[mcSecAgent, mcSecOut](child)
+		cDone, cBad := twoTerminals(child)
+		child.OnFailure(wf.Blocked, cBad)
+		a.Spec(
+			wf.PromptFor(func(it mcSecItem) string {
+				if it.Section == "secA" {
+					return "{assets}/a.md"
+				}
+				return "{assets}/b.md"
+			}, []string{"{assets}/a.md", "{assets}/b.md"},
+				wf.Bound("extra", "domain-note"),
+				wf.ModelClass(),
+				wf.Forked(),
+			),
+			wf.Retry[mcSecAgent](wf.Const(1), a.To(cBad, "exhausted")),
+		)
+		a.Dispatch(wf.ModelTier(wf.TierLight))
+		a.Then(a.To(cDone, "ok"))
+		wf.Yield(cDone, func(c wf.Ctx) mcSecOut { return wf.OutputOf(c, a) })
+		wf.Yield(cBad, func(wf.Ctx) mcSecOut { return mcSecOut{} })
+		typedChild := wf.Typed[mcSecItem, mcSecOut](child)
+
+		root := wf.New("mc-legacy-root")
+		root.Assets(assetsDir)
+		m := wf.NewMap[mcSecRoot](root, wf.FromValues(
+			mcSecItem{Section: "secA"},
+			mcSecItem{Section: "secB"},
+		), func(it mcSecItem) string { return it.Section }, typedChild)
+		rDone, rBad := twoTerminals(root)
+		m.Join(wf.AllOK(), m.To(rDone, "met"), m.To(rBad, "partial"))
+
+		if ps := root.Lint(); len(ps) != 0 {
+			t.Fatalf("Lint: %v", ps)
+		}
+		h := newHarnessOpts(t, root, nil, wf.EngineOptions{Harness: "claude"})
+		run := h.run(root, nil)
+		ins := h.next(run)
+		var candA, candB wf.Instruction
+		for _, in := range ins {
+			if strings.Contains(in.Prompt, "Candidate A:") {
+				candA = in
+			} else if strings.Contains(in.Prompt, "Candidate B") {
+				candB = in
+			}
+		}
+		if !strings.Contains(candA.Prompt, "class=compact forked=false") {
+			t.Errorf("Candidate A did not interpolate control inputs:\n%s", candA.Prompt)
+		}
+		if !strings.Contains(candB.Prompt, "### extra") {
+			t.Errorf("Candidate B missing ### extra under ## Inputs:\n%s", candB.Prompt)
+		}
+		for _, bad := range []string{"### MODEL_CLASS", "### FORKED"} {
+			if strings.Contains(candB.Prompt, bad) {
+				t.Errorf("Candidate B leaked %q into ## Inputs:\n%s", bad, candB.Prompt)
+			}
+		}
+	})
+
+	t.Run("EngineOptions.ModelClass validation", func(t *testing.T) {
+		d, _ := modelClassDef(t, "mc-invalid-opt", true, true)
+		h := newHarnessOpts(t, d, nil, wf.EngineOptions{
+			Harness:    "claude",
+			ModelClass: "bogus",
+		})
+		if _, err := h.e.Run(d, nil, nil); err == nil || !strings.Contains(err.Error(), "compact, standard, frontier, or unknown") {
+			t.Fatalf("Run with invalid EngineOptions.ModelClass = %v, want validation error", err)
+		}
+	})
+}

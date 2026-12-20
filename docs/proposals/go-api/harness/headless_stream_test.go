@@ -516,6 +516,67 @@ func TestClaudeHeadlessUsageAndCostR1R2(t *testing.T) {
 			t.Fatalf("CostUSD = %v, want 0.12", got.Usage.CostUSD)
 		}
 	})
+
+	t.Run("cache_creation TTL split on result, assistant-only crash,turn fallback, and result.session_id fallback", func(t *testing.T) {
+		// 1. result.usage carries cache_creation + result.session_id when system/init is absent.
+		pResult := stream(t,
+			`{"type":"result","subtype":"success","is_error":false,"session_id":"res-sess-1","usage":{"input_tokens":50,"cache_creation_input_tokens":300,"cache_read_input_tokens":1000,"output_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":100}},"model_usage_since_last_result":{"claude-sonnet-4-6":{"costUSD":0.09}}}`,
+		)
+		gotRes := read(pResult)
+		if gotRes.Session != "res-sess-1" || gotRes.Usage.CacheWriteTokens != 300 || gotRes.Usage.CacheWrite5mTokens != 200 || gotRes.Usage.CacheWrite1hTokens != 100 {
+			t.Fatalf("result TTL + session fallback = %+v", gotRes)
+		}
+
+		// 2. result omits cache_creation while assistant turns carry it -> falls back to deduplicated turns; system/init session_id takes precedence.
+		pFallback := stream(t,
+			`{"type":"system","subtype":"init","session_id":"init-sess-1","model":"claude-opus-4-6"}`,
+			`{"type":"assistant","message":{"id":"t1","usage":{"input_tokens":40,"cache_creation_input_tokens":150,"cache_read_input_tokens":0,"output_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":999,"ephemeral_1h_input_tokens":999}}}}`,
+			`{"type":"assistant","message":{"id":"t1","usage":{"input_tokens":40,"cache_creation_input_tokens":150,"cache_read_input_tokens":0,"output_tokens":15,"cache_creation":{"ephemeral_5m_input_tokens":110,"ephemeral_1h_input_tokens":40}}}}`,
+			`{"type":"result","subtype":"success","is_error":false,"session_id":"res-sess-ignored","usage":{"input_tokens":40,"cache_creation_input_tokens":150,"cache_read_input_tokens":0,"output_tokens":15},"model_usage_since_last_result":{"claude-opus-4-6":{"costUSD":0.05}}}`,
+		)
+		gotFb := read(pFallback)
+		if gotFb.Session != "init-sess-1" || gotFb.Usage.CacheWriteTokens != 150 || gotFb.Usage.CacheWrite5mTokens != 110 || gotFb.Usage.CacheWrite1hTokens != 40 {
+			t.Fatalf("turn fallback TTL + init session = %+v", gotFb)
+		}
+
+		// 3. assistant-only crashed stream (no result event) sums deduplicated turns' 5m/1h counters.
+		pCrash := stream(t,
+			`{"type":"system","subtype":"init","session_id":"crash-sess-1","model":"claude-sonnet-4-6"}`,
+			`{"type":"assistant","message":{"id":"a1","usage":{"input_tokens":30,"cache_creation_input_tokens":90,"cache_read_input_tokens":200,"output_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":65,"ephemeral_1h_input_tokens":25}}}}`,
+		)
+		gotCr := read(pCrash)
+		if gotCr.Session != "crash-sess-1" || gotCr.Usage.CacheWriteTokens != 90 || gotCr.Usage.CacheWrite5mTokens != 65 || gotCr.Usage.CacheWrite1hTokens != 25 {
+			t.Fatalf("crashed assistant TTL = %+v", gotCr)
+		}
+
+		// 4. unsplit result followed by unsettled trailing assistant turn must not leak tail TTL writes onto settled result aggregate.
+		pResultAndTail := stream(t,
+			`{"type":"assistant","message":{"id":"first","model":"claude-sonnet-4-6","usage":{"input_tokens":5,"cache_creation_input_tokens":100,"cache_creation":{"ephemeral_5m_input_tokens":100},"output_tokens":2}}}`,
+			`{"type":"result","subtype":"success","session_id":"u1","num_turns":1,"usage":{"input_tokens":5,"cache_creation_input_tokens":100,"output_tokens":2}}`,
+			`{"type":"assistant","message":{"id":"tail","model":"claude-sonnet-4-6","usage":{"input_tokens":7,"cache_creation_input_tokens":500,"cache_creation":{"ephemeral_1h_input_tokens":500},"output_tokens":4}}}`,
+		)
+		gotTail := read(pResultAndTail)
+		if gotTail.Usage.CacheWriteTokens != 100 || gotTail.Usage.CacheWrite5mTokens != 100 || gotTail.Usage.CacheWrite1hTokens != 0 {
+			t.Fatalf("result + unsettled tail TTL = %+v, want cw=100, 5m=100, 1h=0", gotTail.Usage)
+		}
+
+		// 5. ambiguous turn span (assistant cw != result cw) or malformed split exceeding total leaves split zero.
+		pAmbiguous := stream(t,
+			`{"type":"assistant","message":{"id":"first","usage":{"input_tokens":5,"cache_creation_input_tokens":60,"cache_creation":{"ephemeral_5m_input_tokens":60},"output_tokens":2}}}`,
+			`{"type":"result","subtype":"success","num_turns":2,"usage":{"input_tokens":10,"cache_creation_input_tokens":100,"output_tokens":4}}`,
+		)
+		gotAmb := read(pAmbiguous)
+		if gotAmb.Usage.CacheWriteTokens != 100 || gotAmb.Usage.CacheWrite5mTokens != 0 || gotAmb.Usage.CacheWrite1hTokens != 0 {
+			t.Fatalf("ambiguous span TTL = %+v, want cw=100, 5m=0, 1h=0", gotAmb.Usage)
+		}
+		pMalformed := stream(t,
+			`{"type":"result","subtype":"success","num_turns":1,"usage":{"input_tokens":10,"cache_creation_input_tokens":50,"cache_creation":{"ephemeral_5m_input_tokens":40,"ephemeral_1h_input_tokens":30},"output_tokens":4}}`,
+		)
+		gotMal := read(pMalformed)
+		if gotMal.Usage.CacheWriteTokens != 50 || gotMal.Usage.CacheWrite5mTokens != 0 || gotMal.Usage.CacheWrite1hTokens != 0 {
+			t.Fatalf("malformed split exceeding total = %+v, want cw=50, 5m=0, 1h=0", gotMal.Usage)
+		}
+	})
 }
 
 func TestCodexHeadlessUsageAndHugeMidTurnR2(t *testing.T) {
@@ -1154,6 +1215,125 @@ func TestHeadlessTurnCacheTelemetryAndDropFlagging(t *testing.T) {
 		if !gotAgg.LastTurnAggregated || !gotAgg.Usage.LastTurnAggregated || !gotAgg.Usage.FirstTurnAggregated || gotAgg.Usage.LastTurnContextTokens != 1200 {
 			t.Fatalf("gotAgg = (LastTurnAggregated=%v, Usage=%+v), want (true, LastTurnContextTokens=1200)",
 				gotAgg.LastTurnAggregated, gotAgg.Usage)
+		}
+	})
+}
+
+func TestClaudeHeadlessReadInit(t *testing.T) {
+	prof := harness.HeadlessProfileFor("claude")
+	if prof.ReadInit == nil {
+		t.Fatal("claude profile ReadInit is nil")
+	}
+	for _, h := range []string{"codex", "agy"} {
+		hp := harness.HeadlessProfileFor(h)
+		if hp.ReadInit != nil {
+			t.Errorf("%s profile ReadInit != nil", h)
+		}
+		if got := hp.ReadInitStream("/no/such/file"); got.Observed || got.FailedMCP() != nil {
+			t.Errorf("%s ReadInitStream = %+v, want zero", h, got)
+		}
+	}
+
+	t.Run("all connected", func(t *testing.T) {
+		p := stream(t, `{"type":"system","subtype":"init","session_id":"s1","mcp_servers":[{"name":"github","status":"connected"},{"name":"herdr","status":"connected"}]}`)
+		got := prof.ReadInitStream(p)
+		if !got.Observed || len(got.MCPServers) != 2 || got.FailedMCP() != nil {
+			t.Fatalf("got = %+v, failed = %+v", got, got.FailedMCP())
+		}
+	})
+
+	t.Run("connected and disabled", func(t *testing.T) {
+		p := stream(t, `{"type":"system","subtype":"init","mcp_servers":[{"name":"github","status":"connected"},{"name":"unused","status":"disabled"}]}`)
+		got := prof.ReadInitStream(p)
+		if !got.Observed || got.FailedMCP() != nil {
+			t.Fatalf("got = %+v, failed = %+v, want nil failed", got, got.FailedMCP())
+		}
+	})
+
+	t.Run("empty mcp_servers array under strict no-mcp", func(t *testing.T) {
+		p := stream(t, `{"type":"system","subtype":"init","mcp_servers":[]}`)
+		got := prof.ReadInitStream(p)
+		if !got.Observed || got.FailedMCP() != nil {
+			t.Fatalf("got = %+v, failed = %+v", got, got.FailedMCP())
+		}
+	})
+
+	t.Run("failed needs-auth pending and empty status", func(t *testing.T) {
+		p := stream(t, `{"type":"system","subtype":"init","mcp_servers":[{"name":"ok","status":"connected"},{"name":"gh","status":"failed"},{"name":"dis","status":"disabled"},{"name":"herdr","status":"needs-auth"},{"name":"slow","status":"pending"},{"name":"blank","status":""}]}`)
+		got := prof.ReadInitStream(p)
+		want := []harness.HeadlessMCPServer{
+			{Name: "gh", Status: "failed"},
+			{Name: "herdr", Status: "needs-auth"},
+			{Name: "slow", Status: "pending"},
+			{Name: "blank", Status: ""},
+		}
+		if !got.Observed || !slices.Equal(got.FailedMCP(), want) {
+			t.Fatalf("Observed=%v FailedMCP=%+v, want %+v", got.Observed, got.FailedMCP(), want)
+		}
+	})
+
+	t.Run("preceded by hooks and non-JSON warnings", func(t *testing.T) {
+		p := stream(t,
+			"[wrapper] starting container",
+			`{"type":"system","subtype":"hook_started","hook_event":"SessionStart"}`,
+			`{"type":"system","subtype":"hook_response","hook_event":"SessionStart","exit_code":0}`,
+			`{"type":"system","subtype":"init","mcp_servers":[{"name":"my-mcp","status":"failed"}]}`,
+			claudeText,
+		)
+		got := prof.ReadInitStream(p)
+		want := []harness.HeadlessMCPServer{{Name: "my-mcp", Status: "failed"}}
+		if !got.Observed || !slices.Equal(got.FailedMCP(), want) {
+			t.Fatalf("Observed=%v FailedMCP=%+v, want %+v", got.Observed, got.FailedMCP(), want)
+		}
+	})
+
+	t.Run("stops immediately when turn starts without init", func(t *testing.T) {
+		p := stream(t,
+			claudeText,
+			`{"type":"system","subtype":"init","mcp_servers":[{"name":"late","status":"failed"}]}`,
+		)
+		got := prof.ReadInitStream(p)
+		if got.Observed || got.FailedMCP() != nil {
+			t.Fatalf("got = %+v, want zero when assistant precedes init", got)
+		}
+	})
+
+	t.Run("missing empty and partial unterminated JSON line", func(t *testing.T) {
+		if got := prof.ReadInitStream(filepath.Join(t.TempDir(), "missing.stdout")); got.Observed || got.FailedMCP() != nil {
+			t.Fatalf("missing file: %+v", got)
+		}
+		empty := filepath.Join(t.TempDir(), "empty.stdout")
+		if err := os.WriteFile(empty, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := prof.ReadInitStream(empty); got.Observed || got.FailedMCP() != nil {
+			t.Fatalf("empty file: %+v", got)
+		}
+		partial := filepath.Join(t.TempDir(), "partial.stdout")
+		// No trailing newline: simulates a live CLI mid-write on system/init.
+		if err := os.WriteFile(partial, []byte(`{"type":"system","subtype":"init","mcp_servers":[{"name":"x","status":"failed"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := prof.ReadInitStream(partial); got.Observed || got.FailedMCP() != nil {
+			t.Fatalf("partial unterminated line must wait for newline: %+v", got)
+		}
+	})
+
+	t.Run("huge multi-megabyte file after byte-0 init stays fast and bounded", func(t *testing.T) {
+		huge := filepath.Join(t.TempDir(), "huge.stdout")
+		var b strings.Builder
+		b.WriteString(`{"type":"system","subtype":"init","mcp_servers":[{"name":"db","status":"disconnected"}]}` + "\n")
+		bigChunk := strings.Repeat("x", 64<<10)
+		for range 16 { // > 1 MiB trailing stream
+			b.WriteString(`{"type":"assistant","message":{"content":[{"type":"text","text":"` + bigChunk + `"}]}}` + "\n")
+		}
+		if err := os.WriteFile(huge, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := prof.ReadInitStream(huge)
+		want := []harness.HeadlessMCPServer{{Name: "db", Status: "disconnected"}}
+		if !got.Observed || !slices.Equal(got.FailedMCP(), want) {
+			t.Fatalf("huge file: Observed=%v FailedMCP=%+v, want %+v", got.Observed, got.FailedMCP(), want)
 		}
 	})
 }

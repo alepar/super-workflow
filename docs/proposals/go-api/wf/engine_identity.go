@@ -105,7 +105,7 @@ const endSettle = 15 * time.Second
 // settle deadline, or a blocking wait would wake for it again and again.
 func (c *cycle) endWatched(in *instance) bool {
 	u := in.Unit
-	return c.untilUnitAllows(in) && u != nil && !in.Settled && u.State.claimed() && u.Claim != nil && !u.waveClaim() && u.Claim.Transcript != "" && u.Recovery == nil
+	return c.untilUnitAllows(in) && u != nil && !in.Settled && u.State.claimed() && u.Claim != nil && !u.waveClaim() && u.Claim.Transcript != "" && u.Recovery == nil && u.PendingResume == nil && !c.headlessLive(u)
 }
 
 // settledEndWatched reports whether in is an early-settled child whose
@@ -114,7 +114,7 @@ func (c *cycle) endWatched(in *instance) bool {
 // already-settled child.
 func (c *cycle) settledEndWatched(in *instance) bool {
 	u := in.Unit
-	return c.untilUnitAllows(in) && u != nil && in.Settled && u.State.claimed() && u.Claim != nil && !u.waveClaim() && u.Claim.Transcript != "" && u.Recovery == nil
+	return c.untilUnitAllows(in) && u != nil && in.Settled && u.State.claimed() && u.Claim != nil && !u.waveClaim() && u.Claim.Transcript != "" && u.Recovery == nil && u.PendingResume == nil && !c.headlessLive(u)
 }
 
 // loseEndedChildren raises the recovery offer (F1) of each claimed unit

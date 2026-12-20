@@ -89,6 +89,11 @@ type HeadlessSpawn struct {
 	// permission mode. False is the read-mostly child, which writes only
 	// under the state dir.
 	Writable bool
+	// Network, Shell, and Browser forward the state's capability dispatch
+	// hints (wf.Network, wf.Shell, wf.Browser) to adapters that map them.
+	Network bool
+	Shell   bool
+	Browser bool
 	// Seed marks the launch of a bridge session: a 1-turn fork that replays
 	// an upstream session under a different model or reasoning effort
 	// (HeadlessProfile.Fork). Its stdin is HeadlessFork.BridgePrompt, and
@@ -100,6 +105,11 @@ type HeadlessSpawn struct {
 	// own id, and the prompt on stdin as its next turn. Only set for a harness
 	// whose HeadlessProfile.Fork is set.
 	ForkOf string
+	// ResumeOf, when set, is the existing session ID to resume in place: the
+	// launch continues that session directly (never forking a new session ID)
+	// with the continuation prompt on stdin. Mutually exclusive with Seed and
+	// ForkOf. Only set for a harness whose HeadlessProfile.Resume is set.
+	ResumeOf string
 	// NoMCP disables login-home MCP servers on the headless child where
 	// the CLI supports it (Claude's --strict-mcp-config, Codex's
 	// -c mcp_servers={}).
@@ -167,6 +177,28 @@ type HeadlessFork struct {
 	SessionExists func(env Env, workspace, sessionID string) bool
 }
 
+// HeadlessResume describes how a headless CLI resumes an existing session
+// in place after its prior process exited without calling done or failed.
+type HeadlessResume struct {
+	// ProbeArgs, when non-empty, are arguments passed to the resolved CLI
+	// executable (for example []string{"exec", "resume", "--help"}) to verify
+	// that the installed CLI version supports headless session resume.
+	// Exit status 0 confirms support; any other exit disables resume cleanly.
+	ProbeArgs []string
+	// CumulativeResumeTokens reports whether a resumed invocation's stdout
+	// token counters include tokens accumulated by earlier invocations of
+	// the same session (subtracting ResumeBaseline yields this launch's delta).
+	CumulativeResumeTokens bool
+	// CumulativeResumeCost reports whether a resumed invocation's cumulative
+	// reported CostUSD (when HeadlessReading.CumulativeCost is true) includes
+	// cost accumulated by earlier invocations of the same session.
+	CumulativeResumeCost bool
+	// EphemeralUnresumable reports whether a prior launch started with
+	// HeadlessSpawn.Ephemeral persisted no session state on disk and
+	// therefore cannot be resumed in place (for example Codex's --ephemeral).
+	EphemeralUnresumable bool
+}
+
 // Headless is an adapter whose CLI can run one unit as a separate headless
 // process, started by the engine's spawn verb for a coordinator of another
 // harness. The child is confined by its own CLI's native protections only:
@@ -215,10 +247,19 @@ type HeadlessProfile struct {
 	// skipping byte-0 usage aggregation. ReadTailStream falls back to Read
 	// when ReadTail is nil.
 	ReadTail func(stdout string) HeadlessReading
+	// ReadInit, when set, reads the CLI's initialization event from the head
+	// of stdout (an O(1) bounded head scan stopping once init or the first
+	// turn/result event appears). nil means this harness does not emit an
+	// inspectable init/MCP status event.
+	ReadInit func(stdout string) HeadlessInit
 	// Fork is set when HeadlessArgv can start children as copies of an
 	// upstream or bridge session. nil: every child of this harness starts a
 	// session of its own.
 	Fork *HeadlessFork
+	// Resume is set when HeadlessArgv can resume an existing session of this
+	// harness in place (HeadlessSpawn.ResumeOf). nil: ended headless children
+	// of this harness can only be restarted or given up.
+	Resume *HeadlessResume
 	// CheckModel, when set, checks a --model-map value for headless children
 	// of this harness in place of ModelChecker (used when headless CLI model
 	// names differ from interactive subagent tier aliases).
@@ -246,6 +287,7 @@ var headlessProfiles = map[string]HeadlessProfile{
 		SubscriptionLogin: agySubscriptionLogin,
 		Read:              agyHeadlessRead,
 		ReadTail:          agyHeadlessReadTail,
+		Resume:            &HeadlessResume{},
 		CheckModel:        agyHeadlessCheckModel,
 		CheckVersion:      agyCheckVersion,
 		EffortLadder:      []string{"low", "medium", "high", "xhigh"},
@@ -258,6 +300,7 @@ var headlessProfiles = map[string]HeadlessProfile{
 		},
 		Read:     claudeHeadlessRead,
 		ReadTail: claudeHeadlessReadTail,
+		ReadInit: claudeHeadlessReadInit,
 		Fork: &HeadlessFork{
 			BridgePrompt:         claudeBridgePrompt,
 			BridgeOK:             claudeBridgeOK,
@@ -266,6 +309,10 @@ var headlessProfiles = map[string]HeadlessProfile{
 			CumulativeForkTokens: false,
 			CumulativeForkCost:   true,
 			SessionExists:        claudeSessionExists,
+		},
+		Resume: &HeadlessResume{
+			CumulativeResumeTokens: false,
+			CumulativeResumeCost:   true,
 		},
 		NoReadOnlyHeredoc: true,
 	},
@@ -286,6 +333,11 @@ var headlessProfiles = map[string]HeadlessProfile{
 			CumulativeForkTokens: true,
 			CumulativeForkCost:   false,
 			SessionExists:        codexSessionExists,
+		},
+		Resume: &HeadlessResume{
+			ProbeArgs:              []string{"exec", "resume", "--help"},
+			CumulativeResumeTokens: true,
+			EphemeralUnresumable:   true,
 		},
 	},
 }
@@ -372,6 +424,15 @@ func (p HeadlessProfile) ReadTailStream(stdout string) HeadlessReading {
 	return p.ReadStream(stdout)
 }
 
+// ReadInitStream reads the head initialization event of stdout via p.ReadInit,
+// returning the zero HeadlessInit when p.ReadInit is nil.
+func (p HeadlessProfile) ReadInitStream(stdout string) HeadlessInit {
+	if p.ReadInit == nil {
+		return HeadlessInit{}
+	}
+	return p.ReadInit(stdout)
+}
+
 // HeadlessFor is the named harness's Headless, or nil when it has none.
 func HeadlessFor(name string) Headless {
 	h, _ := For(Canonical(name)).(Headless)
@@ -456,6 +517,36 @@ func (codex) HeadlessArgv(s HeadlessSpawn) []string {
 	bin := s.Bin
 	if bin == "" {
 		bin = "codex"
+	}
+	if s.ResumeOf != "" {
+		argv := []string{bin, "exec"}
+		if s.Profile != "" {
+			argv = append(argv, "-p", s.Profile)
+		}
+		if s.Writable && s.Workspace != "" {
+			argv = append(argv, "-C", s.Workspace, "--add-dir", s.StateDir)
+		} else {
+			argv = append(argv, "-C", s.StateDir)
+		}
+		argv = append(argv, "resume", "--skip-git-repo-check")
+		switch s.Sandbox {
+		case SandboxInherit:
+		case SandboxReadOnly, SandboxWorkspaceWrite, SandboxDangerFullAccess:
+			argv = append(argv, "-c", fmt.Sprintf("sandbox_mode=%q", string(s.Sandbox)))
+		default:
+			argv = append(argv, "-c", fmt.Sprintf("sandbox_mode=%q", string(SandboxWorkspaceWrite)))
+		}
+		argv = append(argv, "-c", `approval_policy="never"`)
+		if s.NoMCP {
+			argv = append(argv, "-c", "mcp_servers={}")
+		}
+		if s.Model != "" {
+			argv = append(argv, "-m", s.Model)
+		}
+		if s.Effort != "" {
+			argv = append(argv, "-c", "model_reasoning_effort="+s.Effort)
+		}
+		return append(argv, "--json", s.ResumeOf, "-")
 	}
 	if s.ForkOf != "" {
 		argv := []string{bin, "exec"}
@@ -597,11 +688,18 @@ func (claude) HeadlessArgv(s HeadlessSpawn) []string {
 	if s.Effort != "" {
 		argv = append(argv, "--effort", s.Effort)
 	}
-	if s.ForkOf != "" {
+	switch {
+	case s.ResumeOf != "":
+		argv = append(argv, "--resume", s.ResumeOf)
+	case s.ForkOf != "":
 		argv = append(argv, "--resume", s.ForkOf, "--fork-session")
-	}
-	if s.Session != "" {
-		argv = append(argv, "--session-id", s.Session)
+		if s.Session != "" {
+			argv = append(argv, "--session-id", s.Session)
+		}
+	default:
+		if s.Session != "" {
+			argv = append(argv, "--session-id", s.Session)
+		}
 	}
 	if s.Seed || s.ForkOf != "" {
 		// The bridge and its copies must send the same prefix: without the

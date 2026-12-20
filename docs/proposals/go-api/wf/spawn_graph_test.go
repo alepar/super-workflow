@@ -849,3 +849,485 @@ func TestSpawnGraphSpecParallelOverride(t *testing.T) {
 		}
 	})
 }
+
+type (
+	sgOuterState struct{}
+	sgInnerState struct{}
+	sgOuterOK    struct{}
+	sgOuterStop  struct{}
+)
+
+func TestSpawnGraphNodeModelAndEffortOverrides(t *testing.T) {
+	t.Run("Model override clears template Tier and tier effort and updates MODEL_CLASS", func(t *testing.T) {
+		assetsDir := t.TempDir()
+		writeFile(t, assetsDir, "node.tmpl.md", "Node key:\n\n{{in.Key}}\n\nclass={{MODEL_CLASS}}.\n")
+
+		child := wf.New("sg-model-child")
+		child.Assets(assetsDir)
+		w := wf.NewAgent[sgWork, sgOut](child)
+		ok, stop := wf.NewTerminal[sgOK](child, wf.Success), wf.NewTerminal[sgStop](child, wf.Stopped)
+		child.OnFailure(wf.Blocked, stop)
+		w.Spec(
+			wf.PromptTemplate("{assets}/node.tmpl.md", wf.As("in", wf.ChildInput()), wf.ModelClass()),
+			wf.Retry[sgWork](wf.Const(1), w.To(stop, "exhausted")),
+		)
+		// Template sets TierStrong (claude default: opus / high).
+		w.Dispatch(wf.ModelTier(wf.TierStrong))
+		w.Then(w.To(ok, "ok"))
+		wf.Yield(ok, func(c wf.Ctx) sgOut { return wf.OutputOf(c, w) })
+		wf.Yield(stop, func(wf.Ctx) sgOut { return sgOut{} })
+		tmpl := wf.Typed[sgIn, sgOut](child).Def()
+
+		d := wf.New("sg-model-override")
+		d.Assets(assetsDir)
+		g := wf.NewSpawnGraph[sgState](d, func(wf.Ctx) (wf.GraphSpec, error) {
+			return wf.GraphSpec{
+				Nodes: []wf.NodeSpec{
+					// Literal Model overrides template TierStrong without leaking TierStrong's "high" effort.
+					{ID: "cheap", Template: "child", Input: sgIn{Key: "cheap"}, Model: "haiku"},
+					// Both Model and Tier on one NodeSpec: Model wins and clears Tier.
+					{ID: "both", Template: "child", Input: sgIn{Key: "both"}, Model: "sonnet", Tier: wf.TierLight, Effort: "low"},
+					// Default inherits template TierStrong (opus / high / frontier).
+					{ID: "base", Template: "child", Input: sgIn{Key: "base"}},
+				},
+			}, nil
+		})
+		g.Template("child", tmpl).Bounds(wf.GraphBounds{MaxNodes: 5, MaxDepth: 1}).Parallel(3)
+		done, partial := wf.NewTerminal[sgDone](d, wf.Success), wf.NewTerminal[sgPartial](d, wf.Partial)
+		g.Join(wf.AllOK(), g.To(done, "met"), g.To(partial, "partial"))
+		if ps := d.Lint(); len(ps) != 0 {
+			t.Fatalf("Lint: %v", ps)
+		}
+
+		h := newHarnessOpts(t, d, nil, wf.EngineOptions{Harness: "claude"})
+		run := h.run(d, nil)
+		ins := h.next(run)
+		if len(ins) != 3 {
+			t.Fatalf("Next len = %d, want 3", len(ins))
+		}
+		byKey := map[string]wf.Instruction{}
+		for _, in := range ins {
+			for _, k := range []string{"cheap", "both", "base"} {
+				if strings.Contains(in.Child, "["+k+"]") {
+					byKey[k] = in
+				}
+			}
+		}
+		if got := byKey["cheap"]; got.Dispatch.Model != "haiku" || got.Dispatch.Tier != "" || got.Dispatch.Effort != "" || got.Inputs["MODEL_CLASS"] != "compact" {
+			t.Fatalf("cheap dispatch=%+v class=%q, want Model=haiku Tier='' Effort='' class=compact", got.Dispatch, got.Inputs["MODEL_CLASS"])
+		}
+		if got := byKey["both"]; got.Dispatch.Model != "sonnet" || got.Dispatch.Tier != "" || got.Dispatch.Effort != "low" || got.Inputs["MODEL_CLASS"] != "standard" {
+			t.Fatalf("both dispatch=%+v class=%q, want Model=sonnet Tier='' Effort=low class=standard", got.Dispatch, got.Inputs["MODEL_CLASS"])
+		}
+		if got := byKey["base"]; got.Dispatch.Model != "opus" || got.Dispatch.Effort != "high" || got.Inputs["MODEL_CLASS"] != "frontier" {
+			t.Fatalf("base dispatch=%+v class=%q, want Model=opus Effort=high class=frontier", got.Dispatch, got.Inputs["MODEL_CLASS"])
+		}
+	})
+
+	t.Run("Effort override beats StartEffort on k=0 and escalates on k>=1 unless NoEscalateRetries", func(t *testing.T) {
+		buildRetryGraph := func(name string) *wf.Def {
+			child := wf.New(name + "-child")
+			w := wf.NewAgent[sgWork, sgOut](child)
+			ok, stop := wf.NewTerminal[sgOK](child, wf.Success), wf.NewTerminal[sgStop](child, wf.Stopped)
+			child.OnFailure(wf.Blocked, stop)
+			w.Spec(
+				wf.PromptText("work {{in}}", wf.As("in", wf.ChildInput())),
+				wf.Retry[sgWork](wf.Const(3), w.To(stop, "exhausted")).StartEffort("low").NoProgressAfter(3),
+				wf.Checkf("must-pass", func(o sgOut, _ wf.Ctx) error {
+					if !o.OK {
+						return errors.New("not ok yet")
+					}
+					return nil
+				}),
+			)
+			w.Dispatch(wf.ModelTier(wf.TierStrong), wf.Effort("high"))
+			w.Then(w.To(ok, "ok"))
+			wf.Yield(ok, func(c wf.Ctx) sgOut { return wf.OutputOf(c, w) })
+			wf.Yield(stop, func(wf.Ctx) sgOut { return sgOut{} })
+			tmpl := wf.Typed[sgIn, sgOut](child).Def()
+
+			d := wf.New(name)
+			g := wf.NewSpawnGraph[sgState](d, func(wf.Ctx) (wf.GraphSpec, error) {
+				return wf.GraphSpec{
+					Nodes: []wf.NodeSpec{
+						{ID: "n1", Template: "child", Input: sgIn{Key: "n1"}, Effort: "medium"},
+					},
+				}, nil
+			})
+			g.Template("child", tmpl).Bounds(wf.GraphBounds{MaxNodes: 2, MaxDepth: 1})
+			done, partial := wf.NewTerminal[sgDone](d, wf.Success), wf.NewTerminal[sgPartial](d, wf.Partial)
+			g.Join(wf.AllOK(), g.To(done, "met"), g.To(partial, "partial"))
+			return d
+		}
+
+		// Default escalation enabled: k=0 -> "medium" (beats template "high" & StartEffort "low"); k=1 -> "high".
+		d1 := buildRetryGraph("sg-effort-esc")
+		h1 := newHarnessOpts(t, d1, nil, wf.EngineOptions{Harness: "claude"})
+		run1 := h1.run(d1, nil)
+		ins0 := h1.next(run1)
+		if ins0[0].Dispatch.Effort != "medium" {
+			t.Fatalf("k=0 Dispatch.Effort = %q, want medium", ins0[0].Dispatch.Effort)
+		}
+		if res, err := h1.e.Submit(run1, wf.Submission{Token: ins0[0].Token, Child: ins0[0].Child, Output: json.RawMessage(`{"OK":false}`)}); err != nil || res.Class != wf.Refused {
+			t.Fatalf("submit refusal = %+v, %v", res, err)
+		}
+		ins1 := h1.next(run1)
+		if ins1[0].Dispatch.Effort != "high" {
+			t.Fatalf("k=1 escalated Dispatch.Effort = %q, want high", ins1[0].Dispatch.Effort)
+		}
+
+		// NoEscalateRetries: true pins node Effort across retries.
+		d2 := buildRetryGraph("sg-effort-noesc")
+		h2 := newHarnessOpts(t, d2, nil, wf.EngineOptions{Harness: "claude", NoEscalateRetries: true})
+		run2 := h2.run(d2, nil)
+		ins2_0 := h2.next(run2)
+		if ins2_0[0].Dispatch.Effort != "medium" {
+			t.Fatalf("NoEscalateRetries k=0 Dispatch.Effort = %q, want medium", ins2_0[0].Dispatch.Effort)
+		}
+		if _, err := h2.e.Submit(run2, wf.Submission{Token: ins2_0[0].Token, Child: ins2_0[0].Child, Output: json.RawMessage(`{"OK":false}`)}); err != nil {
+			t.Fatal(err)
+		}
+		ins2_1 := h2.next(run2)
+		if ins2_1[0].Dispatch.Effort != "medium" {
+			t.Fatalf("NoEscalateRetries k=1 Dispatch.Effort = %q, want medium", ins2_1[0].Dispatch.Effort)
+		}
+	})
+
+	t.Run("Explicit RetryPolicy.Escalate honors node Model and Effort on k=0 and escalates on k=1", func(t *testing.T) {
+		buildLadderGraph := func(name string) *wf.Def {
+			child := wf.New(name + "-child")
+			w := wf.NewAgent[sgWork, sgOut](child)
+			ok, stop := wf.NewTerminal[sgOK](child, wf.Success), wf.NewTerminal[sgStop](child, wf.Stopped)
+			child.OnFailure(wf.Blocked, stop)
+			w.Spec(
+				wf.PromptText("work {{in}}", wf.As("in", wf.ChildInput())),
+				wf.Retry[sgWork](wf.Const(2), w.To(stop, "exhausted")).Escalate(
+					wf.EscalationStep{Tier: wf.TierLight, Effort: "low"},
+					wf.EscalationStep{Tier: wf.TierStrong, Effort: "high"},
+				),
+				wf.Checkf("must-pass", func(o sgOut, _ wf.Ctx) error {
+					if !o.OK {
+						return errors.New("refused")
+					}
+					return nil
+				}),
+			)
+			w.Dispatch(wf.ModelTier(wf.TierStandard))
+			w.Then(w.To(ok, "ok"))
+			wf.Yield(ok, func(c wf.Ctx) sgOut { return wf.OutputOf(c, w) })
+			wf.Yield(stop, func(wf.Ctx) sgOut { return sgOut{} })
+			tmpl := wf.Typed[sgIn, sgOut](child).Def()
+
+			d := wf.New(name)
+			g := wf.NewSpawnGraph[sgState](d, func(wf.Ctx) (wf.GraphSpec, error) {
+				return wf.GraphSpec{
+					Nodes: []wf.NodeSpec{
+						{ID: "n1", Template: "child", Input: sgIn{Key: "n1"}, Model: "sonnet", Effort: "medium"},
+					},
+				}, nil
+			})
+			g.Template("child", tmpl).Bounds(wf.GraphBounds{MaxNodes: 2, MaxDepth: 1})
+			done, partial := wf.NewTerminal[sgDone](d, wf.Success), wf.NewTerminal[sgPartial](d, wf.Partial)
+			g.Join(wf.AllOK(), g.To(done, "met"), g.To(partial, "partial"))
+			return d
+		}
+
+		d1 := buildLadderGraph("sg-ladder-esc")
+		h1 := newHarnessOpts(t, d1, nil, wf.EngineOptions{Harness: "claude"})
+		run1 := h1.run(d1, nil)
+		ins0 := h1.next(run1)
+		if ins0[0].Dispatch.Model != "sonnet" || ins0[0].Dispatch.Effort != "medium" {
+			t.Fatalf("k=0 dispatch = %+v, want Model=sonnet Effort=medium (beating rung0 light/low)", ins0[0].Dispatch)
+		}
+		if _, err := h1.e.Submit(run1, wf.Submission{Token: ins0[0].Token, Child: ins0[0].Child, Output: json.RawMessage(`{"OK":false}`)}); err != nil {
+			t.Fatal(err)
+		}
+		ins1 := h1.next(run1)
+		if ins1[0].Dispatch.Model != "opus" || ins1[0].Dispatch.Effort != "high" {
+			t.Fatalf("k=1 dispatch = %+v, want Model=opus Effort=high (rung1 escalation)", ins1[0].Dispatch)
+		}
+
+		d2 := buildLadderGraph("sg-ladder-noesc")
+		h2 := newHarnessOpts(t, d2, nil, wf.EngineOptions{Harness: "claude", NoEscalateRetries: true})
+		run2 := h2.run(d2, nil)
+		ins2_0 := h2.next(run2)
+		if _, err := h2.e.Submit(run2, wf.Submission{Token: ins2_0[0].Token, Child: ins2_0[0].Child, Output: json.RawMessage(`{"OK":false}`)}); err != nil {
+			t.Fatal(err)
+		}
+		ins2_1 := h2.next(run2)
+		if ins2_1[0].Dispatch.Model != "sonnet" || ins2_1[0].Dispatch.Effort != "medium" {
+			t.Fatalf("NoEscalateRetries k=1 dispatch = %+v, want pinned Model=sonnet Effort=medium", ins2_1[0].Dispatch)
+		}
+	})
+
+	t.Run("ModelMap remaps NodeSpec.Model on coordinator and dynamic cross-harness Family", func(t *testing.T) {
+		tmpl := sgChildDef("sg-map-child")
+		d := wf.New("sg-map-override")
+		g := wf.NewSpawnGraph[sgState](d, func(wf.Ctx) (wf.GraphSpec, error) {
+			return wf.GraphSpec{
+				Nodes: []wf.NodeSpec{
+					{ID: "own", Template: "child", Input: sgIn{Key: "own"}, Model: "opus"},
+					{ID: "cross", Template: "child", Input: sgIn{Key: "cross"}, Family: wf.FamilyNamed("codex"), Model: "gpt-6.2-astra", Effort: "xhigh"},
+				},
+			}, nil
+		})
+		g.Template("child", tmpl).Bounds(wf.GraphBounds{MaxNodes: 4, MaxDepth: 1}).Parallel(2)
+		done, partial := wf.NewTerminal[sgDone](d, wf.Success), wf.NewTerminal[sgPartial](d, wf.Partial)
+		g.Join(wf.AllOK(), g.To(done, "met"), g.To(partial, "partial"))
+
+		h := newHarnessOpts(t, d, nil, wf.EngineOptions{
+			Harness: "claude",
+			ModelMap: map[string]string{
+				"opus":                "sonnet",
+				"codex.gpt-6.2-astra": "gpt-6.2-sol",
+			},
+		})
+		run := h.run(d, nil)
+		ins := h.next(run)
+		if len(ins) != 2 {
+			t.Fatalf("Next len = %d, want 2", len(ins))
+		}
+		byKey := map[string]wf.Instruction{}
+		for _, in := range ins {
+			if strings.Contains(in.Child, "[own]") {
+				byKey["own"] = in
+			} else if strings.Contains(in.Child, "[cross]") {
+				byKey["cross"] = in
+			}
+		}
+		if got := byKey["own"]; got.Dispatch.Model != "sonnet" || got.Dispatch.Family != "" {
+			t.Fatalf("own dispatch = %+v, want Model=sonnet Family=''", got.Dispatch)
+		}
+		if got := byKey["cross"]; got.Dispatch.Model != "gpt-6.2-sol" || got.Dispatch.Family != "codex" || got.Dispatch.Effort != "xhigh" {
+			t.Fatalf("cross dispatch = %+v, want Model=gpt-6.2-sol Family=codex Effort=xhigh", got.Dispatch)
+		}
+	})
+
+	t.Run("Nested SpawnGraph precedence: inner Effort keeps outer Model and inner Tier clears outer Model", func(t *testing.T) {
+		leaf := sgChildDef("sg-nested-leaf")
+
+		mid := wf.New("sg-nested-mid")
+		ig := wf.NewSpawnGraph[sgInnerState](mid, func(c wf.Ctx) (wf.GraphSpec, error) {
+			in := wf.InputOf[sgIn](c)
+			if in.Mode == "tier-clears-model" {
+				return wf.GraphSpec{
+					Nodes: []wf.NodeSpec{
+						{ID: "leaf1", Template: "leaf", Input: sgIn{Key: "tierleaf"}, Tier: wf.TierLight},
+					},
+				}, nil
+			}
+			return wf.GraphSpec{
+				Nodes: []wf.NodeSpec{
+					{ID: "leaf1", Template: "leaf", Input: sgIn{Key: "effleaf"}, Effort: "low"},
+				},
+			}, nil
+		})
+		ig.Template("leaf", leaf).Bounds(wf.GraphBounds{MaxNodes: 2, MaxDepth: 1})
+		mOK, mStop := wf.NewTerminal[sgOuterOK](mid, wf.Success), wf.NewTerminal[sgOuterStop](mid, wf.Stopped)
+		ig.Join(wf.AllOK(), ig.To(mOK, "met"), ig.To(mStop, "partial"))
+		wf.Yield(mOK, func(wf.Ctx) sgOut { return sgOut{OK: true} })
+		wf.Yield(mStop, func(wf.Ctx) sgOut { return sgOut{} })
+		midTmpl := wf.Typed[sgIn, sgOut](mid).Def()
+
+		root := wf.New("sg-nested-root")
+		og := wf.NewSpawnGraph[sgOuterState](root, func(wf.Ctx) (wf.GraphSpec, error) {
+			return wf.GraphSpec{
+				Nodes: []wf.NodeSpec{
+					{ID: "keepmodel", Template: "mid", Input: sgIn{Key: "m1", Mode: "keep-model"}, Model: "opus", Effort: "high"},
+					{ID: "cleartier", Template: "mid", Input: sgIn{Key: "m2", Mode: "tier-clears-model"}, Model: "opus", Effort: "high"},
+				},
+			}, nil
+		})
+		og.Template("mid", midTmpl).Bounds(wf.GraphBounds{MaxNodes: 3, MaxDepth: 1}).Parallel(2)
+		done, partial := wf.NewTerminal[sgDone](root, wf.Success), wf.NewTerminal[sgPartial](root, wf.Partial)
+		og.Join(wf.AllOK(), og.To(done, "met"), og.To(partial, "partial"))
+
+		h := newHarnessOpts(t, root, nil, wf.EngineOptions{Harness: "claude"})
+		run := h.run(root, nil)
+		ins := h.next(run)
+		if len(ins) != 2 {
+			t.Fatalf("Next len = %d, want 2", len(ins))
+		}
+		var effLeaf, tierLeaf wf.Instruction
+		for _, in := range ins {
+			if strings.Contains(in.Prompt, "effleaf") {
+				effLeaf = in
+			} else if strings.Contains(in.Prompt, "tierleaf") {
+				tierLeaf = in
+			}
+		}
+		if effLeaf.Dispatch.Model != "opus" || effLeaf.Dispatch.Effort != "low" {
+			t.Fatalf("inner Effort + outer Model dispatch = %+v, want Model=opus Effort=low", effLeaf.Dispatch)
+		}
+		if tierLeaf.Dispatch.Model != "haiku" || tierLeaf.Dispatch.Tier != wf.TierLight || tierLeaf.Dispatch.Effort != "high" {
+			t.Fatalf("inner Tier clearing outer Model dispatch = %+v, want Model=haiku Tier=light Effort=high", tierLeaf.Dispatch)
+		}
+	})
+
+	t.Run("GraphSnapshot view, crash recovery, and replay preserve Model and Effort", func(t *testing.T) {
+		tmpl := sgChildDef("sg-snap-child")
+		var seenView wf.GraphNodeView
+		d := wf.New("sg-snap-recover")
+		g := wf.NewSpawnGraph[sgState](d, func(wf.Ctx) (wf.GraphSpec, error) {
+			return wf.GraphSpec{
+				Nodes: []wf.NodeSpec{
+					{ID: "first", Template: "child", Input: sgIn{Key: "first"}, Model: "haiku", Effort: "low"},
+					{ID: "second", Template: "child", Input: sgIn{Key: "second"}, Model: "opus", Effort: "high"},
+				},
+				Edges: []wf.EdgeSpec{{After: "first", Node: "second"}},
+			}, nil
+		})
+		g.Template("child", tmpl).
+			Bounds(wf.GraphBounds{MaxNodes: 4, MaxDepth: 2, MaxExpandRounds: 1}).
+			OnNodeSettled(func(snap wf.GraphSnapshot, settled wf.SettledNode) (wf.GraphDelta, error) {
+				if settled.ID == "first" {
+					seenView = snap.Nodes["second"]
+				}
+				return wf.GraphDelta{}, nil
+			})
+		done, partial := wf.NewTerminal[sgDone](d, wf.Success), wf.NewTerminal[sgPartial](d, wf.Partial)
+		g.Join(wf.AllOK(), g.To(done, "met"), g.To(partial, "partial"))
+
+		dir := t.TempDir()
+		newEng := func() wf.Executor {
+			return wf.NewEngine(wf.FileJournal(dir), wf.NewAdapters(), wf.EngineOptions{
+				Defs:    []*wf.Def{d},
+				Harness: "claude",
+				RunDir: func(id wf.RunID) string {
+					return filepath.Join(dir, "runs", string(id))
+				},
+			})
+		}
+		e1 := newEng()
+		run, err := e1.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ins1, err := e1.Next(run, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ins1 = withoutEnded(ins1)
+		if len(ins1) != 1 || ins1[0].Dispatch.Model != "haiku" || ins1[0].Dispatch.Effort != "low" {
+			t.Fatalf("first node = %+v, want Model=haiku Effort=low", ins1)
+		}
+
+		// Reopen fresh engine from SQLite FileJournal before settling "first" (pending "second" lives only in GraphNodeRecord).
+		e2 := newEng()
+		if _, err := e2.Submit(run, wf.Submission{Token: ins1[0].Token, Child: ins1[0].Child, Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if seenView.Model != "opus" || seenView.Effort != "high" {
+			t.Fatalf("GraphSnapshot.Nodes[second] = %+v, want Model=opus Effort=high", seenView)
+		}
+		ins2, err := e2.Next(run, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ins2 = withoutEnded(ins2)
+		if len(ins2) != 1 || ins2[0].Dispatch.Model != "opus" || ins2[0].Dispatch.Effort != "high" {
+			t.Fatalf("recovered second node = %+v, want Model=opus Effort=high", ins2)
+		}
+
+		// Reopen a third engine while "second" is active (ChildSpawnedData recovery) and finish.
+		e3 := newEng()
+		if _, err := e3.Submit(run, wf.Submission{Token: ins2[0].Token, Child: ins2[0].Child, Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatal(err)
+		}
+		st, err := e3.Status(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statusOf(t, st, wf.RunEnded, "sgDone")
+
+		recs, err := wf.ReadJournal(dir, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep, err := wf.Replay(recs, d, "")
+		if err != nil {
+			t.Fatalf("Replay: %v", err)
+		}
+		if len(rep.Differences) != 0 || rep.Stop.Kind != "ended" {
+			t.Fatalf("Replay = %+v, want 0 differences and ended", rep)
+		}
+	})
+
+	t.Run("Validation rejects invalid Effort and whitespace or newline Model", func(t *testing.T) {
+		tmpl := sgChildDef("sg-bad-child")
+		for _, tc := range []struct {
+			name   string
+			spec   wf.NodeSpec
+			substr string
+		}{
+			{
+				name:   "invalid effort",
+				spec:   wf.NodeSpec{ID: "n1", Template: "child", Input: sgIn{Key: "n1"}, Effort: "turbo"},
+				substr: "invalid effort",
+			},
+			{
+				name:   "whitespace-only model",
+				spec:   wf.NodeSpec{ID: "n1", Template: "child", Input: sgIn{Key: "n1"}, Model: "   "},
+				substr: "invalid model",
+			},
+			{
+				name:   "newline in model",
+				spec:   wf.NodeSpec{ID: "n1", Template: "child", Input: sgIn{Key: "n1"}, Model: "opus\n"},
+				substr: "invalid model",
+			},
+			{
+				name:   "leading space in model",
+				spec:   wf.NodeSpec{ID: "n1", Template: "child", Input: sgIn{Key: "n1"}, Model: " opus"},
+				substr: "invalid model",
+			},
+			{
+				name:   "option-shaped model --version",
+				spec:   wf.NodeSpec{ID: "n1", Template: "child", Input: sgIn{Key: "n1"}, Model: "--version"},
+				substr: "invalid model",
+			},
+			{
+				name:   "option-shaped model trim -x",
+				spec:   wf.NodeSpec{ID: "n1", Template: "child", Input: sgIn{Key: "n1"}, Model: " -x"},
+				substr: "invalid model",
+			},
+			{
+				name:   "internal space in model",
+				spec:   wf.NodeSpec{ID: "n1", Template: "child", Input: sgIn{Key: "n1"}, Model: "claude sonnet"},
+				substr: "invalid model",
+			},
+			{
+				name:   "option-shaped NodeSpec.Tools AllowedTools",
+				spec:   wf.NodeSpec{ID: "n1", Template: "child", Input: sgIn{Key: "n1"}, Tools: &wf.ToolPolicy{AllowedTools: []string{"--version"}}},
+				substr: "must not start with '-'",
+			},
+			{
+				name:   "option-shaped NodeSpec.Tools DisallowedTools",
+				spec:   wf.NodeSpec{ID: "n1", Template: "child", Input: sgIn{Key: "n1"}, Tools: &wf.ToolPolicy{DisallowedTools: []string{" --foo"}}},
+				substr: "must not start with '-'",
+			},
+			{
+				name:   "option-shaped NodeSpec.Tools MCPConfig",
+				spec:   wf.NodeSpec{ID: "n1", Template: "child", Input: sgIn{Key: "n1"}, Tools: &wf.ToolPolicy{MCPConfig: "--version"}},
+				substr: "must not start with '-'",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				d := wf.New("sg-bad-" + strings.ReplaceAll(tc.name, " ", "-"))
+				g := wf.NewSpawnGraph[sgState](d, func(wf.Ctx) (wf.GraphSpec, error) {
+					return wf.GraphSpec{Nodes: []wf.NodeSpec{tc.spec}}, nil
+				})
+				g.Template("child", tmpl).Bounds(wf.GraphBounds{MaxNodes: 2, MaxDepth: 1})
+				done, partial := wf.NewTerminal[sgDone](d, wf.Success), wf.NewTerminal[sgPartial](d, wf.Partial)
+				g.Join(wf.AllOK(), g.To(done, "met"), g.To(partial, "partial"))
+
+				h := newHarnessOpts(t, d, nil, wf.EngineOptions{Harness: "claude"})
+				run := h.run(d, nil)
+				h.next(run)
+				st := h.status(run)
+				if st.Phase != wf.RunBlocked || !strings.Contains(st.NothingReadyReason, tc.substr) {
+					t.Fatalf("status = %+v, want blocked with %q", st, tc.substr)
+				}
+			})
+		}
+	})
+}

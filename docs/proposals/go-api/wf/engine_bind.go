@@ -726,11 +726,12 @@ func (s scope) normDesc(d ObservationDesc) (ObservationDesc, error) { return s.b
 
 // promptInput is one declared prompt input resolved to a name and a value.
 type promptInput struct {
-	name  string
-	value string
-	out   bool
-	bound bool // a Bound input: its literal [NAME] token in the prompt is replaced too
-	shell bool // a ShellBound or ShellWords input: presented as bound, never paged
+	name           string
+	value          string
+	out            bool
+	bound          bool // a Bound input: its literal [NAME] token in the prompt is replaced too
+	shell          bool // a ShellBound or ShellWords input: presented as bound, never paged
+	omitFromInputs bool // control/context input: never emitted in the ## Inputs block when unreferenced
 }
 
 // inputValues resolves the declared inputs of a prompt, in declaration order.
@@ -820,9 +821,9 @@ func (s scope) inputValues(inputs []Input) ([]promptInput, error) {
 				pi.value, pi.out = string(raw), true
 			}
 		case "model-class":
-			pi.value = s.resolvedModelClass()
+			pi.value, pi.omitFromInputs = s.resolvedModelClass(), true
 		case "forked":
-			pi.value = strconv.FormatBool(s.forked)
+			pi.value, pi.omitFromInputs = strconv.FormatBool(s.forked), true
 		case "child-input":
 			if len(s.in.Input) == 0 {
 				return nil, fmt.Errorf("%w: the instance has no input", ErrUnresolved)
@@ -1226,7 +1227,7 @@ func bracketBound(text string, ins []promptInput, used []bool, bindUnbound func(
 func inputsBlock(ins []promptInput, used []bool) string {
 	var b strings.Builder
 	for i, pi := range ins {
-		if i < len(used) && used[i] {
+		if (i < len(used) && used[i]) || pi.omitFromInputs {
 			continue
 		}
 		if b.Len() == 0 {

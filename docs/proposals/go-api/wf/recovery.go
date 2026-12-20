@@ -1,11 +1,13 @@
 package wf
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
@@ -47,13 +49,15 @@ func (c *cycle) recoveryInstruction(in *instance) (Instruction, bool) {
 		v = RecoveryView{Unit: o.Unit, Cause: o.Cause, Transcript: o.Transcript, LastTool: o.LastTool, LastMessage: o.LastMessage,
 			Headless: o.Headless, Stream: o.Stream, Ended: o.Ended, EndDetail: o.EndDetail, LimitResets: o.LimitResets,
 			ExitCode: o.ExitCode, ErrLog: o.ErrLog, StreamTail: o.StreamTail,
-			Result: o.Result, Resume: o.Resume, Commands: map[string]string{
+			Result: o.Result, Resume: o.Resume, ResumeSession: o.ResumeSession, Commands: map[string]string{
 				RecoveryRestart: l("recover", o.Unit, RecoveryRestart),
 				RecoveryGiveUp:  l("recover", o.Unit, RecoveryGiveUp),
 			}}
 		if o.Resume != "" {
 			v.Commands[RecoveryResume] = l("recover", o.Unit, RecoveryResume)
-			note = resumeNoteOf(harness.For(in.Unit.Claim.Harness))
+			if o.Headless == "" {
+				note = resumeNoteOf(harness.For(in.Unit.Claim.Harness))
+			}
 		}
 	case in.Phase == phaseHalted && in.Recovery && in.RecoveryAnswer == "" && !in.Settled && (in.ID == "" || c.mapUndecided(in)):
 		name := c.st.qualified(in)
@@ -124,7 +128,11 @@ func recoveryText(v RecoveryView, resumeNote string) string {
 			s += "\nIts result file: " + v.Result + "."
 		}
 		if v.Resume != "" {
-			s += "\nDecide on this evidence (read the transcript's end if you need more): resume when the child was close to done, restart when its work is not worth keeping, give up when the unit cannot succeed."
+			if v.Headless != "" {
+				s += "\nDecide on this evidence (read the end of that file if you need more): resume when the child was close to done, restart when its work is not worth keeping, give up when the unit cannot succeed."
+			} else {
+				s += "\nDecide on this evidence (read the transcript's end if you need more): resume when the child was close to done, restart when its work is not worth keeping, give up when the unit cannot succeed."
+			}
 		} else {
 			s += "\nDecide on this evidence (read the end of that file if you need more): restart when another attempt can succeed, give up when the unit cannot."
 		}
@@ -134,11 +142,15 @@ func recoveryText(v RecoveryView, resumeNote string) string {
 		s += fmt.Sprintf("\nRestart grants one more attempt (%d left for this unit in the run); give up takes the state's failure edge.", v.Restarts)
 	}
 	if r, ok := v.Commands[RecoveryResume]; ok {
-		s += "\nTo resume, make this harness call first:\n  " + v.Resume
-		if resumeNote != "" {
-			s += "\n" + resumeNote
+		if v.Headless != "" {
+			s += fmt.Sprintf("\nTo resume this headless session in place (session %s), run:\n  %s\n(optional: pass --resume-text '<guidance>'; the next hand-out prints a spawn command to relaunch it)", v.ResumeSession, r)
+		} else {
+			s += "\nTo resume, make this harness call first:\n  " + v.Resume
+			if resumeNote != "" {
+				s += "\n" + resumeNote
+			}
+			s += "\nthen run:\n  " + r
 		}
-		s += "\nthen run:\n  " + r
 	}
 	s += "\nTo restart, run:\n  " + v.Commands[RecoveryRestart]
 	s += "\nTo give up, run:\n  " + v.Commands[RecoveryGiveUp]
@@ -198,10 +210,11 @@ func (c *cycle) offerEnded(in *instance, cause string) error {
 			}
 		}
 	}
+	var r harness.HeadlessReading
 	if hs := headlessOf(u); hs != nil && hs.Out != "" && c.headless().customCmd(hs.Harness) == nil {
 		// A headless child: its own CLI's event stream says how it ended.
 		// A launch of the user's own writes a stream nobody here knows.
-		r := harness.HeadlessProfileFor(hs.Harness).ReadStream(hs.Out)
+		r = harness.HeadlessProfileFor(hs.Harness).ReadStream(hs.Out)
 		d.Ended, d.EndDetail, d.LimitResets = string(r.End), r.Detail, r.ResetsAt
 		if r.LastTool != "" || r.LastMessage != "" {
 			d.LastTool, d.LastMessage = r.LastTool, r.LastMessage
@@ -215,12 +228,113 @@ func (c *cycle) offerEnded(in *instance, cause string) error {
 			}
 		}
 	}
-	// A headless child is a separate process its coordinator cannot send
-	// a message to: no resume line, restart or give-up only.
-	if line := a.ResumeLine(u.Claim.Agent, c.fixerText(u)); line != "" && u.ChildHarness == "" {
-		d.Resume = line
+	if u.ChildHarness == "" {
+		if line := a.ResumeLine(u.Claim.Agent, c.fixerText(u)); line != "" {
+			d.Resume = line
+		}
+	} else if hs := headlessOf(u); hs != nil {
+		if sid := c.resumableHeadlessSession(u, hs, r); sid != "" {
+			d.ResumeSession = sid
+			d.Resume = fmt.Sprintf("resume headless %s session %s", hs.Harness, sid)
+		}
 	}
 	return c.emit(in, JournalRecoveryOffered, 0, d)
+}
+
+func claimAgent(u *unit) string {
+	if u == nil || u.Claim == nil {
+		return ""
+	}
+	return u.Claim.Agent
+}
+
+func unitFinishClaim(u *unit) string {
+	if u == nil {
+		return ""
+	}
+	if u.Bound != "" {
+		return u.Bound
+	}
+	for _, tok := range u.Offered {
+		if tok != u.ResumeClaim {
+			return tok
+		}
+	}
+	if len(u.Offered) > 0 {
+		return u.Offered[len(u.Offered)-1]
+	}
+	return ""
+}
+
+// resumableHeadlessSession returns the existing headless CLI session ID that
+// can be resumed in place for u's ended launch hs, or "" when the harness,
+// launch mode, CLI binary, or stream state cannot resume it.
+func (c *cycle) resumableHeadlessSession(u *unit, hs *HeadlessStartedData, r harness.HeadlessReading) string {
+	if u == nil || u.ChildHarness == "" || hs == nil {
+		return ""
+	}
+	if c.headless().customCmd(hs.Harness) != nil {
+		return ""
+	}
+	if hs.Pid == 0 {
+		return ""
+	}
+	prof := harness.HeadlessProfileFor(hs.Harness)
+	if prof.Resume == nil {
+		return ""
+	}
+	if hs.Ephemeral && prof.Resume.EphemeralUnresumable {
+		return ""
+	}
+	session := cmp.Or(r.Session, hs.Session, claimAgent(u))
+	if session == "" {
+		return ""
+	}
+	if hs.SingleShot && r.Session == "" && !r.HasResponse() {
+		return ""
+	}
+	if hs.ResumeOf != "" && r.Session == "" && (!r.HasResponse() || (r.End == harness.HeadlessEndError && !r.Usage.HasTokens() && r.LastTool == "" && r.LastMessage == "")) {
+		return ""
+	}
+	if len(prof.Resume.ProbeArgs) > 0 {
+		dir := c.workspace()
+		if dir == "" {
+			dir = c.e.opts.StateRoot
+		}
+		prog := hs.Program
+		if prog == "" {
+			if hl := harness.HeadlessFor(hs.Harness); hl != nil {
+				prog = c.resolveHeadlessProgram(hs.Harness, hl, os.Environ(), "")
+			}
+		}
+		if !c.resumeSupportedForProgram(hs.Harness, prof.Resume, prog, os.Environ(), dir) {
+			return ""
+		}
+	}
+	return session
+}
+
+// headlessResumePrompt builds the continuation prompt passed on stdin when
+// relaunching an ended headless child session in place.
+func (c *cycle) headlessResumePrompt(in *instance, u *unit, resumeText string) string {
+	var b strings.Builder
+	b.WriteString(toolWorkdirAdvice(c.workspace()))
+	if resumeText != "" {
+		b.WriteString(attemptNote("Operator resume note", []string{resumeText}, "Continue from where you left off with this guidance."))
+	}
+	bound := unitFinishClaim(u)
+	output, _ := c.outputAt(u.Name, u.Output)
+	fmt.Fprintf(&b, "You stopped before submitting unit %s. Continue from where you left off and finish.\n", u.Name)
+	if output != "" {
+		fmt.Fprintf(&b, "Allocated output file: %s\n", output)
+	}
+	stdinSubmit := !c.useFileSubmission(in, u, bound)
+	b.WriteString(c.finishLine(u.Name, output, bound, stdinSubmit))
+	b.WriteString("\n")
+	if bound != "" {
+		fmt.Fprintf(&b, "If you need the full instructions or finishing rules again, run:\n  %s\n", c.verbLine("prompt", "--claim", bound))
+	}
+	return b.String()
 }
 
 // fixerText is the message a resumed child is sent: where it stopped and the
@@ -410,11 +524,13 @@ func (c *cycle) recoverEnded(in *instance, choice string, opts RecoverOptions) e
 	d := RecoveryAnsweredData{Unit: u.Name, Choice: choice, Class: opts.Class, PromptNote: opts.PromptNote, ResumeText: opts.ResumeText}
 	switch choice {
 	case RecoveryResume:
-		if o.Resume == "" {
-			return fmt.Errorf("%w: harness %s cannot resume a child: restart or give-up", ErrRejected, u.Claim.Harness)
+		if o.Resume == "" || (o.Headless != "" && o.ResumeSession == "") {
+			return fmt.Errorf("%w: harness %s cannot resume a child: restart or give-up", ErrRejected, cmp.Or(o.Headless, u.Claim.Harness))
 		}
-		if mt, err := c.e.opts.TranscriptMtime(u.Claim.Transcript); err == nil {
-			d.Mtime = mt.UTC().Format(time.RFC3339Nano)
+		if o.Headless == "" {
+			if mt, err := c.e.opts.TranscriptMtime(u.Claim.Transcript); err == nil {
+				d.Mtime = mt.UTC().Format(time.RFC3339Nano)
+			}
 		}
 	case RecoveryRestart, RecoveryGiveUp:
 	default:
@@ -452,8 +568,12 @@ func (c *cycle) applyRecoveryAnswers() error {
 				giveUpClass = parsed
 			}
 		}
+		resumeAction := "resume: the same child continues"
+		if u.PendingResume != nil {
+			resumeAction = "resume: headless session queued for spawn"
+		}
 		action := map[string]string{
-			RecoveryResume:  "resume: the same child continues",
+			RecoveryResume:  resumeAction,
 			RecoveryRestart: "restart: offered again",
 			RecoveryGiveUp:  "give up: its " + giveUpClass.String() + " route",
 		}[choice]

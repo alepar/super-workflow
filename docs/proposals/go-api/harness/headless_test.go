@@ -827,3 +827,119 @@ func TestHeadlessForkSessionExists(t *testing.T) {
 		}
 	})
 }
+
+func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
+	cl := harness.HeadlessFor("claude")
+	cx := harness.HeadlessFor("codex")
+	ag := harness.HeadlessFor("agy")
+
+	t.Run("claude resume argv omits fork-session, session-id, and exclude-dynamic-system-prompt-sections", func(t *testing.T) {
+		got := strings.Join(cl.HeadlessArgv(harness.HeadlessSpawn{
+			ResumeOf:          "sess-claude-1",
+			Session:           "ignored-session-id",
+			Model:             "claude-opus-4-6",
+			Effort:            "high",
+			Workspace:         "/w",
+			StateDir:          "/s",
+			WF:                "/bin/workflow",
+			Writable:          true,
+			NoMCP:             true,
+			MCPConfig:         "/etc/mcp.json",
+			DisallowedTools:   []string{"WebFetch"},
+			ExtraAllowedTools: []string{"WebSearch"},
+		}), " ")
+		want := `claude -p --model claude-opus-4-6 --effort high --resume sess-claude-1 --strict-mcp-config --mcp-config /etc/mcp.json --disallowedTools WebFetch --permission-mode auto --add-dir /s --output-format stream-json --verbose --include-partial-messages --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**) Write(//w/**) Edit(//w/**) WebSearch`
+		if got != want {
+			t.Errorf("claude resume argv\n got %s\nwant %s", got, want)
+		}
+		for _, bad := range []string{"--fork-session", "--session-id", "--exclude-dynamic-system-prompt-sections"} {
+			if strings.Contains(got, bad) {
+				t.Errorf("claude resume argv must not contain %s: %s", bad, got)
+			}
+		}
+	})
+
+	t.Run("codex resume argv uses exec resume and omits --ephemeral", func(t *testing.T) {
+		readOnly := strings.Join(cx.HeadlessArgv(harness.HeadlessSpawn{
+			ResumeOf:  "thread-cx-1",
+			Ephemeral: true,
+			Profile:   "dev",
+			NoMCP:     true,
+			Sandbox:   harness.SandboxReadOnly,
+			Model:     "gpt-6.2-astra",
+			Effort:    "xhigh",
+			Workspace: "/w",
+			StateDir:  "/s",
+		}), " ")
+		wantRO := `codex exec -p dev -C /s resume --skip-git-repo-check -c sandbox_mode="read-only" -c approval_policy="never" -c mcp_servers={} -m gpt-6.2-astra -c model_reasoning_effort=xhigh --json thread-cx-1 -`
+		if readOnly != wantRO {
+			t.Errorf("codex read-only resume argv\n got %s\nwant %s", readOnly, wantRO)
+		}
+		if strings.Contains(readOnly, "--ephemeral") {
+			t.Errorf("codex resume argv must never pass --ephemeral: %s", readOnly)
+		}
+
+		writable := strings.Join(cx.HeadlessArgv(harness.HeadlessSpawn{
+			ResumeOf:  "thread-cx-2",
+			Writable:  true,
+			Ephemeral: true,
+			Workspace: "/w",
+			StateDir:  "/s",
+		}), " ")
+		wantWR := `codex exec -C /w --add-dir /s resume --skip-git-repo-check -c sandbox_mode="workspace-write" -c approval_policy="never" --json thread-cx-2 -`
+		if writable != wantWR {
+			t.Errorf("codex writable resume argv\n got %s\nwant %s", writable, wantWR)
+		}
+	})
+
+	t.Run("agy resume argv omits --new-project and passes --resume", func(t *testing.T) {
+		readOnly := strings.Join(ag.HeadlessArgv(harness.HeadlessSpawn{
+			ResumeOf:  "conv-agy-1",
+			Model:     "gemini-4-neon-medium",
+			Effort:    "high",
+			Workspace: "/w",
+			StateDir:  "/s",
+			WF:        "/bin/workflow",
+		}), " ")
+		wantRO := `agy --no-server --resume conv-agy-1 --model gemini-4-neon-medium --effort high --sandbox --add-dir /s --settings {"agentMode":"","permissions":{"allow":["command(/bin/workflow)","read_file(/w/**)","read_file(/s/**)","write_file(/s/**)","edit_file(/s/**)"],"deny":["write_file(/w/**)","write_file(/w)","edit_file(/w/**)","edit_file(/w)"]}} --output-format stream-json`
+		if readOnly != wantRO {
+			t.Errorf("agy read-only resume argv\n got %s\nwant %s", readOnly, wantRO)
+		}
+		if strings.Contains(readOnly, "--new-project") {
+			t.Errorf("agy resume argv must not pass --new-project: %s", readOnly)
+		}
+
+		writable := strings.Join(ag.HeadlessArgv(harness.HeadlessSpawn{
+			ResumeOf:  "conv-agy-2",
+			Model:     "gemini-4-neon-medium",
+			Effort:    "medium",
+			Writable:  true,
+			Workspace: "/w",
+			StateDir:  "/s",
+		}), " ")
+		wantWR := `agy --no-server --resume conv-agy-2 --model gemini-4-neon-medium --effort medium --mode auto --sandbox --add-dir /s --output-format stream-json`
+		if writable != wantWR {
+			t.Errorf("agy writable resume argv\n got %s\nwant %s", writable, wantWR)
+		}
+	})
+
+	t.Run("profile Resume metadata", func(t *testing.T) {
+		clRes := harness.HeadlessProfileFor("claude").Resume
+		if clRes == nil || len(clRes.ProbeArgs) != 0 || clRes.CumulativeResumeTokens || !clRes.CumulativeResumeCost || clRes.EphemeralUnresumable {
+			t.Errorf("claude HeadlessProfile.Resume = %+v", clRes)
+		}
+		cxRes := harness.HeadlessProfileFor("codex").Resume
+		if cxRes == nil || !slices.Equal(cxRes.ProbeArgs, []string{"exec", "resume", "--help"}) || !cxRes.CumulativeResumeTokens || cxRes.CumulativeResumeCost || !cxRes.EphemeralUnresumable {
+			t.Errorf("codex HeadlessProfile.Resume = %+v", cxRes)
+		}
+		agRes := harness.HeadlessProfileFor("agy").Resume
+		if agRes == nil || len(agRes.ProbeArgs) != 0 || agRes.CumulativeResumeTokens || agRes.CumulativeResumeCost || agRes.EphemeralUnresumable {
+			t.Errorf("agy HeadlessProfile.Resume = %+v", agRes)
+		}
+		for _, h := range []string{"generic", "pi", "opencode", "unknown"} {
+			if got := harness.HeadlessProfileFor(h).Resume; got != nil {
+				t.Errorf("HeadlessProfileFor(%q).Resume = %+v, want nil", h, got)
+			}
+		}
+	})
+}

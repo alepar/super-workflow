@@ -109,6 +109,13 @@ func fakeHeadlessMain() int {
 		}
 		fmt.Println("Usage: codex exec fork [OPTIONS] [SESSION_ID] [PROMPT]")
 		return 0
+	case "exec resume --help":
+		if name != "codex" || os.Getenv("WF_TEST_FAKE_NO_RESUME") == "1" {
+			fmt.Fprintln(os.Stderr, "error: unrecognized subcommand 'resume'")
+			return 2
+		}
+		fmt.Println("Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]")
+		return 0
 	case "login status":
 		if os.Getenv("WF_TEST_FAKE_LOGIN") == "no" {
 			fmt.Fprintln(os.Stderr, "Not logged in")
@@ -158,18 +165,31 @@ func fakeHeadlessMain() int {
 	}
 	rec, _ := json.Marshal(map[string]any{"argv": args, "env": os.Environ(), "cwd": must2(os.Getwd())})
 	_ = os.WriteFile(filepath.Join(dir, name+".json"), rec, 0o600)
+	isResumed := false
 	switch name {
 	case "codex":
 		id := fmt.Sprintf("thread-%d", os.Getpid())
+		if slices.Contains(args, "resume") && len(args) >= 2 && args[len(args)-1] == "-" {
+			id = args[len(args)-2]
+			isResumed = true
+		}
 		os.Setenv("CODEX_THREAD_ID", id)
 		os.Setenv("CODEX_SESSION_ID", id)
 	case "claude":
 		os.Setenv("CLAUDECODE", "1")
 		if i := slices.Index(args, "--session-id"); i >= 0 && i+1 < len(args) {
 			os.Setenv("CLAUDE_CODE_SESSION_ID", args[i+1])
+		} else if i := slices.Index(args, "--resume"); i >= 0 && i+1 < len(args) && !slices.Contains(args, "--fork-session") {
+			os.Setenv("CLAUDE_CODE_SESSION_ID", args[i+1])
+			isResumed = true
 		}
 	case "agy":
-		os.Setenv("ANTIGRAVITY_CONVERSATION_ID", fmt.Sprintf("agy-%d", os.Getpid()))
+		id := fmt.Sprintf("agy-%d", os.Getpid())
+		if i := slices.Index(args, "--resume"); i >= 0 && i+1 < len(args) {
+			id = args[i+1]
+			isResumed = true
+		}
+		os.Setenv("ANTIGRAVITY_CONVERSATION_ID", id)
 		os.Setenv("ANTIGRAVITY_APP_DATA_DIR", filepath.Join(dir, "agy-data"))
 	}
 	if os.Getenv("WF_TEST_FAKE_MODE") == "exit-before" {
@@ -180,6 +200,16 @@ func fakeHeadlessMain() int {
 	if os.Getenv("WF_TEST_FAKE_MODE") == "hang" {
 		time.Sleep(time.Minute)
 		return 0
+	}
+	if isResumed {
+		if os.Getenv("WF_TEST_FAKE_MODE") == "exit" {
+			b, _ := io.ReadAll(os.Stdin)
+			_ = os.WriteFile(filepath.Join(dir, name+".stdin"), b, 0o600)
+			fmt.Print(os.Getenv("WF_TEST_FAKE_STREAM"))
+			fmt.Fprintln(os.Stderr, "fake: leaving without done")
+			return 0
+		}
+		return fakeSingleShot(name, dir)
 	}
 	if os.Getenv("WF_TEST_FAKE_MODE") == "single" {
 		return fakeSingleShot(name, dir)
@@ -893,8 +923,9 @@ func TestHeadlessCodexCoordinatorNeedsTheRule(t *testing.T) {
 }
 
 // A headless child that exits after claiming, with no done: the recovery
-// offer comes at once, quotes its stderr, and offers no resume (its
-// coordinator cannot message a separate process).
+// offer comes at once, quotes its stderr, and offers headless in-place
+// session resume when the CLI supports it (falling back to restart/give-up
+// only when the CLI lacks resume support).
 func TestHeadlessChildExitWithoutDoneOffersRecovery(t *testing.T) {
 	e := newHeadlessE2E(t, "claude")
 	t.Setenv("WF_TEST_FAKE_MODE", "exit")
@@ -912,16 +943,37 @@ func TestHeadlessChildExitWithoutDoneOffersRecovery(t *testing.T) {
 	if !strings.Contains(out, "the headless codex child of clAsk#1") || !strings.Contains(out, "fake: leaving without done") {
 		t.Fatalf("no recovery offer quoting the child's stderr:\n%s", out)
 	}
+	if !strings.Contains(out, "To resume this headless session in place (session thread-") || strings.Contains(out, "make this harness call first") {
+		t.Errorf("want headless in-place resume instruction with no native harness call:\n%s", out)
+	}
 	j := e.journal()
-	if !strings.Contains(j, `"recovery_offered"`) || strings.Contains(j, `"Resume":"`) {
-		t.Errorf("want a recovery offer with no resume line:\n%s", j)
+	if !strings.Contains(j, `"recovery_offered"`) || !strings.Contains(j, `"Resume":"resume headless codex session thread-`) || !strings.Contains(j, `"ResumeSession":"thread-`) {
+		t.Errorf("want a recovery offer with headless resume session:\n%s", j)
+	}
+
+	// When the installed CLI lacks `codex exec resume`, the offer omits Resume cleanly.
+	eNo := newHeadlessE2E(t, "claude")
+	t.Setenv("WF_TEST_FAKE_NO_RESUME", "1")
+	eNo.must("run", "family-codex", "--run-id", "r1", "--workspace", eNo.ws)
+	claimNo, _ := eNo.offer("codex")
+	eNo.must("spawn", "r1", "--claim", claimNo)
+	var outNo string
+	for deadline := time.Now().Add(60 * time.Second); time.Now().Before(deadline); {
+		outNo = eNo.must("next", "r1", "--timeout", "1s")
+		if strings.Contains(outNo, "exited with no done or failed") {
+			break
+		}
+	}
+	if strings.Contains(outNo, "To resume") || strings.Contains(eNo.journal(), `"Resume":"`) {
+		t.Errorf("unsupported CLI offered resume:\nout=%s\njournal=%s", outNo, eNo.journal())
 	}
 }
 
 // A headless child's recovery offer carries what the child's own CLI said
 // on its event stream: how the turn ended, when a refusing limit resets,
-// and where the child stopped, with the stream's path to read more. The
-// instruction says a restart before the limit resets ends the same way.
+// and where the child stopped, with the stream's path to read more and the
+// in-place headless resume command (never the coordinator harness's native
+// subagent resume note).
 func TestHeadlessRecoveryOfferCarriesTheChildsReportedEnd(t *testing.T) {
 	e := newHeadlessE2E(t, "codex")
 	e.setupCodexRule()
@@ -943,16 +995,18 @@ func TestHeadlessRecoveryOfferCarriesTheChildsReportedEnd(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"Its output stream: ", ".stdout.", "Its CLI reported that its account's usage limit refused the turn (success api_error); the limit resets at 2026-12-08T12:00:00Z. A restart before the limit resets ends the same way.",
-		`Its last tool call: Bash {"command":"make"}`, "Its last message: Building.", "restart when another attempt can succeed"} {
+		`Its last tool call: Bash {"command":"make"}`, "Its last message: Building.", "resume when the child was close to done", "To resume this headless session in place (session "} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the recovery instruction lacks %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "resume when the child was close to done") {
-		t.Errorf("a headless child's offer speaks of a resume it does not have:\n%s", out)
+	for _, bad := range []string{"make this harness call first", "collaboration.followup_task"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("headless child recovery instruction leaked native resume prose %q:\n%s", bad, out)
+		}
 	}
 	j := e.journal()
-	for _, want := range []string{`"Ended":"limit"`, `"EndDetail":"success api_error"`, `"LimitResets":"2026-12-08T12:00:00Z"`, `"Stream":"`} {
+	for _, want := range []string{`"Ended":"limit"`, `"EndDetail":"success api_error"`, `"LimitResets":"2026-12-08T12:00:00Z"`, `"Stream":"`, `"ResumeSession":"`} {
 		if !strings.Contains(j, want) {
 			t.Errorf("the journal lacks %s", want)
 		}

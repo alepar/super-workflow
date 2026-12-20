@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -46,8 +47,11 @@ type Sim struct {
 	recoverSet      bool
 	paged           bool // PagedPrompts: the run starts with paged prompt delivery
 	envelope        harness.PromptEnvelope
-	headlessHarness string        // WithHeadless: coordinator harness name
-	headless        *FakeHeadless // WithHeadless: in-process headless process stub
+	headlessHarness string            // WithHeadless: coordinator harness name
+	headless        *FakeHeadless     // WithHeadless: in-process headless process stub
+	harness         string            // WithHarness: simulated run harness
+	modelMap        map[string]string // WithModelMap: simulated --model-map
+	modelClass      string            // WithModelClass: pinned wf.ModelClass() value
 }
 
 // Option configures a Sim. It is sealed: build one with the With constructors.
@@ -132,6 +136,36 @@ func Cap(n int) Option {
 // (Errorf, after which Run returns the Trace so far). Without one Run panics
 // with the same message.
 func WithTB(tb testing.TB) Option { return Option{func(s *Sim) { s.tb = tb }} }
+
+// WithHarness sets the simulated run's harness (wf.EngineOptions.Harness),
+// making tier resolution and wf.ModelClass() deterministic without reading
+// host environment variables.
+func WithHarness(name string) Option {
+	if name == "" {
+		panic("wftest: WithHarness needs a non-empty harness name")
+	}
+	return Option{func(s *Sim) { s.harness = name }}
+}
+
+// WithModelMap sets the simulated run's --model-map overrides
+// (wf.EngineOptions.ModelMap).
+func WithModelMap(m map[string]string) Option {
+	cp := maps.Clone(m)
+	return Option{func(s *Sim) { s.modelMap = cp }}
+}
+
+// WithModelClass pins wf.ModelClass() for every unit issued or offered in
+// the simulation to class ("compact", "standard", "frontier", or "unknown";
+// see harness.ModelClass* constants). Works in both wave play and Cap(n)
+// simulations regardless of harness or tier declarations.
+func WithModelClass(class string) Option {
+	switch class {
+	case harness.ModelClassCompact, harness.ModelClassStandard, harness.ModelClassFrontier, harness.ModelClassUnknown:
+	default:
+		panic(fmt.Sprintf("wftest: WithModelClass: invalid class %q (want compact, standard, frontier, or unknown)", class))
+	}
+	return Option{func(s *Sim) { s.modelClass = class }}
+}
 
 type stepKind int
 
@@ -1044,6 +1078,15 @@ func (r *runner) engine() wf.Executor {
 	if r.s.workspace != "" {
 		opts.Workspace = r.s.workspace
 	}
+	if r.s.harness != "" {
+		opts.Harness = r.s.harness
+	} else if r.s.headlessHarness != "" {
+		opts.Harness = r.s.headlessHarness
+	}
+	if len(r.s.modelMap) > 0 {
+		opts.ModelMap = maps.Clone(r.s.modelMap)
+	}
+	opts.ModelClass = r.s.modelClass
 	if r.s.runner != nil {
 		opts.EffectRunner = r.s.runner
 	}

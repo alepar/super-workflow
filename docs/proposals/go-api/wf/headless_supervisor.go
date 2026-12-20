@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
 // HeadlessSupervisorVerb is the hidden subcommand the spawn verb re-executes
@@ -53,6 +54,9 @@ type headlessStatus struct {
 	// Exited alone says only that the child itself exited: its tool
 	// processes may still run, while the supervisor stops them.
 	Quiet bool `json:",omitempty"`
+	// MCPFailed records MCP servers that failed initialization in the child's
+	// byte-0 init event when --check-mcp-harness is enabled.
+	MCPFailed []harness.HeadlessMCPServer `json:",omitempty"`
 }
 
 // headlessAlivePath is the supervisor's heartbeat file, beside its status
@@ -67,6 +71,10 @@ func headlessStopPath(status string) string { return status + ".stop" }
 // session, its diagnostics appended to the child's stderr file, and waits
 // for it to record the child's start.
 func startSupervised(argv, env []string, dir, stdin, stdout, stderr, status string) (int, uint64, error) {
+	return startSupervisedWithMCP(argv, env, dir, stdin, stdout, stderr, status, "")
+}
+
+func startSupervisedWithMCP(argv, env []string, dir, stdin, stdout, stderr, status, mcpHarness string) (int, uint64, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return 0, 0, err
@@ -86,7 +94,11 @@ func startSupervised(argv, env []string, dir, stdin, stdout, stderr, status stri
 		return 0, 0, err
 	}
 	defer log.Close()
-	args := append([]string{HeadlessSupervisorVerb, "--status", status, "--dir", dir, "--stdin", stdin, "--stdout", stdout, "--stderr", stderr, "--beat", headlessBeat.String(), "--"}, argv...)
+	args := []string{HeadlessSupervisorVerb, "--status", status, "--dir", dir, "--stdin", stdin, "--stdout", stdout, "--stderr", stderr, "--beat", headlessBeat.String()}
+	if mcpHarness != "" {
+		args = append(args, "--check-mcp-harness", mcpHarness)
+	}
+	args = append(append(args, "--"), argv...)
 	cmd := exec.Command(exe, args...)
 	// The supervisor passes its environment to the child unchanged, so it is
 	// started with the child's.
@@ -269,7 +281,7 @@ func RunHeadlessSupervisor(args []string, stderr io.Writer) int {
 }
 
 func runHeadlessSupervisor(args []string, stderr io.Writer) int {
-	var status, dir, stdin, stdout, errPath string
+	var status, dir, stdin, stdout, errPath, mcpHarness string
 	var argv []string
 	beat := headlessBeat
 	for i := 0; i < len(args); i++ {
@@ -293,6 +305,8 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 			stdout = v
 		case "--stderr":
 			errPath = v
+		case "--check-mcp-harness":
+			mcpHarness = v
 		case "--beat":
 			d, err := time.ParseDuration(v)
 			if err != nil || d <= 0 {
@@ -363,18 +377,42 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 	tick := time.NewTicker(headlessPoll)
 	defer tick.Stop()
 	exited, lastBeat := false, time.Now()
+	mcpChecked := mcpHarness == ""
+	var mcpFailed []harness.HeadlessMCPServer
 	var end headlessStatus
 	var termAt time.Time
+	checkMCP := func() {
+		if mcpChecked {
+			return
+		}
+		init := harness.HeadlessProfileFor(mcpHarness).ReadInitStream(stdout)
+		if !init.Observed {
+			return
+		}
+		mcpChecked = true
+		if failed := init.FailedMCP(); len(failed) > 0 {
+			mcpFailed = failed
+			fmt.Fprintf(stderr, "%s: child (pid %d) failed MCP server init: %s\n", HeadlessSupervisorVerb, pid, formatFailedMCP(failed))
+			if !exited && termAt.IsZero() {
+				termAt = time.Now()
+				_ = syscall.Kill(-pid, syscall.SIGTERM)
+			}
+		}
+	}
 	for {
 		select {
 		case code := <-done:
 			exited = true
+			checkMCP()
 			end = running
-			end.Exited, end.Code, end.At = true, code, time.Now()
+			end.Exited, end.Code, end.At, end.MCPFailed = true, code, time.Now(), mcpFailed
 			if err := writeHeadlessStatus(status, end); err != nil {
 				fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, err)
 			}
 		case <-tick.C:
+			if !exited {
+				checkMCP()
+			}
 		}
 		if exited && !groupMembers(pid) {
 			// The whole group is gone, by an observation that succeeded

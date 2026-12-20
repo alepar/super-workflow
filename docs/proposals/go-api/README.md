@@ -144,16 +144,18 @@ opens):
 
 - `usage_units` (`PRIMARY KEY (run_id, unit_name)`): per-attempt, prompt-cache
   seed, and `"coordinator"` rows with `instance_id`, `state`, `harness`, `model`,
-  `labels_json`, `input_tokens`, `output_tokens`, `cache_read_tokens`,
-  `cache_write_tokens`, `reasoning_tokens`, `total_tokens`,
-  `first_turn_input_tokens`, `first_turn_cache_read_tokens`,
+  `effort`, `attempt`, `session_id`, `labels_json`, `input_tokens`,
+  `output_tokens`, `cache_read_tokens`, `cache_write_tokens`,
+  `cache_write_5m_tokens`, `cache_write_1h_tokens`, `reasoning_tokens`,
+  `total_tokens`, `first_turn_input_tokens`, `first_turn_cache_read_tokens`,
   `first_turn_cache_write_tokens`, `cache_drop_count`,
   `cache_drop_lost_tokens`, `fork_cache_status`, `fork_parent_context`,
   `cost_usd`, `cost_reported`, `partial`, `usage_unavailable`, and `ended_at`.
 - `usage_by_label` (`PRIMARY KEY (run_id, label)`): inclusive per-label totals
   (`is_total = 0`) plus one deduped `TOTAL` row (`is_total = 1`) with
   `unit_count`, `unreported_cost_units`, `unknown_usage_units`, `partial_units`,
-  token totals, `cache_drop_count`, `cache_drop_lost_tokens`, `cost_usd`, and
+  token totals (including `cache_write_5m_tokens` and `cache_write_1h_tokens`),
+  `cache_drop_count`, `cache_drop_lost_tokens`, `cost_usd`, and
   `cost_reported`.
 
 Headless stream readers (`claude`, `codex`, `agy`) also capture turn-1 prompt-cache
@@ -461,7 +463,12 @@ the `OnFailure` default or an `OnFailureAs` alias.
 
 By default, every agent state offers coordinator recovery (`InstructionRecovery`,
 up to `wf.RecoveryRestarts` restarts per unit in a run) before taking an
-exhausted, stalled, lost-cap or class-routed failure edge. When a workflow
+exhausted, stalled, lost-cap or class-routed failure edge. When a headless child
+exits without `done` or `failed` on a harness whose `harness.HeadlessProfile.Resume`
+is set and a session ID is available, the ended-child recovery offer also enables
+in-place headless session resume (`recover <run> <unit> resume [--resume-text ...]`,
+relaunched via the next `spawn --claim <token>` while accumulating per-unit usage
+deltas across launches). When a workflow
 handles recovery in its own graph instead, call `.GraphRecovery()` on the
 agent's `wf.RetryPolicy` (`.NoRecovery()` is deprecated as an alias): failure
 edges then run immediately without a coordinator recovery offer, and lint rule
@@ -550,7 +557,11 @@ A downstream `Compute` derives the final assessment from the joined results.
   `Template(name, child)` or `Templates(map[string]*wf.Def{...})`. Every
   template must declare both its input and result types with `wf.Typed[I, R]`.
   Each `NodeSpec` names one template and supplies a matching `Input`, plus
-  optional `Tier`, `Family`, and `Writes` conflict scopes.
+  optional `Tier`, `Family`, `Model`, `Effort`, `Tools` (`*wf.ToolPolicy`), and
+  `Writes` overrides (`Model` replaces inherited or template `ModelTier` without
+  inheriting that tier's default effort and still passes through `--model-map`;
+  `Effort` overrides template effort and attempt-1 `StartEffort`/`Escalate` rung 0
+  while remaining eligible to step upward on verifier-driven retries).
 - **Required bounds:** `Bounds(wf.GraphBounds{MaxNodes, MaxDepth, MaxExpandRounds})`
   must set `MaxNodes > 0`, `MaxDepth > 0`, and `MaxExpandRounds >= 0`. The
   engine rejects cycles, duplicate IDs, off-template nodes, and batches that
@@ -606,8 +617,14 @@ reasons as a prompt input (optional list of untrusted strings in
 `PromptTemplate`; JSON when present in `PromptText`). `wf.ModelClass()`
 binds `MODEL_CLASS` as an `Enum` (`compact`, `standard`, `frontier`, or
 `unknown`) resolved via `harness.ClassifyModel` (`harness.ModelClassifier`)
-so `PromptTemplate`s can branch with `{{#if MODEL_CLASS is compact}}` or
-`{{#match MODEL_CLASS}}`.
+so `PromptTemplate`s and `PromptTemplateFor` sections can branch with
+`{{#if MODEL_CLASS is compact}}` or `{{#match MODEL_CLASS}}`. Both
+`wf.ModelClass()` and `wf.Forked()` are control inputs: sections of
+`PromptTemplateFor` (or `PromptFor`) that do not reference them neither fail
+`UnusedInput` nor emit them under `## Inputs`. In `wftest`, pass
+`wftest.WithModelClass(...)`, `wftest.WithHarness(...)`, or
+`wftest.WithModelMap(...)` to exercise model-class branches and tier/model-map
+resolution deterministically in wave play or `Cap(n)`.
 
 Per-role agent capability hints (`wf.Writable()`, `wf.Network()`, `wf.Shell()`,
 `wf.Browser()`) and trajectory forking (`wf.ForkFrom(upstream)`) are closed
@@ -622,6 +639,31 @@ units run a 1-turn read-only bridge fork first), `wf.Forked()` evaluates to
 `{{#if FORKED}}...{{else}}...{{/if}}`) while `PromptHash` stays pinned to the
 `FORKED=false` full prompt and any incompatible launch falls back cleanly to a
 fresh session with `FORKED=false`.
+
+Per-role MCP and tool-permission policies (`wf.ToolPolicy`) layer across four
+sources in precedence order: run-wide `HeadlessConfig` (`--headless-no-mcp`,
+`--headless-mcp-config`, `--headless-allow-tool`, `--headless-disallow-tool`),
+static `Agent.Dispatch(...)` options (`wf.NoMCP()`, `wf.MCPConfig(path)` taking
+an absolute or clean workspace-relative path, `wf.AllowedTools(rules...)`, and
+`wf.DisallowedTools(rules...)`, included in `Inspect`, `Render`, `Def.Hash()`,
+and `Lint`), dynamic `SpawnGraph` `NodeSpec.Tools` (journaled for resume and
+`wf.Replay`), and runtime `HeadlessConfig.RoleTools`
+(`--headless-role-no-mcp <role>`, `--headless-role-mcp-config <role=abs-path>`,
+`--headless-role-allow-tool <role=rule>`,
+`--headless-role-disallow-tool <role=rule>`, matching state/inherited labels
+first and higher-precedence qualified state names last). Setting `NoMCP` with
+no `MCPConfig` on an overlay clears any inherited `MCPConfig` so pure reasoning
+or judge states load zero MCP servers; `AllowedTools` and `DisallowedTools`
+merge additively, the resolved non-zero policy surfaces on `Instruction.Tools`,
+and bridge seeds (`SeedShared`) plus cold-wave stagger group siblings by
+prompt-prefix tool signature (`NoMCP`, `MCPConfig`, and `DisallowedTools`).
+When a built-in headless child expects MCP servers on a harness whose profile
+implements `ReadInit` (Claude's byte-0 `system/init` `mcp_servers` status) and
+`HeadlessConfig.SkipMCPCheck` (`--headless-skip-mcp-check`) is false, the
+supervisor terminates the child's process group immediately if any MCP server
+failed to connect and the engine records `DegradedMCPFailed` +
+`AttemptLost(LostCauseMCPFailed)` to re-offer the unit automatically without
+spending retry budget, up to `LostCap`.
 
 Verifier-driven retry escalation and headless retry-forking are enabled by
 default on every run. Attempt 1 always runs at the state's declared `Dispatch`

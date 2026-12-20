@@ -33,10 +33,13 @@ type GraphDelta struct {
 type NodeSpec struct {
 	ID       string
 	Template string
-	Input    any      `json:",omitempty"`
-	Tier     Tier     `json:",omitempty"`
-	Family   Family   `json:",omitempty"`
-	Writes   []string `json:",omitempty"`
+	Input    any         `json:",omitempty"`
+	Tier     Tier        `json:",omitempty"`
+	Family   Family      `json:",omitempty"`
+	Model    string      `json:",omitempty"`
+	Effort   string      `json:",omitempty"`
+	Tools    *ToolPolicy `json:",omitempty"`
+	Writes   []string    `json:",omitempty"`
 }
 
 // EdgeSpec declares a directed dependency edge: Node runs only after After
@@ -75,6 +78,8 @@ type GraphNodeView struct {
 	ExpandRound int
 	Tier        Tier            `json:",omitempty"`
 	Family      Family          `json:",omitempty"`
+	Model       string          `json:",omitempty"`
+	Effort      string          `json:",omitempty"`
 	Result      json.RawMessage `json:",omitempty"`
 	Class       OutcomeClass    `json:",omitempty"`
 	Terminal    string          `json:",omitempty"`
@@ -763,6 +768,9 @@ func (o spawnGraphOps[S]) execute(c *cycle, in *instance, n *node) error {
 			Input:  ns.Input,
 			Tier:   ns.Tier,
 			Family: ns.Family,
+			Model:  ns.Model,
+			Effort: ns.Effort,
+			Tools:  cloneToolPolicyPtr(ns.Tools),
 		}); err != nil {
 			return err
 		}
@@ -925,6 +933,24 @@ func (o spawnGraphOps[S]) validateBatch(
 				return nil, fmt.Errorf("spawn graph node %q: %s", ns.ID, why)
 			}
 		}
+		if ns.Model != "" {
+			if why := validateModelName(ns.Model); why != "" {
+				return nil, fmt.Errorf("spawn graph node %q has invalid model %q: %s", ns.ID, ns.Model, why)
+			}
+		}
+		if ns.Effort != "" && !slices.Contains(dispatchEfforts, ns.Effort) {
+			return nil, fmt.Errorf("spawn graph node %q has invalid effort %q (want one of low, medium, high, xhigh, max)", ns.ID, ns.Effort)
+		}
+		var nodeTools *ToolPolicy
+		if ns.Tools != nil {
+			if why := validateToolPolicy(*ns.Tools, true); why != "" {
+				return nil, fmt.Errorf("spawn graph node %q tools: %s", ns.ID, why)
+			}
+			if !ns.Tools.IsZero() {
+				tp := ns.Tools.clone()
+				nodeTools = &tp
+			}
+		}
 		portableInput, err := validateNodeInput(c, in, ns, tmpl)
 		if err != nil {
 			return nil, err
@@ -935,6 +961,9 @@ func (o spawnGraphOps[S]) validateBatch(
 			Input:       portableInput,
 			Tier:        ns.Tier,
 			Family:      ns.Family,
+			Model:       ns.Model,
+			Effort:      ns.Effort,
+			Tools:       nodeTools,
 			Writes:      slices.Clone(ns.Writes),
 			ExpandRound: expandRound,
 		})
@@ -1132,6 +1161,8 @@ func (o spawnGraphOps[S]) snapshot(c *cycle, in *instance, g *graphState, byChil
 			ExpandRound: ns.ExpandRound,
 			Tier:        ns.Tier,
 			Family:      ns.Family,
+			Model:       ns.Model,
+			Effort:      ns.Effort,
 		}
 		if ch := byChild[id]; ch != nil && ch.Settled {
 			res := ch.Result

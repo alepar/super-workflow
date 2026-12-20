@@ -183,11 +183,15 @@ func (c *coordinator) wait() bool {
 // unit it hands out, and a handed-out unit is required. It returns the
 // instructions that need no subagent.
 func (c *coordinator) handOut(stop KillPoint) (rest []wf.Instruction, ok bool) {
+	coordHarness := c.r.s.headlessHarness
+	if coordHarness == "" {
+		coordHarness = c.r.s.harness
+	}
 	var ins []wf.Instruction
 	if !c.call("hand out", func() (err error) {
 		n := max(c.cap-len(c.held), 0)
-		if c.r.s.headlessHarness != "" {
-			ins, err = c.r.e.(*wf.Engine).HandOutAs(c.r.id, n, wf.Coordinator{Harness: c.r.s.headlessHarness, Session: c.session})
+		if coordHarness != "" {
+			ins, err = c.r.e.(*wf.Engine).HandOutAs(c.r.id, n, wf.Coordinator{Harness: coordHarness, Session: c.session})
 			return err
 		}
 		ins, err = c.r.e.HandOut(c.r.id, n)
@@ -240,7 +244,11 @@ func (c *coordinator) handOut(stop KillPoint) (rest []wf.Instruction, ok bool) {
 			}
 			continue
 		}
-		claim := wf.Claim{Harness: "wftest", Session: c.session, Agent: u.agent, Transcript: transcriptOf(u.ins.Name)}
+		claimHarness := "wftest"
+		if coordHarness != "" {
+			claimHarness = coordHarness
+		}
+		claim := wf.Claim{Harness: claimHarness, Session: c.session, Agent: u.agent, Transcript: transcriptOf(u.ins.Name)}
 		if !c.call("started "+u.ins.Name, func() error { return c.r.e.Started(c.r.id, u.ins.Name, claim) }) {
 			return rest, false
 		}

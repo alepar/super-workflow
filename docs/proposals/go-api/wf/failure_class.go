@@ -92,7 +92,7 @@ func (c *cycle) holdApproval(in *instance, action string) (SubmitResult, error) 
 		Name:           in.Unit.Name,
 		Cause:          approvalNeeded,
 		ApprovalAction: action,
-		UnitUsage:      c.captureUnitUsage(in, in.Unit, 0, false),
+		UnitUsage:      c.captureUnitUsage(in, in.Unit, 0, captureHeld),
 	}); err != nil {
 		return SubmitResult{}, err
 	}
@@ -134,7 +134,7 @@ func (c *cycle) releaseHeld(in *instance, h *UnitHeldData) error {
 	if err := c.emit(in, JournalRetried, 0, RetriedData{
 		Child:     in.ID,
 		Reason:    "held: " + h.Cause,
-		UnitUsage: c.captureUnitUsageWithPartial(in, in.Unit, 0, true, killed),
+		UnitUsage: c.captureUnitUsageWithPartial(in, in.Unit, 0, captureEnded, killed),
 	}); err != nil {
 		return err
 	}

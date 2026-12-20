@@ -631,3 +631,84 @@ func TestReadUsageAndHeadlessReadingComparable(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeCacheWriteTTLSplitAndUsageOps(t *testing.T) {
+	t.Parallel()
+
+	if !(Usage{CacheWrite5mTokens: 1}).HasTokens() || !(Usage{CacheWrite1hTokens: 1}).HasTokens() {
+		t.Fatal("HasTokens must include CacheWrite5mTokens and CacheWrite1hTokens")
+	}
+
+	a := Usage{CacheWriteTokens: 150, CacheWrite5mTokens: 100, CacheWrite1hTokens: 50, TotalTokens: 150, CostUSD: 0.1, CostReported: true}
+	b := Usage{CacheWriteTokens: 90, CacheWrite5mTokens: 40, CacheWrite1hTokens: 50, TotalTokens: 90, CostUSD: 0.08, CostReported: true}
+	sum := a.Add(b)
+	if sum.CacheWriteTokens != 240 || sum.CacheWrite5mTokens != 140 || sum.CacheWrite1hTokens != 100 {
+		t.Fatalf("Add TTL counters = %+v", sum)
+	}
+	delta, clamped := sum.Diff(a)
+	if clamped || delta.CacheWriteTokens != 90 || delta.CacheWrite5mTokens != 40 || delta.CacheWrite1hTokens != 50 {
+		t.Fatalf("Diff TTL counters = (%+v, clamped=%v)", delta, clamped)
+	}
+	rolled, clamped := a.Diff(sum)
+	if !clamped || rolled.CacheWrite5mTokens != 0 || rolled.CacheWrite1hTokens != 0 || rolled.CostReported {
+		t.Fatalf("Diff rollback = (%+v, clamped=%v), want clamped=true and zeroed TTL counters", rolled, clamped)
+	}
+
+	// Legacy or partial baseline without complete TTL split leaves delta TTL split at (0, 0).
+	legacyBase := Usage{CacheWriteTokens: 100, TotalTokens: 100}
+	afterSplit := Usage{CacheWriteTokens: 150, CacheWrite5mTokens: 100, CacheWrite1hTokens: 50, TotalTokens: 150}
+	dLegacy, clampedLegacy := afterSplit.Diff(legacyBase)
+	if clampedLegacy || dLegacy.CacheWriteTokens != 50 || dLegacy.CacheWrite5mTokens != 0 || dLegacy.CacheWrite1hTokens != 0 {
+		t.Fatalf("Diff(legacy unsplit baseline) = (%+v, clamped=%v), want cw=50, 5m=0, 1h=0", dLegacy, clampedLegacy)
+	}
+	partialBase := Usage{CacheWriteTokens: 100, CacheWrite5mTokens: 60, TotalTokens: 100}
+	afterMore := Usage{CacheWriteTokens: 250, CacheWrite5mTokens: 120, CacheWrite1hTokens: 30, TotalTokens: 250}
+	dPartial, _ := afterMore.Diff(partialBase)
+	if dPartial.CacheWriteTokens != 150 || dPartial.CacheWrite5mTokens != 0 || dPartial.CacheWrite1hTokens != 0 {
+		t.Fatalf("Diff(partial baseline) = %+v, want cw=150, 5m=0, 1h=0", dPartial)
+	}
+	// Mixed counter rollback (total cacheWrite shrank while 5m grew) clamps and zeroes TTL split.
+	mixedBefore := Usage{CacheWriteTokens: 200, CacheWrite5mTokens: 100, CacheWrite1hTokens: 100, TotalTokens: 200}
+	mixedAfter := Usage{CacheWriteTokens: 150, CacheWrite5mTokens: 120, CacheWrite1hTokens: 30, TotalTokens: 150}
+	dMixed, clampedMixed := mixedAfter.Diff(mixedBefore)
+	if !clampedMixed || dMixed.CacheWriteTokens != 0 || dMixed.CacheWrite5mTokens != 0 || dMixed.CacheWrite1hTokens != 0 {
+		t.Fatalf("Diff(mixed rollback) = (%+v, clamped=%v), want cw=0, 5m=0, 1h=0, clamped=true", dMixed, clampedMixed)
+	}
+
+	dir := t.TempDir()
+	// Deduplicated Claude JSONL transcript with 5m and 1h cache_creation breakdown.
+	withTTL := filepath.Join(dir, "claude-ttl.jsonl")
+	lines := `{"type":"assistant","costUSD":0.02,"message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"cache_creation_input_tokens":120,"cache_read_input_tokens":500,"output_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":999,"ephemeral_1h_input_tokens":999}}}}` + "\n" +
+		`{"type":"assistant","costUSD":0.05,"message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"cache_creation_input_tokens":120,"cache_read_input_tokens":500,"output_tokens":30,"cache_creation":{"ephemeral_5m_input_tokens":80,"ephemeral_1h_input_tokens":40}}}}` + "\n" +
+		`{"type":"assistant","costUSD":0.04,"message":{"id":"m2","model":"claude-sonnet-4-6","usage":{"input_tokens":20,"cache_creation_input_tokens":60,"cache_read_input_tokens":620,"output_tokens":15,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":50}}}}` + "\n"
+	if err := os.WriteFile(withTTL, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := ReadUsage(For("claude"), withTTL)
+	if !ok {
+		t.Fatal("ReadUsage(withTTL) = false")
+	}
+	if got.CacheWriteTokens != 180 || got.CacheWrite5mTokens != 90 || got.CacheWrite1hTokens != 90 || got.TotalTokens != 255 {
+		t.Fatalf("ReadUsage(withTTL) = %+v, want cw=180, 5m=90, 1h=90, total=255", got)
+	}
+
+	// Legacy Claude transcript without cache_creation leaves 5m and 1h at 0.
+	legacy := filepath.Join(dir, "claude-legacy.jsonl")
+	if err := os.WriteFile(legacy, []byte(`{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":15,"cache_creation_input_tokens":75,"cache_read_input_tokens":200,"output_tokens":10}}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotLegacy, ok := ReadUsage(For("claude"), legacy)
+	if !ok || gotLegacy.CacheWriteTokens != 75 || gotLegacy.CacheWrite5mTokens != 0 || gotLegacy.CacheWrite1hTokens != 0 {
+		t.Fatalf("ReadUsage(legacy) = (%+v, %v), want cw=75, 5m=0, 1h=0", gotLegacy, ok)
+	}
+
+	// Malformed Claude transcript where 5m + 1h exceeds cache_creation_input_tokens leaves split at 0.
+	malformed := filepath.Join(dir, "claude-malformed-ttl.jsonl")
+	if err := os.WriteFile(malformed, []byte(`{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":15,"cache_creation_input_tokens":50,"cache_read_input_tokens":200,"output_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":40,"ephemeral_1h_input_tokens":30}}}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotMal, ok := ReadUsage(For("claude"), malformed)
+	if !ok || gotMal.CacheWriteTokens != 50 || gotMal.CacheWrite5mTokens != 0 || gotMal.CacheWrite1hTokens != 0 {
+		t.Fatalf("ReadUsage(malformed TTL) = (%+v, %v), want cw=50, 5m=0, 1h=0", gotMal, ok)
+	}
+}

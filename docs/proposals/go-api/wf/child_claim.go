@@ -106,7 +106,7 @@ func (c *cycle) noteChildCaller(in *instance, u *unit, token string, who harness
 		} else {
 			cause = fmt.Sprintf("the caller's harness %s is not the one its unit was handed out in (%s)", who.Harness, want)
 		}
-	case u.ChildHarness != "" && u.HandSession != "" && who.Is == harness.IsChild && who.Session != handParent(u, token):
+	case u.ChildHarness != "" && u.HandSession != "" && who.Is == harness.IsChild && who.Session != handParent(u, token) && who.Session != u.HandSession:
 		cause = fmt.Sprintf("the caller is a headless child of coordinator session %s, the unit was handed out by %s", who.Session, handParent(u, token))
 	case u.ChildHarness == "" && u.HandSession != "" && u.HandRoot != "" && who.Is == harness.IsChild && (u.HandHarness == "codex" || u.HandHarness == "pi" || u.HandHarness == "opencode") && who.Session != handParent(u, token):
 		cause = fmt.Sprintf("the caller is a child of coordinator session %s, the unit was handed out by %s", who.Session, handParent(u, token))

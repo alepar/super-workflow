@@ -25,13 +25,28 @@ func escalationIndex(in *instance, n *node) int {
 }
 
 // applyEscalationHints applies an explicit RetryPolicy.Escalate ladder rung
-// before spawnDispatch resolves tiers and model maps.
-func applyEscalationHints(h DispatchHints, r *retryData, k int, noEscalateRun bool) DispatchHints {
+// before spawnDispatch resolves tiers and model maps. On the initial attempt
+// (k <= 0), SpawnGraph per-node Model/Tier/Effort overrides take precedence
+// over rung 0.
+func applyEscalationHints(h DispatchHints, r *retryData, k int, noEscalateRun bool, ov nodeOverrides) DispatchHints {
 	if noEscalateRun || r == nil || len(r.escalate) == 0 {
 		return h
 	}
 	idx := min(max(k, 0), len(r.escalate)-1)
 	rung := r.escalate[idx]
+	if k <= 0 {
+		if rung.Tier != "" && !ov.modelOrTier {
+			h.Tier = rung.Tier
+			h.Model = ""
+			if !ov.effort {
+				h.Effort = ""
+			}
+		}
+		if rung.Effort != "" && !ov.effort {
+			h.Effort = rung.Effort
+		}
+		return h
+	}
 	if rung.Tier != "" {
 		h.Tier = rung.Tier
 		h.Model = ""
@@ -45,7 +60,9 @@ func applyEscalationHints(h DispatchHints, r *retryData, k int, noEscalateRun bo
 
 // applyDefaultEffortEscalation applies RetryPolicy.StartEffort and automatic
 // upward effort escalation along target's effort ladder after spawnDispatch.
-func applyDefaultEffortEscalation(d DispatchHints, r *retryData, k int, target string, headless, noEscalateRun bool) DispatchHints {
+// When nodeEffort is true, a SpawnGraph NodeSpec.Effort override wins over
+// StartEffort on k == 0 and serves as the escalation base on k >= 1.
+func applyDefaultEffortEscalation(d DispatchHints, r *retryData, k int, target string, headless, noEscalateRun, nodeEffort bool) DispatchHints {
 	if noEscalateRun {
 		return d
 	}
@@ -57,7 +74,7 @@ func applyDefaultEffortEscalation(d DispatchHints, r *retryData, k int, target s
 		return d
 	}
 	base := d.Effort
-	hasStart := r != nil && r.startEffort != ""
+	hasStart := r != nil && r.startEffort != "" && !nodeEffort
 	if hasStart {
 		base = r.startEffort
 	}

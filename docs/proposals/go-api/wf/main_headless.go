@@ -91,26 +91,99 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 	fs.BoolVar(&f.headless.SubscriptionOnly, "subscription-only", false, "keep headless children on their harness's subscription login: scrub the API-key and provider variables that switch a CLI to metered billing, and refuse every child harness whose own login check does not prove a subscription login (any --headless-cmd launch among them)")
 	fs.BoolVar(&f.headless.NoMCP, "headless-no-mcp", false, "disable login-home MCP servers on headless children where the harness supports it")
 	fs.Func("headless-mcp-config", "file: absolute path to an MCP configuration file passed to headless children where the harness supports it", func(v string) error {
-		if !filepath.IsAbs(v) {
-			return fmt.Errorf("want an absolute path, got %q", v)
+		if why := validateMCPConfigPath(v, false); why != "" {
+			return errors.New(why)
 		}
 		f.headless.MCPConfig = v
 		return nil
 	})
 	fs.Func("headless-allow-tool", "rule: additional tool permission rule appended to a headless child's built-in allow list; repeatable", func(v string) error {
-		if v == "" {
-			return fmt.Errorf("tool rule must not be empty")
+		if why := validateToolRule(v); why != "" {
+			return errors.New(why)
 		}
 		f.headless.ExtraAllowedTools = append(f.headless.ExtraAllowedTools, v)
 		return nil
 	})
 	fs.Func("headless-disallow-tool", "rule: tool permission rule explicitly denied on a headless child's built-in launch; repeatable", func(v string) error {
-		if v == "" {
-			return fmt.Errorf("tool rule must not be empty")
+		if why := validateToolRule(v); why != "" {
+			return errors.New(why)
 		}
 		f.headless.DisallowedTools = append(f.headless.DisallowedTools, v)
 		return nil
 	})
+	ensureRole := func(role string) (ToolPolicy, error) {
+		if !validRoleSelector(role) {
+			return ToolPolicy{}, fmt.Errorf("invalid role selector %q", role)
+		}
+		if f.headless.RoleTools == nil {
+			f.headless.RoleTools = map[string]ToolPolicy{}
+		}
+		return f.headless.RoleTools[role], nil
+	}
+	fs.Func("headless-role-no-mcp", "role: disable login-home MCP servers (and any inherited run-wide MCP config) for states matching label or qualified state name role; repeatable", func(v string) error {
+		tp, err := ensureRole(v)
+		if err != nil {
+			return err
+		}
+		tp.NoMCP = true
+		f.headless.RoleTools[v] = tp
+		return nil
+	})
+	fs.Func("headless-role-mcp-config", "role=file: absolute path to an MCP configuration file for states matching label or qualified state name role; repeatable", func(v string) error {
+		role, file, ok := cutKV(v)
+		if !ok {
+			return fmt.Errorf("want role=absolute-path, got %q", v)
+		}
+		tp, err := ensureRole(role)
+		if err != nil {
+			return err
+		}
+		if why := validateMCPConfigPath(file, false); why != "" {
+			return errors.New(why)
+		}
+		tp.MCPConfig = file
+		f.headless.RoleTools[role] = tp
+		return nil
+	})
+	fs.Func("headless-role-allow-tool", "role=rule: additional tool permission rule appended for states matching label or qualified state name role; repeatable", func(v string) error {
+		role, rule, ok := cutKV(v)
+		if !ok {
+			return fmt.Errorf("want role=rule, got %q", v)
+		}
+		tp, err := ensureRole(role)
+		if err != nil {
+			return err
+		}
+		if why := validateToolRule(rule); why != "" {
+			return errors.New(why)
+		}
+		if slices.Contains(tp.DisallowedTools, rule) {
+			return fmt.Errorf("tool rule %q cannot appear in both allowed and disallowed tools for role %q", rule, role)
+		}
+		tp.AllowedTools = append(tp.AllowedTools, rule)
+		f.headless.RoleTools[role] = tp
+		return nil
+	})
+	fs.Func("headless-role-disallow-tool", "role=rule: tool permission rule explicitly denied for states matching label or qualified state name role; repeatable", func(v string) error {
+		role, rule, ok := cutKV(v)
+		if !ok {
+			return fmt.Errorf("want role=rule, got %q", v)
+		}
+		tp, err := ensureRole(role)
+		if err != nil {
+			return err
+		}
+		if why := validateToolRule(rule); why != "" {
+			return errors.New(why)
+		}
+		if slices.Contains(tp.AllowedTools, rule) {
+			return fmt.Errorf("tool rule %q cannot appear in both allowed and disallowed tools for role %q", rule, role)
+		}
+		tp.DisallowedTools = append(tp.DisallowedTools, rule)
+		f.headless.RoleTools[role] = tp
+		return nil
+	})
+	fs.BoolVar(&f.headless.SkipMCPCheck, "headless-skip-mcp-check", false, "disable the automatic init-event MCP server connection health check for headless children")
 	fs.Func("headless-sandbox", "mode: sandbox policy for headless children where the harness supports it (read-only, workspace-write, danger-full-access, inherit)", func(v string) error {
 		sb, err := harness.ParseHeadlessSandbox(v)
 		if err != nil {
@@ -144,6 +217,7 @@ func (cfg HeadlessConfig) orNil() *HeadlessConfig {
 	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.Bins) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 &&
 		!cfg.SubscriptionOnly && cfg.All == "" && cfg.HandleEnv == "" &&
 		!cfg.NoMCP && cfg.MCPConfig == "" && len(cfg.ExtraAllowedTools) == 0 && len(cfg.DisallowedTools) == 0 &&
+		len(cfg.RoleTools) == 0 && !cfg.SkipMCPCheck &&
 		cfg.Sandbox == "" && cfg.Profile == "" {
 		return nil
 	}

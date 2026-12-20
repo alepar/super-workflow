@@ -74,10 +74,13 @@ CLI (`MainConfig.Binary == ""`), drop `wf` and pass `<run>` positionally (for ex
      (`unitName: "seed:<session>"`, `state: "seed"`), and `coordinator` rows
      (`unitName: "coordinator"`, `partial: true`).
    - Surface **incomplete or missing telemetry** explicitly instead of hiding it in averages:
-     unreported USD cost (`!costReported`, `.total.unreportedCostUnits`), partial coordinator
-     usage (`partial: true` or top-level `coordinatorPartial: true`), zero-token rows
-     (`totalTokens == 0`, `!UnitUsage.hasUsage` in `journal.jsonl`), and any retired units in
-     `journal.jsonl` (`Seq > sinceSeq`) absent from `.units` or missing on-disk transcripts.
+     unreported USD cost (`!costReported`, `.total.unreportedCostUnits`), missing usage
+     (`usageUnavailable: true`, `.total.unknownUsageUnits`; `usage_unavailable` /
+     `unknown_usage_units` in `run.db` — prefer these over `totalTokens == 0` heuristics, falling
+     back to `!UnitUsage.hasUsage` only on older runs), partial unit or coordinator usage
+     (`partial: true`, `.total.partialUnits`, `coordinatorPartial: true`; `partial` /
+     `partial_units` in `run.db`), and any retired units in `journal.jsonl` (`Seq > sinceSeq`)
+     absent from `.units` or missing on-disk transcripts.
 
    In `wf usage --json`, `inputTokens` is already normalized to **uncached input** (cache
    reads subtracted) and `outputTokens` already includes `reasoningTokens` (never add
@@ -90,8 +93,11 @@ CLI (`MainConfig.Binary == ""`), drop `wf` and pass `<run>` positionally (for ex
    EqTok = inputTokens + w_cw * cacheWriteTokens + 0.1 * cacheReadTokens + w_out * outputTokens
    ```
 
-   - `w_cw`: `1.25` for 5-minute ephemeral cache writes (e.g., Claude); `0` when the harness
-     bills cache population inside `inputTokens` (`cacheWriteTokens == 0`, e.g., Codex).
+   - `w_cw`: `1.25` for 5-minute ephemeral cache writes (e.g., Claude; when
+     `cacheWrite5mTokens` / `cacheWrite1hTokens` are populated on `UsageReport` or
+     `cache_write_5m_tokens` / `cache_write_1h_tokens` in `run.db`, weight `5m` at `1.25` and
+     `1h` at `2.0`, plus `1.25` on any unsplit remainder); `0` when the harness bills cache
+     population inside `inputTokens` (`cacheWriteTokens == 0`, e.g., Codex).
    - `w_out`: the model family's output-to-input price ratio (for example, `5.0` for
      Claude Sonnet/Opus-class models or `8.0` for GPT-5/Codex-class models). Name the chosen
      ratio explicitly in your report (e.g., `EqTok5`, `EqTok8`).
@@ -116,20 +122,27 @@ CLI (`MainConfig.Binary == ""`), drop `wf` and pass `<run>` positionally (for ex
    transcript — recording `"unknown"` (never `0`) whenever a transcript is absent, rotated,
    or ephemeral:
 
-   - **Disambiguate `(unitName, attempt)` and single-shot pairs:** `#N` on `unitName`
+   - **Disambiguate `(unitName, attempt)` and single-shot pairs:** Each `UnitUsageRow` in
+     `.units` (and `usage_units` in `run.db`) directly records `effort`, `attempt`, and
+     `sessionId` (`effort`, `attempt`, `session_id` in SQLite). `#N` on `unitName`
      (e.g., `RoastScoutRun#2`, `TaskWorker#2`) distinguishes separate visits or retries handed
      out on the same instance. Join `journal.jsonl` (`Seq > sinceSeq`) by `Data.Name == unitName`
      across `handed_out` (`Data.Claim`), `headless_started` (`Data.Claim`, `Data.Out`,
-     `Data.Session`, `Data.ForkOf`, `Data.Seed`, `Data.ForkBaseline`), `attempt_started`, and
-     `metadata_attached` (`Data.Agent`, `Data.Session`, `Data.Transcript`, `Data.UnitUsage`). Single-shot headless spawns write
-     **two** `headless_started` records per `(Name, Claim)` (a pre-claim reservation with
-     `Pid == 0` and the live launch with `Pid > 0`); deduplicate by `(Name, Claim)` preferring
-     `Pid > 0`. Match `seed:<session>` rows to non-reserved `headless_seeded` records
-     (`!Data.Reserved && Data.Session == <session>`).
-   - **Map `claim -> session` / transcript:** When `headless_started.Data.Session` is empty
-     (the CLI minted its own ID), read the byte-0 initialization event from `Data.Out` (e.g.,
-     Codex `thread.started.thread_id` or Claude `system`/`init` `session_id`); for native
-     transcripts, map via `metadata_attached.Data.Transcript`, `Data.Session`, and `Data.Agent`.
+     `Data.Session`, `Data.ForkOf`, `Data.Seed`, `Data.ForkBaseline`, `Data.argv`),
+     `attempt_started`, and `metadata_attached` (`Data.Agent`, `Data.Session`, `Data.Transcript`,
+     `Data.UnitUsage`). Single-shot headless spawns write **two** `headless_started` records per
+     `(Name, Claim)` (a pre-claim reservation with `Pid == 0` and the live launch with `Pid > 0`);
+     deduplicate by `(Name, Claim)` preferring `Pid > 0`. Match `seed:<session>` rows to
+     non-reserved `headless_seeded` records (`!Data.Reserved && Data.Session == <session>`).
+   - **Map `claim -> session` / transcript:** Read `sessionId` directly from `.units` (populated
+     across headless, native, and `seed:<session>` rows, including failed, lost, and withdrawn
+     headless units, plus single-session `coordinator` rows; `coordinator` omits `sessionId` when
+     multiple distinct coordinator sessions drove the run). Only when `sessionId` and
+     `headless_started.Data.Session` are both empty (pre-upgrade runs or unharvested crashed
+     streams), fall back to the byte-0 initialization event in `Data.Out` (e.g., Codex
+     `thread.started.thread_id`, Claude `system`/`init` or `result` `session_id`, Agy
+     `init.conversation_id`); for native transcripts, map via
+     `metadata_attached.Data.Transcript`, `Data.Session`, and `Data.Agent`.
    - **Separate inherited fork prefix from child-own turns:** Headless `.stdout` files record
      only that child launch's emitted events (Note: in Codex headless `.stdout`, one CLI
      invocation emits a single `turn.completed` wrapping multiple `item.completed` tool

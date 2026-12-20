@@ -3,6 +3,7 @@ package wf
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -296,6 +297,9 @@ type instance struct {
 	SourceReads        map[string]int         `json:",omitempty"`
 	Tier               Tier                   `json:",omitempty"`
 	Family             Family                 `json:",omitempty"`
+	Model              string                 `json:",omitempty"`
+	Effort             string                 `json:",omitempty"`
+	Tools              *ToolPolicy            `json:",omitempty"`
 	Graphs             map[string]*graphState `json:",omitempty"`
 }
 
@@ -317,6 +321,9 @@ type graphNodeState struct {
 	Input       json.RawMessage `json:",omitempty"`
 	Tier        Tier            `json:",omitempty"`
 	Family      Family          `json:",omitempty"`
+	Model       string          `json:",omitempty"`
+	Effort      string          `json:",omitempty"`
+	Tools       *ToolPolicy     `json:",omitempty"`
 	Writes      []string        `json:",omitempty"`
 	ExpandRound int
 	Dropped     bool   `json:",omitempty"`
@@ -609,7 +616,7 @@ func (st *runState) apply(r JournalRecord) error {
 			in.acceptUnit(r.State, unitName)
 			st.recordRetiredHeadless(in.Unit)
 			if d.UnitUsage != nil {
-				st.recordUnitUsage(*d.UnitUsage, r.At, false)
+				st.recordUnitUsageWith(in, in.Unit, *d.UnitUsage, r.At, false)
 			} else {
 				st.recordLegacyUnitUsage(in, in.Unit, r.State, r.At)
 			}
@@ -787,7 +794,7 @@ func (st *runState) apply(r JournalRecord) error {
 		if u := in.Unit; u != nil && !u.State.terminal() {
 			st.recordRetiredHeadless(u)
 			if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
-				st.recordUnitUsage(*d.UnitUsage, r.At, false)
+				st.recordUnitUsageWith(in, u, *d.UnitUsage, r.At, false)
 			} else {
 				st.recordLegacyUnitUsage(in, u, r.State, r.At)
 			}
@@ -889,7 +896,8 @@ func (st *runState) apply(r JournalRecord) error {
 			}
 		}
 		ci.Input = d.Input
-		ci.Tier, ci.Family = d.Tier, d.Family
+		ci.Tier, ci.Family, ci.Model, ci.Effort = d.Tier, d.Family, d.Model, d.Effort
+		ci.Tools = cloneToolPolicyPtr(d.Tools)
 		ci.arrived, ci.arrivalSeq = r.At, r.Seq
 		st.insts[d.ID] = ci
 		st.order = append(st.order, d.ID)
@@ -941,6 +949,9 @@ func (st *runState) apply(r JournalRecord) error {
 				Input:       input,
 				Tier:        nr.Tier,
 				Family:      nr.Family,
+				Model:       nr.Model,
+				Effort:      nr.Effort,
+				Tools:       cloneToolPolicyPtr(nr.Tools),
 				Writes:      writes,
 				ExpandRound: nr.ExpandRound,
 			}
@@ -981,7 +992,7 @@ func (st *runState) apply(r JournalRecord) error {
 			if u := child.Unit; u != nil && !u.State.terminal() {
 				st.recordRetiredHeadless(u)
 				if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
-					st.recordUnitUsage(*d.UnitUsage, r.At, false)
+					st.recordUnitUsageWith(child, u, *d.UnitUsage, r.At, false)
 				} else {
 					st.recordLegacyUnitUsage(child, u, child.Cur, r.At)
 				}
@@ -991,7 +1002,7 @@ func (st *runState) apply(r JournalRecord) error {
 			if u := child.Unit; u != nil && !u.State.terminal() {
 				st.recordRetiredHeadless(u)
 				if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
-					st.recordUnitUsage(*d.UnitUsage, r.At, false)
+					st.recordUnitUsageWith(child, u, *d.UnitUsage, r.At, false)
 				} else {
 					st.recordLegacyUnitUsage(child, u, child.Cur, r.At)
 				}
@@ -1032,7 +1043,7 @@ func (st *runState) apply(r JournalRecord) error {
 			if u := in.Unit; u != nil && !u.State.terminal() {
 				st.recordRetiredHeadless(u)
 				if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
-					st.recordUnitUsage(*d.UnitUsage, r.At, false)
+					st.recordUnitUsageWith(in, u, *d.UnitUsage, r.At, false)
 				} else {
 					st.recordLegacyUnitUsage(in, u, r.State, r.At)
 				}
@@ -1229,7 +1240,7 @@ func (st *runState) apply(r JournalRecord) error {
 		}
 		if in != nil && d.Kind == DegradedUnstarted {
 			// The evidence a re-list of the same offer compares with.
-			if u := in.Unit; u != nil && u.State == UnitHanded && u.Name == d.Unit {
+			if u := in.Unit; awaitingHandOutSpawn(u) && u.Name == d.Unit {
 				u.Unstarted = d.Cause
 			}
 		}
@@ -1266,8 +1277,9 @@ func (st *runState) apply(r JournalRecord) error {
 		if in.Unit == nil || in.Unit.Recovery == nil || in.Unit.Name != d.Unit {
 			return corrupt(r, "recovery_answered for %q, which has no open recovery offer", d.Unit)
 		}
-		in.Unit.RecoveryCause = in.Unit.Recovery.Cause
-		in.Unit.RecoveryEnded = in.Unit.Recovery.Ended
+		offer := in.Unit.Recovery
+		in.Unit.RecoveryCause = offer.Cause
+		in.Unit.RecoveryEnded = offer.Ended
 		in.Unit.RecoveryClass = d.Class
 		in.Unit.Recovery, in.Unit.RecoveryAnswer = nil, d.Choice
 		if d.Choice == RecoveryRestart {
@@ -1276,6 +1288,20 @@ func (st *runState) apply(r JournalRecord) error {
 		if d.Choice == RecoveryResume {
 			in.Unit.ResumedAt = d.Mtime
 			in.Unit.ResumeText = d.ResumeText
+			if offer.Headless != "" {
+				var prior HeadlessStartedData
+				if hs := effectiveHeadlessOf(in.Unit); hs != nil {
+					prior = *hs
+				} else if in.Unit.Headless != nil {
+					prior = *in.Unit.Headless
+				}
+				in.Unit.PendingResume = &headlessResumePending{
+					Session:    offer.ResumeSession,
+					Prior:      prior,
+					ResumeText: d.ResumeText,
+				}
+				in.Unit.ResumeClaim = ""
+			}
 		}
 	default:
 		if ok, err := st.applyUnit(r, in, data); ok {
@@ -1492,21 +1518,58 @@ func (in *instance) rename(states map[string]string, cur string) {
 	}
 }
 
-// nodeDispatchHints applies any SpawnGraph NodeSpec Tier/Family overrides and
-// inherited Map/SpawnGraph ForkFrom hints recorded on in or its ancestors over
-// hints.
-func (st *runState) nodeDispatchHints(in *instance, hints DispatchHints) DispatchHints {
-	var tierSet, familySet bool
+// nodeOverrides summarizes whether in or an ancestor SpawnGraph node overrode
+// model/tier and/or effort.
+type nodeOverrides struct {
+	modelOrTier bool
+	effort      bool
+}
+
+func (st *runState) nodeDispatchOverrides(in *instance) nodeOverrides {
+	var ov nodeOverrides
+	if st == nil {
+		return ov
+	}
 	for cur := in; cur != nil && cur.ID != ""; cur = st.insts[cur.Parent] {
-		if !tierSet && cur.Tier != "" {
-			hints.Tier = cur.Tier
-			tierSet = true
+		if cur.Model != "" || cur.Tier != "" {
+			ov.modelOrTier = true
+		}
+		if cur.Effort != "" {
+			ov.effort = true
+		}
+		if ov.modelOrTier && ov.effort {
+			break
+		}
+	}
+	return ov
+}
+
+// nodeDispatchHints applies any SpawnGraph NodeSpec Tier/Family/Model/Effort
+// overrides and inherited Map/SpawnGraph ForkFrom hints recorded on in or its
+// ancestors over hints.
+func (st *runState) nodeDispatchHints(in *instance, hints DispatchHints) DispatchHints {
+	var modelSourceSet, effortSet, familySet bool
+	for cur := in; cur != nil && cur.ID != ""; cur = st.insts[cur.Parent] {
+		if !modelSourceSet {
+			if cur.Model != "" {
+				hints.Model = cur.Model
+				hints.Tier = ""
+				modelSourceSet = true
+			} else if cur.Tier != "" {
+				hints.Tier = cur.Tier
+				hints.Model = ""
+				modelSourceSet = true
+			}
+		}
+		if !effortSet && cur.Effort != "" {
+			hints.Effort = cur.Effort
+			effortSet = true
 		}
 		if !familySet && cur.Family != "" {
 			hints.Family = cur.Family
 			familySet = true
 		}
-		if tierSet && familySet {
+		if modelSourceSet && effortSet && familySet {
 			break
 		}
 	}
@@ -1520,11 +1583,129 @@ func (st *runState) nodeDispatchHints(in *instance, hints DispatchHints) Dispatc
 
 func (st *runState) hasDynamicDispatch(in *instance) bool {
 	for cur := in; cur != nil && cur.ID != ""; cur = st.insts[cur.Parent] {
-		if cur.Tier != "" || cur.Family != "" {
+		if cur.Tier != "" || cur.Family != "" || cur.Model != "" || cur.Effort != "" {
 			return true
 		}
 	}
 	return false
+}
+
+func cloneToolPolicyPtr(p *ToolPolicy) *ToolPolicy {
+	if p == nil || p.IsZero() {
+		return nil
+	}
+	cp := p.clone()
+	return &cp
+}
+
+// effectiveToolPolicy resolves in's effective per-unit ToolPolicy across
+// run-wide HeadlessConfig defaults, static Agent.Dispatch options, SpawnGraph
+// ancestor NodeSpec.Tools, and HeadlessConfig.RoleTools (sorted label matches
+// followed by exact qualified state name). Relative MCPConfig paths resolve
+// against the run workspace; when requireAbsMCP is true and the run has no
+// workspace, ErrRejected is returned.
+func (c *cycle) effectiveToolPolicy(in *instance, requireAbsMCP bool) (ToolPolicy, error) {
+	if in == nil {
+		return ToolPolicy{}, nil
+	}
+	var eff ToolPolicy
+	cfg := c.headless()
+	if cfg != nil {
+		if cfg.MCPConfig != "" {
+			if why := validateMCPConfigPath(cfg.MCPConfig, false); why != "" {
+				return ToolPolicy{}, fmt.Errorf("%w: %s", ErrRejected, why)
+			}
+		}
+		for _, r := range cfg.ExtraAllowedTools {
+			if why := validateToolRule(r); why != "" {
+				return ToolPolicy{}, fmt.Errorf("%w: --headless-allow-tool: %s", ErrRejected, why)
+			}
+		}
+		for _, r := range cfg.DisallowedTools {
+			if why := validateToolRule(r); why != "" {
+				return ToolPolicy{}, fmt.Errorf("%w: --headless-disallow-tool: %s", ErrRejected, why)
+			}
+		}
+		eff = mergeToolPolicy(eff, ToolPolicy{
+			NoMCP:           cfg.NoMCP,
+			MCPConfig:       cfg.MCPConfig,
+			AllowedTools:    cfg.ExtraAllowedTools,
+			DisallowedTools: cfg.DisallowedTools,
+		})
+	}
+	if n := in.node(); n != nil {
+		if k, ok := n.kind.(*agentKind); ok {
+			staticTP := toolPolicyOf(k.dispatch)
+			if why := validateToolPolicy(staticTP, true); why != "" {
+				return ToolPolicy{}, fmt.Errorf("%w: %s", ErrRejected, why)
+			}
+			eff = mergeToolPolicy(eff, staticTP)
+		}
+	}
+	var chain []*ToolPolicy
+	for cur := in; cur != nil && cur.ID != ""; cur = c.st.insts[cur.Parent] {
+		if cur.Tools != nil {
+			if why := validateToolPolicy(*cur.Tools, true); why != "" {
+				return ToolPolicy{}, fmt.Errorf("%w: %s", ErrRejected, why)
+			}
+			chain = append(chain, cur.Tools)
+		}
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		eff = mergeToolPolicy(eff, *chain[i])
+	}
+	if cfg != nil && len(cfg.RoleTools) > 0 {
+		qual := c.st.qualified(in)
+		for _, lbl := range c.st.effectiveLabels(in, in.Cur) {
+			if lbl == qual {
+				continue
+			}
+			if tp, ok := cfg.RoleTools[lbl]; ok {
+				if why := validateToolPolicy(tp, false); why != "" {
+					return ToolPolicy{}, fmt.Errorf("%w: headless role %q: %s", ErrRejected, lbl, why)
+				}
+				eff = mergeToolPolicy(eff, tp)
+			}
+		}
+		if tp, ok := cfg.RoleTools[qual]; ok {
+			if why := validateToolPolicy(tp, false); why != "" {
+				return ToolPolicy{}, fmt.Errorf("%w: headless role %q: %s", ErrRejected, qual, why)
+			}
+			eff = mergeToolPolicy(eff, tp)
+		}
+	}
+	if eff.MCPConfig != "" && !filepath.IsAbs(eff.MCPConfig) {
+		ws := c.workspace()
+		if ws != "" {
+			eff.MCPConfig = filepath.Join(ws, eff.MCPConfig)
+		} else if requireAbsMCP {
+			return ToolPolicy{}, fmt.Errorf("%w: mcp-config %q is workspace-relative, but the run has no workspace", ErrRejected, eff.MCPConfig)
+		}
+	}
+	if eff.MCPConfig != "" {
+		if why := validateMCPConfigPath(eff.MCPConfig, !requireAbsMCP); why != "" {
+			return ToolPolicy{}, fmt.Errorf("%w: %s", ErrRejected, why)
+		}
+	}
+	for _, r := range eff.AllowedTools {
+		if why := validateToolRule(r); why != "" {
+			return ToolPolicy{}, fmt.Errorf("%w: allowedTools: %s", ErrRejected, why)
+		}
+	}
+	for _, r := range eff.DisallowedTools {
+		if why := validateToolRule(r); why != "" {
+			return ToolPolicy{}, fmt.Errorf("%w: disallowedTools: %s", ErrRejected, why)
+		}
+	}
+	return eff, nil
+}
+
+func (c *cycle) instructionTools(in *instance) *ToolPolicy {
+	eff, err := c.effectiveToolPolicy(in, false)
+	if err != nil || eff.IsZero() {
+		return nil
+	}
+	return &eff
 }
 
 // settledRunResult is the RunResult a command settled as applied completed with.
@@ -1548,7 +1729,7 @@ func (in *instance) failed(st *runState, class OutcomeClass, d RefusedData, stat
 	if u := in.Unit; u != nil && !u.State.terminal() {
 		st.recordRetiredHeadless(u)
 		if d.UnitUsage != nil {
-			st.recordUnitUsage(*d.UnitUsage, at, false)
+			st.recordUnitUsageWith(in, u, *d.UnitUsage, at, false)
 		} else {
 			st.recordLegacyUnitUsage(in, u, state, at)
 		}

@@ -827,11 +827,31 @@ func eachLine(path string, f func([]byte)) bool {
 	}
 }
 
+type claudeCacheCreation struct {
+	Ephemeral5m int64 `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1h int64 `json:"ephemeral_1h_input_tokens"`
+}
+
 type claudeAssistantUsage struct {
-	Input      int64 `json:"input_tokens"`
-	CacheWrite int64 `json:"cache_creation_input_tokens"`
-	CacheRead  int64 `json:"cache_read_input_tokens"`
-	Output     int64 `json:"output_tokens"`
+	Input         int64                `json:"input_tokens"`
+	CacheWrite    int64                `json:"cache_creation_input_tokens"`
+	CacheRead     int64                `json:"cache_read_input_tokens"`
+	Output        int64                `json:"output_tokens"`
+	CacheCreation *claudeCacheCreation `json:"cache_creation"`
+}
+
+func (u claudeAssistantUsage) cacheWriteSplit() (w5m, w1h int64) {
+	if u.CacheCreation == nil || u.CacheWrite <= 0 {
+		return 0, 0
+	}
+	if u.CacheCreation.Ephemeral5m < 0 || u.CacheCreation.Ephemeral1h < 0 {
+		return 0, 0
+	}
+	w5m, w1h = u.CacheCreation.Ephemeral5m, u.CacheCreation.Ephemeral1h
+	if w5m > u.CacheWrite || w1h > u.CacheWrite-w5m {
+		return 0, 0
+	}
+	return w5m, w1h
 }
 
 func isRealClaudeModel(m string) bool {
@@ -882,14 +902,17 @@ func (claude) UsageDetail(transcript string) (Usage, bool) {
 	var out Usage
 	for _, id := range order {
 		m := byID[id]
+		w5m, w1h := m.usage.cacheWriteSplit()
 		out.InputTokens += m.usage.Input
 		out.CacheWriteTokens += m.usage.CacheWrite
+		out.CacheWrite5mTokens += w5m
+		out.CacheWrite1hTokens += w1h
 		out.CacheReadTokens += m.usage.CacheRead
 		out.OutputTokens += m.usage.Output
 		if isRealClaudeModel(m.model) {
 			out.Model = m.model
 		}
-		hasTokens := m.usage.Input != 0 || m.usage.CacheWrite != 0 || m.usage.CacheRead != 0 || m.usage.Output != 0
+		hasTokens := m.usage.Input != 0 || m.usage.CacheWrite != 0 || w5m != 0 || w1h != 0 || m.usage.CacheRead != 0 || m.usage.Output != 0
 		if usd, priced := entryCost(m.costUSD, hasTokens); priced {
 			out.CostUSD += usd
 		} else {

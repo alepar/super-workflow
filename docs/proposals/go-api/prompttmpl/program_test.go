@@ -256,3 +256,75 @@ func TestIncludeMayEndWithCompleteFence(t *testing.T) {
 		t.Fatalf("render = %#v, %v", out, err)
 	}
 }
+
+func TestOmitFromInputsField(t *testing.T) {
+	schema := Schema{Inputs: map[string]Field{
+		"MODEL_CLASS": {
+			Type:           &Type{Kind: Enum, Values: []string{"compact", "standard", "frontier", "unknown"}},
+			OmitFromInputs: true,
+		},
+		"FORKED": {
+			Type:           &Type{Kind: Flag},
+			OmitFromInputs: true,
+		},
+		"task": input(Label),
+	}}
+
+	t.Run("unreferenced without @inputs passes check and omits from UnusedInputs", func(t *testing.T) {
+		p := checked(t, map[string]string{
+			"p.tmpl.md": "Task: {{task}}\n",
+		}, Entry{File: "p.tmpl.md"}, schema)
+		var called []string
+		out, err := p.RenderWith(func(name string) (json.RawMessage, bool, error) {
+			called = append(called, name)
+			if name == "task" {
+				return json.RawMessage(`"ship"`), true, nil
+			}
+			return nil, false, nil
+		}, Target{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.UnusedInputs) != 0 {
+			t.Fatalf("UnusedInputs = %v, want empty", out.UnusedInputs)
+		}
+		if !reflect.DeepEqual(called, []string{"task"}) {
+			t.Fatalf("source calls = %v, want [task]", called)
+		}
+	})
+
+	t.Run("unreferenced with @inputs keeps domain unused inputs and omits OmitFromInputs", func(t *testing.T) {
+		withExtra := Schema{Inputs: map[string]Field{
+			"MODEL_CLASS": schema.Inputs["MODEL_CLASS"],
+			"FORKED":      schema.Inputs["FORKED"],
+			"task":        input(Label),
+			"extra":       input(AuthorText),
+		}}
+		p := checked(t, map[string]string{
+			"p.tmpl.md": "Task: {{task}}\n{{@inputs}}\n",
+		}, Entry{File: "p.tmpl.md"}, withExtra)
+		out, err := p.Render(values(t, `{"task":"ship"}`), Target{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(out.UnusedInputs, []string{"extra"}) {
+			t.Fatalf("UnusedInputs = %v, want [extra]", out.UnusedInputs)
+		}
+	})
+
+	t.Run("regular unreferenced field without @inputs still fails UnusedInput", func(t *testing.T) {
+		withExtra := Schema{Inputs: map[string]Field{
+			"MODEL_CLASS": schema.Inputs["MODEL_CLASS"],
+			"task":        input(Label),
+			"extra":       input(AuthorText),
+		}}
+		set, ds := Parse(map[string]string{"p.tmpl.md": "Task: {{task}}\n"})
+		if len(ds) != 0 {
+			t.Fatalf("parse diagnostics = %v", ds)
+		}
+		_, ds = set.Check(Entry{File: "p.tmpl.md"}, withExtra)
+		if len(ds) != 1 || ds[0].Code != UnusedInput || ds[0].Message == "" {
+			t.Fatalf("check diagnostics = %v, want single UnusedInput for extra", ds)
+		}
+	})
+}

@@ -54,7 +54,12 @@ func (agy) HeadlessArgv(s HeadlessSpawn) []string {
 	if bin == "" {
 		bin = "agy"
 	}
-	argv := []string{bin, "--no-server", "--new-project"}
+	argv := []string{bin, "--no-server"}
+	if s.ResumeOf != "" {
+		argv = append(argv, "--resume", s.ResumeOf)
+	} else {
+		argv = append(argv, "--new-project")
+	}
 	if s.Model != "" && s.Model != agyInherit {
 		argv = append(argv, "--model", s.Model)
 	}
@@ -321,8 +326,10 @@ func (u agyStreamUsage) hasTokens() bool {
 }
 
 type agyStreamEvent struct {
-	Event string `json:"event"`
-	Init  *struct {
+	Event          string `json:"event"`
+	ConversationID string `json:"conversation_id"`
+	Init           *struct {
+		ConversationID string          `json:"conversation_id"`
 		Model          json.RawMessage `json:"model"`
 		PermissionMode string          `json:"permission_mode"`
 	} `json:"init"`
@@ -485,9 +492,10 @@ func agyHeadlessReadTail(stdout string) HeadlessReading {
 }
 
 // agyHeadlessRead reads agy's stream-json NDJSON stdout from byte 0,
-// extracting turn end status, last tool/message, and token usage (preferring
-// result.usage when non-zero, otherwise summing deduplicated step_update
-// usage for crashed or mid-turn streams).
+// extracting session id, turn end status, last tool/message, and per-invocation
+// token usage (preferring deduplicated step_update usage when present so
+// `--resume` streams do not double-count historical conversation totals from
+// result.usage, and falling back to result.usage when step_update carries none).
 func agyHeadlessRead(stdout string) HeadlessReading {
 	var r HeadlessReading
 	var st agyTailState
@@ -508,10 +516,15 @@ func agyHeadlessRead(stdout string) HeadlessReading {
 		}
 		switch e.Event {
 		case "init":
+			var initCID string
 			if e.Init != nil {
+				initCID = e.Init.ConversationID
 				if m := decodeModelName(e.Init.Model); m != "" {
 					streamModel = m
 				}
+			}
+			if cid := cmp.Or(e.ConversationID, initCID); cid != "" {
+				r.Session = cid
 			}
 		case "step_update":
 			if su := e.StepUpdate; su != nil && su.Usage != nil {
@@ -545,7 +558,13 @@ func agyHeadlessRead(stdout string) HeadlessReading {
 			break
 		}
 	}
-	hasSteps := len(stepSlots) > 0
+	anyStepTokens := false
+	for _, su := range stepSlots {
+		if su.hasTokens() {
+			anyStepTokens = true
+			break
+		}
+	}
 
 	buildStepSamples := func() []turnCacheSample {
 		if len(stepSlots) == 0 {
@@ -568,10 +587,26 @@ func agyHeadlessRead(stdout string) HeadlessReading {
 	}
 
 	switch {
-	case len(results) > 0 && (anyResultTokens || !hasSteps):
-		if !anyResultTokens {
-			break
+	case anyStepTokens:
+		var u Usage
+		for _, su := range stepSlots {
+			u.InputTokens += su.InputTokens
+			u.OutputTokens += su.OutputTokens
+			u.ReasoningTokens += su.ThinkingTokens
+			u.CacheReadTokens += su.CacheReadTokens
+			if su.hasTokens() {
+				u.UnpricedTurns++
+			}
 		}
+		applyTurnCacheTelemetry(&u, buildStepSamples())
+		u.TotalTokens = u.InputTokens + u.OutputTokens
+		u.Model = streamModel
+		u.Harness = "agy"
+		r.Usage = u
+		if u.TotalTokens > 0 {
+			r.Tokens = int(u.TotalTokens)
+		}
+	case anyResultTokens:
 		var u Usage
 		for _, res := range results {
 			u.InputTokens += res.usage.InputTokens
@@ -589,29 +624,6 @@ func agyHeadlessRead(stdout string) HeadlessReading {
 		r.Usage = u
 		if u.TotalTokens > 0 {
 			r.Tokens = int(u.TotalTokens)
-		}
-	case hasSteps:
-		var u Usage
-		anyStepTokens := false
-		for _, su := range stepSlots {
-			u.InputTokens += su.InputTokens
-			u.OutputTokens += su.OutputTokens
-			u.ReasoningTokens += su.ThinkingTokens
-			u.CacheReadTokens += su.CacheReadTokens
-			if su.hasTokens() {
-				anyStepTokens = true
-				u.UnpricedTurns++
-			}
-		}
-		if anyStepTokens {
-			applyTurnCacheTelemetry(&u, buildStepSamples())
-			u.TotalTokens = u.InputTokens + u.OutputTokens
-			u.Model = streamModel
-			u.Harness = "agy"
-			r.Usage = u
-			if u.TotalTokens > 0 {
-				r.Tokens = int(u.TotalTokens)
-			}
 		}
 	}
 	return r

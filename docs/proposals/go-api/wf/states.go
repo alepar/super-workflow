@@ -1104,7 +1104,7 @@ func (v *StateView) retry(n *node, r *retryData) {
 
 func (k *agentKind) view(n *node, v *StateView) {
 	v.Output = k.outType
-	v.Dispatch = hintsOf(k.dispatch).String()
+	v.Dispatch = dispatchViewString(k.dispatch)
 	switch {
 	case k.prompt.template != nil:
 		v.Prompt = k.prompt.path

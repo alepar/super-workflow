@@ -150,8 +150,9 @@ type Type struct {
 // Field describes an input, or a field of a record. An optional field may be
 // omitted or null. A present false, empty string or empty array is a value.
 type Field struct {
-	Type     *Type
-	Optional bool
+	Type           *Type
+	Optional       bool
+	OmitFromInputs bool `json:",omitempty"`
 }
 
 // Schema is the type environment for one entry. Families and Classes are

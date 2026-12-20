@@ -166,7 +166,7 @@ func (c *cycle) waitCounts() WaitResult {
 	var units []unitView
 	for _, id := range c.st.order {
 		in := c.st.insts[id]
-		if u := in.Unit; u != nil && u.State.claimed() {
+		if u := in.Unit; u != nil && u.State.claimed() && u.PendingResume == nil {
 			units = append(units, unitView{Name: u.Name, Class: c.st.qualified(in), State: u.State, Since: u.StartedAt})
 		}
 	}

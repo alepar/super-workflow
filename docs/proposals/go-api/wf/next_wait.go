@@ -216,6 +216,12 @@ func (e *Engine) NextWait(run RunID, n int, co Coordinator, timeout time.Duratio
 					next = d.Due
 				}
 			}
+			if c.hasPendingHeadlessMCPCheck() {
+				due := now.Add(DefaultDrivePoll)
+				if next.IsZero() || due.Before(next) {
+					next = due
+				}
+			}
 			if stop != nil {
 				close(stop)
 			}
@@ -296,7 +302,7 @@ func (c *cycle) hasRunningChild() bool {
 	for _, id := range c.st.order {
 		in := c.st.insts[id]
 		u := in.Unit
-		if in.Settled || u == nil || !u.State.claimed() || u.State == UnitStalled {
+		if in.Settled || u == nil || !u.State.claimed() || u.State == UnitStalled || u.PendingResume != nil {
 			continue
 		}
 		if u.childOwner() == c.caller.Session {
@@ -603,6 +609,10 @@ func renderHeadless(in Instruction) string {
 				again += "  " + escapeControl(l) + "\n"
 			}
 		}
+	}
+	if in.ResumeSession != "" {
+		return again + fmt.Sprintf("resume the headless %s child for %s (session %s) by running this command, as printed; it resumes the child as a headless %s process and returns at once (do not wait for the child, keep running next):\n%s\n",
+			in.Dispatch.Family, in.Name, in.ResumeSession, in.Dispatch.Family, in.Spawn)
 	}
 	return again + fmt.Sprintf("start a %s child for %s by running this command, as printed; it starts the child as a headless %s process and returns at once (do not wait for the child, keep running next):\n%s\n",
 		in.Dispatch.Family, in.Name, in.Dispatch.Family, in.Spawn)

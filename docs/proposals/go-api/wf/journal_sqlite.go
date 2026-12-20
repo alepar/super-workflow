@@ -201,11 +201,16 @@ CREATE TABLE IF NOT EXISTS usage_units (
 	state TEXT NOT NULL,
 	harness TEXT NOT NULL,
 	model TEXT NOT NULL,
+	effort TEXT NOT NULL DEFAULT '',
+	attempt INTEGER NOT NULL DEFAULT 0,
+	session_id TEXT NOT NULL DEFAULT '',
 	labels_json TEXT NOT NULL,
 	input_tokens INTEGER NOT NULL,
 	output_tokens INTEGER NOT NULL,
 	cache_read_tokens INTEGER NOT NULL,
 	cache_write_tokens INTEGER NOT NULL,
+	cache_write_5m_tokens INTEGER NOT NULL DEFAULT 0,
+	cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0,
 	reasoning_tokens INTEGER NOT NULL,
 	total_tokens INTEGER NOT NULL,
 	first_turn_input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -235,6 +240,8 @@ CREATE TABLE IF NOT EXISTS usage_by_label (
 	output_tokens INTEGER NOT NULL,
 	cache_read_tokens INTEGER NOT NULL,
 	cache_write_tokens INTEGER NOT NULL,
+	cache_write_5m_tokens INTEGER NOT NULL DEFAULT 0,
+	cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0,
 	reasoning_tokens INTEGER NOT NULL,
 	total_tokens INTEGER NOT NULL,
 	cache_drop_count INTEGER NOT NULL DEFAULT 0,
@@ -307,6 +314,11 @@ func sqliteTableHasCols(q sqlQuerier, table string, wantCols []string) (bool, er
 
 func sqliteUsageTablesHaveCurrentCols(q sqlQuerier) (bool, error) {
 	okUnits, err := sqliteTableHasCols(q, "usage_units", []string{
+		"effort",
+		"attempt",
+		"session_id",
+		"cache_write_5m_tokens",
+		"cache_write_1h_tokens",
 		"first_turn_input_tokens",
 		"first_turn_cache_read_tokens",
 		"first_turn_cache_write_tokens",
@@ -320,6 +332,8 @@ func sqliteUsageTablesHaveCurrentCols(q sqlQuerier) (bool, error) {
 		return false, err
 	}
 	return sqliteTableHasCols(q, "usage_by_label", []string{
+		"cache_write_5m_tokens",
+		"cache_write_1h_tokens",
 		"cache_drop_count",
 		"cache_drop_lost_tokens",
 		"unknown_usage_units",
@@ -750,24 +764,29 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 		if unitStmt == nil {
 			var err error
 			unitStmt, err = tx.Prepare(`INSERT INTO usage_units (
-				run_id, unit_name, ord, instance_id, state, harness, model, labels_json,
-				input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+				run_id, unit_name, ord, instance_id, state, harness, model, effort, attempt, session_id, labels_json,
+				input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
 				reasoning_tokens, total_tokens,
 				first_turn_input_tokens, first_turn_cache_read_tokens, first_turn_cache_write_tokens,
 				cache_drop_count, cache_drop_lost_tokens, fork_cache_status, fork_parent_context,
 				cost_usd, cost_reported, partial, usage_unavailable, ended_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(run_id, unit_name) DO UPDATE SET
 				ord = excluded.ord,
 				instance_id = excluded.instance_id,
 				state = excluded.state,
 				harness = excluded.harness,
 				model = excluded.model,
+				effort = excluded.effort,
+				attempt = excluded.attempt,
+				session_id = excluded.session_id,
 				labels_json = excluded.labels_json,
 				input_tokens = excluded.input_tokens,
 				output_tokens = excluded.output_tokens,
 				cache_read_tokens = excluded.cache_read_tokens,
 				cache_write_tokens = excluded.cache_write_tokens,
+				cache_write_5m_tokens = excluded.cache_write_5m_tokens,
+				cache_write_1h_tokens = excluded.cache_write_1h_tokens,
 				reasoning_tokens = excluded.reasoning_tokens,
 				total_tokens = excluded.total_tokens,
 				first_turn_input_tokens = excluded.first_turn_input_tokens,
@@ -795,8 +814,8 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 			return err
 		}
 		if _, err := unitStmt.Exec(
-			string(run), row.UnitName, ord, row.InstanceID, row.State, row.Harness, row.Model, string(labelsRaw),
-			row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens,
+			string(run), row.UnitName, ord, row.InstanceID, row.State, row.Harness, row.Model, row.Effort, row.Attempt, row.SessionID, string(labelsRaw),
+			row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens, row.CacheWrite5mTokens, row.CacheWrite1hTokens,
 			row.ReasoningTokens, row.TotalTokens,
 			row.FirstTurnInputTokens, row.FirstTurnCacheReadTokens, row.FirstTurnCacheWriteTokens,
 			row.CacheDropCount, row.CacheDropLostTokens, string(row.ForkCacheStatus), row.ForkParentContext,
@@ -818,10 +837,10 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 	labelStmt, err := tx.Prepare(`INSERT INTO usage_by_label (
 		run_id, label, is_total, ord, unit_count, unreported_cost_units,
 		unknown_usage_units, partial_units,
-		input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+		input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
 		reasoning_tokens, total_tokens, cache_drop_count, cache_drop_lost_tokens,
 		cost_usd, cost_reported
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -830,7 +849,7 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 		if _, err := labelStmt.Exec(
 			string(run), lu.Label, 0, ord, lu.UnitCount, lu.UnreportedCostUnits,
 			lu.UnknownUsageUnits, lu.PartialUnits,
-			lu.InputTokens, lu.OutputTokens, lu.CacheReadTokens, lu.CacheWriteTokens,
+			lu.InputTokens, lu.OutputTokens, lu.CacheReadTokens, lu.CacheWriteTokens, lu.CacheWrite5mTokens, lu.CacheWrite1hTokens,
 			lu.ReasoningTokens, lu.TotalTokens, lu.CacheDropCount, lu.CacheDropLostTokens,
 			lu.CostUSD, sqliteBoolInt(lu.CostReported),
 		); err != nil {
@@ -842,7 +861,7 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 		if _, err := labelStmt.Exec(
 			string(run), "TOTAL", 1, len(rep.ByLabel), tot.UnitCount, tot.UnreportedCostUnits,
 			tot.UnknownUsageUnits, tot.PartialUnits,
-			tot.InputTokens, tot.OutputTokens, tot.CacheReadTokens, tot.CacheWriteTokens,
+			tot.InputTokens, tot.OutputTokens, tot.CacheReadTokens, tot.CacheWriteTokens, tot.CacheWrite5mTokens, tot.CacheWrite1hTokens,
 			tot.ReasoningTokens, tot.TotalTokens, tot.CacheDropCount, tot.CacheDropLostTokens,
 			tot.CostUSD, sqliteBoolInt(tot.CostReported),
 		); err != nil {
@@ -1493,8 +1512,8 @@ func sqliteUsageMaterializedState(q sqlQuerier) (seq int64, complete, hasTables 
 
 func sqliteUsageUnitsMatch(q sqlQuerier, run RunID, want []UnitUsageRow) (bool, error) {
 	rows, err := q.Query(`SELECT
-		unit_name, instance_id, state, harness, model, labels_json,
-		input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+		unit_name, instance_id, state, harness, model, effort, attempt, session_id, labels_json,
+		input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
 		reasoning_tokens, total_tokens,
 		first_turn_input_tokens, first_turn_cache_read_tokens, first_turn_cache_write_tokens,
 		cache_drop_count, cache_drop_lost_tokens, fork_cache_status, fork_parent_context,
@@ -1511,16 +1530,16 @@ func sqliteUsageUnitsMatch(q sqlQuerier, run RunID, want []UnitUsageRow) (bool, 
 		}
 		w := want[i]
 		var (
-			unitName, instID, state, h, model, labelsJSON, forkStatus, endedAt string
-			inTok, outTok, crTok, cwTok, rTok, totTok                          int64
-			ftIn, ftCR, ftCW, dropLost, forkParentCtx                          int64
-			dropCount                                                          int
-			costUSD                                                            float64
-			costRep, partial, usageUnavail                                     int
+			unitName, instID, state, h, model, effort, sessionID, labelsJSON, forkStatus, endedAt string
+			inTok, outTok, crTok, cwTok, cw5mTok, cw1hTok, rTok, totTok                           int64
+			ftIn, ftCR, ftCW, dropLost, forkParentCtx                                             int64
+			attempt, dropCount                                                                    int
+			costUSD                                                                               float64
+			costRep, partial, usageUnavail                                                        int
 		)
 		if err := rows.Scan(
-			&unitName, &instID, &state, &h, &model, &labelsJSON,
-			&inTok, &outTok, &crTok, &cwTok,
+			&unitName, &instID, &state, &h, &model, &effort, &attempt, &sessionID, &labelsJSON,
+			&inTok, &outTok, &crTok, &cwTok, &cw5mTok, &cw1hTok,
 			&rTok, &totTok,
 			&ftIn, &ftCR, &ftCW,
 			&dropCount, &dropLost, &forkStatus, &forkParentCtx,
@@ -1537,9 +1556,11 @@ func sqliteUsageUnitsMatch(q sqlQuerier, run RunID, want []UnitUsageRow) (bool, 
 			return false, err
 		}
 		if unitName != w.UnitName || instID != w.InstanceID || state != w.State ||
-			h != w.Harness || model != w.Model || labelsJSON != string(wantLabelsRaw) ||
+			h != w.Harness || model != w.Model || effort != w.Effort ||
+			attempt != w.Attempt || sessionID != w.SessionID || labelsJSON != string(wantLabelsRaw) ||
 			inTok != w.InputTokens || outTok != w.OutputTokens ||
 			crTok != w.CacheReadTokens || cwTok != w.CacheWriteTokens ||
+			cw5mTok != w.CacheWrite5mTokens || cw1hTok != w.CacheWrite1hTokens ||
 			rTok != w.ReasoningTokens || totTok != w.TotalTokens ||
 			ftIn != w.FirstTurnInputTokens || ftCR != w.FirstTurnCacheReadTokens || ftCW != w.FirstTurnCacheWriteTokens ||
 			dropCount != w.CacheDropCount || dropLost != w.CacheDropLostTokens ||

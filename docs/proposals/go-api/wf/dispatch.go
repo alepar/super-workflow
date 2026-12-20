@@ -2,9 +2,14 @@ package wf
 
 import (
 	"fmt"
+	"io/fs"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
@@ -27,6 +32,274 @@ type GitAuthority struct {
 	Forbidden []string `json:"forbidden,omitempty"`
 	// Section names the AGENTS.md section that states this authority.
 	Section string `json:"section,omitempty"`
+}
+
+// ToolPolicy declares per-state, per-node, or per-role MCP and tool-permission
+// overrides for headless child launches.
+type ToolPolicy struct {
+	// NoMCP disables login-home MCP servers (and clears any inherited
+	// lower-layer MCPConfig unless MCPConfig is also set on this policy).
+	NoMCP bool `json:"noMCP,omitempty"`
+	// MCPConfig is a path to an MCP configuration file. In workflow
+	// definitions (wf.MCPConfig / NodeSpec.Tools), it may be absolute or a
+	// clean workspace-relative path; in HeadlessConfig.RoleTools it must be
+	// absolute.
+	MCPConfig string `json:"mcpConfig,omitempty"`
+	// AllowedTools are additional tool permission rules merged additively onto
+	// lower layers and the harness's built-in allow list (ignored on Seed
+	// launches).
+	AllowedTools []string `json:"allowedTools,omitempty"`
+	// DisallowedTools are tool permission rules explicitly denied, merged
+	// additively onto lower layers (kept on Seed launches for cache parity).
+	DisallowedTools []string `json:"disallowedTools,omitempty"`
+}
+
+// IsZero reports whether p declares no MCP or tool overrides.
+func (p ToolPolicy) IsZero() bool {
+	return !p.NoMCP && p.MCPConfig == "" && len(p.AllowedTools) == 0 && len(p.DisallowedTools) == 0
+}
+
+func (p ToolPolicy) clone() ToolPolicy {
+	return ToolPolicy{
+		NoMCP:           p.NoMCP,
+		MCPConfig:       p.MCPConfig,
+		AllowedTools:    slices.Clone(p.AllowedTools),
+		DisallowedTools: slices.Clone(p.DisallowedTools),
+	}
+}
+
+func canonicalToolList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	var filtered []string
+	for _, r := range in {
+		if r != "" {
+			filtered = append(filtered, r)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	slices.Sort(filtered)
+	return slices.Clip(slices.Compact(filtered))
+}
+
+func (p ToolPolicy) canonical() ToolPolicy {
+	return ToolPolicy{
+		NoMCP:           p.NoMCP,
+		MCPConfig:       p.MCPConfig,
+		AllowedTools:    canonicalToolList(p.AllowedTools),
+		DisallowedTools: canonicalToolList(p.DisallowedTools),
+	}
+}
+
+// String is the canonical rendering of p for StateView.Dispatch, Render, and
+// Def.Hash(): fixed field order, empty fields omitted, paths and rules quoted.
+func (p ToolPolicy) String() string {
+	c := p.canonical()
+	if c.IsZero() {
+		return ""
+	}
+	var b strings.Builder
+	if c.NoMCP {
+		b.WriteString("no-mcp")
+	}
+	if c.MCPConfig != "" {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString("mcp-config=")
+		b.WriteString(strconv.Quote(c.MCPConfig))
+	}
+	writeQuotedSlice := func(key string, items []string) {
+		if len(items) == 0 {
+			return
+		}
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(key)
+		b.WriteString("=[")
+		for i, r := range items {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.Quote(r))
+		}
+		b.WriteByte(']')
+	}
+	writeQuotedSlice("allowed-tools", c.AllowedTools)
+	writeQuotedSlice("disallowed-tools", c.DisallowedTools)
+	return b.String()
+}
+
+// prefixKey returns a canonical signature of the fields of p that alter a
+// headless child's prompt tool-definition prefix (NoMCP, MCPConfig, and
+// DisallowedTools), or "" when all three are unset.
+func (p ToolPolicy) prefixKey() string {
+	disallowed := canonicalToolList(p.DisallowedTools)
+	if !p.NoMCP && p.MCPConfig == "" && len(disallowed) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	if p.NoMCP {
+		b.WriteString("no-mcp")
+	}
+	if p.MCPConfig != "" {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString("mcp-config=")
+		b.WriteString(strconv.Quote(p.MCPConfig))
+	}
+	if len(disallowed) > 0 {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString("disallowed-tools=[")
+		for i, r := range disallowed {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.Quote(r))
+		}
+		b.WriteByte(']')
+	}
+	return b.String()
+}
+
+func appendUniqueTools(dst, src []string) []string {
+	for _, r := range src {
+		if r == "" || slices.Contains(dst, r) {
+			continue
+		}
+		dst = append(dst, r)
+	}
+	return dst
+}
+
+// mergeToolPolicy overlays overlay onto base:
+//   - overlay.NoMCP with empty MCPConfig sets NoMCP=true and clears inherited MCPConfig.
+//   - overlay.NoMCP with non-empty MCPConfig sets NoMCP=true and MCPConfig=overlay.MCPConfig.
+//   - !overlay.NoMCP with non-empty MCPConfig sets MCPConfig=overlay.MCPConfig (inheriting base.NoMCP).
+//   - AllowedTools and DisallowedTools merge additively, preserving first-seen order.
+func mergeToolPolicy(base, overlay ToolPolicy) ToolPolicy {
+	out := base.clone()
+	switch {
+	case overlay.NoMCP && overlay.MCPConfig == "":
+		out.NoMCP = true
+		out.MCPConfig = ""
+	case overlay.NoMCP && overlay.MCPConfig != "":
+		out.NoMCP = true
+		out.MCPConfig = overlay.MCPConfig
+	case !overlay.NoMCP && overlay.MCPConfig != "":
+		out.MCPConfig = overlay.MCPConfig
+	}
+	out.AllowedTools = appendUniqueTools(out.AllowedTools, overlay.AllowedTools)
+	out.DisallowedTools = appendUniqueTools(out.DisallowedTools, overlay.DisallowedTools)
+	return out
+}
+
+func validateMCPConfigPath(p string, allowRelative bool) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return "empty mcp-config path"
+	}
+	if trimmed != p {
+		return fmt.Sprintf("mcp-config %q must not have leading or trailing whitespace", p)
+	}
+	if trimmed[0] == '-' {
+		return fmt.Sprintf("mcp-config %q must not start with '-'", p)
+	}
+	if !utf8.ValidString(p) || hasControlByte(p) {
+		return fmt.Sprintf("mcp-config %q contains invalid UTF-8 or control characters", p)
+	}
+	if filepath.IsAbs(p) {
+		return ""
+	}
+	if !allowRelative {
+		return fmt.Sprintf("mcp-config %q must be an absolute path", p)
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] == '\\' {
+			return fmt.Sprintf("mcp-config %q must use clean forward-slash workspace-relative paths", p)
+		}
+	}
+	if p == "." || !fs.ValidPath(p) {
+		return fmt.Sprintf("mcp-config %q is not a clean workspace-relative path", p)
+	}
+	return ""
+}
+
+func validateToolRule(rule string) string {
+	trimmed := strings.TrimSpace(rule)
+	if trimmed == "" {
+		return "tool rule must not be empty"
+	}
+	if trimmed[0] == '-' {
+		return fmt.Sprintf("tool rule %q must not start with '-'", rule)
+	}
+	if !utf8.ValidString(rule) || hasControlByte(rule) {
+		return fmt.Sprintf("tool rule %q contains invalid UTF-8 or control characters", rule)
+	}
+	return ""
+}
+
+func validateModelName(m string) string {
+	trimmed := strings.TrimSpace(m)
+	if trimmed == "" {
+		return "empty model hint"
+	}
+	if trimmed[0] == '-' {
+		return fmt.Sprintf("model %q must not start with '-'", m)
+	}
+	if trimmed != m || !utf8.ValidString(m) || hasControlByte(m) {
+		return fmt.Sprintf("model %q contains whitespace or invalid characters", m)
+	}
+	for _, r := range m {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Sprintf("model %q contains whitespace or control characters", m)
+		}
+	}
+	return ""
+}
+
+func validateToolPolicy(p ToolPolicy, allowRelative bool) string {
+	if p.MCPConfig != "" {
+		if why := validateMCPConfigPath(p.MCPConfig, allowRelative); why != "" {
+			return why
+		}
+	}
+	for _, r := range p.AllowedTools {
+		if why := validateToolRule(r); why != "" {
+			return "allowedTools: " + why
+		}
+	}
+	for _, r := range p.DisallowedTools {
+		if why := validateToolRule(r); why != "" {
+			return "disallowedTools: " + why
+		}
+	}
+	for _, r := range p.AllowedTools {
+		if slices.Contains(p.DisallowedTools, r) {
+			return fmt.Sprintf("tool rule %q cannot appear in both allowedTools and disallowedTools", r)
+		}
+	}
+	return ""
+}
+
+func validRoleSelector(role string) bool {
+	if role == "" || !utf8.ValidString(role) {
+		return false
+	}
+	for i := 0; i < len(role); i++ {
+		b := role[i]
+		if b <= ' ' || b == 0x7f || b == '=' {
+			return false
+		}
+	}
+	return true
 }
 
 // DispatchHints are the per-agent hints of an agent state: the model, effort
@@ -126,6 +399,10 @@ const (
 	dispatchShell
 	dispatchBrowser
 	dispatchForkFrom
+	dispatchNoMCP
+	dispatchMCPConfig
+	dispatchAllowedTools
+	dispatchDisallowedTools
 )
 
 // Tier is an abstract model tier.
@@ -147,6 +424,7 @@ var dispatchTiers = []Tier{TierLight, TierStandard, TierStrong, TierTop}
 type DispatchOption struct {
 	field    dispatchField
 	value    string
+	list     []string
 	dur      time.Duration
 	forkFrom *node
 }
@@ -229,6 +507,32 @@ func ForkFrom(upstream State) DispatchOption {
 	return DispatchOption{field: dispatchForkFrom, forkFrom: n}
 }
 
+// NoMCP declares that this agent state requires no MCP servers. On headless
+// launches it disables login-home MCP servers and ignores any run-wide default
+// MCPConfig unless this state (or a per-role HeadlessConfig override) also
+// sets MCPConfig.
+func NoMCP() DispatchOption { return DispatchOption{field: dispatchNoMCP} }
+
+// MCPConfig declares an MCP configuration file for this agent state's headless
+// children (absolute path, or a clean workspace-relative path resolved against
+// the run workspace at spawn time). Combined with NoMCP(), only the servers in
+// this file are loaded.
+func MCPConfig(path string) DispatchOption {
+	return DispatchOption{field: dispatchMCPConfig, value: path}
+}
+
+// AllowedTools declares additional tool permission rules appended to this
+// agent state's headless allow list (where the harness supports it).
+func AllowedTools(rules ...string) DispatchOption {
+	return DispatchOption{field: dispatchAllowedTools, list: slices.Clone(rules)}
+}
+
+// DisallowedTools declares tool permission rules explicitly denied on this
+// agent state's headless launch (where the harness supports it).
+func DisallowedTools(rules ...string) DispatchOption {
+	return DispatchOption{field: dispatchDisallowedTools, list: slices.Clone(rules)}
+}
+
 // hintsOf folds the options; a repeated option is a lint problem, so which of
 // its values wins does not matter.
 func hintsOf(opts []DispatchOption) DispatchHints {
@@ -264,23 +568,90 @@ func hintsOf(opts []DispatchOption) DispatchHints {
 	return h
 }
 
+// toolPolicyOf extracts the canonicalized ToolPolicy declared in opts.
+func toolPolicyOf(opts []DispatchOption) ToolPolicy {
+	var p ToolPolicy
+	for _, o := range opts {
+		switch o.field {
+		case dispatchNoMCP:
+			p.NoMCP = true
+		case dispatchMCPConfig:
+			p.MCPConfig = o.value
+		case dispatchAllowedTools:
+			p.AllowedTools = append(p.AllowedTools, o.list...)
+		case dispatchDisallowedTools:
+			p.DisallowedTools = append(p.DisallowedTools, o.list...)
+		}
+	}
+	return p.canonical()
+}
+
+// dispatchViewString renders opts for StateView.Dispatch, Render, and
+// Def.Hash(), returning hintsOf(opts).String() unchanged when no ToolPolicy
+// option is set.
+func dispatchViewString(opts []DispatchOption) string {
+	hs := hintsOf(opts).String()
+	ts := toolPolicyOf(opts).String()
+	switch {
+	case ts == "":
+		return hs
+	case hs == "":
+		return ts
+	default:
+		return hs + " " + ts
+	}
+}
+
+func dispatchOptionText(o DispatchOption) string {
+	if s := dispatchViewString([]DispatchOption{o}); s != "" {
+		return s
+	}
+	switch o.field {
+	case dispatchModel:
+		return "model"
+	case dispatchEffort:
+		return "effort"
+	case dispatchAgentType:
+		return "agent-type"
+	case dispatchStallAfter:
+		return "stall-after"
+	case dispatchTier:
+		return "tier"
+	case dispatchFamily:
+		return "family"
+	case dispatchForkFrom:
+		return "fork-from"
+	case dispatchMCPConfig:
+		return "mcp-config"
+	case dispatchAllowedTools:
+		return "allowed-tools"
+	case dispatchDisallowedTools:
+		return "disallowed-tools"
+	default:
+		return "zero"
+	}
+}
+
 var dispatchEfforts = []string{"low", "medium", "high", "xhigh", "max"}
 
 // lintDispatch is RuleDispatchHint: an empty model or agent type, an effort
-// outside the closed set, a non-positive stall threshold, a repeated option or
-// a zero DispatchOption.
+// outside the closed set, a non-positive stall threshold, invalid MCP/tool
+// policy rules, a repeated option or a zero DispatchOption.
 func lintDispatch(n *node, opts []DispatchOption) []Problem {
 	var out []Problem
 	seen := map[dispatchField]bool{}
+	var allowed, disallowed []string
 	for _, o := range opts {
 		if seen[o.field] {
-			out = append(out, n.problem(RuleDispatchHint, "dispatch option repeated: %s", hintsOf([]DispatchOption{o})))
+			out = append(out, n.problem(RuleDispatchHint, "dispatch option repeated: %s", dispatchOptionText(o)))
 		}
 		seen[o.field] = true
 		switch o.field {
 		case dispatchModel:
 			if o.value == "" {
 				out = append(out, n.problem(RuleDispatchHint, "empty model hint"))
+			} else if why := validateModelName(o.value); why != "" {
+				out = append(out, n.problem(RuleDispatchHint, "invalid model %q: %s", o.value, why))
 			}
 		case dispatchAgentType:
 			if o.value == "" {
@@ -302,13 +673,44 @@ func lintDispatch(n *node, opts []DispatchOption) []Problem {
 			if o.dur <= 0 {
 				out = append(out, n.problem(RuleDispatchHint, "stall-after must be positive"))
 			}
-		case dispatchWritable, dispatchNetwork, dispatchShell, dispatchBrowser:
+		case dispatchWritable, dispatchNetwork, dispatchShell, dispatchBrowser, dispatchNoMCP:
+		case dispatchMCPConfig:
+			if why := validateMCPConfigPath(o.value, true); why != "" {
+				out = append(out, n.problem(RuleDispatchHint, "%s", why))
+			}
+		case dispatchAllowedTools:
+			if len(o.list) == 0 {
+				out = append(out, n.problem(RuleDispatchHint, "AllowedTools requires at least one rule"))
+			}
+			for _, r := range o.list {
+				if why := validateToolRule(r); why != "" {
+					out = append(out, n.problem(RuleDispatchHint, "AllowedTools: %s", why))
+					continue
+				}
+				allowed = append(allowed, r)
+			}
+		case dispatchDisallowedTools:
+			if len(o.list) == 0 {
+				out = append(out, n.problem(RuleDispatchHint, "DisallowedTools requires at least one rule"))
+			}
+			for _, r := range o.list {
+				if why := validateToolRule(r); why != "" {
+					out = append(out, n.problem(RuleDispatchHint, "DisallowedTools: %s", why))
+					continue
+				}
+				disallowed = append(disallowed, r)
+			}
 		case dispatchForkFrom:
 			if o.forkFrom == nil {
 				out = append(out, n.problem(RuleDispatchHint, "nil ForkFrom upstream state"))
 			}
 		default:
 			out = append(out, n.problem(RuleDispatchHint, "zero DispatchOption"))
+		}
+	}
+	for _, r := range canonicalToolList(allowed) {
+		if slices.Contains(disallowed, r) {
+			out = append(out, n.problem(RuleDispatchHint, "tool rule %q cannot appear in both AllowedTools and DisallowedTools", r))
 		}
 	}
 	return out
@@ -320,7 +722,7 @@ func lintCompositeDispatch(n *node, opts []DispatchOption) []Problem {
 	out := lintDispatch(n, opts)
 	for _, o := range opts {
 		if o.field != 0 && o.field != dispatchForkFrom {
-			out = append(out, n.problem(RuleDispatchHint, "%s state Dispatch only accepts ForkFrom, got %s", n.kind.kindName(), hintsOf([]DispatchOption{o})))
+			out = append(out, n.problem(RuleDispatchHint, "%s state Dispatch only accepts ForkFrom, got %s", n.kind.kindName(), dispatchOptionText(o)))
 		}
 	}
 	return out

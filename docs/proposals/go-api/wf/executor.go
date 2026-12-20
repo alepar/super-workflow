@@ -251,8 +251,12 @@ type Instruction struct {
 	// Spawn is the spawn verb's command line for a unit of another harness
 	// than the coordinator's (Dispatch.Family): the coordinator runs it and
 	// it starts the child as a headless process; "" for an ordinary unit.
-	Spawn              string            `json:"spawn,omitempty"`
+	Spawn string `json:"spawn,omitempty"`
+	// ResumeSession, when set with Spawn, is the existing headless session ID
+	// that Spawn resumes in place after a headless recovery resume.
+	ResumeSession      string            `json:"resumeSession,omitempty"`
 	GitAuthority       *GitAuthority     `json:"gitAuthority,omitempty"` // agent: the git authority the state declares; absent when it declares none
+	Tools              *ToolPolicy       `json:"tools,omitempty"`        // agent: the effective per-unit MCP and tool-permission policy; absent when zero
 	Context            ContextMode       `json:"context,omitempty"`      // agent: always ContextFresh
 	Workspace          string            `json:"workspace,omitempty"`    // the run's workspace directory
 	Effect             int64             `json:"effect,omitempty"`       // manual verification: the effect id to settle
@@ -1022,19 +1026,20 @@ type RecoveryView struct {
 	// Headless is the harness of the headless child this offer is about,
 	// when the offer is of a child the engine started that ended without
 	// done or failed; "" for every other offer (a native child, a failure).
-	Headless    string            `json:"headless,omitempty"`
-	Stream      string            `json:"stream,omitempty"`
-	Ended       string            `json:"ended,omitempty"`
-	EndDetail   string            `json:"endDetail,omitempty"`
-	LimitResets time.Time         `json:"limitResets,omitzero"`
-	ExitCode    *int              `json:"exitCode,omitempty"`
-	ErrLog      string            `json:"errLog,omitempty"`
-	StreamTail  []string          `json:"streamTail,omitempty"`
-	Result      string            `json:"result,omitempty"`   // the allocated result file: written or missing
-	Restarts    int               `json:"restarts,omitempty"` // restarts left for this unit in the run (an exhaustion offer)
-	Resume      string            `json:"resume,omitempty"`   // the harness call that continues the child with the fixer text
-	GiveUp      string            `json:"giveUp,omitempty"`   // what give-up does, on a non-exhaustion fault offer: the class route it takes, or a halt for a person
-	Commands    map[string]string `json:"commands"`
+	Headless      string            `json:"headless,omitempty"`
+	Stream        string            `json:"stream,omitempty"`
+	Ended         string            `json:"ended,omitempty"`
+	EndDetail     string            `json:"endDetail,omitempty"`
+	LimitResets   time.Time         `json:"limitResets,omitzero"`
+	ExitCode      *int              `json:"exitCode,omitempty"`
+	ErrLog        string            `json:"errLog,omitempty"`
+	StreamTail    []string          `json:"streamTail,omitempty"`
+	Result        string            `json:"result,omitempty"`        // the allocated result file: written or missing
+	Restarts      int               `json:"restarts,omitempty"`      // restarts left for this unit in the run (an exhaustion offer)
+	Resume        string            `json:"resume,omitempty"`        // the harness call that continues the child with the fixer text, or headless resume summary
+	ResumeSession string            `json:"resumeSession,omitempty"` // headless in-place resume: the child's session id to resume
+	GiveUp        string            `json:"giveUp,omitempty"`        // what give-up does, on a non-exhaustion fault offer: the class route it takes, or a halt for a person
+	Commands      map[string]string `json:"commands"`
 }
 
 // RecoveryOfferedData is the payload of recovery_offered (F1): a claimed
@@ -1048,16 +1053,17 @@ type RecoveryOfferedData struct {
 	LastMessage string `json:",omitempty"`
 	// Stream, Ended, EndDetail, LimitResets, ExitCode, ErrLog and StreamTail:
 	// a headless child's own report, as RecoveryView documents them.
-	Headless    string    `json:",omitempty"`
-	Stream      string    `json:",omitempty"`
-	Ended       string    `json:",omitempty"`
-	EndDetail   string    `json:",omitempty"`
-	LimitResets time.Time `json:",omitzero"`
-	ExitCode    *int      `json:",omitempty"`
-	ErrLog      string    `json:",omitempty"`
-	StreamTail  []string  `json:",omitempty"`
-	Result      string    `json:",omitempty"`
-	Resume      string    `json:",omitempty"`
+	Headless      string    `json:",omitempty"`
+	Stream        string    `json:",omitempty"`
+	Ended         string    `json:",omitempty"`
+	EndDetail     string    `json:",omitempty"`
+	LimitResets   time.Time `json:",omitzero"`
+	ExitCode      *int      `json:",omitempty"`
+	ErrLog        string    `json:",omitempty"`
+	StreamTail    []string  `json:",omitempty"`
+	Result        string    `json:",omitempty"`
+	Resume        string    `json:",omitempty"`
+	ResumeSession string    `json:",omitempty"`
 }
 
 // RecoveryAnsweredData is the payload of recovery_answered: the
@@ -1201,6 +1207,10 @@ const (
 	// forked headless child was not found on disk; the child fell back to a
 	// direct upstream fork or a fresh launch (FORKED=false).
 	DegradedForkSessionMissing DegradedKind = "fork session missing"
+	// DegradedMCPFailed: a headless child's byte-0 initialization event
+	// reported one or more failed MCP server connections; the child was
+	// terminated and its attempt lost for re-offer without spending retry budget.
+	DegradedMCPFailed DegradedKind = "mcp init failed"
 )
 
 // DegradedData is the payload of degraded: one recovered failure or
@@ -1436,6 +1446,9 @@ type ChildSpawnedData struct {
 	Input  json.RawMessage `json:",omitempty"`
 	Tier   Tier            `json:",omitempty"`
 	Family Family          `json:",omitempty"`
+	Model  string          `json:",omitempty"`
+	Effort string          `json:",omitempty"`
+	Tools  *ToolPolicy     `json:",omitempty"`
 }
 
 // GraphNodeRecord is one SpawnGraph node committed in GraphExpandedData.
@@ -1445,6 +1458,9 @@ type GraphNodeRecord struct {
 	Input       json.RawMessage `json:",omitempty"`
 	Tier        Tier            `json:",omitempty"`
 	Family      Family          `json:",omitempty"`
+	Model       string          `json:",omitempty"`
+	Effort      string          `json:",omitempty"`
+	Tools       *ToolPolicy     `json:",omitempty"`
 	Writes      []string        `json:",omitempty"`
 	ExpandRound int
 }
@@ -1751,6 +1767,31 @@ type HeadlessStartedData struct {
 	// launch (without a same-model bridge), whose turn-1 prompt cache cannot
 	// hit the parent model's prefix and is excluded from fork-parity checks.
 	ForkCrossModel bool `json:",omitempty"`
+	// Argv is the bounded command-line argument vector passed to the headless
+	// child CLI (never environment variables or stdin prompt bodies).
+	Argv []string `json:"argv,omitempty"`
+	// MCPCheck marks a headless child launch whose byte-0 init stream is
+	// checked for failed MCP server connections.
+	MCPCheck bool `json:",omitempty"`
+	// ToolSig is the canonical prompt-prefix MCP/disallowed-tools signature of
+	// the launch, used to verify ForkFrom cache prefix parity.
+	ToolSig string `json:",omitempty"`
+	// Ephemeral records whether this launch was started with HeadlessSpawn.Ephemeral.
+	Ephemeral bool `json:",omitempty"`
+	// ResumeOf is the existing session ID resumed in place by this launch
+	// (mutually exclusive with ForkOf and Seed).
+	ResumeOf string `json:",omitempty"`
+	// ResumeBaseline is the raw cumulative lineage usage of ResumeOf at the
+	// end of the prior launch, subtracted for harnesses with
+	// HeadlessResume.CumulativeResumeTokens / CumulativeResumeCost.
+	ResumeBaseline *harness.Usage `json:",omitempty"`
+	// ResumeAccumulated is the unit's accumulated delta usage across all prior
+	// launches of this same attempt (already net of any original ForkBaseline),
+	// added to this launch's delta when finalizing unit usage.
+	ResumeAccumulated *harness.Usage `json:",omitempty"`
+	// LeaseExpires, when non-zero on a resumed launch, refreshes the unit's
+	// explicit Map lease from this launch's start time.
+	LeaseExpires time.Time `json:",omitzero"`
 }
 
 // HeadlessSeedData is one 1-turn cross-model/cross-effort bridge seed session
@@ -1788,6 +1829,14 @@ type HeadlessSeedData struct {
 	// cumulative lineage usage, passed as ForkBaseline to children that fork
 	// from it.
 	CumulativeUsage *harness.Usage `json:",omitempty"`
+	// Argv is the bounded command-line argument vector passed to the seed CLI.
+	Argv []string `json:"argv,omitempty"`
+	// NoMCP, MCPConfig, and DisallowedTools pin the prompt-prefix MCP and
+	// denied-tool configuration of the bridge seed so siblings with distinct
+	// tool prefixes never share a mismatched bridge.
+	NoMCP           bool     `json:",omitempty"`
+	MCPConfig       string   `json:",omitempty"`
+	DisallowedTools []string `json:",omitempty"`
 }
 
 // HandOutSpawn is the model and effort a hand-out spawned its child with.
@@ -1921,6 +1970,10 @@ const (
 	// stopped (wf stop). It records partial usage, spends no retry, and is not
 	// counted toward the lost cap.
 	LostCauseStopped = "run stopped"
+	// LostCauseMCPFailed is a headless child terminated at startup because its
+	// byte-0 initialization event reported failed MCP server connections. It
+	// spends no retry budget and counts toward the lost cap.
+	LostCauseMCPFailed = "mcp init failed"
 )
 
 // WithdrawnData is the payload of withdrawn: a pending or handed unit that left

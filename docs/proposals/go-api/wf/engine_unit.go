@@ -171,6 +171,25 @@ type unit struct {
 	RecoveryRecorded bool   `json:",omitempty"`
 	ResumedAt        string `json:",omitempty"`
 	ResumeText       string `json:",omitempty"` // resume: extra operator text for the resumed child
+	// PendingResume is set after RecoveryAnswered(resume) on a headless child
+	// until the replacement headless process starts (HeadlessStartedData with
+	// ResumeOf != "").
+	PendingResume *headlessResumePending `json:",omitempty"`
+	// ResumeClaim is the latest hand-out claim token minted to spawn the
+	// PendingResume launch; "" while queued and not yet handed out.
+	ResumeClaim string `json:",omitempty"`
+}
+
+type headlessResumePending struct {
+	Session    string              `json:",omitempty"`
+	Prior      HeadlessStartedData `json:",omitempty"`
+	ResumeText string              `json:",omitempty"`
+}
+
+// awaitingHandOutSpawn reports whether u has a live hand-out waiting for its
+// child (or resumed headless child) to be spawned or claimed.
+func awaitingHandOutSpawn(u *unit) bool {
+	return u != nil && (u.State == UnitHanded || (u.State.claimed() && u.PendingResume != nil && u.ResumeClaim != ""))
 }
 
 type unitClaim struct {
@@ -213,7 +232,7 @@ func (u *unit) offer(claim, session string, call, segment int64, spawn *HandOutS
 		origin := offerOrigin{Session: session, Call: call, Segment: segment}
 		if spawn != nil {
 			origin.ErrLog = spawn.ErrLog
-			if spawn.TemplateTarget != nil || spawn.ModelClass != "" || spawn.Model != "" {
+			if spawn.TemplateTarget != nil || spawn.ModelClass != "" || spawn.Model != "" || spawn.Effort != "" {
 				sp := *spawn
 				origin.Spawn = &sp
 			}
@@ -457,7 +476,7 @@ func (st *runState) retire(u *unit, state string) {
 	st.initIndex()
 	st.retired[u.Name] = true
 	if state != "" && u.Claim != nil {
-		st.endedUnits[u.Name] = endedUnit{State: state, Claim: *u.Claim, Headless: headlessOf(u)}
+		st.endedUnits[u.Name] = endedUnit{State: state, Claim: *u.Claim, Headless: effectiveHeadlessOf(u)}
 	}
 }
 
@@ -472,6 +491,7 @@ func (in *instance) endUnit(st *runState, to UnitState) {
 	in.Unit.Recovery, in.Unit.RecoveryAnswer, in.Unit.RecoveryRecorded = nil, "", false // an open offer ends with its unit
 	in.Unit.State = to
 	st.retire(in.Unit, to.String())
+	in.Unit.PendingResume, in.Unit.ResumeClaim = nil, ""
 }
 
 // historicalBackoffLiveness recognizes records older engines could append after
@@ -543,6 +563,27 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			u.offer(d.Claim, d.Session, d.Call, u.HandSegment, d.Spawn)
 			return true, nil
 		}
+		if u := in.Unit; u != nil && u.State.claimed() && u.Name == d.Name && u.PendingResume != nil {
+			// A hand-out for a queued headless resume: keep the unit's claim,
+			// bound token, attempt and output path intact while minting a fresh
+			// spawn claim token for the resumed process.
+			if d.Session != "" && d.Session == u.HandSession {
+				u.Reoffers++
+			} else {
+				u.Reoffers, u.SessionSince = 0, r.At
+			}
+			u.HandedAt, u.HandExpires, u.HandSession, u.HandCall = r.At, d.Expires, d.Session, d.call(r)
+			u.Unstarted = ""
+			u.HandSegment = st.countHandOut(d)
+			u.HandHarness, u.HandRoot = d.Harness, d.Root
+			if ch := d.childHarness(); ch != "" {
+				u.ChildHarness = ch
+			}
+			u.Headless = nil
+			u.ResumeClaim = d.Claim
+			u.offer(d.Claim, d.Session, d.Call, u.HandSegment, d.Spawn)
+			return true, nil
+		}
 		if _, used := st.names[d.Name]; used || st.retired[d.Name] {
 			return true, corrupt(r, "unit name %q already used", d.Name)
 		}
@@ -568,6 +609,23 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		}
 		hs := *d
 		u.Headless, u.HeadlessAt = &hs, r.At
+		if d.ResumeOf != "" {
+			if d.Pid > 0 {
+				if o, ok := u.Origins[d.Claim]; ok && o.Session != "" && o.Call != 0 {
+					st.noteFetchedCall(o.Session, o.Call)
+				}
+			}
+			u.PendingResume = nil
+			u.ResumeClaim = ""
+			u.RestartedAt = r.At
+			u.Unprogressed = 0
+			if !d.LeaseExpires.IsZero() {
+				u.LeaseExpires = d.LeaseExpires
+			}
+			if u.State == UnitStalled {
+				u.State = UnitRunning
+			}
+		}
 	case *AttemptStartedData:
 		_, u, ok := st.unitByName(d.Name)
 		if !ok {
@@ -710,7 +768,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		if d.Cause != LostCauseFork { // a fork's orphan is not this run's loss
 			st.recordRetiredHeadless(u)
 			if d.UnitUsage != nil && u.State.claimed() && u.Claim != nil && !u.waveClaim() {
-				st.recordUnitUsage(*d.UnitUsage, r.At, false)
+				st.recordUnitUsageWith(in, u, *d.UnitUsage, r.At, false)
 			}
 			if d.Cause != LostCauseStopped {
 				if in.Lost == nil {
@@ -720,6 +778,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			}
 		}
 		u.Recovery, u.RecoveryAnswer, u.RecoveryRecorded = nil, "", false
+		u.PendingResume, u.ResumeClaim = nil, ""
 		in.LastRefusedUnit = ""
 		if d.Cause == LostCauseCap {
 			in.CapPending = d.Reason
@@ -763,11 +822,12 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		} else if !st.forkOrphans[d.Name] {
 			st.recordRetiredHeadless(u)
 			if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
-				st.recordUnitUsage(*d.UnitUsage, r.At, false)
+				st.recordUnitUsageWith(in, u, *d.UnitUsage, r.At, false)
 			}
 		}
 		u.State = UnitWithdrawn
 		st.retire(u, "")
+		u.PendingResume, u.ResumeClaim = nil, ""
 	case *UnitHeldData:
 		u := in.Unit
 		if u == nil {
@@ -787,7 +847,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		if u.Claim != nil && !u.waveClaim() {
 			st.recordRetiredHeadless(u)
 			if d.UnitUsage != nil {
-				st.recordUnitUsage(*d.UnitUsage, r.At, false)
+				st.recordUnitUsageWith(in, u, *d.UnitUsage, r.At, false)
 			}
 		}
 		u.State, u.Held = UnitHeld, d
@@ -803,7 +863,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			st.addUnitTokens(d.Name, d.Tokens)
 		}
 		if d.UnitUsage != nil {
-			st.recordUnitUsage(*d.UnitUsage, r.At, false)
+			st.recordUnitUsageWith(in, u, *d.UnitUsage, r.At, false)
 		} else {
 			st.recordLegacyUnitUsage(in, u, r.State, r.At)
 		}
@@ -811,16 +871,24 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		st.retire(u, UnitDone.String())
 	case *MetadataAttachedData:
 		add := unitClaim{Harness: d.Harness, Session: d.Session, Agent: d.Agent, Transcript: d.Transcript, Context: d.Context, Root: d.Root, Env: d.Env}
+		agentOnly := d.Resolved && d.Agent != "" && add == (unitClaim{Agent: d.Agent})
 		if _, u, ok := st.unitByName(d.Name); ok {
 			if d.Tokens > 0 {
 				return true, corrupt(r, "metadata_attached: usage for unit %q before it ended", d.Name)
 			}
 			if u.State == UnitHeld {
-				if u.Claim == nil || u.waveClaim() || d.UnitUsage == nil || add != (unitClaim{}) {
+				if u.Claim == nil || u.waveClaim() || d.UnitUsage == nil || (add != (unitClaim{}) && !agentOnly) {
 					return true, corrupt(r, "metadata_attached: unit %q is %s", d.Name, u.State)
 				}
+				if agentOnly {
+					merged, ok := u.Claim.merge(add)
+					if !ok {
+						return true, corrupt(r, "metadata_attached: conflicting ownership for unit %q", d.Name)
+					}
+					u.Claim = &merged
+				}
 				st.recordRetiredHeadless(u)
-				st.recordUnitUsage(*d.UnitUsage, r.At, true)
+				st.recordUnitUsageWith(in, u, *d.UnitUsage, r.At, true)
 				return true, nil
 			}
 			if !u.State.claimed() || u.Claim == nil {
@@ -839,8 +907,12 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		}
 		e, ok := st.endedUnits[d.Name]
 		if !ok {
-			if st.retired[d.Name] && d.UnitUsage != nil && d.Tokens == 0 && add == (unitClaim{}) {
-				st.recordUnitUsage(*d.UnitUsage, r.At, true)
+			if st.retired[d.Name] && d.UnitUsage != nil && d.Tokens == 0 && (add == (unitClaim{}) || agentOnly) {
+				snap := *d.UnitUsage
+				if snap.SessionID == "" && d.Agent != "" {
+					snap.SessionID = d.Agent
+				}
+				st.recordUnitUsage(snap, r.At, true)
 				return true, nil
 			}
 			return true, corrupt(r, "metadata_attached: no unit %q", d.Name)
@@ -856,9 +928,28 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			st.addUnitTokens(d.Name, d.Tokens)
 		}
 		if d.UnitUsage != nil {
-			st.recordUnitUsage(*d.UnitUsage, r.At, true)
-		} else if d.Tokens > 0 {
-			st.updateLegacyAttachedTokens(d.Name)
+			snap := *d.UnitUsage
+			if snap.SessionID == "" {
+				if merged.Agent != "" {
+					snap.SessionID = merged.Agent
+				} else if e.Headless != nil && e.Headless.Session != "" {
+					snap.SessionID = e.Headless.Session
+				}
+			}
+			if snap.Effort == "" && e.Headless != nil {
+				snap.Effort = e.Headless.Effort
+			}
+			st.recordUnitUsage(snap, r.At, true)
+		} else {
+			if d.Tokens > 0 {
+				st.updateLegacyAttachedTokens(d.Name)
+			}
+			if merged.Agent != "" {
+				if prev, has := st.usageUnits[d.Name]; has && prev.SessionID == "" {
+					prev.SessionID = merged.Agent
+					st.usageUnits[d.Name] = prev
+				}
+			}
 		}
 	case *EffectStartedData:
 		if in.Cmd == nil || in.Cmd.Seq != d.Intent {
@@ -900,7 +991,7 @@ func (st *runState) noteFetchedCall(session string, call int64) {
 // starting this one. Calls are ordered by journal Seq; nothing here reads a
 // clock.
 func (st *runState) unstarted(u *unit) bool {
-	return u.State == UnitHanded && u.HandSession != "" && st.fetchedCall[u.HandSession] > u.HandCall
+	return awaitingHandOutSpawn(u) && u.HandSession != "" && st.fetchedCall[u.HandSession] > u.HandCall
 }
 
 // countHandOut counts d's unit in the harness segment it was handed out in

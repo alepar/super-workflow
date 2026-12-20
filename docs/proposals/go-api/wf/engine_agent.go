@@ -402,7 +402,7 @@ func (o agentOps[S, O]) promptText(c *cycle, in *instance, n *node) (string, boo
 			if err != nil {
 				return "", false, err
 			}
-			rd.UnitUsage = c.captureUnitUsage(in, in.Unit, 0, true)
+			rd.UnitUsage = c.captureUnitUsage(in, in.Unit, 0, captureEnded)
 			return "", false, c.emit(in, JournalPromptOffCandidates, Blocked, PromptOffCandidatesData{
 				Returned: ref, Candidates: p.candidates, RefusedData: rd,
 			})
@@ -790,7 +790,7 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 			Output:    raw,
 			Plan:      plan,
 			Context:   contexts,
-			UnitUsage: c.captureUnitUsage(in, in.Unit, s.Tokens, true),
+			UnitUsage: c.captureUnitUsage(in, in.Unit, s.Tokens, captureEnded),
 		}); err != nil {
 			return SubmitResult{}, err
 		}
@@ -825,7 +825,7 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 		Output:    raw,
 		Plan:      plan,
 		Context:   contexts,
-		UnitUsage: c.captureUnitUsage(in, in.Unit, s.Tokens, true),
+		UnitUsage: c.captureUnitUsage(in, in.Unit, s.Tokens, captureEnded),
 	}); err != nil {
 		return SubmitResult{}, err
 	}
@@ -915,7 +915,8 @@ func (c *cycle) resolveDispatch(in *instance, h DispatchHints, coord string, sm 
 	k := escalationIndex(in, n)
 	r := retryOf(n)
 	noEscalateRun := c.st != nil && c.st.started != nil && c.st.started.NoEscalateRetries
-	h = applyEscalationHints(h, r, k, noEscalateRun)
+	ov := c.st.nodeDispatchOverrides(in)
+	h = applyEscalationHints(h, r, k, noEscalateRun, ov)
 	target, ok := resolveFamily(h.Family, coord, c.headless())
 	switch {
 	case !ok:
@@ -924,13 +925,13 @@ func (c *cycle) resolveDispatch(in *instance, h DispatchHints, coord string, sm 
 		h.Family = ""
 		d := spawnDispatch(h, coord, sm)
 		d = c.resolveDynamicNodeTier(in, d, coord, sm)
-		d = applyDefaultEffortEscalation(d, r, k, coord, false, noEscalateRun)
+		d = applyDefaultEffortEscalation(d, r, k, coord, false, noEscalateRun, ov.effort)
 		return d, nil
 	}
 	d := spawnDispatch(h, target, c.childModels(sm, coord, target))
 	d.AgentType, d.Family = "", Family(target)
 	d = c.resolveDynamicNodeTier(in, d, coord, sm)
-	d = applyDefaultEffortEscalation(d, r, k, target, true, noEscalateRun)
+	d = applyDefaultEffortEscalation(d, r, k, target, true, noEscalateRun, ov.effort)
 	return d, nil
 }
 

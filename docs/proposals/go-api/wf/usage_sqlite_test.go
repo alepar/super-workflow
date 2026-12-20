@@ -280,12 +280,23 @@ func TestOfferRetainsSpawnModelAndUnitSpawnModelFallback(t *testing.T) {
 
 	st = &runState{}
 	u := &unit{Name: "work#1"}
-	u.offer("claim-empty", "s1", 1, 1, &HandOutSpawn{Effort: "high"})
+	u.offer("claim-empty", "s1", 1, 1, &HandOutSpawn{ErrLog: "/tmp/err.log"})
 	if u.Origins["claim-empty"].Spawn != nil {
-		t.Fatalf("empty model/target/class retained Spawn = %+v, want nil", u.Origins["claim-empty"].Spawn)
+		t.Fatalf("empty model/effort/target/class retained Spawn = %+v, want nil", u.Origins["claim-empty"].Spawn)
 	}
 	if got := st.unitSpawnModel(&instance{}, u); got != "" {
 		t.Fatalf("unitSpawnModel without spawn/issued = %q, want empty", got)
+	}
+	if got := st.unitSpawnEffort(&instance{}, u); got != "" {
+		t.Fatalf("unitSpawnEffort without spawn/issued = %q, want empty", got)
+	}
+
+	u.offer("claim-effort-only", "s1", 1, 1, &HandOutSpawn{Effort: "high"})
+	if u.Origins["claim-effort-only"].Spawn == nil || u.Origins["claim-effort-only"].Spawn.Effort != "high" {
+		t.Fatalf("effort-only offer Spawn = %+v, want Effort=high", u.Origins["claim-effort-only"].Spawn)
+	}
+	if got := st.unitSpawnEffort(&instance{}, u); got != "high" {
+		t.Fatalf("latest offered effort = %q, want high", got)
 	}
 
 	srcSpawn := &HandOutSpawn{Model: "gpt-5.4"}
@@ -5989,7 +6000,7 @@ func TestUsageSQLitePartialAndUnavailableColumnsAndV5SelfHealUpgrade(t *testing.
 	if err := dbCheck.QueryRow(`SELECT cache_schema_version FROM store_meta WHERE id = 1`).Scan(&gotCacheVer); err != nil {
 		t.Fatal(err)
 	}
-	if gotCacheVer != sqliteCacheVersion || sqliteCacheVersion != 7 {
-		t.Fatalf("cache_schema_version = %d, want %d (7)", gotCacheVer, sqliteCacheVersion)
+	if gotCacheVer != sqliteCacheVersion || sqliteCacheVersion != 8 {
+		t.Fatalf("cache_schema_version = %d, want %d (8)", gotCacheVer, sqliteCacheVersion)
 	}
 }

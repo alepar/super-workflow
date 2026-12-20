@@ -330,9 +330,16 @@ these fields.
 - `spawn`: agent only, with `dispatch.family`: the spawn verb's command line,
   which starts the unit's child as a headless process of that harness. Run it
   as printed in place of your sub-agent tool; it returns at once.
+- `resumeSession`: agent only, with `spawn`, when the offer relaunches an ended
+  headless child after `recover ... resume`: the existing headless session id
+  `spawn` resumes in place.
 - `gitAuthority`: agent only, absent unless the state declares one: `refs`, `allowed`, `forbidden`
   and `section` (the AGENTS.md section naming the same grant). The definition's client sets it; the
   engine only carries it.
+- `tools`: agent only, absent when empty: `noMCP`, `mcpConfig`, `allowedTools`
+  and `disallowedTools`, the unit's resolved MCP and tool-permission policy
+  across run-wide headless flags, static `Agent.Dispatch` options, `SpawnGraph`
+  `NodeSpec.Tools` and per-role `--headless-role-*` overrides.
 - `context`: agent only, always `fresh`: spawn the subagent without the coordinator's
   conversation (section 4). No unit chooses its own context.
 - `workspace`: the run's workspace directory.
@@ -379,7 +386,7 @@ these fields.
 - `deadline`: timed gates only, when the gate takes its timeout edge; `retryAfterSeconds` counts down to it.
 - `terminal`, `outcome`, `cause`: `ended` only, the terminal the run reached, its outcome and why (the last failed observation or effect error on the path into it, else the label of the edge into it). It is the single element `next` returns once the run has ended; `next` then exits 7. Stop.
 - `holds`: `waiting` only, one entry per held unit: `child` (absent for the run itself), `name`, `state`, `cause` and `fix`, the whole `retry` command that releases it once its cause is cleared (the prompt says to clear the cause, then prints that command on its own line). It is the single element `next` returns while the run's only remaining work is held units; the run is `blocked`, never `ended`.
-- `recovery`: `recovery` only (section 7a): `unit`, `cause`, `restarts` (restarts left for this unit in the run, for a spent budget), for a child that ended without done also `transcript`, `lastTool`, `lastMessage`, `result` (its result file written or missing), for a headless child `headless` (its harness: the offer is of a child the engine started), `stream` (its CLI's event stream on stdout, where the launch was the engine's own), `ended` (how its CLI says the turn ended: `turn-ended`, `error` or `limit`; absent when the stream holds no final event), `endDetail` (the CLI's own word for it) and `limitResets` (when a refusing usage limit resets, where the CLI says: a restart before then ends the same way) and, where your harness can continue a child, `resume` (the harness call carrying the fixer text); and `commands`, the `workflow recover` line of each choice that applies.
+- `recovery`: `recovery` only (section 7a): `unit`, `cause`, `restarts` (restarts left for this unit in the run, for a spent budget), for a child that ended without done also `transcript`, `lastTool`, `lastMessage`, `result` (its result file written or missing), for a headless child `headless` (its harness: the offer is of a child the engine started), `stream` (its CLI's event stream on stdout, where the launch was the engine's own), `ended` (how its CLI says the turn ended: `turn-ended`, `error` or `limit`; absent when the stream holds no final event), `endDetail` (the CLI's own word for it), `limitResets` (when a refusing usage limit resets, where the CLI says: a restart before then ends the same way) and, where the headless CLI and launch support in-place session resume, `resumeSession` (the session id to resume in place), and, where your harness can continue a native child or the engine can resume a headless child, `resume` (the native harness call carrying the fixer text, or the headless resume summary); and `commands`, the `workflow recover` line of each choice that applies.
 - `resume`: `ended` only, when the entry gives one: the command that continues the work as a successor run (`run` on an ended run never reopens it; it starts `<run>.2`, carrying the records over). The successor keeps the ended run's start inputs that the call omits: its asset selection (the selected root and each definition's root, with params derived from assets derived from that selection), snapshots, paged prompts, model map, options, delegations and workspace (a flag the call names wins), so the printed command runs as printed, from any directory. It names the run it continues (`--continue <run>`): params are derived from that run's recorded assets, never this call's default tree, and params whose run key differs from the one that run's recorded params give are refused before any run is created or attached. A rewind fork continues its own chain (`<fork>.2`, with the fork as predecessor), never its source's. A run found at a chain's next id that records another predecessor is another run: the call is refused, naming both.
 - `advice`: set on every instruction but `ended` and the holds-only `waiting` once the run has stepped down to detach none mid-run: the bootstrap's `detach: none` line. `next` prints it once after the instructions. Long commands now run inside `next`; give it your longest tool timeout.
 
@@ -600,7 +607,20 @@ variable set to a handle of its own, new at every start and shown as
 `Handle` in `status --json`, for a tool that seats or addresses a process
 by a name in its environment (herdr-threads reads `HERDR_THREADS_SEAT_NAME`;
 drop the coordinator's own pane identity with `--child-env-drop` when you
-use it); `run --subscription-only` scrubs the variables that switch a
+use it); `run --headless-no-mcp`, `run --headless-mcp-config <abs-path>`,
+`run --headless-allow-tool <rule>` and `run --headless-disallow-tool <rule>`
+set run-wide headless MCP and tool-permission defaults, while
+`run --headless-role-no-mcp <role>`,
+`run --headless-role-mcp-config <role=abs-path>`,
+`run --headless-role-allow-tool <role=rule>` and
+`run --headless-role-disallow-tool <role=rule>` (each repeatable) layer
+per-role overrides onto units matching `<role>` (a state or inherited label, or
+a qualified state name such as `child/State` or `State`, with qualified state
+names taking precedence over label matches, layered over static
+`Agent.Dispatch` options and `SpawnGraph` `NodeSpec.Tools`; setting `noMCP`
+without `mcpConfig` on a higher layer clears any inherited `mcpConfig` so a
+reasoning or judge role loads zero MCP servers, while allow and deny tool rules
+merge additively with deny overriding allow); `run --subscription-only` scrubs the variables that switch a
 child's CLI to metered billing (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
 `ANTHROPIC_PROFILE`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
 `CODEX_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`,
@@ -631,11 +651,22 @@ changes. It restarts a headless child that ended without `done` or `failed`
 on one thing only: the final event of the child's own event stream, parsed,
 says its CLI ended the turn normally. A reported limit, a failed turn, a
 stream that is missing, empty or cut short, a launch of your own
-(`--headless-cmd`) and every other recovery offer are left to a person. A
+(`--headless-cmd`) and every other recovery offer are left to a person, except
+an MCP initialization failure at child start: when a built-in headless child
+expects MCP servers (not `noMCP` with an empty `mcpConfig`) on a harness whose
+event stream reports byte-0 MCP server status (such as Claude's `system/init`
+`mcp_servers` list) and `run --headless-skip-mcp-check` is not set, its
+supervisor stops the child's process group as soon as `init` reports any server
+whose status is neither `connected` nor `disabled`, and once the group exits
+the engine records `degraded` (`mcp init failed`) and `attempt_lost`
+(`mcp init failed`) without spending retry budget, re-offering the unit
+automatically up to the lost-attempt cap (default 5) before pausing for a
+person. A
 spawn of a run that was stopped or has ended is refused. When a cold wave
 forks an upstream session directly (`ForkFrom` without a completed bridge),
-drive starts the first child and holds matching siblings until that child's
-stream emits its first response event or the child exits, capped at `--stagger`
+drive starts the first child and holds matching siblings (same prompt-prefix
+tool signature: `noMCP`, `mcpConfig` and `disallowedTools`) until that child's
+stream emits its first response event, fails MCP `init` or exits, capped at `--stagger`
 (default 5s, 0 for none), so siblings read the prefix from cache.
 Drive gives each child its prompt on stdin (`--single-shot`, on by default; turn off with
 `--single-shot=false`), and seeds 1-turn cross-model/cross-effort `ForkFrom` bridges
@@ -643,7 +674,7 @@ when `--seed-fork` is on (default true; turn off with `--seed-fork=false`). A
 child launched without `--single-shot` is started with the brief that tells it to fetch its
 prompt, as `spawn` without `--single-shot` does. When a state declares `ForkFrom` of an earlier agent state whose headless child ran in the same workspace, program, and login home, a single-shot first attempt forks that upstream session directly when model and effort match, or runs one 1-turn read-only bridge fork first when model or effort changes across at least `--fork-min` (default 3) sibling units (falling back to a direct cross-model fork below `--fork-min`, or to a fresh session on harness/context mismatch or unsupported CLI version). On a verifier-driven retry or `SendBack`/`Reject` return, a single-shot launch instead forks the state's own prior cleanly-settled headless session directly with the escalated model or effort when compatible and `WritableFork` permits (taking precedence over `ForkFrom` and falling back cleanly to a fresh session if any check fails, if re-offered after a crash, or when disabled by `NoForkRetry` or `--fork-retries=false`). Units are counted
 together for bridge seeding only when their children are launched alike: same upstream session, harness,
-model, effort, workspace, program and login home. Only a unit's first child is a
+model, effort, workspace, program, login home and prompt-prefix tool policy (`noMCP`, `mcpConfig` and `disallowedTools`, which the bridge seed also carries while omitting extra `allowedTools`; a bridge seed whose `init` reports a failed MCP server is rejected and never copied). Only a unit's first child is a
 bridge copy: one started again gets the prompt in full. Each bridge seed is launched to run
 no tool, verified from its stdout stream before any child copies it. On Claude, the seed launch allows no tool (it names the two search tools a copy's
 allow list adds, for a path that does not exist, because both must send the
@@ -676,8 +707,8 @@ instruction and exits 10; answer it with the command shown and run `drive`
 again. It keeps no state of its own, so an interrupted drive is started again
 with the same command. `workflow tail <run> <unit>` prints where a unit's
 headless child is by its own CLI's event stream: its last tool call and
-message, and how its turn ended (`--json`: `unit`, `state`, `harness`, `pid`,
-`stream`, `lastTool`, `lastMessage`, `ended`, `endDetail`, `limitResets`).
+message, any failed MCP servers from `init`, and how its turn ended (`--json`: `unit`, `state`, `harness`, `pid`,
+`stream`, `lastTool`, `lastMessage`, `mcpFailed`, `ended`, `endDetail`, `limitResets`).
 
 `workflow spawn ... --single-shot` puts the unit's whole prompt on the child's
 stdin in place of the brief. The spawn renders the prompt, claims the unit for
@@ -725,8 +756,18 @@ stderr: the pid once the child runs, a heartbeat every few seconds, then the
 exit code. Your verbs read that file and never the child's pid, which your
 sandbox may not see (Codex runs each command in its own PID namespace). When
 the child exits without `done` or `failed`, its unit's recovery offer
-(section 7a) comes at once, quoting the end of its stderr, with no resume
-(you cannot message a separate process): restart or give up. A stale
+(section 7a) comes at once, quoting the end of its stderr. Where the child's
+harness and launch support in-place session resume (`harness.HeadlessProfile.Resume`)
+and a session id was recorded, the offer includes `resume` (and
+`recovery.resumeSession`): answering `workflow recover <run> <unit> resume
+[--resume-text '<guidance>']` keeps the same unit, attempt, bound claim and
+allocated output path intact and queues the session for relaunch; the next
+hand-out prints a fresh `workflow spawn <run> --claim <token>` command (with
+`resumeSession` set on the instruction), and `workflow drive` spawns the
+resumed process automatically once `resume` is answered. When no resumable
+session exists (for example a custom `--headless-cmd` launch, an uninitialized
+startup failure, or an ephemeral Codex fork), the offer omits `resume` and
+leaves `restart` or `give-up`. A stale
 heartbeat with no exit recorded (a suspended host, a killed supervisor) is
 not taken for an exit: the unit's lease decides. A child that never fetched
 its prompt is offered again, quoting the same stderr. So is a child with no
@@ -1286,13 +1327,18 @@ human.
   edge. Restart when the failures look random (a child that died, a flaky
   tool); give up when the same failure repeats.
 - A child that ended without `done` or `failed`: the attempt is still open.
-  The line carries its transcript, its last tool call and last message, and
-  whether its result file was written, so you need not read the whole
-  transcript. `resume` (only where your harness can continue a child: run the
-  printed harness call, which sends it the fixer text, then the `recover ...
-  resume` line) keeps the claim with that child, which picks up where it
-  stopped; choose it when the child was close to done. `restart` offers the
-  unit again to a fresh child; `give-up` takes its blocked route.
+  The line carries its transcript or output stream, its last tool call and last
+  message, and whether its result file was written, so you need not read the
+  whole transcript. `resume` keeps the claim with that child, which picks up
+  where it stopped; choose it when the child was close to done. For a native
+  child (`recovery.headless` absent, where your harness can continue a child),
+  run the printed harness call first (which sends it the fixer text), then run
+  the `recover ... resume` line. For a headless child (`recovery.headless` set
+  with `recovery.resumeSession`), make no native harness call: run `recover
+  <run> <unit> resume [--resume-text '<guidance>']` directly, then run the
+  `spawn` command the next hand-out prints to relaunch the session in place.
+  `restart` offers the unit again to a fresh child; `give-up` takes its blocked
+  route (or `unavailable` on a headless usage limit).
 
 - A failure with no route (a child's `failed --class blocked`, or a blocked
   check, at an agent state with no blocked route; any failure at an agent

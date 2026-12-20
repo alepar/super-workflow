@@ -6,11 +6,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
 // A reader in another PID namespace (re-executed under unshare by
@@ -184,4 +187,79 @@ func TestHeadlessStateFromFiles(t *testing.T) {
 	if _, err := os.Stat(headlessStopPath(status)); err != nil {
 		t.Errorf("Stop wrote no request: %v", err)
 	}
+}
+
+func startTestChildWithMCP(t *testing.T, mcpHarness string, argv ...string) HeadlessStartedData {
+	t.Helper()
+	dir := t.TempDir()
+	base := filepath.Join(dir, "wf-mcp")
+	if err := os.WriteFile(base+".brief", []byte("brief\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := HeadlessStartedData{
+		Harness:    mcpHarness,
+		ErrLog:     base + ".stderr",
+		Out:        base + ".stdout",
+		Status:     base + ".status",
+		SingleShot: true,
+		MCPCheck:   mcpHarness != "",
+	}
+	pid, start, err := (osProcess{mcpHarness: mcpHarness}).Start(argv, os.Environ(), dir, base+".brief", h.Out, h.ErrLog, h.Status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Pid, h.Start = pid, start
+	t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
+	return h
+}
+
+func TestHeadlessSupervisorMCPHealthCheckKillsFailedInit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process sessions are POSIX")
+	}
+
+	t.Run("failed MCP server in init kills process group fast and records MCPFailed", func(t *testing.T) {
+		script := `printf '%s\n' '{"type":"system","subtype":"init","mcp_servers":[{"name":"ok","status":"connected"},{"name":"herdr","status":"failed"}]}'
+exec sleep 60`
+		started := time.Now()
+		h := startTestChildWithMCP(t, "claude", "sh", "-c", script)
+		waitState(t, h, HeadlessExited)
+		if elapsed := time.Since(started); elapsed > 5*time.Second {
+			t.Errorf("supervisor took %s to terminate failed-MCP child, want fast kill", elapsed)
+		}
+		st, err := readHeadlessStatus(h.Status)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []harness.HeadlessMCPServer{{Name: "herdr", Status: "failed"}}
+		if !st.Exited || !st.Quiet || !slices.Equal(st.MCPFailed, want) {
+			t.Fatalf("status = %+v, want Exited=true Quiet=true MCPFailed=%+v", st, want)
+		}
+		errBytes, _ := os.ReadFile(h.ErrLog)
+		if !strings.Contains(string(errBytes), "herdr (failed)") {
+			t.Errorf("supervisor stderr lacks failed MCP diagnostic:\n%s", errBytes)
+		}
+	})
+
+	t.Run("healthy MCP servers stay running until normal stop", func(t *testing.T) {
+		script := `printf '%s\n' '{"type":"system","subtype":"init","mcp_servers":[{"name":"ok","status":"connected"},{"name":"off","status":"disabled"}]}'
+sleep 60`
+		h := startTestChildWithMCP(t, "claude", "sh", "-c", script)
+		time.Sleep(2 * headlessPoll)
+		if got := (osProcess{}).State(h); got != HeadlessRunning {
+			b, _ := os.ReadFile(h.ErrLog)
+			t.Fatalf("healthy child exited early: state=%d stderr=%s", got, b)
+		}
+		if err := (osProcess{}).Stop(h); err != nil {
+			t.Fatal(err)
+		}
+		waitState(t, h, HeadlessExited)
+		st, err := readHeadlessStatus(h.Status)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.MCPFailed) != 0 {
+			t.Errorf("healthy child recorded MCPFailed: %+v", st.MCPFailed)
+		}
+	})
 }

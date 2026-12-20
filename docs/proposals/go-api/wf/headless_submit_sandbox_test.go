@@ -346,7 +346,7 @@ func TestReadOnlyClaudeHeadlessForkedAndFileSubmission(t *testing.T) {
 					d.Assets(assets)
 					rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[hssAsk2](wf.Const(1), rev.To(stop, "x")))
 				} else {
-					rev.Spec(wf.PromptText("Review forked={FORKED}.", wf.Forked()), wf.Retry[hssAsk2](wf.Const(1), rev.To(stop, "x")))
+					rev.Spec(wf.PromptText("Review forked={{FORKED}}.", wf.Forked()), wf.Retry[hssAsk2](wf.Const(1), rev.To(stop, "x")))
 				}
 				rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed(childHarness)), wf.ForkFrom(scout))
 				rev.Then(rev.To(done, "done"))
@@ -410,8 +410,8 @@ func TestReadOnlyClaudeHeadlessForkedAndFileSubmission(t *testing.T) {
 					t.Errorf("delivered template missing FORKED_VARIANT:\n%s", delivered)
 				}
 			} else {
-				if !strings.Contains(delivered, "### FORKED\n\ntrue") {
-					t.Errorf("delivered text missing ### FORKED true:\n%s", delivered)
+				if !strings.Contains(delivered, "Review forked=true.") || strings.Contains(delivered, "### FORKED") {
+					t.Errorf("delivered text missing interpolated forked=true (or leaked ### FORKED):\n%s", delivered)
 				}
 			}
 

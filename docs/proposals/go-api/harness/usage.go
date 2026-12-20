@@ -14,6 +14,8 @@ type Usage struct {
 	OutputTokens              int64   `json:"outputTokens,omitempty"`
 	CacheReadTokens           int64   `json:"cacheReadTokens,omitempty"`
 	CacheWriteTokens          int64   `json:"cacheWriteTokens,omitempty"`
+	CacheWrite5mTokens        int64   `json:"cacheWrite5mTokens,omitempty"`
+	CacheWrite1hTokens        int64   `json:"cacheWrite1hTokens,omitempty"`
 	ReasoningTokens           int64   `json:"reasoningTokens,omitempty"`
 	TotalTokens               int64   `json:"totalTokens,omitempty"`
 	FirstTurnInputTokens      int64   `json:"firstTurnInputTokens,omitempty"`
@@ -42,12 +44,14 @@ var _ = []UsageDetailer{claude{}, codex{}, pi{}, agy{}}
 // IsZero reports whether u is the zero Usage value.
 func (u Usage) IsZero() bool { return u == (Usage{}) }
 
-// HasTokens reports whether any of the six token counters on u is non-zero.
+// HasTokens reports whether any token counter on u is non-zero.
 func (u Usage) HasTokens() bool {
 	return u.InputTokens != 0 ||
 		u.OutputTokens != 0 ||
 		u.CacheReadTokens != 0 ||
 		u.CacheWriteTokens != 0 ||
+		u.CacheWrite5mTokens != 0 ||
+		u.CacheWrite1hTokens != 0 ||
 		u.ReasoningTokens != 0 ||
 		u.TotalTokens != 0
 }
@@ -95,6 +99,8 @@ func (u Usage) Add(other Usage) Usage {
 		OutputTokens:              u.OutputTokens + other.OutputTokens,
 		CacheReadTokens:           u.CacheReadTokens + other.CacheReadTokens,
 		CacheWriteTokens:          u.CacheWriteTokens + other.CacheWriteTokens,
+		CacheWrite5mTokens:        u.CacheWrite5mTokens + other.CacheWrite5mTokens,
+		CacheWrite1hTokens:        u.CacheWrite1hTokens + other.CacheWrite1hTokens,
 		ReasoningTokens:           u.ReasoningTokens + other.ReasoningTokens,
 		TotalTokens:               u.TotalTokens + other.TotalTokens,
 		FirstTurnInputTokens:      ftIn,
@@ -128,6 +134,8 @@ func (after Usage) Diff(before Usage) (delta Usage, clamped bool) {
 	delta.OutputTokens = diffCounter(after.OutputTokens, before.OutputTokens)
 	delta.CacheReadTokens = diffCounter(after.CacheReadTokens, before.CacheReadTokens)
 	delta.CacheWriteTokens = diffCounter(after.CacheWriteTokens, before.CacheWriteTokens)
+	raw5m := diffCounter(after.CacheWrite5mTokens, before.CacheWrite5mTokens)
+	raw1h := diffCounter(after.CacheWrite1hTokens, before.CacheWrite1hTokens)
 	delta.ReasoningTokens = diffCounter(after.ReasoningTokens, before.ReasoningTokens)
 	delta.TotalTokens = diffCounter(after.TotalTokens, before.TotalTokens)
 	delta.CacheDropCount = int(diffCounter(int64(after.CacheDropCount), int64(before.CacheDropCount)))
@@ -138,6 +146,16 @@ func (after Usage) Diff(before Usage) (delta Usage, clamped bool) {
 
 	if after.CostUSD < before.CostUSD {
 		clamped = true
+	}
+	baselineSplitValid := before.CacheWrite5mTokens >= 0 &&
+		before.CacheWrite1hTokens >= 0 &&
+		((before.CacheWriteTokens == 0 && before.CacheWrite5mTokens == 0 && before.CacheWrite1hTokens == 0) ||
+			(before.CacheWriteTokens > 0 &&
+				before.CacheWrite5mTokens <= before.CacheWriteTokens &&
+				before.CacheWrite1hTokens == before.CacheWriteTokens-before.CacheWrite5mTokens))
+	if !clamped && baselineSplitValid && raw5m <= delta.CacheWriteTokens && raw1h <= delta.CacheWriteTokens-raw5m {
+		delta.CacheWrite5mTokens = raw5m
+		delta.CacheWrite1hTokens = raw1h
 	}
 	if clamped {
 		delta.CostUSD = 0

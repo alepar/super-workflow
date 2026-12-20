@@ -189,7 +189,7 @@ func (c *cycle) handOutCycle(n int, co Coordinator) ([]Instruction, error) {
 	for _, in := range order {
 		notStarted := false
 		switch u := in.Unit; {
-		case u == nil || u.State != UnitHanded || u.HandSession == "":
+		case !awaitingHandOutSpawn(u) || u.HandSession == "":
 		case c.displacedBy(co, u.HandSession, u.HandCall, c.admissionOf(co)):
 			// Handed to a replaced coordinator and never claimed: it never
 			// spawned it, or its child died before the prompt fetch.
@@ -512,7 +512,7 @@ func (c *cycle) pendingUnits() []*instance {
 		if !c.untilUnitAllows(in) || in.Phase != phaseIssued || in.Issued == nil || in.Settled {
 			continue
 		}
-		if u := in.Unit; u == nil || u.State == UnitPending || (u.State.terminal() && u.Token != in.Token) {
+		if u := in.Unit; u == nil || u.State == UnitPending || (u.State.terminal() && u.Token != in.Token) || (u.State.claimed() && u.PendingResume != nil && u.ResumeClaim == "") {
 			out = append(out, in)
 		}
 	}
@@ -541,7 +541,7 @@ func (c *cycle) expiredHandOuts() []*instance {
 // still claim it with its own token; a second child is told it is taken (B3).
 func (c *cycle) reofferable(in *instance) bool {
 	u := in.Unit
-	if u == nil || in.Settled || u.State != UnitHanded {
+	if !awaitingHandOutSpawn(u) || in.Settled {
 		return false
 	}
 	if cur := c.st.segment(); cur != nil && u.HandSegment != 0 && u.HandSegment != cur.Start {
@@ -563,7 +563,7 @@ func (c *cycle) reofferable(in *instance) bool {
 // re-offered to it.
 func (c *cycle) idleReoffer(u *unit) (time.Time, bool) {
 	for _, id := range c.st.order {
-		if in := c.st.insts[id]; in.Unit != nil && !in.Settled && in.Unit.State.claimed() {
+		if in := c.st.insts[id]; in.Unit != nil && !in.Settled && in.Unit.State.claimed() && in.Unit.PendingResume == nil {
 			return time.Time{}, false
 		}
 	}
@@ -580,6 +580,14 @@ func (c *cycle) unitCounts() UnitCounts {
 		u := in.Unit
 		switch {
 		case u == nil:
+		case u.State.claimed() && u.PendingResume != nil:
+			if !in.Settled && u.ResumeClaim != "" {
+				if c.reofferable(in) {
+					n.Ready++
+				} else {
+					n.Handed++
+				}
+			}
 		case u.State.claimed():
 			n.Running++
 		case u.State == UnitHanded && !in.Settled:
@@ -606,6 +614,10 @@ func (c *cycle) busyFor(co Coordinator) int {
 			continue
 		}
 		switch {
+		case u.State.claimed() && u.PendingResume != nil:
+			if u.ResumeClaim != "" && u.HandSession == co.Session && !c.reofferable(in) {
+				n++
+			}
 		case u.State.claimed():
 			if co.Session == "" || u.childOwner() == co.Session {
 				n++
@@ -651,7 +663,7 @@ func (c *cycle) handOut(in *instance, inline bool) (Instruction, bool, error) {
 	// A re-offer keeps the spelling its first hand-out recorded; a new unit
 	// gets the literal slug path.
 	rel := slugOutput(name)
-	if u := in.Unit; u != nil && u.State == UnitHanded && u.Name == name {
+	if u := in.Unit; u != nil && (u.State == UnitHanded || u.PendingResume != nil) && u.Name == name && u.Output != "" {
 		rel = u.Output
 	}
 	output, err := c.outputAt(name, rel)
@@ -708,10 +720,14 @@ func (c *cycle) handOut(in *instance, inline bool) (Instruction, bool, error) {
 	}); err != nil {
 		return Instruction{}, false, err
 	}
+	var resumeSession string
+	if u := in.Unit; u != nil && u.PendingResume != nil {
+		resumeSession = u.PendingResume.Session
+	}
 	return Instruction{
 		Run: c.run, State: c.st.qualified(in), Kind: InstructionAgent, Attempt: in.Attempt,
 		Name: name, Output: output, Class: c.st.qualified(in), Brief: brief, Claim: claim, Child: in.ID,
-		Dispatch: dispatch, Spawn: c.spawnCommand(claim, dispatch), ErrLog: errLog, GitAuthority: in.Issued.GitAuthority, Workspace: in.Issued.Workspace, Context: ContextFresh,
+		Dispatch: dispatch, Spawn: c.spawnCommand(claim, dispatch), ResumeSession: resumeSession, ErrLog: errLog, GitAuthority: in.Issued.GitAuthority, Tools: c.instructionTools(in), Workspace: in.Issued.Workspace, Context: ContextFresh,
 		PreviousRefusal: previousRefusal(in),
 	}, true, nil
 }
@@ -850,6 +866,28 @@ func (c *cycle) callerDispatch(in *instance) DispatchHints {
 	// name, which handOut refuses (familyUnavailable).
 	hints := c.st.nodeDispatchHints(in, hintsOf(k.dispatch))
 	sm := shown(c.currentModels(h))
+	if in.Unit != nil && in.Unit.PendingResume != nil && in.Unit.PendingResume.Prior.Harness != "" {
+		prior := in.Unit.PendingResume.Prior
+		target := normalizeHarness(prior.Harness)
+		hints.Family = Family(target)
+		n := in.node()
+		stepK := escalationIndex(in, n)
+		r := retryOf(n)
+		noEsc := c.st != nil && c.st.started != nil && c.st.started.NoEscalateRetries
+		ov := c.st.nodeDispatchOverrides(in)
+		hints = applyEscalationHints(hints, r, stepK, noEsc, ov)
+		d := spawnDispatch(hints, target, c.childModels(sm, h, target))
+		d.AgentType, d.Family = "", Family(target)
+		d = c.resolveDynamicNodeTier(in, d, h, sm)
+		d = applyDefaultEffortEscalation(d, r, stepK, target, true, noEsc, ov.effort)
+		if d.Model == "" {
+			d.Model = prior.Model
+		}
+		if d.Effort == "" {
+			d.Effort = prior.Effort
+		}
+		return d
+	}
 	d, err := c.resolveDispatch(in, hints, h, sm)
 	if err != nil {
 		return hints
@@ -1344,7 +1382,7 @@ func (c *cycle) relist(co Coordinator) ([]Instruction, error) {
 	var mine []*instance
 	for _, id := range c.st.order {
 		in := c.st.insts[id]
-		if u := in.Unit; u != nil && !in.Settled && u.State == UnitHanded && u.HandSession == co.Session && !c.headlessLive(u) {
+		if u := in.Unit; awaitingHandOutSpawn(u) && !in.Settled && u.HandSession == co.Session && !c.headlessLive(u) {
 			mine = append(mine, in)
 		}
 	}
@@ -1404,10 +1442,14 @@ func (c *cycle) sameOffer(in *instance) (Instruction, bool, error) {
 		}
 	}
 	dispatch := c.dispatchForOffer(in, u, claim)
+	var resumeSession string
+	if u.PendingResume != nil {
+		resumeSession = u.PendingResume.Session
+	}
 	return Instruction{
 		Run: c.run, State: c.st.qualified(in), Kind: InstructionAgent, Attempt: in.Attempt,
 		Name: u.Name, Output: output, Class: c.st.qualified(in), Brief: c.brief(claim), Claim: claim, Child: in.ID,
-		Dispatch: dispatch, Spawn: c.spawnCommand(claim, dispatch), ErrLog: u.errLogOf(claim), GitAuthority: in.Issued.GitAuthority, Workspace: in.Issued.Workspace, Context: ContextFresh,
+		Dispatch: dispatch, Spawn: c.spawnCommand(claim, dispatch), ResumeSession: resumeSession, ErrLog: u.errLogOf(claim), GitAuthority: in.Issued.GitAuthority, Tools: c.instructionTools(in), Workspace: in.Issued.Workspace, Context: ContextFresh,
 		PreviousRefusal: previousRefusal(in),
 	}, true, nil
 }
@@ -1478,7 +1520,11 @@ func (c *cycle) unitsThatFit(order []*instance, others []Instruction, co Coordin
 				dispatch = c.dispatchForOffer(in, in.Unit, claim)
 			}
 		}
-		ins := Instruction{Kind: InstructionAgent, Name: c.offerName(in), Brief: c.brief(zero), Claim: zero, Dispatch: dispatch, NotStarted: relist || c.passedOver(in, co), SameClaim: relist}
+		var resumeSession string
+		if in.Unit != nil && in.Unit.PendingResume != nil {
+			resumeSession = in.Unit.PendingResume.Session
+		}
+		ins := Instruction{Kind: InstructionAgent, Name: c.offerName(in), Brief: c.brief(zero), Claim: zero, Dispatch: dispatch, Spawn: c.spawnCommand(zero, dispatch), ResumeSession: resumeSession, NotStarted: relist || c.passedOver(in, co), SameClaim: relist}
 		if startLogOf(a) != nil {
 			worst := c.childErrLog(strings.Repeat("0", 16))
 			ins.ErrLog = worst
@@ -1514,7 +1560,7 @@ func (c *cycle) unitsThatFit(order []*instance, others []Instruction, co Coordin
 // The offer's sizing and its rendering both read it.
 func (c *cycle) passedOver(in *instance, co Coordinator) bool {
 	u := in.Unit
-	return u != nil && u.State == UnitHanded && !in.Settled && !c.displacedBy(co, u.HandSession, u.HandCall, c.admissionOf(co)) && c.unclaimedReofferCause(u) != ""
+	return awaitingHandOutSpawn(u) && !in.Settled && !c.displacedBy(co, u.HandSession, u.HandCall, c.admissionOf(co)) && c.unclaimedReofferCause(u) != ""
 }
 
 // staleHandOutDue is the re-offer time for an unclaimed hand-out whose owner
@@ -1566,7 +1612,7 @@ func (c *cycle) passNow() time.Time {
 // unit is no longer handed.
 func (c *cycle) unstartedCause(u *unit) string {
 	switch {
-	case u.State != UnitHanded || u.HandSession == "":
+	case !awaitingHandOutSpawn(u) || u.HandSession == "":
 		return ""
 	case c.headlessLive(u):
 		// Its headless child is still starting: not passed over. A child
@@ -1615,7 +1661,7 @@ func (c *cycle) claimedBy(co Coordinator) int {
 	n := 0
 	for _, id := range c.st.order {
 		in := c.st.insts[id]
-		if u := in.Unit; u != nil && !in.Settled && u.State.claimed() && u.childOwner() == co.Session {
+		if u := in.Unit; u != nil && !in.Settled && u.State.claimed() && u.PendingResume == nil && u.childOwner() == co.Session {
 			n++
 		}
 	}
@@ -1624,7 +1670,7 @@ func (c *cycle) claimedBy(co Coordinator) int {
 
 // offerName is the name in's unit is handed out under (handOut).
 func (c *cycle) offerName(in *instance) string {
-	if u := in.Unit; u != nil && u.State == UnitHanded {
+	if u := in.Unit; u != nil && (u.State == UnitHanded || u.PendingResume != nil) {
 		return u.Name
 	}
 	return c.st.unitName(in)

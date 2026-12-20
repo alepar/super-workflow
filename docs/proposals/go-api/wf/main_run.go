@@ -326,7 +326,7 @@ var Subcommands = []Subcommand{
 	{Name: "version", Flags: []string{"--json"}, Summary: "print this binary's build stamp: engine and workflow source, Go toolchain, journal format (--json: the BuildStamp)", handle: version},
 	{
 		Name:    "run",
-		Flags:   []string{"--param k=v", "--options file", "--workspace dir", "--state-dir dir", "--assets dir", "--run-id id", "--snapshots", "--paged-prompts", "--escalate-retries", "--fork-retries", "--halt-before STATE[,STATE]", "--halt-before-launch", "--model-map key=model[,key=model]", "--budget turns=N,tokens=N,wall=D", "--delegate gate=value", "--harness h", "--continue run", "--family coord=harness", "--family-home harness=dir", "--family-bin harness=path", "--child-env-drop NAME[*]", "--child-handle-env NAME", "--headless harness", "--subscription-only", "--headless-no-mcp", "--headless-mcp-config file", "--headless-allow-tool rule", "--headless-disallow-tool rule", "--headless-sandbox mode", "--headless-profile name", "--headless-cmd harness=JSON-argv"},
+		Flags:   []string{"--param k=v", "--options file", "--workspace dir", "--state-dir dir", "--assets dir", "--run-id id", "--snapshots", "--paged-prompts", "--escalate-retries", "--fork-retries", "--halt-before STATE[,STATE]", "--halt-before-launch", "--model-map key=model[,key=model]", "--budget turns=N,tokens=N,wall=D", "--delegate gate=value", "--harness h", "--continue run", "--family coord=harness", "--family-home harness=dir", "--family-bin harness=path", "--child-env-drop NAME[*]", "--child-handle-env NAME", "--headless harness", "--subscription-only", "--headless-no-mcp", "--headless-mcp-config file", "--headless-allow-tool rule", "--headless-disallow-tool rule", "--headless-role-no-mcp role", "--headless-role-mcp-config role=file", "--headless-role-allow-tool role=rule", "--headless-role-disallow-tool role=rule", "--headless-skip-mcp-check", "--headless-sandbox mode", "--headless-profile name", "--headless-cmd harness=JSON-argv"},
 		Summary: "start or resume a run of <def>; prints the RunID on stdout and the coordinator bootstrap on stderr",
 		handle:  (*cli).drive,
 		subject: "definition name",
@@ -1040,7 +1040,11 @@ var Subcommands = []Subcommand{
 				if res.Session != "" {
 					session = " session " + res.Session
 				}
-				fmt.Fprintf(c.stdout, "started %s on %s: pid %d%s; its stderr goes to %s. Do not wait for it: keep running next.\n", res.Unit, res.Harness, res.Pid, session, res.ErrLog)
+				verb := "started"
+				if res.ResumeOf != "" {
+					verb = "resumed"
+				}
+				fmt.Fprintf(c.stdout, "%s %s on %s: pid %d%s; its stderr goes to %s. Do not wait for it: keep running next.\n", verb, res.Unit, res.Harness, res.Pid, session, res.ErrLog)
 				return exitOK
 			})
 		},

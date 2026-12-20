@@ -579,6 +579,19 @@ func (e *Engine) allocatedArtifacts(run RunID, name string) (map[string]string, 
 	return out, err
 }
 
+func (c *cycle) attachCallerAgent(in *instance, u *unit, caller harness.Caller) error {
+	if !caller.FromEnv || caller.Agent == "" || u == nil || !u.State.claimed() || u.Claim == nil || u.Claim.Agent != "" || !c.untilUnitAllows(in) {
+		return nil
+	}
+	return c.emit(in, JournalMetadataAttached, 0, MetadataAttachedData{
+		Name:     u.Name,
+		Agent:    caller.Agent,
+		State:    u.State.String(),
+		Resolved: true,
+		Env:      true,
+	})
+}
+
 // Done implements Executor.
 func (e *Engine) Done(run RunID, name string, s Submission) (SubmitResult, error) {
 	return e.DoneEscalated(run, name, s, nil)
@@ -623,16 +636,19 @@ func (e *Engine) DoneEscalated(run RunID, name string, s Submission, escalated [
 			if err := c.recordDegraded(name, escalated); err != nil {
 				return err
 			}
+			_, u, _ := c.st.unitByName(name)
+			if err := c.attachCallerAgent(in, u, e.opts.caller); err != nil {
+				return err
+			}
 			// A seat settled for its join while it ran: its output is a late
 			// vote, and the decision is never reopened.
 			res = SubmitResult{Class: Accepted}
-			_, u, _ := c.st.unitByName(name)
 			if err := c.emit(in, JournalLateVote, 0, LateVoteData{
 				Name:       name,
 				Output:     s.Output,
 				Tokens:     s.Tokens,
 				Normalized: s.Normalized,
-				UnitUsage:  c.captureUnitUsage(in, u, s.Tokens, true),
+				UnitUsage:  c.captureUnitUsage(in, u, s.Tokens, captureEnded),
 			}); err != nil {
 				return err
 			}
@@ -653,18 +669,7 @@ func (e *Engine) DoneEscalated(run RunID, name string, s Submission, escalated [
 			if err := c.recordDegraded(name, escalated); err != nil {
 				return err
 			}
-			if e.opts.caller.FromEnv && e.opts.caller.Agent != "" && u != nil && u.State.claimed() && u.Claim != nil && u.Claim.Agent == "" {
-				if err := c.emit(in, JournalMetadataAttached, 0, MetadataAttachedData{
-					Name:     name,
-					Agent:    e.opts.caller.Agent,
-					State:    u.State.String(),
-					Resolved: true,
-					Env:      true,
-				}); err != nil {
-					return err
-				}
-			}
-			return nil
+			return c.attachCallerAgent(in, u, e.opts.caller)
 		}
 		if s.keepAttemptOpen {
 			s.beforeCommit = emitMeta
@@ -822,10 +827,13 @@ func (e *Engine) FailedEscalated(run RunID, name, reason string, class FailureCl
 		}
 		if in.Settled {
 			_, u, _ := c.st.unitByName(name)
+			if err := c.attachCallerAgent(in, u, e.opts.caller); err != nil {
+				return err
+			}
 			if err := c.emit(in, JournalWithdrawn, 0, WithdrawnData{
 				Name:      name,
 				Reason:    "late failure",
-				UnitUsage: c.captureUnitUsage(in, u, 0, false),
+				UnitUsage: c.captureUnitUsage(in, u, 0, captureRetired),
 			}); err != nil {
 				return err
 			}

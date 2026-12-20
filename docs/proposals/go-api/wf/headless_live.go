@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
 // headlessInert: this cycle must neither read nor signal headless child
@@ -21,6 +23,19 @@ func headlessOf(u *unit) *HeadlessStartedData {
 		return nil
 	}
 	return u.Headless
+}
+
+// effectiveHeadlessOf returns u's active headless launch (headlessOf), or the
+// prior exited launch preserved on u.PendingResume while an in-place headless
+// resume is queued or handed out and not yet spawned.
+func effectiveHeadlessOf(u *unit) *HeadlessStartedData {
+	if hs := headlessOf(u); hs != nil {
+		return hs
+	}
+	if u != nil && u.PendingResume != nil {
+		return &u.PendingResume.Prior
+	}
+	return nil
 }
 
 // headlessLive reports whether u's headless child for its latest offer may
@@ -62,6 +77,79 @@ func errTailText(path string) string {
 	return "; its stderr ends: " + strings.Join(lines, " | ")
 }
 
+func formatFailedMCP(failed []harness.HeadlessMCPServer) string {
+	var b strings.Builder
+	for i, s := range failed {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(escapeControl(s.Name))
+		status := escapeControl(strings.TrimSpace(s.Status))
+		if status == "" {
+			status = "unknown"
+		}
+		b.WriteString(" (")
+		b.WriteString(status)
+		b.WriteByte(')')
+	}
+	return b.String()
+}
+
+func seedFailedMCP(harnessName, outPath, statusPath string) []harness.HeadlessMCPServer {
+	if outPath != "" {
+		if failed := harness.HeadlessProfileFor(harnessName).ReadInitStream(outPath).FailedMCP(); len(failed) > 0 {
+			return failed
+		}
+	}
+	if statusPath != "" {
+		if st, err := readHeadlessStatus(statusPath); err == nil && len(st.MCPFailed) > 0 {
+			return st.MCPFailed
+		}
+	}
+	return nil
+}
+
+func (c *cycle) failedMCPServers(hs HeadlessStartedData) []harness.HeadlessMCPServer {
+	if !hs.MCPCheck || c.headless().customCmd(hs.Harness) != nil {
+		return nil
+	}
+	return seedFailedMCP(hs.Harness, hs.Out, hs.Status)
+}
+
+func mcpFailedCause(hs HeadlessStartedData, unitName string, failed []harness.HeadlessMCPServer) string {
+	if hs.Pid > 0 {
+		return fmt.Sprintf("the headless %s child of %s (pid %d) failed to connect MCP server(s): %s", hs.Harness, unitName, hs.Pid, formatFailedMCP(failed))
+	}
+	return fmt.Sprintf("the headless %s child of %s failed to connect MCP server(s): %s", hs.Harness, unitName, formatFailedMCP(failed))
+}
+
+func (c *cycle) hasPendingHeadlessMCPCheck() bool {
+	if c == nil || c.headlessInert() || c.st == nil || c.st.ended || c.st.paused {
+		return false
+	}
+	for _, id := range c.st.order {
+		in := c.st.insts[id]
+		if in == nil || in.Settled || !c.untilUnitAllows(in) {
+			continue
+		}
+		u := in.Unit
+		if u == nil || !u.State.live() || u.Recovery != nil || u.PendingResume != nil || u.waveClaim() {
+			continue
+		}
+		hs := headlessOf(u)
+		if hs == nil || !hs.MCPCheck || c.headless().customCmd(hs.Harness) != nil {
+			continue
+		}
+		if len(c.failedMCPServers(*hs)) > 0 {
+			return true
+		}
+		if c.headlessLive(u) && !harness.HeadlessProfileFor(hs.Harness).ReadInitStream(hs.Out).Observed {
+			return true
+		}
+	}
+	return false
+}
+
 // loseGoneHeadless raises the recovery offer of each claimed unit whose
 // headless child's process is gone with no done or failed: at once, since
 // a headless child's exit is its end (no transcript needs to settle). A
@@ -79,6 +167,30 @@ func (c *cycle) loseGoneHeadless() error {
 		}
 		u := in.Unit
 		hs := headlessOf(u)
+		if !in.Settled && hs != nil && u.State.live() && u.Recovery == nil && u.PendingResume == nil && !u.waveClaim() {
+			if failed := c.failedMCPServers(*hs); len(failed) > 0 {
+				p := c.e.headlessProcess()
+				state := pollRetiredHeadlessState(p, *hs)
+				if state != HeadlessExited {
+					_ = p.Stop(*hs)
+					state = pollRetiredHeadlessState(p, *hs)
+				}
+				if state != HeadlessExited {
+					continue // process group still draining; retry on next poll so no two children overlap
+				}
+				cause := mcpFailedCause(*hs, u.Name, failed)
+				if hs.ResumeOf != "" && u.State.claimed() && u.Claim != nil {
+					if err := c.offerEnded(in, cause); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := c.loseNoted(in, DegradedMCPFailed, cause, LostCauseMCPFailed); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		if !in.Settled && hs != nil && c.pastFetchBound(u) {
 			// Running and never fetched within the bound: a hung launch.
 			// Stopped, its unit is re-offered (unstartedCause) quoting its
@@ -86,7 +198,7 @@ func (c *cycle) loseGoneHeadless() error {
 			c.killHeadless(u)
 			continue
 		}
-		if hs == nil || !u.State.claimed() || u.Claim == nil || u.Recovery != nil || u.waveClaim() {
+		if hs == nil || !u.State.claimed() || u.Claim == nil || u.Recovery != nil || u.PendingResume != nil || u.waveClaim() {
 			continue
 		}
 		p := c.e.headlessProcess()
@@ -164,7 +276,7 @@ func (c *cycle) retireRunningHeadless() error {
 			continue
 		}
 		u := in.Unit
-		if u == nil || !u.State.claimed() || headlessOf(u) == nil {
+		if u == nil || !u.State.claimed() || effectiveHeadlessOf(u) == nil {
 			continue
 		}
 		if err := c.withdrawSettledUnit(in, "run ended"); err != nil {
@@ -245,13 +357,14 @@ func (c *cycle) stopLiveHeadlessOnStop(reason string) (map[string]bool, []Headle
 			}
 			killed := c.killHeadless(u)
 			if killed && u.Claim != nil && !u.waveClaim() {
-				if snap := c.captureUnitUsageWithPartial(in, u, 0, false, true); snap != nil {
+				if snap := c.captureUnitUsageWithPartial(in, u, 0, captureHeld, true); snap != nil {
 					existing, hasExisting := c.st.usageUnits[u.Name]
 					_, hasRetired := c.st.retiredHeadless[u.Name]
 					if !hasExisting ||
 						existing.Partial != snap.Partial ||
 						existing.HasUsage != snap.HasUsage ||
 						existing.Usage != snap.Usage ||
+						existing.SessionID != snap.SessionID ||
 						existing.HeadlessFinal != snap.HeadlessFinal ||
 						(!snap.HeadlessFinal && !hasRetired) {
 						d := lateAttach(u.Name, UnitHeld.String(), unitClaim{})
@@ -286,7 +399,7 @@ func (c *cycle) stopLiveHeadlessOnStop(reason string) (map[string]bool, []Headle
 			if err := c.emit(in, JournalWithdrawn, 0, WithdrawnData{
 				Name:      name,
 				Reason:    LostCauseStopped,
-				UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, false, true),
+				UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, captureRetired, true),
 			}); err != nil {
 				return nil, nil, err
 			}
@@ -308,7 +421,7 @@ func (c *cycle) stopLiveHeadlessOnStop(reason string) (map[string]bool, []Headle
 				Name:      name,
 				Cause:     LostCauseStopped,
 				Reason:    stopReason,
-				UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, false, true),
+				UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, captureRetired, true),
 			}); err != nil {
 				return nil, nil, err
 			}
@@ -385,18 +498,23 @@ func (c *cycle) harvestHeadlessUsage(forceStopped map[string]bool) error {
 		if !forced && r.Usage.IsZero() && r.Tokens <= 0 && r.Session == "" && !headlessStreamPresent(hs) {
 			return true
 		}
+		existing, hasExisting := c.st.usageUnits[name]
 		end, inEnded := c.st.endedUnits[name]
 		endedState := end.State
+		hasClaimAgent := inEnded && end.Claim.Agent != ""
 		if !inEnded {
 			if _, uLive, ok := c.st.unitByName(name); ok && uLive.State == UnitHeld {
 				endedState = UnitHeld.String()
+				hasClaimAgent = uLive.Claim != nil && uLive.Claim.Agent != ""
 			} else {
 				endedState = "retired"
+				hasClaimAgent = hasExisting && existing.SessionID != ""
 			}
 		}
 		d := lateAttach(name, endedState, unitClaim{})
-		if inEnded && end.Claim.Agent == "" && r.Session != "" {
-			d.Agent = r.Session
+		session := cmp.Or(r.Session, hs.Session)
+		if session != "" && !hasClaimAgent {
+			d.Agent = session
 			d.Resolved = true
 		}
 		snap := c.buildFinalHeadlessSnapshot(name, hs, r, exited, forced)
@@ -404,10 +522,11 @@ func (c *cycle) harvestHeadlessUsage(forceStopped map[string]bool) error {
 			d.Tokens = int(snap.Usage.TotalTokens)
 		}
 		if forced && !exited {
-			if existing, hasExisting := c.st.usageUnits[name]; hasExisting &&
+			if hasExisting &&
 				existing.Partial &&
 				existing.HasUsage == snap.HasUsage &&
 				existing.Usage == snap.Usage &&
+				existing.SessionID == snap.SessionID &&
 				d.Agent == "" &&
 				d.Tokens == 0 {
 				return true

@@ -18,6 +18,9 @@ type foldedUnitUsage struct {
 	Unit              string
 	Instance          string
 	State             string
+	Effort            string `json:",omitempty"`
+	Attempt           int    `json:",omitempty"`
+	SessionID         string `json:",omitempty"`
 	Labels            []string
 	Usage             harness.Usage
 	CumulativeUsage   *harness.Usage `json:",omitempty"`
@@ -72,6 +75,10 @@ func normalizeHeadlessUsage(r harness.HeadlessReading, defaultHarness, defaultMo
 	default:
 		return harness.Usage{}, false
 	}
+	if u.CacheWriteTokens <= 0 || u.CacheWrite5mTokens < 0 || u.CacheWrite1hTokens < 0 ||
+		u.CacheWrite5mTokens > u.CacheWriteTokens || u.CacheWrite1hTokens > u.CacheWriteTokens-u.CacheWrite5mTokens {
+		u.CacheWrite5mTokens, u.CacheWrite1hTokens = 0, 0
+	}
 	u.Harness = cmp.Or(u.Harness, normalizeHarness(defaultHarness))
 	u.Model = cmp.Or(u.Model, defaultModel)
 	return u, true
@@ -107,6 +114,8 @@ func normalizeForkedHeadlessUsage(r harness.HeadlessReading, defaultHarness, def
 			raw.OutputTokens < baseline.OutputTokens ||
 			raw.CacheReadTokens < baseline.CacheReadTokens ||
 			raw.CacheWriteTokens < baseline.CacheWriteTokens ||
+			raw.CacheWrite5mTokens < baseline.CacheWrite5mTokens ||
+			raw.CacheWrite1hTokens < baseline.CacheWrite1hTokens ||
 			raw.ReasoningTokens < baseline.ReasoningTokens ||
 			raw.TotalTokens < baseline.TotalTokens ||
 			(hasRawFirstTurn && (raw.FirstTurnInputTokens < baseline.InputTokens ||
@@ -116,6 +125,21 @@ func normalizeForkedHeadlessUsage(r harness.HeadlessReading, defaultHarness, def
 		delta.OutputTokens = sub(raw.OutputTokens, baseline.OutputTokens)
 		delta.CacheReadTokens = sub(raw.CacheReadTokens, baseline.CacheReadTokens)
 		delta.CacheWriteTokens = sub(raw.CacheWriteTokens, baseline.CacheWriteTokens)
+		raw5m := sub(raw.CacheWrite5mTokens, baseline.CacheWrite5mTokens)
+		raw1h := sub(raw.CacheWrite1hTokens, baseline.CacheWrite1hTokens)
+		baselineSplitValid := baseline.CacheWrite5mTokens >= 0 &&
+			baseline.CacheWrite1hTokens >= 0 &&
+			((baseline.CacheWriteTokens == 0 && baseline.CacheWrite5mTokens == 0 && baseline.CacheWrite1hTokens == 0) ||
+				(baseline.CacheWriteTokens > 0 &&
+					baseline.CacheWrite5mTokens <= baseline.CacheWriteTokens &&
+					baseline.CacheWrite1hTokens == baseline.CacheWriteTokens-baseline.CacheWrite5mTokens))
+		if !rolledBack && baselineSplitValid && raw5m <= delta.CacheWriteTokens && raw1h <= delta.CacheWriteTokens-raw5m {
+			delta.CacheWrite5mTokens = raw5m
+			delta.CacheWrite1hTokens = raw1h
+		} else {
+			delta.CacheWrite5mTokens = 0
+			delta.CacheWrite1hTokens = 0
+		}
 		delta.ReasoningTokens = sub(raw.ReasoningTokens, baseline.ReasoningTokens)
 		delta.TotalTokens = sub(raw.TotalTokens, baseline.TotalTokens)
 		if rolledBack {
@@ -159,6 +183,245 @@ func normalizeForkedHeadlessUsage(r harness.HeadlessReading, defaultHarness, def
 		}
 	}
 	return delta, raw, true
+}
+
+// combineResumedUsage sums a unit's accumulated delta usage from earlier
+// headless launches of the same attempt with the delta usage of the latest
+// resumed launch.
+func combineResumedUsage(accum *harness.Usage, stepDelta harness.Usage) harness.Usage {
+	if accum == nil {
+		return stepDelta
+	}
+	a := *accum
+	if !a.HasTokens() && a.CostUSD == 0 && a.UnpricedTurns == 0 {
+		stepDelta.Harness = cmp.Or(stepDelta.Harness, a.Harness)
+		stepDelta.Model = cmp.Or(stepDelta.Model, a.Model)
+		return stepDelta
+	}
+	if !stepDelta.HasTokens() && stepDelta.CostUSD == 0 && stepDelta.UnpricedTurns == 0 {
+		a.Harness = cmp.Or(stepDelta.Harness, a.Harness)
+		a.Model = cmp.Or(stepDelta.Model, a.Model)
+		return a
+	}
+	sum5m := a.CacheWrite5mTokens + stepDelta.CacheWrite5mTokens
+	sum1h := a.CacheWrite1hTokens + stepDelta.CacheWrite1hTokens
+	totalCW := a.CacheWriteTokens + stepDelta.CacheWriteTokens
+	if totalCW <= 0 || sum5m < 0 || sum1h < 0 || sum5m > totalCW || sum1h > totalCW-sum5m {
+		sum5m, sum1h = 0, 0
+	}
+	out := harness.Usage{
+		InputTokens:         a.InputTokens + stepDelta.InputTokens,
+		OutputTokens:        a.OutputTokens + stepDelta.OutputTokens,
+		CacheReadTokens:     a.CacheReadTokens + stepDelta.CacheReadTokens,
+		CacheWriteTokens:    totalCW,
+		CacheWrite5mTokens:  sum5m,
+		CacheWrite1hTokens:  sum1h,
+		ReasoningTokens:     a.ReasoningTokens + stepDelta.ReasoningTokens,
+		TotalTokens:         a.TotalTokens + stepDelta.TotalTokens,
+		CacheDropCount:      a.CacheDropCount + stepDelta.CacheDropCount,
+		CacheDropLostTokens: a.CacheDropLostTokens + stepDelta.CacheDropLostTokens,
+		CostUSD:             a.CostUSD + stepDelta.CostUSD,
+		CostReported:        a.CostReported && stepDelta.CostReported,
+		UnpricedTurns:       a.UnpricedTurns + stepDelta.UnpricedTurns,
+		Harness:             cmp.Or(stepDelta.Harness, a.Harness),
+		Model:               cmp.Or(stepDelta.Model, a.Model),
+	}
+	if a.FirstTurnInputTokens != 0 || a.FirstTurnCacheReadTokens != 0 || a.FirstTurnCacheWriteTokens != 0 {
+		out.FirstTurnInputTokens = a.FirstTurnInputTokens
+		out.FirstTurnCacheReadTokens = a.FirstTurnCacheReadTokens
+		out.FirstTurnCacheWriteTokens = a.FirstTurnCacheWriteTokens
+		out.FirstTurnAggregated = a.FirstTurnAggregated
+	} else {
+		out.FirstTurnInputTokens = stepDelta.FirstTurnInputTokens
+		out.FirstTurnCacheReadTokens = stepDelta.FirstTurnCacheReadTokens
+		out.FirstTurnCacheWriteTokens = stepDelta.FirstTurnCacheWriteTokens
+		out.FirstTurnAggregated = stepDelta.FirstTurnAggregated
+	}
+	if stepDelta.LastTurnContextTokens != 0 {
+		out.LastTurnContextTokens = stepDelta.LastTurnContextTokens
+		out.LastTurnAggregated = stepDelta.LastTurnAggregated
+	} else {
+		out.LastTurnContextTokens = a.LastTurnContextTokens
+		out.LastTurnAggregated = a.LastTurnAggregated
+	}
+	return out
+}
+
+// normalizeHeadlessLaunchUsage computes both the unit's total delta usage
+// across all launches of its attempt and the session's cumulative lineage
+// usage after launch hs. Non-resumed launches delegate directly to
+// normalizeForkedHeadlessUsage.
+func normalizeHeadlessLaunchUsage(r harness.HeadlessReading, hs HeadlessStartedData, defaultHarness, defaultModel string) (delta, raw harness.Usage, ok bool) {
+	if hs.ResumeOf == "" {
+		return normalizeForkedHeadlessUsage(r, defaultHarness, defaultModel, hs.ForkOf, hs.ForkBaseline)
+	}
+	accum := hs.ResumeAccumulated
+	base := hs.ResumeBaseline
+	curRaw, hasCur := normalizeHeadlessUsage(r, defaultHarness, defaultModel)
+	if !hasCur {
+		if accum != nil {
+			delta = *accum
+			delta.Harness = cmp.Or(delta.Harness, normalizeHarness(defaultHarness))
+			delta.Model = cmp.Or(delta.Model, defaultModel)
+			if base != nil {
+				raw = *base
+			} else {
+				raw = delta
+			}
+			raw.Harness = cmp.Or(raw.Harness, delta.Harness)
+			raw.Model = cmp.Or(raw.Model, delta.Model)
+			return delta, raw, true
+		}
+		return harness.Usage{}, harness.Usage{}, false
+	}
+	resumeProf := harness.HeadlessProfileFor(curRaw.Harness).Resume
+	stepDelta := curRaw
+	newRaw := curRaw
+	if resumeProf != nil && resumeProf.CumulativeResumeTokens && base != nil {
+		sub := func(a, b int64) int64 {
+			if a <= b {
+				return 0
+			}
+			return a - b
+		}
+		hasRawFirstTurn := curRaw.FirstTurnInputTokens != 0 || curRaw.FirstTurnCacheReadTokens != 0 || curRaw.FirstTurnCacheWriteTokens != 0
+		rolledBack := curRaw.InputTokens < base.InputTokens ||
+			curRaw.OutputTokens < base.OutputTokens ||
+			curRaw.CacheReadTokens < base.CacheReadTokens ||
+			curRaw.CacheWriteTokens < base.CacheWriteTokens ||
+			curRaw.CacheWrite5mTokens < base.CacheWrite5mTokens ||
+			curRaw.CacheWrite1hTokens < base.CacheWrite1hTokens ||
+			curRaw.ReasoningTokens < base.ReasoningTokens ||
+			curRaw.TotalTokens < base.TotalTokens ||
+			(hasRawFirstTurn && (curRaw.FirstTurnInputTokens < base.InputTokens ||
+				curRaw.FirstTurnCacheReadTokens < base.CacheReadTokens ||
+				curRaw.FirstTurnCacheWriteTokens < base.CacheWriteTokens))
+		stepDelta.InputTokens = sub(curRaw.InputTokens, base.InputTokens)
+		stepDelta.OutputTokens = sub(curRaw.OutputTokens, base.OutputTokens)
+		stepDelta.CacheReadTokens = sub(curRaw.CacheReadTokens, base.CacheReadTokens)
+		stepDelta.CacheWriteTokens = sub(curRaw.CacheWriteTokens, base.CacheWriteTokens)
+		raw5m := sub(curRaw.CacheWrite5mTokens, base.CacheWrite5mTokens)
+		raw1h := sub(curRaw.CacheWrite1hTokens, base.CacheWrite1hTokens)
+		baselineSplitValid := base.CacheWrite5mTokens >= 0 &&
+			base.CacheWrite1hTokens >= 0 &&
+			((base.CacheWriteTokens == 0 && base.CacheWrite5mTokens == 0 && base.CacheWrite1hTokens == 0) ||
+				(base.CacheWriteTokens > 0 &&
+					base.CacheWrite5mTokens <= base.CacheWriteTokens &&
+					base.CacheWrite1hTokens == base.CacheWriteTokens-base.CacheWrite5mTokens))
+		if !rolledBack && baselineSplitValid && raw5m <= stepDelta.CacheWriteTokens && raw1h <= stepDelta.CacheWriteTokens-raw5m {
+			stepDelta.CacheWrite5mTokens = raw5m
+			stepDelta.CacheWrite1hTokens = raw1h
+			newRaw.CacheWrite5mTokens = base.CacheWrite5mTokens + stepDelta.CacheWrite5mTokens
+			newRaw.CacheWrite1hTokens = base.CacheWrite1hTokens + stepDelta.CacheWrite1hTokens
+		} else {
+			stepDelta.CacheWrite5mTokens = 0
+			stepDelta.CacheWrite1hTokens = 0
+			newRaw.CacheWrite5mTokens = 0
+			newRaw.CacheWrite1hTokens = 0
+		}
+		stepDelta.ReasoningTokens = sub(curRaw.ReasoningTokens, base.ReasoningTokens)
+		stepDelta.TotalTokens = sub(curRaw.TotalTokens, base.TotalTokens)
+		newRaw.InputTokens = base.InputTokens + stepDelta.InputTokens
+		newRaw.OutputTokens = base.OutputTokens + stepDelta.OutputTokens
+		newRaw.CacheReadTokens = base.CacheReadTokens + stepDelta.CacheReadTokens
+		newRaw.CacheWriteTokens = base.CacheWriteTokens + stepDelta.CacheWriteTokens
+		newRaw.ReasoningTokens = base.ReasoningTokens + stepDelta.ReasoningTokens
+		newRaw.TotalTokens = base.TotalTokens + stepDelta.TotalTokens
+		newRaw.CacheDropCount = base.CacheDropCount + stepDelta.CacheDropCount
+		newRaw.CacheDropLostTokens = base.CacheDropLostTokens + stepDelta.CacheDropLostTokens
+		newRaw.UnpricedTurns = base.UnpricedTurns + stepDelta.UnpricedTurns
+		if rolledBack {
+			stepDelta.FirstTurnInputTokens = 0
+			stepDelta.FirstTurnCacheReadTokens = 0
+			stepDelta.FirstTurnCacheWriteTokens = 0
+			stepDelta.FirstTurnAggregated = false
+			stepDelta.LastTurnContextTokens = 0
+			stepDelta.LastTurnAggregated = false
+			newRaw.LastTurnContextTokens = 0
+			newRaw.LastTurnAggregated = false
+		} else {
+			stepDelta.FirstTurnInputTokens = sub(curRaw.FirstTurnInputTokens, base.InputTokens)
+			stepDelta.FirstTurnCacheReadTokens = sub(curRaw.FirstTurnCacheReadTokens, base.CacheReadTokens)
+			stepDelta.FirstTurnCacheWriteTokens = sub(curRaw.FirstTurnCacheWriteTokens, base.CacheWriteTokens)
+			lastAgg := r.LastTurnAggregated || curRaw.LastTurnAggregated
+			if lastAgg {
+				stepDelta.LastTurnContextTokens = base.LastTurnContextTokens + sub(curRaw.LastTurnContextTokens, base.InputTokens+base.CacheWriteTokens)
+			} else {
+				stepDelta.LastTurnContextTokens = sub(curRaw.LastTurnContextTokens, base.InputTokens+base.CacheReadTokens+base.CacheWriteTokens)
+			}
+			stepDelta.LastTurnAggregated = lastAgg
+			newRaw.LastTurnContextTokens = stepDelta.LastTurnContextTokens
+			newRaw.LastTurnAggregated = lastAgg
+		}
+		if base.FirstTurnInputTokens != 0 || base.FirstTurnCacheReadTokens != 0 || base.FirstTurnCacheWriteTokens != 0 {
+			newRaw.FirstTurnInputTokens = base.FirstTurnInputTokens
+			newRaw.FirstTurnCacheReadTokens = base.FirstTurnCacheReadTokens
+			newRaw.FirstTurnCacheWriteTokens = base.FirstTurnCacheWriteTokens
+			newRaw.FirstTurnAggregated = base.FirstTurnAggregated
+		}
+	} else if base != nil {
+		newRaw.InputTokens = base.InputTokens + stepDelta.InputTokens
+		newRaw.OutputTokens = base.OutputTokens + stepDelta.OutputTokens
+		newRaw.CacheReadTokens = base.CacheReadTokens + stepDelta.CacheReadTokens
+		newRaw.CacheWriteTokens = base.CacheWriteTokens + stepDelta.CacheWriteTokens
+		sum5m := base.CacheWrite5mTokens + stepDelta.CacheWrite5mTokens
+		sum1h := base.CacheWrite1hTokens + stepDelta.CacheWrite1hTokens
+		if newRaw.CacheWriteTokens > 0 && sum5m >= 0 && sum1h >= 0 && sum5m <= newRaw.CacheWriteTokens && sum1h <= newRaw.CacheWriteTokens-sum5m {
+			newRaw.CacheWrite5mTokens = sum5m
+			newRaw.CacheWrite1hTokens = sum1h
+		} else {
+			newRaw.CacheWrite5mTokens = 0
+			newRaw.CacheWrite1hTokens = 0
+		}
+		newRaw.ReasoningTokens = base.ReasoningTokens + stepDelta.ReasoningTokens
+		newRaw.TotalTokens = base.TotalTokens + stepDelta.TotalTokens
+		newRaw.CacheDropCount = base.CacheDropCount + stepDelta.CacheDropCount
+		newRaw.CacheDropLostTokens = base.CacheDropLostTokens + stepDelta.CacheDropLostTokens
+		newRaw.UnpricedTurns = base.UnpricedTurns + stepDelta.UnpricedTurns
+		if base.FirstTurnInputTokens != 0 || base.FirstTurnCacheReadTokens != 0 || base.FirstTurnCacheWriteTokens != 0 {
+			newRaw.FirstTurnInputTokens = base.FirstTurnInputTokens
+			newRaw.FirstTurnCacheReadTokens = base.FirstTurnCacheReadTokens
+			newRaw.FirstTurnCacheWriteTokens = base.FirstTurnCacheWriteTokens
+			newRaw.FirstTurnAggregated = base.FirstTurnAggregated
+		}
+		if curRaw.LastTurnContextTokens != 0 {
+			newRaw.LastTurnContextTokens = curRaw.LastTurnContextTokens
+			newRaw.LastTurnAggregated = curRaw.LastTurnAggregated
+		} else {
+			newRaw.LastTurnContextTokens = base.LastTurnContextTokens
+			newRaw.LastTurnAggregated = base.LastTurnAggregated
+		}
+	}
+	if resumeProf != nil && resumeProf.CumulativeResumeCost && base != nil && base.CostUSD > 0 {
+		if r.CumulativeCost {
+			if curRaw.CostUSD < base.CostUSD {
+				stepDelta.CostUSD = 0
+				stepDelta.CostReported = false
+				if stepDelta.UnpricedTurns == 0 && stepDelta.HasTokens() {
+					stepDelta.UnpricedTurns = 1
+				}
+				newRaw.CostUSD = base.CostUSD
+				newRaw.CostReported = false
+			} else {
+				d := curRaw.CostUSD - base.CostUSD
+				if d < 1e-12 {
+					d = 0
+				}
+				stepDelta.CostUSD = d
+				newRaw.CostUSD = curRaw.CostUSD
+				newRaw.CostReported = (!base.HasTokens() || base.CostReported) && stepDelta.CostReported
+			}
+		} else {
+			stepDelta.CostUSD = curRaw.CostUSD
+			newRaw.CostUSD = base.CostUSD + curRaw.CostUSD
+			newRaw.CostReported = (!base.HasTokens() || base.CostReported) && stepDelta.CostReported
+		}
+	} else if base != nil {
+		stepDelta.CostUSD = curRaw.CostUSD
+		newRaw.CostUSD = base.CostUSD + curRaw.CostUSD
+		newRaw.CostReported = (!base.HasTokens() || base.CostReported) && stepDelta.CostReported
+	}
+	return combineResumedUsage(accum, stepDelta), newRaw, true
 }
 
 // isHeadlessFinal reports whether name's retired headless stream usage has been
@@ -231,6 +494,39 @@ func (st *runState) unitSpawnModel(in *instance, u *unit) string {
 	return ""
 }
 
+// unitSpawnEffort returns the effort recorded on u's bound or latest offered
+// hand-out, else on in's open instruction, or "" when none was set.
+func (st *runState) unitSpawnEffort(in *instance, u *unit) string {
+	if u != nil {
+		if u.Bound != "" {
+			if o, ok := u.Origins[u.Bound]; ok && o.Spawn != nil && o.Spawn.Effort != "" {
+				return o.Spawn.Effort
+			}
+		}
+		if len(u.Offered) > 0 {
+			if o, ok := u.Origins[u.Offered[len(u.Offered)-1]]; ok && o.Spawn != nil && o.Spawn.Effort != "" {
+				return o.Spawn.Effort
+			}
+		}
+	}
+	if in != nil && in.Issued != nil && in.Issued.Dispatch.Effort != "" {
+		return in.Issued.Dispatch.Effort
+	}
+	return ""
+}
+
+func (st *runState) unitAttempt(u *unit, name string) int {
+	if u != nil && u.Attempt > 0 {
+		return u.Attempt
+	}
+	if st != nil && name != "" {
+		if ref, ok := st.names[name]; ok && ref.Attempt > 0 {
+			return ref.Attempt
+		}
+	}
+	return 0
+}
+
 // usageUnitHarness returns the normalized harness that ran u.
 func (st *runState) usageUnitHarness(u *unit) string {
 	if u == nil {
@@ -283,16 +579,24 @@ func headlessStreamPresent(hs HeadlessStartedData) bool {
 	return err == nil
 }
 
+type usageCaptureMode uint8
+
+const (
+	captureEnded   usageCaptureMode = iota // enters st.endedUnits (Accepted, Refused, BackoffScheduled, ChildSettled, LateVote, Retried)
+	captureRetired                         // retired outside st.endedUnits (AttemptLost, Withdrawn)
+	captureHeld                            // stays live as UnitHeld
+)
+
 // captureUnitUsage harvests transcript or headless stream usage for a claimed
 // (or held) non-wave unit at retirement or hold.
-func (c *cycle) captureUnitUsage(in *instance, u *unit, explicitTokens int, entersEndedUnits bool) *UnitUsageSnapshot {
-	return c.captureUnitUsageWithPartial(in, u, explicitTokens, entersEndedUnits, false)
+func (c *cycle) captureUnitUsage(in *instance, u *unit, explicitTokens int, mode usageCaptureMode) *UnitUsageSnapshot {
+	return c.captureUnitUsageWithPartial(in, u, explicitTokens, mode, false)
 }
 
 // captureUnitUsageWithPartial harvests transcript or headless stream usage for
 // a claimed (or held) non-wave unit at retirement or hold, marking Partial when
 // partial is true (a live headless child was force-stopped mid-turn).
-func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitTokens int, entersEndedUnits, partial bool) *UnitUsageSnapshot {
+func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitTokens int, mode usageCaptureMode, partial bool) *UnitUsageSnapshot {
 	if c == nil || c.st == nil || u == nil || u.Name == "" || u.Claim == nil || u.waveClaim() {
 		return nil
 	}
@@ -306,6 +610,9 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 	instID, stateName, labels := c.st.pinnedUnitIdentity(in, u.Name, fallbackState)
 	unitHarness := c.st.usageUnitHarness(u)
 	fallbackModel := c.st.unitSpawnModel(in, u)
+	effort := c.st.unitSpawnEffort(in, u)
+	attempt := c.st.unitAttempt(u, u.Name)
+	var sessionID string
 	tokens := max(explicitTokens, c.st.unitTokens[u.Name])
 
 	var usage harness.Usage
@@ -315,9 +622,10 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 	var forkParentCtx int64
 	var forkProgram, forkModel string
 
-	if hs := headlessOf(u); hs != nil {
+	if hs := effectiveHeadlessOf(u); hs != nil {
 		unitHarness = cmp.Or(normalizeHarness(hs.Harness), unitHarness)
 		fallbackModel = cmp.Or(fallbackModel, hs.Model)
+		effort = cmp.Or(effort, hs.Effort)
 		readable := c.st.hasReadableHeadlessStream(*hs)
 		// Poll exit state before reading hs.Out so HeadlessExited happens-before
 		// the stream read and captureUnitUsage never seals HeadlessFinal=true
@@ -327,8 +635,9 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 		if !c.e.recordedReplay && readable {
 			r = readHeadlessStream(hs.Harness, hs.Out)
 		}
+		sessionID = cmp.Or(hs.Session, u.Claim.Agent, r.Session)
 		deltaTokens := 0
-		if streamUsage, rawUsage, ok := normalizeForkedHeadlessUsage(r, unitHarness, fallbackModel, hs.ForkOf, hs.ForkBaseline); ok {
+		if streamUsage, rawUsage, ok := normalizeHeadlessLaunchUsage(r, *hs, unitHarness, fallbackModel); ok {
 			usage = streamUsage
 			rawCopy := rawUsage
 			cumulativeUsage = &rawCopy
@@ -355,11 +664,12 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 			headlessFinal = true
 		} else {
 			hasStreamUsage := !r.Usage.IsZero() || r.Tokens > 0
-			needsBudgetHarvest := entersEndedUnits && tokens == 0 && deltaTokens > 0
-			needsSessionHarvest := entersEndedUnits && hs.Session == "" && u.Claim.Agent == "" && r.Session != ""
+			needsBudgetHarvest := mode == captureEnded && tokens == 0 && deltaTokens > 0
+			needsSessionHarvest := mode == captureEnded && hs.Session == "" && u.Claim.Agent == "" && r.Session != ""
 			headlessFinal = exited && (hasStreamUsage || headlessStreamPresent(*hs)) && !needsBudgetHarvest && !needsSessionHarvest
 		}
 	} else {
+		sessionID = u.Claim.Agent
 		var readOK bool
 		if !c.e.recordedReplay && u.Claim.Transcript != "" {
 			usage, readOK = harness.ReadUsage(harness.For(unitHarness), u.Claim.Transcript)
@@ -379,6 +689,9 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 		Unit:              u.Name,
 		Instance:          instID,
 		State:             stateName,
+		Effort:            effort,
+		Attempt:           attempt,
+		SessionID:         sessionID,
 		Labels:            labels,
 		Usage:             usage,
 		CumulativeUsage:   cumulativeUsage,
@@ -412,12 +725,15 @@ func (c *cycle) captureEndedTranscriptUsage(name string, end endedUnit, merged u
 	uRead.Harness = cmp.Or(uRead.Harness, unitHarness)
 	uRead.Model = cmp.Or(uRead.Model, existing.Usage.Model)
 	return &UnitUsageSnapshot{
-		Unit:     name,
-		Instance: instID,
-		State:    stateName,
-		Labels:   labels,
-		Usage:    uRead,
-		HasUsage: true,
+		Unit:      name,
+		Instance:  instID,
+		State:     stateName,
+		Effort:    existing.Effort,
+		Attempt:   cmp.Or(existing.Attempt, c.st.unitAttempt(nil, name)),
+		SessionID: cmp.Or(merged.Agent, end.Claim.Agent, existing.SessionID),
+		Labels:    labels,
+		Usage:     uRead,
+		HasUsage:  true,
 	}
 }
 
@@ -438,10 +754,13 @@ func (c *cycle) captureAttachedTokenUsage(name string, end endedUnit, tokens int
 		unpriced = 1
 	}
 	return &UnitUsageSnapshot{
-		Unit:     name,
-		Instance: instID,
-		State:    stateName,
-		Labels:   labels,
+		Unit:      name,
+		Instance:  instID,
+		State:     stateName,
+		Effort:    existing.Effort,
+		Attempt:   cmp.Or(existing.Attempt, c.st.unitAttempt(nil, name)),
+		SessionID: cmp.Or(end.Claim.Agent, existing.SessionID),
+		Labels:    labels,
 		Usage: harness.Usage{
 			TotalTokens:   int64(tokens),
 			UnpricedTurns: unpriced,
@@ -460,7 +779,16 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 	instID, stateName, labels := c.st.pinnedUnitIdentity(nil, name, "")
 	defaultHarness := cmp.Or(normalizeHarness(hs.Harness), existing.Usage.Harness)
 	defaultModel := cmp.Or(existing.Usage.Model, hs.Model)
-	usage, rawUsage, hasUsage := normalizeForkedHeadlessUsage(r, defaultHarness, defaultModel, hs.ForkOf, hs.ForkBaseline)
+	claimAgent := c.st.endedUnits[name].Claim.Agent
+	if claimAgent == "" {
+		if _, uLive, ok := c.st.unitByName(name); ok && uLive.Claim != nil {
+			claimAgent = uLive.Claim.Agent
+		}
+	}
+	effort := cmp.Or(existing.Effort, hs.Effort)
+	attempt := cmp.Or(existing.Attempt, c.st.unitAttempt(nil, name))
+	sessionID := cmp.Or(hs.Session, existing.SessionID, claimAgent, r.Session)
+	usage, rawUsage, hasUsage := normalizeHeadlessLaunchUsage(r, hs, defaultHarness, defaultModel)
 	var cumulativeUsage *harness.Usage
 	var forkStatus ForkCacheStatus
 	var forkParentCtx int64
@@ -505,6 +833,9 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 		Unit:              name,
 		Instance:          instID,
 		State:             stateName,
+		Effort:            effort,
+		Attempt:           attempt,
+		SessionID:         sessionID,
 		Labels:            labels,
 		Usage:             usage,
 		CumulativeUsage:   cumulativeUsage,
@@ -711,10 +1042,28 @@ func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preser
 		forkParentCtx = 0
 	}
 	partial := snap.Partial || (exists && prev.Partial)
+	effort := snap.Effort
+	if exists && effort == "" {
+		effort = prev.Effort
+	}
+	attempt := snap.Attempt
+	if attempt == 0 && exists {
+		attempt = prev.Attempt
+	}
+	if attempt == 0 {
+		attempt = st.unitAttempt(nil, snap.Unit)
+	}
+	sessionID := snap.SessionID
+	if exists && sessionID == "" {
+		sessionID = prev.SessionID
+	}
 	st.usageUnits[snap.Unit] = foldedUnitUsage{
 		Unit:              snap.Unit,
 		Instance:          instID,
 		State:             stateName,
+		Effort:            effort,
+		Attempt:           attempt,
+		SessionID:         sessionID,
 		Labels:            labels,
 		Usage:             usage,
 		CumulativeUsage:   cum,
@@ -737,6 +1086,31 @@ func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preser
 	}
 }
 
+// recordUnitUsageWith enriches snap with live unit Effort, Attempt, and
+// SessionID when replaying pre-PR-B1 journals whose UnitUsageSnapshot omitted
+// those fields, then delegates to recordUnitUsage.
+func (st *runState) recordUnitUsageWith(in *instance, u *unit, snap UnitUsageSnapshot, at time.Time, preserveEndedAt bool) {
+	if u != nil {
+		if snap.Effort == "" {
+			snap.Effort = st.unitSpawnEffort(in, u)
+			if hs := effectiveHeadlessOf(u); hs != nil && snap.Effort == "" {
+				snap.Effort = hs.Effort
+			}
+		}
+		if snap.Attempt == 0 {
+			snap.Attempt = st.unitAttempt(u, snap.Unit)
+		}
+		if snap.SessionID == "" {
+			if hs := effectiveHeadlessOf(u); hs != nil && hs.Session != "" {
+				snap.SessionID = hs.Session
+			} else if u.Claim != nil && u.Claim.Agent != "" {
+				snap.SessionID = u.Claim.Agent
+			}
+		}
+	}
+	st.recordUnitUsage(snap, at, preserveEndedAt)
+}
+
 // recordLegacyUnitUsage synthesizes foldedUnitUsage for pre-feature journal
 // records that carry no UnitUsage snapshot.
 func (st *runState) recordLegacyUnitUsage(in *instance, u *unit, fallbackState string, at time.Time) {
@@ -749,11 +1123,20 @@ func (st *runState) recordLegacyUnitUsage(in *instance, u *unit, fallbackState s
 	if tokens > 0 {
 		unpriced = 1
 	}
+	effort := st.unitSpawnEffort(in, u)
+	sessionID := u.Claim.Agent
+	if hs := effectiveHeadlessOf(u); hs != nil {
+		effort = cmp.Or(effort, hs.Effort)
+		sessionID = cmp.Or(hs.Session, sessionID)
+	}
 	st.recordUnitUsage(UnitUsageSnapshot{
-		Unit:     u.Name,
-		Instance: instID,
-		State:    stateName,
-		Labels:   labels,
+		Unit:      u.Name,
+		Instance:  instID,
+		State:     stateName,
+		Effort:    effort,
+		Attempt:   st.unitAttempt(u, u.Name),
+		SessionID: sessionID,
+		Labels:    labels,
 		Usage: harness.Usage{
 			TotalTokens:   int64(tokens),
 			UnpricedTurns: unpriced,
@@ -790,7 +1173,7 @@ func (st *runState) recordRetiredHeadless(u *unit) {
 	if st.isHeadlessFinal(u.Name) {
 		return
 	}
-	hs := headlessOf(u)
+	hs := effectiveHeadlessOf(u)
 	if hs == nil {
 		return
 	}
@@ -818,6 +1201,8 @@ func (st *runState) foldHeadlessSeedUsage(d HeadlessSeedData, at time.Time) {
 		Unit:            "seed:" + d.Session,
 		Instance:        "",
 		State:           "seed",
+		Effort:          d.Effort,
+		SessionID:       d.Session,
 		Labels:          canonicalLabels(d.Labels),
 		Usage:           u,
 		CumulativeUsage: cum,
@@ -1137,6 +1522,7 @@ func dirtyUsageForRecord(st *runState, r JournalRecord) (unitName string, dirty,
 	case JournalMetadataAttached:
 		var d struct {
 			Name      string
+			Agent     string
 			Tokens    int
 			UnitUsage *UnitUsageSnapshot
 		}
@@ -1144,6 +1530,14 @@ func dirtyUsageForRecord(st *runState, r JournalRecord) (unitName string, dirty,
 			return "", true, true
 		}
 		if d.UnitUsage == nil && d.Tokens <= 0 {
+			if d.Agent != "" && d.Name != "" {
+				if st == nil {
+					return "", true, true
+				}
+				if _, has := st.usageUnits[d.Name]; has {
+					return d.Name, true, false
+				}
+			}
 			return "", false, false
 		}
 		if d.UnitUsage != nil && d.UnitUsage.Unit != "" {
@@ -1199,6 +1593,8 @@ func dirtyUsageForRecord(st *runState, r JournalRecord) (unitName string, dirty,
 
 type liveHeadlessSample struct {
 	usage             harness.Usage
+	hasUsage          bool
+	sessionID         string
 	forkCacheStatus   ForkCacheStatus
 	forkParentContext int64
 	forkDisabled      *ForkDisabled
@@ -1230,30 +1626,34 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 		}
 		usage := u.Usage
 		hasUsage := u.HasUsage
+		sessionID := u.SessionID
 		forkStatus := u.ForkCacheStatus
 		forkParentCtx := u.ForkParentContext
 		if sample, hasLive := liveHeadless[name]; hasLive && !u.HeadlessFinal {
-			hasUsage = true
-			live := sample.usage
-			live.Harness = cmp.Or(live.Harness, usage.Harness)
-			live.Model = cmp.Or(live.Model, usage.Model)
-			usage = live
-			if sample.forkCacheStatus != ForkCacheUnchecked {
-				forkStatus = sample.forkCacheStatus
-				forkParentCtx = sample.forkParentContext
-			}
-			if sample.forkDisabled != nil {
-				fd := *sample.forkDisabled
-				fd.Harness = normalizeHarness(cmp.Or(fd.Harness, usage.Harness))
-				dup := false
-				for _, cur := range rep.ForkDisabled {
-					if cur.Harness == fd.Harness && cur.Program == fd.Program && cur.Model == fd.Model {
-						dup = true
-						break
-					}
+			sessionID = cmp.Or(sessionID, sample.sessionID)
+			if sample.hasUsage {
+				hasUsage = true
+				live := sample.usage
+				live.Harness = cmp.Or(live.Harness, usage.Harness)
+				live.Model = cmp.Or(live.Model, usage.Model)
+				usage = live
+				if sample.forkCacheStatus != ForkCacheUnchecked {
+					forkStatus = sample.forkCacheStatus
+					forkParentCtx = sample.forkParentContext
 				}
-				if !dup && fd.Harness != "" {
-					rep.ForkDisabled = append(rep.ForkDisabled, fd)
+				if sample.forkDisabled != nil {
+					fd := *sample.forkDisabled
+					fd.Harness = normalizeHarness(cmp.Or(fd.Harness, usage.Harness))
+					dup := false
+					for _, cur := range rep.ForkDisabled {
+						if cur.Harness == fd.Harness && cur.Program == fd.Program && cur.Model == fd.Model {
+							dup = true
+							break
+						}
+					}
+					if !dup && fd.Harness != "" {
+						rep.ForkDisabled = append(rep.ForkDisabled, fd)
+					}
 				}
 			}
 		}
@@ -1272,11 +1672,16 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 			State:                     u.State,
 			Harness:                   usage.Harness,
 			Model:                     usage.Model,
+			Effort:                    u.Effort,
+			Attempt:                   u.Attempt,
+			SessionID:                 sessionID,
 			Labels:                    labels,
 			InputTokens:               usage.InputTokens,
 			OutputTokens:              usage.OutputTokens,
 			CacheReadTokens:           usage.CacheReadTokens,
 			CacheWriteTokens:          usage.CacheWriteTokens,
+			CacheWrite5mTokens:        usage.CacheWrite5mTokens,
+			CacheWrite1hTokens:        usage.CacheWrite1hTokens,
 			ReasoningTokens:           usage.ReasoningTokens,
 			TotalTokens:               usage.TotalTokens,
 			FirstTurnInputTokens:      usage.FirstTurnInputTokens,
@@ -1300,7 +1705,30 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 		anyUnknownBaseline bool
 		coordAgg           harness.Usage
 		coordEndedAt       time.Time
+		coordSessionID     string
+		coordMultiSession  bool
 	)
+	noteCoordSession := func(s string) {
+		if coordMultiSession {
+			return
+		}
+		if s == "" {
+			coordMultiSession = true
+			coordSessionID = ""
+			return
+		}
+		if coordSessionID == "" {
+			coordSessionID = s
+		} else if coordSessionID != s {
+			coordMultiSession = true
+			coordSessionID = ""
+		}
+	}
+	for _, sp := range st.coordSpans {
+		if sp.Session != "" {
+			noteCoordSession(sp.Session)
+		}
+	}
 	for i, sp := range st.coordSpans {
 		var (
 			after        harness.Usage
@@ -1345,6 +1773,7 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 			coordAgg = coordAgg.Add(delta)
 		}
 		coordCount++
+		noteCoordSession(sp.Session)
 		anyClamped = anyClamped || clamped
 		if sp.UpdatedAt.After(coordEndedAt) {
 			coordEndedAt = sp.UpdatedAt
@@ -1372,11 +1801,14 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 			State:               "coordinator",
 			Harness:             coordAgg.Harness,
 			Model:               coordAgg.Model,
+			SessionID:           coordSessionID,
 			Labels:              []string{"coordinator"},
 			InputTokens:         coordAgg.InputTokens,
 			OutputTokens:        coordAgg.OutputTokens,
 			CacheReadTokens:     coordAgg.CacheReadTokens,
 			CacheWriteTokens:    coordAgg.CacheWriteTokens,
+			CacheWrite5mTokens:  coordAgg.CacheWrite5mTokens,
+			CacheWrite1hTokens:  coordAgg.CacheWrite1hTokens,
 			ReasoningTokens:     coordAgg.ReasoningTokens,
 			TotalTokens:         coordAgg.TotalTokens,
 			CacheDropCount:      coordAgg.CacheDropCount,
@@ -1424,6 +1856,8 @@ func accumulateUsageRow(dst *LabelUsage, row UnitUsageRow) {
 	dst.OutputTokens += row.OutputTokens
 	dst.CacheReadTokens += row.CacheReadTokens
 	dst.CacheWriteTokens += row.CacheWriteTokens
+	dst.CacheWrite5mTokens += row.CacheWrite5mTokens
+	dst.CacheWrite1hTokens += row.CacheWrite1hTokens
 	dst.ReasoningTokens += row.ReasoningTokens
 	dst.TotalTokens += row.TotalTokens
 	dst.CacheDropCount += row.CacheDropCount
@@ -1573,7 +2007,8 @@ func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, 
 				exitedHeadless[name] = true
 			}
 			r := readHeadlessStream(hs.Harness, hs.Out)
-			if u, _, ok := normalizeForkedHeadlessUsage(r, hs.Harness, hs.Model, hs.ForkOf, hs.ForkBaseline); ok {
+			sessID := cmp.Or(hs.Session, r.Session)
+			if u, _, ok := normalizeHeadlessLaunchUsage(r, hs, hs.Harness, hs.Model); ok {
 				var fkStatus ForkCacheStatus
 				var fkParentCtx int64
 				var fkDis *ForkDisabled
@@ -1593,7 +2028,7 @@ func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, 
 				if prev, hasPrev := c.st.usageUnits[name]; hasPrev {
 					u.Harness = cmp.Or(u.Harness, prev.Usage.Harness)
 					u.Model = cmp.Or(u.Model, prev.Usage.Model)
-					if u != prev.Usage || (fkStatus != ForkCacheUnchecked && fkStatus != prev.ForkCacheStatus) {
+					if u != prev.Usage || (fkStatus != ForkCacheUnchecked && fkStatus != prev.ForkCacheStatus) || (sessID != "" && prev.SessionID == "") {
 						resolvedNewHeadless = true
 					}
 				} else {
@@ -1604,9 +2039,21 @@ func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, 
 				}
 				liveHeadless[name] = liveHeadlessSample{
 					usage:             u,
+					hasUsage:          true,
+					sessionID:         sessID,
 					forkCacheStatus:   fkStatus,
 					forkParentContext: fkParentCtx,
 					forkDisabled:      fkDis,
+				}
+			} else if sessID != "" {
+				if prev, hasPrev := c.st.usageUnits[name]; !hasPrev || prev.SessionID == "" {
+					resolvedNewHeadless = true
+				}
+				if liveHeadless == nil {
+					liveHeadless = map[string]liveHeadlessSample{}
+				}
+				liveHeadless[name] = liveHeadlessSample{
+					sessionID: sessID,
 				}
 			}
 			return true

@@ -97,6 +97,11 @@ type EngineOptions struct {
 	Defs      []*Def            // name to Def lookup for a fresh process
 	Workspace string            // journaled in run_started
 	ModelMap  map[string]string // journaled in run_started; the CLI's PreflightContext map
+	// ModelClass, when non-empty, pins the resolved wf.ModelClass() value
+	// ("compact", "standard", "frontier", or "unknown") for every unit issued
+	// or offered by this engine. Intended for deterministic tests and
+	// simulations; ignored during journal replay (which uses recorded values).
+	ModelClass string
 	// Headless configures the run's cross-harness children (journaled in
 	// run_started).
 	Headless *HeadlessConfig
@@ -1046,6 +1051,9 @@ func (c *cycle) nextSeq() int64 { return c.lastSeq + 1 }
 
 // Run implements Executor.
 func (e *Engine) Run(d *Def, params map[string]string, options any) (RunID, error) {
+	if e.opts.ModelClass != "" && !slices.Contains(modelClassValues, e.opts.ModelClass) {
+		return "", fmt.Errorf("invalid model class %q (want compact, standard, frontier, or unknown)", e.opts.ModelClass)
+	}
 	if xs := childNameClashes(d); len(xs) > 0 {
 		return "", fmt.Errorf("definition %s (%s): %s; start, re-attach or replay refused (a replay would only repeat the shadowing); existing runs resume through next/resume", d.name, RuleChildNameDuplicate, xs[0])
 	}
@@ -1584,6 +1592,9 @@ func (e *Engine) Next(run RunID, child string) ([]Instruction, error) {
 			if child != "" && in.ID != child {
 				continue
 			}
+			if in.Unit != nil && in.Unit.PendingResume != nil {
+				continue
+			}
 			_, offered, err := c.handOut(in, true)
 			if err != nil {
 				return err
@@ -1612,7 +1623,7 @@ func (e *Engine) Next(run RunID, child string) ([]Instruction, error) {
 				Run: run, State: c.st.qualified(in), Kind: InstructionAgent, Attempt: in.Attempt,
 				Name: in.Unit.Name, Class: c.st.qualified(in),
 				Token: is.Token, Prompt: is.Prompt, Inputs: is.Inputs, Submit: is.Submit, Child: id,
-				Dispatch: is.Dispatch, GitAuthority: is.GitAuthority, Workspace: is.Workspace, Context: ContextFresh,
+				Dispatch: is.Dispatch, GitAuthority: is.GitAuthority, Tools: c.instructionTools(in), Workspace: is.Workspace, Context: ContextFresh,
 				PreviousRefusal: previousRefusal(in),
 			})
 		}
@@ -2229,6 +2240,9 @@ func (c *cycle) failToken(token, reason string, class FailureClass) (SubmitResul
 	}
 	if r := c.tokenProblem(in, token, 0); r != "" {
 		return res, c.reject(in, token, r, &res)
+	}
+	if err := c.attachCallerAgent(in, in.Unit, c.e.opts.caller); err != nil {
+		return res, err
 	}
 	if class == FailApproval {
 		return c.holdApproval(in, reason)
@@ -3188,7 +3202,7 @@ func (c *cycle) failAs(in *instance, n *node, class OutcomeClass, reasons []stri
 		rd.Recovery = true
 	}
 	from := c.st.qualified(in)
-	rd.UnitUsage = c.captureUnitUsage(in, in.Unit, 0, true)
+	rd.UnitUsage = c.captureUnitUsage(in, in.Unit, 0, captureEnded)
 	if err := c.emit(in, JournalRefused, class, rd); err != nil {
 		return err
 	}
@@ -3200,7 +3214,7 @@ func (c *cycle) halt(in *instance, reasons ...string) error {
 	return c.emit(in, JournalRefused, Blocked, RefusedData{
 		Reasons:   reasons,
 		Halt:      true,
-		UnitUsage: c.captureUnitUsage(in, in.Unit, 0, true),
+		UnitUsage: c.captureUnitUsage(in, in.Unit, 0, captureEnded),
 	})
 }
 
@@ -3385,7 +3399,7 @@ func (c *cycle) route(in *instance, n *node, fn func(Ctx) edgeUse, out any, ctx 
 	if err != nil {
 		return u, false, err
 	}
-	rd.UnitUsage = c.captureUnitUsage(in, in.Unit, 0, true)
+	rd.UnitUsage = c.captureUnitUsage(in, in.Unit, 0, captureEnded)
 	return u, false, c.emit(in, JournalRouteOffCandidates, Blocked, RouteOffCandidatesData{
 		Returned: describeUse(u), Candidates: names, RefusedData: rd,
 	})

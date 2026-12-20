@@ -159,7 +159,7 @@ func (c *cycle) leaseExpired(in *instance, d deadline) error {
 func (c *cycle) stallRecheck(in *instance) (time.Time, bool) {
 	u := in.Unit
 	every := c.recheckEvery(in)
-	if u == nil || in.Settled || u.State != UnitStalled || every <= 0 {
+	if u == nil || in.Settled || u.State != UnitStalled || u.PendingResume != nil || every <= 0 {
 		return time.Time{}, false
 	}
 	if u.AskedAt.IsZero() {

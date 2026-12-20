@@ -34,7 +34,10 @@ func (c *cycle) statusUnits(rs *RunStatus, now time.Time) {
 	}
 	for _, in := range pendingOrder {
 		class := c.st.qualified(in)
-		u := UnitStatus{Name: c.st.unitName(in), State: UnitPending.String(), Class: class, Attempt: in.Attempt}
+		u := UnitStatus{Name: c.offerName(in), State: UnitPending.String(), Class: class, Attempt: in.Attempt}
+		if in.Unit != nil && in.Unit.ChildHarness != "" {
+			u.Harness = in.Unit.ChildHarness
+		}
 		if in.Unit != nil && in.Unit.Predecessor != "" {
 			u.Note = c.lostNote(in.Unit.Predecessor)
 		}

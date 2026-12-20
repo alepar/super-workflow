@@ -195,6 +195,7 @@ type forkUpstream struct {
 	Workspace       string
 	Program         string
 	Home            string
+	ToolSig         string
 	CumulativeUsage *harness.Usage
 }
 
@@ -339,19 +340,19 @@ func (c *cycle) resolveForkUnitWith(unitName string, allowStop bool) (forkUpstre
 	case hasFU && fu.HeadlessFinal && fu.CumulativeUsage != nil:
 		u := *fu.CumulativeUsage
 		baseline = &u
-	case hasFU && fu.HeadlessFinal && fu.HasUsage && hs.ForkOf == "":
+	case hasFU && fu.HeadlessFinal && fu.HasUsage && hs.ForkOf == "" && hs.ResumeOf == "":
 		u := fu.Usage
 		baseline = &u
 	case !c.e.recordedReplay && c.st.hasReadableHeadlessStream(hs):
 		r := readStream()
-		if _, raw, ok := normalizeForkedHeadlessUsage(r, hs.Harness, hs.Model, hs.ForkOf, hs.ForkBaseline); ok {
+		if _, raw, ok := normalizeHeadlessLaunchUsage(r, hs, hs.Harness, hs.Model); ok {
 			rawCopy := raw
 			baseline = &rawCopy
 		}
 	case hasFU && fu.CumulativeUsage != nil:
 		u := *fu.CumulativeUsage
 		baseline = &u
-	case hasFU && fu.HasUsage && hs.ForkOf == "":
+	case hasFU && fu.HasUsage && hs.ForkOf == "" && hs.ResumeOf == "":
 		u := fu.Usage
 		baseline = &u
 	}
@@ -364,6 +365,7 @@ func (c *cycle) resolveForkUnitWith(unitName string, allowStop bool) (forkUpstre
 		Workspace:       hs.Workspace,
 		Program:         hs.Program,
 		Home:            hs.Home,
+		ToolSig:         hs.ToolSig,
 		CumulativeUsage: baseline,
 	}, true
 }

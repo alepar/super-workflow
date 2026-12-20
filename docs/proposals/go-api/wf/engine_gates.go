@@ -196,7 +196,7 @@ func (c *cycle) backoff(in *instance, n *node, class OutcomeClass, reasons []str
 		Due:         c.now().Add(delays[i]),
 		Reasons:     reasons,
 		ChildFailed: child,
-		UnitUsage:   c.captureUnitUsage(in, in.Unit, 0, true),
+		UnitUsage:   c.captureUnitUsage(in, in.Unit, 0, captureEnded),
 	})
 }
 

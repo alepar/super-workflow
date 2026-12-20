@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/testgit"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
@@ -366,6 +367,13 @@ func TestDetachedMaxDurationSettlesRed(t *testing.T) {
 }
 
 func TestMainWithPutsResultsUnderRunDir(t *testing.T) {
+	for _, n := range harness.Names() {
+		if det, ok := harness.For(n).(harness.Detector); ok {
+			for _, k := range det.Markers() {
+				t.Setenv(k, "")
+			}
+		}
+	}
 	stateDir := t.TempDir()
 	d := detachedDef(time.Minute, "sh", "-c", "echo main")
 	cfg := wf.MainConfig{

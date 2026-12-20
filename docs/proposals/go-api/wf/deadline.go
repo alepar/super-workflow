@@ -153,50 +153,62 @@ func (c *cycle) instanceDeadlines(in *instance, now time.Time) []deadline {
 		unitDue := func(k deadlineKind, due time.Time) {
 			out = append(out, deadline{Kind: k, Instance: in.ID, Unit: u.Name, Due: due})
 		}
-		// A stalled unit has no lease deadline: its lease expiry was a stall
-		// report, the coordinator's question (leaseExpired), and listing it
-		// again would be due on every drive. A heartbeat active (or a write
-		// to a watched transcript) answers it and renews the lease.
-		if u.State.claimed() && u.State != UnitStalled {
-			switch {
-			case !u.LeaseExpires.IsZero():
-				unitDue(deadlineLease, u.LeaseExpires)
-			case c.implicitLease(u):
-				unitDue(deadlineLease, u.liveAt().Add(c.leaseLength(in)))
+		if u.PendingResume != nil {
+			if u.ResumeClaim != "" {
+				if due, ok := c.idleReoffer(u); ok && u.HandSession == "" {
+					unitDue(deadlineHandOut, due)
+				} else if due, ok := c.staleHandOutDue(u); ok {
+					unitDue(deadlineHandOut, due)
+				} else if u.HandSession != "" {
+					unitDue(deadlineHandOut, u.HandedAt.Add(c.e.opts.UnstartedGrace))
+				}
 			}
-		}
-		if u.State == UnitRunning && !u.FetchedAt.IsZero() && c.watched(u) {
-			unitDue(deadlineStall, u.lastSign().Add(c.stallThreshold(in)))
-		}
-		if due, ok := c.stallRecheck(in); ok {
-			unitDue(deadlineStallRecheck, due)
-		}
-		if c.endWatched(in) {
-			c.e.mu.Lock()
-			p, ok := c.e.endPending[u.Claim.Transcript]
-			c.e.mu.Unlock()
-			if ok {
-				unitDue(deadlineEndSettle, p.due)
+		} else {
+			// A stalled unit has no lease deadline: its lease expiry was a stall
+			// report, the coordinator's question (leaseExpired), and listing it
+			// again would be due on every drive. A heartbeat active (or a write
+			// to a watched transcript) answers it and renews the lease.
+			if u.State.claimed() && u.State != UnitStalled {
+				switch {
+				case !u.LeaseExpires.IsZero():
+					unitDue(deadlineLease, u.LeaseExpires)
+				case c.implicitLease(u):
+					unitDue(deadlineLease, u.liveAt().Add(c.leaseLength(in)))
+				}
 			}
-		}
-		switch u.State {
-		case UnitHanded:
-			if due, ok := c.idleReoffer(u); ok && u.HandSession == "" {
-				unitDue(deadlineHandOut, due)
-			} else if due, ok := c.staleHandOutDue(u); ok {
-				unitDue(deadlineHandOut, due)
-			} else if u.HandSession != "" {
-				// Its coordinator's next offers it again then (unstartedCause):
-				// a blocking next wakes for it.
-				unitDue(deadlineHandOut, u.HandedAt.Add(c.e.opts.UnstartedGrace))
+			if u.State == UnitRunning && !u.FetchedAt.IsZero() && c.watched(u) {
+				unitDue(deadlineStall, u.lastSign().Add(c.stallThreshold(in)))
 			}
-		case UnitStarted, UnitRunning, UnitStalled:
-			// A prompt fetch is the spawn signal: a fetched unit lives by its
-			// lease (the Map's, else the implicit one), or by its watched
-			// transcript. Only a unit claimed by started and never fetched
-			// keeps the spawn window.
-			if !u.waveClaim() && u.FetchedAt.IsZero() {
-				unitDue(deadlineSpawn, u.StartedAt.Add(c.e.opts.SpawnWindow))
+			if due, ok := c.stallRecheck(in); ok {
+				unitDue(deadlineStallRecheck, due)
+			}
+			if c.endWatched(in) {
+				c.e.mu.Lock()
+				p, ok := c.e.endPending[u.Claim.Transcript]
+				c.e.mu.Unlock()
+				if ok {
+					unitDue(deadlineEndSettle, p.due)
+				}
+			}
+			switch u.State {
+			case UnitHanded:
+				if due, ok := c.idleReoffer(u); ok && u.HandSession == "" {
+					unitDue(deadlineHandOut, due)
+				} else if due, ok := c.staleHandOutDue(u); ok {
+					unitDue(deadlineHandOut, due)
+				} else if u.HandSession != "" {
+					// Its coordinator's next offers it again then (unstartedCause):
+					// a blocking next wakes for it.
+					unitDue(deadlineHandOut, u.HandedAt.Add(c.e.opts.UnstartedGrace))
+				}
+			case UnitStarted, UnitRunning, UnitStalled:
+				// A prompt fetch is the spawn signal: a fetched unit lives by its
+				// lease (the Map's, else the implicit one), or by its watched
+				// transcript. Only a unit claimed by started and never fetched
+				// keeps the spawn window.
+				if !u.waveClaim() && u.FetchedAt.IsZero() {
+					unitDue(deadlineSpawn, u.StartedAt.Add(c.e.opts.SpawnWindow))
+				}
 			}
 		}
 	} else if in.Phase == phaseIssued && in.Lease != nil {

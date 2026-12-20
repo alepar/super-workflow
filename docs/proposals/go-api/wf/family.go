@@ -80,6 +80,16 @@ type HeadlessConfig struct {
 	// that seats or addresses processes by a name in their environment.
 	// The engine gives the name no meaning.
 	HandleEnv string `json:",omitempty"`
+	// RoleTools maps a role/state selector to per-role MCP and tool-permission
+	// overrides merged on top of run-wide HeadlessConfig defaults, static
+	// Agent.Dispatch options, and SpawnGraph NodeSpec.Tools. Keys match state
+	// labels (Agent.Labels / Def.Labels / Map.Labels / SpawnGraph.Labels) or
+	// qualified state names ("child/State" or "State"). Qualified state names
+	// take precedence over label matches.
+	RoleTools map[string]ToolPolicy `json:",omitempty"`
+	// SkipMCPCheck disables the automatic init-event MCP server connection
+	// health check for headless children of this run.
+	SkipMCPCheck bool `json:",omitempty"`
 }
 
 // problem is what makes cfg unusable, nil when nothing does. A nil cfg has
@@ -97,6 +107,29 @@ func (cfg *HeadlessConfig) problem() error {
 	if cfg.Sandbox != "" {
 		if _, err := harness.ParseHeadlessSandbox(string(cfg.Sandbox)); err != nil {
 			return fmt.Errorf("%w: %v", ErrRejected, err)
+		}
+	}
+	if cfg.MCPConfig != "" {
+		if why := validateMCPConfigPath(cfg.MCPConfig, false); why != "" {
+			return fmt.Errorf("%w: %s", ErrRejected, why)
+		}
+	}
+	for _, r := range cfg.ExtraAllowedTools {
+		if why := validateToolRule(r); why != "" {
+			return fmt.Errorf("%w: --headless-allow-tool: %s", ErrRejected, why)
+		}
+	}
+	for _, r := range cfg.DisallowedTools {
+		if why := validateToolRule(r); why != "" {
+			return fmt.Errorf("%w: --headless-disallow-tool: %s", ErrRejected, why)
+		}
+	}
+	for _, role := range slices.Sorted(maps.Keys(cfg.RoleTools)) {
+		if !validRoleSelector(role) {
+			return fmt.Errorf("%w: invalid headless role selector %q", ErrRejected, role)
+		}
+		if why := validateToolPolicy(cfg.RoleTools[role], false); why != "" {
+			return fmt.Errorf("%w: headless role %q: %s", ErrRejected, role, why)
 		}
 	}
 	for _, h := range slices.Sorted(maps.Keys(cfg.Homes)) {
@@ -175,6 +208,23 @@ func (cfg *HeadlessConfig) applySpawn(h string, base harness.HeadlessSpawn) harn
 	base.DisallowedTools = cfg.DisallowedTools
 	base.Sandbox = cfg.Sandbox
 	base.Profile = cfg.Profile
+	return base
+}
+
+// applySpawnWithPolicy fills base with the run's launch controls for harness h
+// using the resolved per-unit ToolPolicy eff.
+func (cfg *HeadlessConfig) applySpawnWithPolicy(h string, eff ToolPolicy, base harness.HeadlessSpawn) harness.HeadlessSpawn {
+	if cfg != nil {
+		base.Bin = cfg.Bins[h]
+		base.Sandbox = cfg.Sandbox
+		base.Profile = cfg.Profile
+	}
+	base.NoMCP = eff.NoMCP
+	base.MCPConfig = eff.MCPConfig
+	if !base.Seed {
+		base.ExtraAllowedTools = eff.AllowedTools
+	}
+	base.DisallowedTools = eff.DisallowedTools
 	return base
 }
 
@@ -470,7 +520,7 @@ func (c *cycle) childModels(sm SegmentModels, coord, target string) SegmentModel
 			return cm
 		}
 	}
-	return SegmentModels{Harness: target}
+	return SegmentModels{Harness: target, ModelMap: nilIfEmpty(keysForTarget(sm.ModelMap, target, c.headless()))}
 }
 
 // headless is the run's journaled HeadlessConfig; nil when it set none.

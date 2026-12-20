@@ -78,6 +78,101 @@ func (r HeadlessReading) HasResponse() bool {
 	return r.ResponseStarted || r.LastTool != "" || r.LastMessage != "" || r.End != HeadlessEndNone
 }
 
+// HeadlessMCPServer is one MCP server's initialization status as reported by a
+// headless CLI's byte-0 init event (for example Claude's system/init
+// mcp_servers array).
+type HeadlessMCPServer struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+}
+
+// HeadlessInit is the initialization health reading parsed from the head of a
+// headless child's stdout stream.
+type HeadlessInit struct {
+	// Observed is true once the CLI's init event has been parsed from stdout.
+	Observed bool
+	// MCPServers are the MCP servers reported in the init event, in stream order.
+	MCPServers []HeadlessMCPServer
+}
+
+// FailedMCP returns the servers whose status is neither "connected" nor
+// "disabled". Returns nil when all servers connected, were disabled, or none
+// were reported.
+func (hi HeadlessInit) FailedMCP() []HeadlessMCPServer {
+	var failed []HeadlessMCPServer
+	for _, s := range hi.MCPServers {
+		if s.Name == "" {
+			continue
+		}
+		if s.Status != claudeMCPConnected && s.Status != claudeMCPDisabled {
+			failed = append(failed, s)
+		}
+	}
+	return failed
+}
+
+const (
+	claudeMCPConnected  = "connected"
+	claudeMCPDisabled   = "disabled"
+	claudeInitScanBytes = 512 << 10
+	claudeInitScanLines = 200
+)
+
+// claudeHeadlessReadInit performs a bounded O(1) head scan of Claude's
+// stream-json stdout for the byte-0 system/init event and its mcp_servers
+// status list, stopping immediately once system/init or the first turn/result
+// event is observed.
+func claudeHeadlessReadInit(stdout string) HeadlessInit {
+	if stdout == "" {
+		return HeadlessInit{}
+	}
+	file, err := os.Open(stdout)
+	if err != nil {
+		return HeadlessInit{}
+	}
+	defer file.Close()
+	r := bufio.NewReader(io.LimitReader(file, claudeInitScanBytes))
+	for lines := 0; lines < claudeInitScanLines; {
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			// Wait for a complete newline-terminated JSONL event line.
+			return HeadlessInit{}
+		}
+		lines++
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			continue
+		}
+		var e struct {
+			Type       string              `json:"type"`
+			Subtype    string              `json:"subtype"`
+			MCPServers []HeadlessMCPServer `json:"mcp_servers"`
+		}
+		if json.Unmarshal(trimmed, &e) != nil {
+			continue
+		}
+		switch e.Type {
+		case "system":
+			if e.Subtype != "init" {
+				continue
+			}
+			var servers []HeadlessMCPServer
+			for _, s := range e.MCPServers {
+				name := strings.TrimSpace(s.Name)
+				status := strings.TrimSpace(s.Status)
+				if name == "" {
+					continue
+				}
+				servers = append(servers, HeadlessMCPServer{Name: name, Status: status})
+			}
+			return HeadlessInit{Observed: true, MCPServers: servers}
+		case "assistant", "stream_event", "result", "error":
+			return HeadlessInit{}
+		}
+	}
+	return HeadlessInit{}
+}
+
 const cacheDropThreshold int64 = 5000
 
 type turnCacheSample struct {
@@ -275,6 +370,8 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 	type resultEntry struct {
 		usage        claudeAssistantUsage
 		numTurns     int
+		turnStart    int
+		turnEnd      int
 		totalCostUSD *float64
 		hasSinceLast bool
 		sinceLastUSD float64
@@ -287,6 +384,7 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 	var streamModel string
 	var turns []claudeTurnSlot
 	turnIdxByID := map[string]int{}
+	turnSpanStart := 0
 	var results []resultEntry
 
 	parse := func(line []byte) {
@@ -322,7 +420,7 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 			if msg.Usage != nil {
 				entry := claudeTurnSlot{usage: *msg.Usage, costUSD: e.CostUSD}
 				if msg.ID != "" {
-					if idx, seen := turnIdxByID[msg.ID]; seen {
+					if idx, seen := turnIdxByID[msg.ID]; seen && idx >= turnSpanStart {
 						turns[idx] = entry
 					} else {
 						turnIdxByID[msg.ID] = len(turns)
@@ -344,17 +442,24 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 			}
 			applyClaudeHeadlessTail(&r, &limited, &resets, &e.claudeHeadlessTailFields)
 		case "result":
+			hasResTokens := e.Usage != nil && (e.Usage.Input != 0 || e.Usage.CacheWrite != 0 || e.Usage.CacheRead != 0 || e.Usage.Output != 0)
+			if r.Session == "" && e.SessionID != "" && (!e.IsError || e.NumTurns > 0 || len(turns) > 0 || hasResTokens) {
+				r.Session = e.SessionID
+			}
 			applyClaudeHeadlessTail(&r, &limited, &resets, &e.claudeHeadlessTailFields)
 			if e.Usage != nil {
 				hasSL, slUSD, slOK := decodeClaudeSinceLastCost(e.SinceLastRaw)
 				results = append(results, resultEntry{
 					usage:        *e.Usage,
 					numTurns:     e.NumTurns,
+					turnStart:    turnSpanStart,
+					turnEnd:      len(turns),
 					totalCostUSD: e.TotalCostUSD,
 					hasSinceLast: hasSL,
 					sinceLastUSD: slUSD,
 					sinceLastOK:  slOK,
 				})
+				turnSpanStart = len(turns)
 			}
 		default:
 			applyClaudeHeadlessTail(&r, &limited, &resets, &e.claudeHeadlessTailFields)
@@ -391,8 +496,25 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 		var u Usage
 		anySinceLast := false
 		for _, res := range results {
+			w5m, w1h := res.usage.cacheWriteSplit()
+			if w5m == 0 && w1h == 0 && res.usage.CacheCreation == nil && res.usage.CacheWrite > 0 && res.turnEnd > res.turnStart {
+				var spanCW, span5m, span1h int64
+				for _, m := range turns[res.turnStart:res.turnEnd] {
+					if m.usage.CacheWrite > 0 {
+						spanCW += m.usage.CacheWrite
+					}
+					m5, m1 := m.usage.cacheWriteSplit()
+					span5m += m5
+					span1h += m1
+				}
+				if spanCW == res.usage.CacheWrite && span5m <= res.usage.CacheWrite-span1h {
+					w5m, w1h = span5m, span1h
+				}
+			}
 			u.InputTokens += res.usage.Input
 			u.CacheWriteTokens += res.usage.CacheWrite
+			u.CacheWrite5mTokens += w5m
+			u.CacheWrite1hTokens += w1h
 			u.CacheReadTokens += res.usage.CacheRead
 			u.OutputTokens += res.usage.Output
 			if res.hasSinceLast {
@@ -402,7 +524,8 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 		u.TotalTokens = u.InputTokens + u.CacheWriteTokens + u.OutputTokens
 		if anySinceLast {
 			for _, res := range results {
-				hasTokens := res.usage.Input != 0 || res.usage.CacheWrite != 0 || res.usage.CacheRead != 0 || res.usage.Output != 0
+				w5m, w1h := res.usage.cacheWriteSplit()
+				hasTokens := res.usage.Input != 0 || res.usage.CacheWrite != 0 || w5m != 0 || w1h != 0 || res.usage.CacheRead != 0 || res.usage.Output != 0
 				if !res.hasSinceLast {
 					u.UnpricedTurns++
 					continue
@@ -418,7 +541,8 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 			}
 		} else {
 			for _, res := range results {
-				hasTokens := res.usage.Input != 0 || res.usage.CacheWrite != 0 || res.usage.CacheRead != 0 || res.usage.Output != 0
+				w5m, w1h := res.usage.cacheWriteSplit()
+				hasTokens := res.usage.Input != 0 || res.usage.CacheWrite != 0 || w5m != 0 || w1h != 0 || res.usage.CacheRead != 0 || res.usage.Output != 0
 				if _, ok := entryCost(res.totalCostUSD, hasTokens); !ok {
 					u.UnpricedTurns++
 				}
@@ -442,11 +566,14 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 	case len(turns) > 0:
 		var u Usage
 		for _, m := range turns {
+			w5m, w1h := m.usage.cacheWriteSplit()
 			u.InputTokens += m.usage.Input
 			u.CacheWriteTokens += m.usage.CacheWrite
+			u.CacheWrite5mTokens += w5m
+			u.CacheWrite1hTokens += w1h
 			u.CacheReadTokens += m.usage.CacheRead
 			u.OutputTokens += m.usage.Output
-			hasTokens := m.usage.Input != 0 || m.usage.CacheWrite != 0 || m.usage.CacheRead != 0 || m.usage.Output != 0
+			hasTokens := m.usage.Input != 0 || m.usage.CacheWrite != 0 || w5m != 0 || w1h != 0 || m.usage.CacheRead != 0 || m.usage.Output != 0
 			if usd, ok := entryCost(m.costUSD, hasTokens); ok {
 				u.CostUSD += usd
 			} else {

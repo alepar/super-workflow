@@ -368,6 +368,7 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 				LastTool:        `run_command {"CommandLine":"go test ./..."}`,
 				LastMessage:     "Final authoritative response. Done.",
 				Tokens:          200,
+				Session:         "c1",
 				ResponseStarted: true,
 				Usage: harness.Usage{
 					InputTokens:              150,
@@ -411,6 +412,7 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 			want: harness.HeadlessReading{
 				End:             harness.HeadlessEndError,
 				Detail:          "denied: run_command (+2 more)",
+				Session:         "c1",
 				ResponseStarted: true,
 			},
 		},
@@ -421,6 +423,7 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 				Detail:          "rate limit exceeded try later",
 				LastMessage:     "Tests passed. All green.",
 				Tokens:          70,
+				Session:         "c1",
 				ResponseStarted: true,
 				Usage: harness.Usage{
 					InputTokens:              50,
@@ -442,6 +445,7 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 			want: harness.HeadlessReading{
 				End:             harness.HeadlessEndError,
 				Detail:          "print_timeout",
+				Session:         "c1",
 				ResponseStarted: true,
 			},
 		},
@@ -450,6 +454,7 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 			want: harness.HeadlessReading{
 				End:             harness.HeadlessEndError,
 				Detail:          "ABORTED",
+				Session:         "c1",
 				ResponseStarted: true,
 			},
 		},
@@ -468,6 +473,7 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 				LastTool:        "run_command",
 				LastMessage:     "Tests passed. All green.",
 				Tokens:          200,
+				Session:         "c1",
 				ResponseStarted: true,
 				Usage: harness.Usage{
 					InputTokens:              150,
@@ -619,6 +625,21 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 		gotMulti := read(pMultiResOnly)
 		if gotMulti.Usage.FirstTurnInputTokens != 0 || gotMulti.Usage.FirstTurnCacheReadTokens != 0 || gotMulti.Usage.LastTurnContextTokens != 0 {
 			t.Fatalf("agy multi-turn result-only must leave per-turn fields zero: %+v", gotMulti.Usage)
+		}
+
+		// Real agy 1.6.1 `--resume` emits top-level conversation_id on init,
+		// per-invocation step_update events for the resumed steps only, and a
+		// conversation-cumulative result.usage across prior + resumed turns.
+		pResumed := stream(t,
+			`{"event":"init","conversation_id":"conv-real-1","init":{"model":"gemini-4-hydrogen-low","permission_mode":"request-review"}}`,
+			`{"event":"step_update","step_update":{"conversation_id":"conv-real-1","step_index":7,"state":"DONE","step_type":"agent_response","text_delta":"DONE\n","usage":{"input_tokens":3409,"output_tokens":34,"thinking_tokens":29,"cache_read_tokens":18295,"total_tokens":3443}}}`,
+			`{"event":"result","result":{"conversation_id":"conv-real-1","status":"SUCCESS","response":"DONE\n","num_turns":2,"usage":{"input_tokens":23884,"output_tokens":62,"thinking_tokens":55,"cache_read_tokens":18295,"total_tokens":23946}}}`,
+		)
+		gotResumed := read(pResumed)
+		if gotResumed.Session != "conv-real-1" || gotResumed.Usage.InputTokens != 3409 || gotResumed.Usage.OutputTokens != 34 ||
+			gotResumed.Usage.ReasoningTokens != 29 || gotResumed.Usage.CacheReadTokens != 18295 || gotResumed.Usage.TotalTokens != 3443 ||
+			gotResumed.Usage.UnpricedTurns != 1 {
+			t.Fatalf("resumed agy ReadStream = %+v", gotResumed)
 		}
 	})
 }

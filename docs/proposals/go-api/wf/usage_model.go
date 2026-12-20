@@ -12,6 +12,9 @@ type UnitUsageSnapshot struct {
 	Unit              string          `json:"unit"`
 	Instance          string          `json:"instance,omitempty"`
 	State             string          `json:"state"`
+	Effort            string          `json:"effort,omitempty"`
+	Attempt           int             `json:"attempt,omitempty"`
+	SessionID         string          `json:"sessionId,omitempty"`
 	Labels            []string        `json:"labels,omitempty"`
 	Usage             harness.Usage   `json:"usage,omitzero"`
 	CumulativeUsage   *harness.Usage  `json:"cumulativeUsage,omitempty"`
@@ -43,11 +46,16 @@ type UnitUsageRow struct {
 	State                     string          `json:"state"`
 	Harness                   string          `json:"harness,omitempty"`
 	Model                     string          `json:"model,omitempty"`
+	Effort                    string          `json:"effort,omitempty"`
+	Attempt                   int             `json:"attempt,omitempty"`
+	SessionID                 string          `json:"sessionId,omitempty"`
 	Labels                    []string        `json:"labels"`
 	InputTokens               int64           `json:"inputTokens"`
 	OutputTokens              int64           `json:"outputTokens"`
 	CacheReadTokens           int64           `json:"cacheReadTokens"`
 	CacheWriteTokens          int64           `json:"cacheWriteTokens"`
+	CacheWrite5mTokens        int64           `json:"cacheWrite5mTokens,omitempty"`
+	CacheWrite1hTokens        int64           `json:"cacheWrite1hTokens,omitempty"`
 	ReasoningTokens           int64           `json:"reasoningTokens,omitempty"`
 	TotalTokens               int64           `json:"totalTokens"`
 	FirstTurnInputTokens      int64           `json:"firstTurnInputTokens,omitempty"`
@@ -78,6 +86,8 @@ type LabelUsage struct {
 	OutputTokens        int64   `json:"outputTokens"`
 	CacheReadTokens     int64   `json:"cacheReadTokens"`
 	CacheWriteTokens    int64   `json:"cacheWriteTokens"`
+	CacheWrite5mTokens  int64   `json:"cacheWrite5mTokens,omitempty"`
+	CacheWrite1hTokens  int64   `json:"cacheWrite1hTokens,omitempty"`
 	ReasoningTokens     int64   `json:"reasoningTokens,omitempty"`
 	TotalTokens         int64   `json:"totalTokens"`
 	CacheDropCount      int     `json:"cacheDropCount,omitempty"`

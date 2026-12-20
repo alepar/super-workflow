@@ -90,6 +90,9 @@ func (s *Set) Check(entry Entry, schema Schema) (*Program, []Diagnostic) {
 	var unused []string
 	for i, name := range inputs {
 		if !c.used[i] {
+			if schema.Inputs[name].OmitFromInputs {
+				continue
+			}
 			unused = append(unused, name)
 			if slots.must&slotBit(InputsSlot) == 0 {
 				c.issue(UnusedInput, pos, "input %q is not used and @inputs does not appear on every path", name)

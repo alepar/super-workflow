@@ -241,7 +241,11 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 		switch {
 		case ok:
 			if !d.JSON {
-				fmt.Fprintf(out, "started %s on %s: pid %d\n", res.Unit, res.Harness, res.Pid)
+				if res.ResumeOf != "" {
+					fmt.Fprintf(out, "resumed %s on %s: pid %d session %s\n", res.Unit, res.Harness, res.Pid, res.ResumeOf)
+				} else {
+					fmt.Fprintf(out, "started %s on %s: pid %d\n", res.Unit, res.Harness, res.Pid)
+				}
 			}
 			d.warmUp(proc, res, hasWarmSibling(remaining, keys, res))
 		case locked:
@@ -404,16 +408,18 @@ type warmKey struct {
 	Model    string
 	Effort   string
 	Writable bool
+	ToolSig  string
 	Kind     warmKind
 	ID       string // "sha256:..." digest or ForkOf parent session ID
 }
 
 type warmEntry struct {
-	harness string
-	stream  string
-	proc    HeadlessStartedData
-	at      time.Time
-	ready   bool
+	harness  string
+	stream   string
+	mcpCheck bool
+	proc     HeadlessStartedData
+	at       time.Time
+	ready    bool
 }
 
 func warmKeyOf(res SpawnResult) (warmKey, bool) {
@@ -433,6 +439,7 @@ func warmKeyOf(res SpawnResult) (warmKey, bool) {
 		Model:    res.Model,
 		Effort:   res.Effort,
 		Writable: res.Writable,
+		ToolSig:  res.ToolSig,
 		Kind:     kind,
 		ID:       id,
 	}, true
@@ -494,6 +501,11 @@ func (d *RunDriver) pollWarmEntry(p HeadlessProcess, entry warmEntry) (responded
 		if d.Ctx != nil && d.Ctx.Err() != nil {
 			return false, false, false
 		}
+		if entry.mcpCheck && entry.stream != "" {
+			if len(harness.HeadlessProfileFor(entry.harness).ReadInitStream(entry.stream).FailedMCP()) > 0 {
+				return false, true, true
+			}
+		}
 		if entry.stream != "" && harness.HeadlessProfileFor(entry.harness).ReadTailStream(entry.stream).HasResponse() {
 			return true, false, true
 		}
@@ -545,8 +557,9 @@ func (d *RunDriver) warmUp(p HeadlessProcess, res SpawnResult, hasSibling bool) 
 		return
 	}
 	cur := warmEntry{
-		harness: res.Harness,
-		stream:  res.Stream,
+		harness:  res.Harness,
+		stream:   res.Stream,
+		mcpCheck: res.MCPCheck,
 		proc: HeadlessStartedData{
 			Harness:    res.Harness,
 			Pid:        res.Pid,
@@ -554,6 +567,7 @@ func (d *RunDriver) warmUp(p HeadlessProcess, res SpawnResult, hasSibling bool) 
 			Status:     res.Status,
 			Out:        res.Stream,
 			SingleShot: res.SingleShot,
+			MCPCheck:   res.MCPCheck,
 		},
 		at: time.Now(),
 	}
@@ -727,8 +741,10 @@ func (c *cli) tailRun(row Subcommand, stateDir string, run RunID, f *flags) int 
 				return c.failf(exitRejected, "%s: unit %s has no headless child that was started: there is no stream to read", row.Name, u.Name)
 			}
 			t := UnitTail{Unit: u.Name, State: u.State, Harness: u.Harness, Pid: u.Pid, Stream: u.Stream}
-			r := harness.HeadlessProfileFor(u.Harness).ReadTailStream(u.Stream)
+			prof := harness.HeadlessProfileFor(u.Harness)
+			r := prof.ReadTailStream(u.Stream)
 			t.Ended, t.EndDetail, t.LimitResets, t.LastTool, t.LastMessage = string(r.End), r.Detail, r.ResetsAt, r.LastTool, r.LastMessage
+			t.MCPFailed = prof.ReadInitStream(u.Stream).FailedMCP()
 			if f.json {
 				return c.printJSON(t)
 			}
@@ -742,16 +758,17 @@ func (c *cli) tailRun(row Subcommand, stateDir string, run RunID, f *flags) int 
 // UnitTail is tail's answer: a unit's headless child and what its own
 // CLI's event stream says of it (harness.HeadlessReading).
 type UnitTail struct {
-	Unit        string    `json:"unit"`
-	State       string    `json:"state"`
-	Harness     string    `json:"harness"`
-	Pid         int       `json:"pid,omitempty"`
-	Stream      string    `json:"stream"`
-	LastTool    string    `json:"lastTool,omitempty"`
-	LastMessage string    `json:"lastMessage,omitempty"`
-	Ended       string    `json:"ended,omitempty"`
-	EndDetail   string    `json:"endDetail,omitempty"`
-	LimitResets time.Time `json:"limitResets,omitzero"`
+	Unit        string                      `json:"unit"`
+	State       string                      `json:"state"`
+	Harness     string                      `json:"harness"`
+	Pid         int                         `json:"pid,omitempty"`
+	Stream      string                      `json:"stream"`
+	MCPFailed   []harness.HeadlessMCPServer `json:"mcpFailed,omitempty"`
+	LastTool    string                      `json:"lastTool,omitempty"`
+	LastMessage string                      `json:"lastMessage,omitempty"`
+	Ended       string                      `json:"ended,omitempty"`
+	EndDetail   string                      `json:"endDetail,omitempty"`
+	LimitResets time.Time                   `json:"limitResets,omitzero"`
 }
 
 // RenderUnitTail is tail's answer for people.
@@ -762,6 +779,9 @@ func RenderUnitTail(t UnitTail) string {
 		fmt.Fprintf(&b, " (pid %d)", t.Pid)
 	}
 	b.WriteString("\nstream: " + t.Stream + "\n")
+	if len(t.MCPFailed) > 0 {
+		b.WriteString("failed mcp servers: " + formatFailedMCP(t.MCPFailed) + "\n")
+	}
 	if t.LastTool != "" {
 		b.WriteString("last tool call: " + escapeControl(t.LastTool) + "\n")
 	}
@@ -769,7 +789,7 @@ func RenderUnitTail(t UnitTail) string {
 		b.WriteString("last message: " + escapeControl(t.LastMessage) + "\n")
 	}
 	switch {
-	case t.Ended == "" && t.LastTool == "" && t.LastMessage == "":
+	case t.Ended == "" && t.LastTool == "" && t.LastMessage == "" && len(t.MCPFailed) == 0:
 		b.WriteString("its stream holds nothing this reader knows yet\n")
 	case t.Ended == "":
 		b.WriteString("its CLI has reported no end of the turn\n")

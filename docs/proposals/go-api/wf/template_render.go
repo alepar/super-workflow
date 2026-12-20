@@ -123,6 +123,9 @@ func templateInputsBlock(entry string, schema prompttmpl.Schema, source prompttm
 	}
 	for _, name := range names {
 		field := schema.Inputs[name]
+		if field.OmitFromInputs {
+			continue
+		}
 		raw, present, err := source(name)
 		if err != nil {
 			return "", err
@@ -502,6 +505,9 @@ func (c *cycle) offerModelClass(in *instance, dispatch DispatchHints) string {
 }
 
 func (c *cycle) dispatchModelClass(dispatch DispatchHints, fallbackHarness string) string {
+	if c.e.opts.ModelClass != "" {
+		return c.e.opts.ModelClass
+	}
 	h := string(dispatch.Family)
 	if h == "" {
 		h = fallbackHarness
@@ -549,6 +555,9 @@ func (c *cycle) instanceModelClass(in *instance) string {
 	}
 	if in.Issued.ModelClass != "" {
 		return in.Issued.ModelClass
+	}
+	if c.e.opts.ModelClass != "" {
+		return c.e.opts.ModelClass
 	}
 	h := string(in.Issued.Dispatch.Family)
 	if h == "" && in.Unit != nil {

@@ -156,6 +156,11 @@ func RenderUsage(rep UsageReport) string {
 		fmt.Fprintf(&b, "Warning: %d mid-session cache drop(s) across %d unit(s) (%s cached tokens lost)\n",
 			rep.Total.CacheDropCount, max(1, dropUnits), formatGroupedInt(rep.Total.CacheDropLostTokens))
 	}
+	if rep.Total.CacheWrite5mTokens > 0 || rep.Total.CacheWrite1hTokens > 0 {
+		fmt.Fprintf(&b, "Cache write TTL: 5m %s, 1h %s\n",
+			formatGroupedInt(rep.Total.CacheWrite5mTokens),
+			formatGroupedInt(rep.Total.CacheWrite1hTokens))
+	}
 	forkEval, forkHit := 0, 0
 	for _, u := range rep.Units {
 		if u.ForkCacheStatus != ForkCacheUnchecked {
