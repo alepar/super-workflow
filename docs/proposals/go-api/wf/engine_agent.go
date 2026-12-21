@@ -129,6 +129,17 @@ func bindsForked(k *agentKind) bool {
 	return false
 }
 
+type forkDelivery uint8
+
+const (
+	forkNone forkDelivery = iota
+	forkUpstreamSession
+	forkPriorAttempt
+)
+
+func (f forkDelivery) forked() bool    { return f != forkNone }
+func (f forkDelivery) priorTurn() bool { return f == forkPriorAttempt }
+
 // render builds the full prompt text of the state for in: the resolved and
 // bound prompt, the Inputs block and the Submission block ending in submit. It
 // also returns the input values and the declared observations it read. ok is
@@ -137,16 +148,16 @@ func (o agentOps[S, O]) render(c *cycle, in *instance, n *node, submit string, t
 	if o.a.k.prompt.template != nil {
 		return c.renderTypedTemplate(in, n, submit, target, modelClass)
 	}
-	prefix, output, inputs, reads, ok, err := o.renderBodyWithForked(c, in, n, modelClass, false)
+	prefix, output, inputs, reads, ok, err := o.renderBodyWithForked(c, in, n, modelClass, forkNone)
 	if err != nil || !ok {
 		return "", nil, nil, false, err
 	}
 	return prefix + "\n\n" + submissionBlockWithMode(reflect.TypeFor[O](), in.def.enums, c.workdir(in), submit, output, true), inputs, reads, true, nil
 }
 
-func (o agentOps[S, O]) renderBodyWithForked(c *cycle, in *instance, n *node, modelClass string, forked bool) (prefix, output string, inputs map[string]string, reads []ObservedData, ok bool, err error) {
+func (o agentOps[S, O]) renderBodyWithForked(c *cycle, in *instance, n *node, modelClass string, fork forkDelivery) (prefix, output string, inputs map[string]string, reads []ObservedData, ok bool, err error) {
 	k := o.a.k
-	sc := c.scopeWithPromptContext(in, modelClass, forked)
+	sc := c.scopeWithPromptContext(in, modelClass, fork.forked())
 	text, ok, err := o.promptText(c, in, n)
 	if err != nil || !ok {
 		return "", "", nil, nil, false, err
@@ -200,7 +211,7 @@ func (o agentOps[S, O]) renderBodyWithForked(c *cycle, in *instance, n *node, mo
 		reads = append(reads, od)
 	}
 	var b strings.Builder
-	b.WriteString(c.promptPreambleWithForked(in, n, forked))
+	b.WriteString(c.promptPreambleWithForked(in, n, fork.priorTurn()))
 	b.WriteString(strings.TrimRight(text, "\n"))
 	if blk := inputsBlock(ins, used); blk != "" {
 		b.WriteString("\n\n" + blk)
@@ -236,14 +247,14 @@ func (c *cycle) promptPreamble(in *instance, n *node) string {
 	return c.promptPreambleWithForked(in, n, false)
 }
 
-func (c *cycle) promptPreambleWithForked(in *instance, n *node, forked bool) string {
+func (c *cycle) promptPreambleWithForked(in *instance, n *node, resumePrior bool) string {
 	var b strings.Builder
 	// The rules for the run open every agent prompt the engine issues, ahead
 	// of the definition's text, which stays as written: the same template
 	// dispatched outside the engine carries neither the rules nor a
 	// placeholder for them.
 	b.WriteString(c.rulesHead())
-	if forked && isRetryOrReturn(in, n) {
+	if resumePrior && isRetryOrReturn(in, n) {
 		b.WriteString("This turn resumes a forked copy of your prior session; revise from your existing context and finish with the new submit command and output path below.\n\n")
 	}
 	if pred := in.Unit; pred != nil && pred.Predecessor != "" && c.fetched(pred.Predecessor) {
@@ -334,14 +345,14 @@ type promptSubmit struct {
 // prompter is implemented by the ops of a kind that renders a prompt at fetch
 // time (wf prompt).
 type prompter interface {
-	renderPrompt(c *cycle, in *instance, n *node, submit promptSubmit, target prompttmpl.Target, modelClass string, forked bool) (full, delivered string, inputs map[string]string, err error)
+	renderPrompt(c *cycle, in *instance, n *node, submit promptSubmit, target prompttmpl.Target, modelClass string, fork forkDelivery) (full, delivered string, inputs map[string]string, err error)
 }
 
 // renderPrompt renders the state's prompt for a subagent that fetches it. A failed
 // render is journaled by render; the caller sees ErrRejected.
-func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit promptSubmit, target prompttmpl.Target, modelClass string, forked bool) (string, string, map[string]string, error) {
+func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit promptSubmit, target prompttmpl.Target, modelClass string, fork forkDelivery) (string, string, map[string]string, error) {
 	if o.a.k.prompt.template != nil {
-		full, delivered, inputs, _, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, modelClass, forked)
+		full, delivered, inputs, _, ok, err := c.renderTypedTemplateBoth(in, n, submit, target, modelClass, fork)
 		if err != nil {
 			return "", "", nil, err
 		}
@@ -350,7 +361,7 @@ func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit pro
 		}
 		return full, delivered, inputs, nil
 	}
-	prefix, output, inputs, _, ok, err := o.renderBodyWithForked(c, in, n, modelClass, false)
+	prefix, output, inputs, _, ok, err := o.renderBodyWithForked(c, in, n, modelClass, forkNone)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -359,8 +370,8 @@ func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit pro
 	}
 	full := prefix + "\n\n" + submissionBlockWithMode(reflect.TypeFor[O](), in.def.enums, c.workdir(in), submit.canonical, output, true)
 	deliveredPrefix := prefix
-	if forked && (bindsForked(o.a.k) || isRetryOrReturn(in, n)) {
-		deliveredPrefix, _, _, _, ok, err = o.renderBodyWithForked(c, in, n, modelClass, true)
+	if fork.forked() && (bindsForked(o.a.k) || (fork.priorTurn() && isRetryOrReturn(in, n))) {
+		deliveredPrefix, _, _, _, ok, err = o.renderBodyWithForked(c, in, n, modelClass, fork)
 		if err != nil {
 			return "", "", nil, err
 		}

@@ -189,7 +189,7 @@ func templateArtifactBlock(artifacts []templateArtifact) string {
 }
 
 func (c *cycle) renderTypedTemplate(in *instance, n *node, submit string, target prompttmpl.Target, modelClass string) (string, map[string]string, []ObservedData, bool, error) {
-	full, _, originals, reads, ok, err := c.renderTypedTemplateBoth(in, n, promptSubmit{canonical: submit, delivered: submit}, target, modelClass, false)
+	full, _, originals, reads, ok, err := c.renderTypedTemplateBoth(in, n, promptSubmit{canonical: submit, delivered: submit}, target, modelClass, forkNone)
 	return full, originals, reads, ok, err
 }
 
@@ -209,7 +209,7 @@ func forkedInputNames(k *agentKind) map[string]bool {
 	return out
 }
 
-func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit promptSubmit, target prompttmpl.Target, modelClass string, forked bool) (string, string, map[string]string, []ObservedData, bool, error) {
+func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit promptSubmit, target prompttmpl.Target, modelClass string, fork forkDelivery) (string, string, map[string]string, []ObservedData, bool, error) {
 	k := n.kind.(*agentKind)
 	t, err := c.checkedTemplate(in, n)
 	if errors.Is(err, ErrDefChanged) {
@@ -314,7 +314,7 @@ func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit promptSubm
 	fullText := preamble + rendered.Prompt
 	deliveredText := fullText
 	forkedNames := forkedInputNames(k)
-	needForked := forked && len(forkedNames) > 0
+	needForked := fork.forked() && len(forkedNames) > 0
 	if needForked || submit.file {
 		deliveredCtx := ctx
 		deliveredCtx.submit = submit.delivered
@@ -340,8 +340,8 @@ func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit promptSubm
 			err := fmt.Errorf("live template is missing context for slots %v", delivered.Unresolved)
 			return "", "", nil, nil, false, c.failErr(in, n, err)
 		}
-		deliveredText = c.promptPreambleWithForked(in, n, forked) + delivered.Prompt
-	} else if forked && isRetryOrReturn(in, n) {
+		deliveredText = c.promptPreambleWithForked(in, n, fork.priorTurn()) + delivered.Prompt
+	} else if fork.priorTurn() && isRetryOrReturn(in, n) {
 		deliveredText = c.promptPreambleWithForked(in, n, true) + rendered.Prompt
 	}
 	return fullText, deliveredText, originals, reads, true, nil

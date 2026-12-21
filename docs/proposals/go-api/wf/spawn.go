@@ -348,7 +348,7 @@ type SpawnOptions struct {
 // SpawnWith is Spawn with options.
 func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []string, o SpawnOptions) (SpawnResult, error) {
 	if o.SingleShot && claim != "" {
-		var srcUnit string
+		var pendingSrc map[string]bool
 		_ = e.withReadOnly(run, func(c *cycle) error {
 			if c.st.ended || c.st.paused {
 				return nil
@@ -357,11 +357,11 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstOfferOfAttempt(claim) {
 				return nil
 			}
-			srcUnit = c.pendingForkSourceUnit(in, u, claim)
+			c.collectPendingForkSourceUnits(in, u, claim, &pendingSrc)
 			return nil
 		})
-		if srcUnit != "" {
-			e.drainHeadlessUnits(run, map[string]bool{srcUnit: true}, headlessExitDrainBound, false)
+		if len(pendingSrc) > 0 {
+			e.drainHeadlessUnits(run, pendingSrc, headlessExitDrainBound, false)
 		}
 	}
 	var res SpawnResult
@@ -513,7 +513,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		brief := c.brief(claim)
 		forkOf := ""
 		var forkBaseline *harness.Usage
-		forkedSession := false
+		forkMode := forkNone
 		ephemeral := false
 		var expectedInit *harness.InitSnapshot
 		expectKind := ""
@@ -574,41 +574,47 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				forkMeta = fork.Meta()
 			}
 			if o.SingleShot && fork != nil && (!d.Writable || forkMeta.WritableFork) {
+				tryUpstreamFork := false
 				switch {
 				case retryCand != "":
 					if u.firstOfferOfAttempt(claim) {
-						if prev, ok := c.resolveForkUnit(retryCand); ok && prev.matchesContext(target, c.workspace(), program, home) {
-							if (d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || forkMeta.CrossModel {
-								if c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
-									forkOf = prev.Session
-									forkBaseline = prev.CumulativeUsage
-									started.ForkCrossModel = d.Model != prev.Model || d.Effort != prev.Effort || toolSig != prev.ToolSig
-									forkedSession = true
-									if toolSig == prev.ToolSig && prev.Init.Observed {
-										snap := prev.Init
-										expectedInit = &snap
-										expectKind = "fork"
-										expectCrossModel = d.Model != prev.Model || d.Effort != prev.Effort
-									}
-								} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
-									Unit:   u.Name,
-									Kind:   DegradedForkSessionMissing,
-									Cause:  fmt.Sprintf("retry parent %s session %s not found on disk", target, prev.Session),
-									Action: "launched fresh (FORKED=false)",
-								}); err != nil {
-									return err
+						if c.st.isUnpersistedEphemeralUnit(retryCand) {
+							tryUpstreamFork = true
+						} else if prev, ok := c.resolveForkUnit(retryCand); ok &&
+							prev.matchesContext(target, c.workspace(), program, home) &&
+							((d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || forkMeta.CrossModel) {
+							if c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
+								forkOf = prev.Session
+								forkBaseline = prev.CumulativeUsage
+								started.ForkCrossModel = d.Model != prev.Model || d.Effort != prev.Effort || toolSig != prev.ToolSig
+								forkMode = forkPriorAttempt
+								if toolSig == prev.ToolSig && prev.Init.Observed {
+									snap := prev.Init
+									expectedInit = &snap
+									expectKind = "fork"
+									expectCrossModel = d.Model != prev.Model || d.Effort != prev.Effort
 								}
+							} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
+								Unit:   u.Name,
+								Kind:   DegradedForkSessionMissing,
+								Cause:  fmt.Sprintf("retry parent %s session %s not found on disk", target, prev.Session),
+								Action: "launched fresh (FORKED=false)",
+							}); err != nil {
+								return err
 							}
 						}
 					}
 				case u.firstChild(claim):
+					tryUpstreamFork = true
+				}
+				if tryUpstreamFork {
 					if up, ok := c.resolveForkUpstream(in); ok && up.matchesContext(target, c.workspace(), program, home) {
 						switch {
 						case d.Model == up.Model && d.Effort == up.Effort && toolSig == up.ToolSig:
 							if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
 								forkOf = up.Session
 								forkBaseline = up.CumulativeUsage
-								forkedSession = true
+								forkMode = forkUpstreamSession
 								if up.Init.Observed {
 									snap := up.Init
 									expectedInit = &snap
@@ -640,7 +646,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 									forkOf = bridge.Session
 									started.Seed = bridge.Session
 									forkBaseline = bridge.CumulativeUsage
-									forkedSession = true
+									forkMode = forkUpstreamSession
 									if bridge.Init != nil && bridge.Init.Observed {
 										snap := *bridge.Init
 										expectedInit = &snap
@@ -658,7 +664,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 									forkOf = up.Session
 									forkBaseline = up.CumulativeUsage
 									started.ForkCrossModel = true
-									forkedSession = true
+									forkMode = forkUpstreamSession
 									if toolSig == up.ToolSig && up.Init.Observed {
 										snap := up.Init
 										expectedInit = &snap
@@ -677,7 +683,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 								forkOf = up.Session
 								forkBaseline = up.CumulativeUsage
 								started.ForkCrossModel = true
-								forkedSession = true
+								forkMode = forkUpstreamSession
 								if toolSig == up.ToolSig && up.Init.Observed {
 									snap := up.Init
 									expectedInit = &snap
@@ -697,14 +703,13 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				}
 			}
 			if o.NoUserTurn && forkOf == "" {
-				o.SingleShot, forkedSession = false, false
+				o.SingleShot, forkMode = false, forkNone
 			}
 			ephemeral = forkOf != "" &&
 				fork != nil &&
 				forkMeta.EphemeralLeafForks &&
 				!c.headless().persistLeafForks() &&
-				!isForkTarget(c.st.def, in.node()) &&
-				!canBeForkedOnRetry(c.st, in, in.node(), d, fork)
+				!isForkTarget(c.st.def, in.node())
 			initPol = buildInitPolicy(c.headless(), target, hl, eff, expectedInit, expectKind, expectCrossModel)
 			started.MCPCheck = initPol.active()
 			started.SingleShot = o.SingleShot
@@ -733,7 +738,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 					return err
 				}
 				var err error
-				if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}, forkedSession); err != nil {
+				if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}, forkMode); err != nil {
 					return c.spawnFailed(in, o, started, err)
 				}
 			}
@@ -862,12 +867,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 			if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstOfferOfAttempt(claim) {
 				continue
 			}
-			if srcUnit := c.pendingForkSourceUnit(in, u, claim); srcUnit != "" {
-				if pendingSrc == nil {
-					pendingSrc = map[string]bool{}
-				}
-				pendingSrc[srcUnit] = true
-			}
+			c.collectPendingForkSourceUnits(in, u, claim, &pendingSrc)
 		}
 		return nil
 	})
@@ -967,16 +967,23 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 				forkMeta = fork.Meta()
 			}
 			if fork != nil && (!d.Writable || forkMeta.WritableFork) {
+				tryUpstreamFork := false
 				switch {
 				case retryCand != "":
 					if u.firstOfferOfAttempt(claim) {
-						if prev, ok := c.resolveForkUnitPreview(retryCand); ok && prev.matchesContext(target, c.workspace(), program, home) {
-							if ((d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || forkMeta.CrossModel) && c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
-								forkOf = prev.Session
-							}
+						if c.st.isUnpersistedEphemeralUnit(retryCand) {
+							tryUpstreamFork = true
+						} else if prev, ok := c.resolveForkUnitPreview(retryCand); ok &&
+							prev.matchesContext(target, c.workspace(), program, home) &&
+							((d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || forkMeta.CrossModel) &&
+							c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
+							forkOf = prev.Session
 						}
 					}
 				case u.firstChild(claim):
+					tryUpstreamFork = true
+				}
+				if tryUpstreamFork {
 					if up, ok := c.resolveForkUpstreamPreview(in); ok && up.matchesContext(target, c.workspace(), program, home) {
 						switch {
 						case d.Model == up.Model && d.Effort == up.Effort && toolSig == up.ToolSig:
@@ -1033,13 +1040,13 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 // its child who gets it on stdin: the fetch the child would have made, made
 // for it. A paged run serves its feed as one page in an envelope nothing
 // overflows, so the text is the same feed a fetching child reads.
-func (c *cycle) singleShotPrompt(name, claim string, who harness.Caller, forked bool) (string, error) {
+func (c *cycle) singleShotPrompt(name, claim string, who harness.Caller, fork forkDelivery) (string, error) {
 	head := toolWorkdirAdvice(c.workspace())
 	if c.st.started.PagedPrompts {
 		page, err := c.fetchPage(name, claim, who, PromptPageRequest{Envelope: wholePromptEnvelope}, nil)
 		return head + page.Delivered, err
 	}
-	f, err := c.fetchPrompt(name, claim, who, true, forked)
+	f, err := c.fetchPrompt(name, claim, who, true, fork)
 	return head + f.Prompt, err
 }
 

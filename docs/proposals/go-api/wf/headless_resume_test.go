@@ -1238,7 +1238,7 @@ func TestHeadlessResumeGracefulFallbacks(t *testing.T) {
 			scout.Spec(wf.PromptText("scout"), wf.Retry[hrScout](wf.Const(1), scout.To(stop, "x")))
 			scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed(childHarness)))
 			scout.Then(scout.To(work, "next"))
-			work.Spec(wf.PromptText("leaf"), wf.Retry[hrWork](wf.Const(1), work.To(stop, "x")))
+			work.Spec(wf.PromptText("leaf"), wf.Retry[hrWork](wf.Const(2), work.To(stop, "x")))
 			work.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed(childHarness)), wf.ForkFrom(scout))
 			work.Then(work.To(done, "done"))
 
@@ -1263,7 +1263,6 @@ func TestHeadlessResumeGracefulFallbacks(t *testing.T) {
 				Workspace:       ws,
 				Harness:         coordHarness,
 				Headless:        hlCfg,
-				NoForkRetries:   true,
 				HeadlessProcess: proc,
 				HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
 					return wf.HarnessCheckedData{Available: true}

@@ -349,7 +349,7 @@ func (c *cycle) buildPromptPacket(in *instance, u *unit, claim string, who harne
 		}
 		split.contractFences = fences
 	}
-	fullText, deliveredText, inputs, err := p.renderPrompt(c, in, n, submit, fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim), false)
+	fullText, deliveredText, inputs, err := p.renderPrompt(c, in, n, submit, fetchTemplateTarget(in, u, claim), c.fetchModelClass(in, u, claim), forkNone)
 	if err != nil {
 		return nil, err
 	}

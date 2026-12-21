@@ -822,7 +822,7 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 		return nil
 	})
 
-	t.Run("codex_inline_refusal_drains_prior_forks_escalated_ephemeral_only_on_last_and_subtracts_usage", func(t *testing.T) {
+	t.Run("codex_inline_refusal_drains_prior_forks_escalated_ephemeral_and_subtracts_usage", func(t *testing.T) {
 		assets := t.TempDir()
 		const tmpl = "{{#if FORKED}}\nFORKED-RETRY-TURN\n{{else}}\nFRESH-FIRST-TURN\n{{/if}}\n\n{{@contract}}\n\n{{@submission}}\n"
 		if err := os.WriteFile(filepath.Join(assets, "retry.tmpl.md"), []byte(tmpl), 0o600); err != nil {
@@ -859,8 +859,9 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 				// Cumulative: 2200 input (1000 cached => 1200 uncached) + 200 output = 1400 cumulative (delta = 300).
 				_ = os.WriteFile(out, []byte(codexTurnStream("cx-att-2", 2200, 1000, 200)), 0o600)
 			case 3:
-				// Cumulative: 3350 input (2000 cached => 1350 uncached) + 300 output = 1650 cumulative (delta = 250).
-				_ = os.WriteFile(out, []byte(codexTurnStream("cx-att-3", 3350, 2000, 300)), 0o600)
+				// Attempt 2 ran with --ephemeral (no rollout persisted) and escWork has no ForkFrom,
+				// so Attempt 3 launches fresh: 200 uncached input + 50 output = 250 tokens.
+				_ = os.WriteFile(out, []byte(codexTurnStream("cx-att-3", 200, 0, 50)), 0o600)
 			}
 		}
 
@@ -892,7 +893,7 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 			Out:         &bytes.Buffer{},
 		}
 
-		// Attempt 1: fresh launch at effort=low.
+		// Attempt 1: fresh launch at effort=low (ephemeral=false, rollout persisted).
 		if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
 			t.Fatalf("attempt 1 Step = %v, %v", st, err)
 		}
@@ -915,7 +916,7 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 			proc.mu.Unlock()
 		}()
 
-		// Attempt 2: drains escWork#1, forks cx-att-1 at effort=medium WITHOUT --ephemeral (attempt 3 still remains!).
+		// Attempt 2: drains escWork#1, forks cx-att-1 at effort=medium WITH --ephemeral (preserving parent prompt_cache_key!).
 		if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
 			t.Fatalf("attempt 2 Step = %v, %v", st, err)
 		}
@@ -926,14 +927,15 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 			t.Fatalf("expected SpawnWith pre-spawn drain to wait for running escWork#1")
 		}
 		argv2 := proc.argvs[1]
-		if !slices.Contains(argv2, "fork") || !slices.Contains(argv2, "cx-att-1") || !slices.Contains(argv2, "model_reasoning_effort=medium") || slices.Contains(argv2, "--ephemeral") {
-			t.Fatalf("attempt 2 argv = %q, want fork cx-att-1 at medium WITHOUT --ephemeral", argv2)
+		if !slices.Contains(argv2, "fork") || !slices.Contains(argv2, "cx-att-1") || !slices.Contains(argv2, "model_reasoning_effort=medium") || !slices.Contains(argv2, "--ephemeral") {
+			t.Fatalf("attempt 2 argv = %q, want fork cx-att-1 at medium WITH --ephemeral", argv2)
 		}
 		if !strings.Contains(proc.stdins[1], "FORKED-RETRY-TURN") || !strings.Contains(proc.stdins[1], "This turn resumes a forked copy of your prior session") {
 			t.Fatalf("attempt 2 stdin missing FORKED=true or continuation note:\n%s", proc.stdins[1])
 		}
 
-		// Attempt 2 also fails verifier -> Attempt 3 forks cx-att-2 at effort=high WITH --ephemeral (final attempt, no SendBack/Reject!).
+		// Attempt 2 also fails verifier -> since escWork#2 ran with --ephemeral (no rollout on disk)
+		// and escWork has no ForkFrom parent, Attempt 3 launches fresh at effort=high with zero DegradedForkSessionMissing!
 		if res, err := e.Done(run, "escWork#2", wf.Submission{Output: json.RawMessage(`{"answer":"bad2","pass":false}`)}); err != nil || res.Class != wf.Refused {
 			t.Fatalf("attempt 2 Done = %+v, %v", res, err)
 		}
@@ -941,8 +943,11 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 			t.Fatalf("attempt 3 Step = %v, %v", st, err)
 		}
 		argv3 := proc.argvs[2]
-		if !slices.Contains(argv3, "fork") || !slices.Contains(argv3, "cx-att-2") || !slices.Contains(argv3, "model_reasoning_effort=high") || !slices.Contains(argv3, "--ephemeral") {
-			t.Fatalf("attempt 3 argv = %q, want fork cx-att-2 at high WITH --ephemeral", argv3)
+		if slices.Contains(argv3, "fork") || slices.Contains(argv3, "--ephemeral") || !slices.Contains(argv3, "model_reasoning_effort=high") {
+			t.Fatalf("attempt 3 argv = %q, want fresh launch at high effort", argv3)
+		}
+		if !strings.Contains(proc.stdins[2], "FRESH-FIRST-TURN") || strings.Contains(proc.stdins[2], "resumes a forked copy") {
+			t.Fatalf("attempt 3 stdin unexpected:\n%s", proc.stdins[2])
 		}
 
 		if _, err := e.Done(run, "escWork#3", wf.Submission{Output: json.RawMessage(`{"answer":"good","pass":true}`)}); err != nil {
@@ -952,6 +957,11 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 		st, err := e.Status(run)
 		if err != nil || st.Phase != wf.RunEnded || st.Outcome != wf.Success || st.BudgetStop != "" {
 			t.Fatalf("final status = %+v, %v (budget should not trip on 1650 <= 2000 delta tokens)", st, err)
+		}
+		for _, dg := range st.Degraded {
+			if dg.Kind == wf.DegradedForkSessionMissing {
+				t.Fatalf("unexpected DegradedForkSessionMissing on ephemeral Attempt 2 fallback: %+v", dg)
+			}
 		}
 		if st.Tokens != 1650 {
 			t.Fatalf("Status.Tokens = %d, want 1650 (1100 + 300 + 250)", st.Tokens)
@@ -965,102 +975,129 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 		}
 	})
 
-	t.Run("sendback_precedence_over_ForkFrom_and_ephemeral_persisted_until_sendback_spent", func(t *testing.T) {
-		d := wf.New("esc-sendback-forkfrom")
-		scout := wf.NewAgent[escScout, escOut](d)
-		work := wf.NewAgent[escWork, escOut](d)
-		verify := wf.NewCommand[escVerify](d, "make", "test")
-		done := wf.NewTerminal[escDone](d, wf.Success)
-		stop := wf.NewTerminal[escStop](d, wf.Stopped)
-		d.OnFailure(wf.Blocked, stop)
-		d.OnFailure(wf.Unavailable, stop)
+	t.Run("sendback_ephemeral_leaf_reforks_upstream_while_persisted_leaf_takes_precedence_over_ForkFrom", func(t *testing.T) {
+		runSendBackCase := func(t *testing.T, persist bool) (*ffScriptedProc, wf.RunStatus) {
+			t.Helper()
+			d := wf.New("esc-sendback-forkfrom")
+			scout := wf.NewAgent[escScout, escOut](d)
+			work := wf.NewAgent[escWork, escOut](d)
+			verify := wf.NewCommand[escVerify](d, "make", "test")
+			done := wf.NewTerminal[escDone](d, wf.Success)
+			stop := wf.NewTerminal[escStop](d, wf.Stopped)
+			d.OnFailure(wf.Blocked, stop)
+			d.OnFailure(wf.Unavailable, stop)
 
-		scout.Dispatch(wf.ModelTier(wf.TierStandard), wf.OnFamily(wf.FamilyNamed("codex")))
-		scout.Spec(wf.PromptText("scout"), wf.Attempts(1, scout.To(stop, "x")))
-		scout.Then(scout.To(work, "to-work"))
+			scout.Dispatch(wf.ModelTier(wf.TierStandard), wf.OnFamily(wf.FamilyNamed("codex")))
+			scout.Spec(wf.PromptText("scout"), wf.Attempts(1, scout.To(stop, "x")))
+			scout.Then(scout.To(work, "to-work"))
 
-		// work has Attempts(1) and ForkFrom(scout), plus an incoming Command.SendBack(Const(1)).
-		work.Dispatch(wf.ModelTier(wf.TierStandard), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
-		wf.MaxVisits(wf.Const(3), work.To(stop, "visits").Ends(wf.Stopped, "visits"))
-		work.Spec(wf.PromptText("work"), wf.Attempts(1, work.To(stop, "x")))
-		work.Then(work.To(verify, "to-verify"))
+			// work has Attempts(1) and ForkFrom(scout), plus an incoming Command.SendBack(Const(1)).
+			work.Dispatch(wf.ModelTier(wf.TierStandard), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
+			wf.MaxVisits(wf.Const(3), work.To(stop, "visits").Ends(wf.Stopped, "visits"))
+			work.Spec(wf.PromptText("work"), wf.Attempts(1, work.To(stop, "x")))
+			work.Then(work.To(verify, "to-verify"))
 
-		sb := verify.SendBack(work, "test-failed", func(r wf.RunResult) []string { return []string{r.Stderr} }, wf.Const(1), verify.To(stop, "sb-spent"))
-		verify.RouteExit(verify.To(done, "tests-green"), sb)
+			sb := verify.SendBack(work, "test-failed", func(r wf.RunResult) []string { return []string{r.Stderr} }, wf.Const(1), verify.To(stop, "sb-spent"))
+			verify.RouteExit(verify.To(done, "tests-green"), sb)
 
-		shellRT := &escShellRuntime{failsLeft: 1}
-		reg := wf.NewAdapters()
-		if err := reg.Register(shellRT); err != nil {
-			t.Fatal(err)
-		}
-		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
-		proc := newFFProc()
-		threads := []string{"t-scout", "t-work-v1", "t-work-v2"}
-		proc.onStart = func(idx, _ int, _ []string, out string) {
-			_ = os.WriteFile(out, []byte(codexTurnStream(threads[idx-1], int64(500*idx), 0, 50)), 0o600)
+			shellRT := &escShellRuntime{failsLeft: 1}
+			reg := wf.NewAdapters()
+			if err := reg.Register(shellRT); err != nil {
+				t.Fatal(err)
+			}
+			state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+			proc := newFFProc()
+			threads := []string{"t-scout", "t-work-v1", "t-work-v2"}
+			proc.onStart = func(idx, _ int, _ []string, out string) {
+				_ = os.WriteFile(out, []byte(codexTurnStream(threads[idx-1], int64(500*idx), 0, 50)), 0o600)
+			}
+
+			var hlCfg *wf.HeadlessConfig
+			if persist {
+				hlCfg = &wf.HeadlessConfig{PersistLeafForks: true}
+			}
+			e := wf.NewEngine(wf.FileJournal(state), reg, wf.EngineOptions{
+				Defs:            []*wf.Def{d},
+				RunID:           "r-sb-ff",
+				StateRoot:       state,
+				Workspace:       ws,
+				Harness:         "claude",
+				Headless:        hlCfg,
+				HeadlessProcess: proc,
+				HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+					return wf.HarnessCheckedData{Available: true}
+				},
+				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+			}).(*wf.Engine)
+			wf.SkipForkSessionVerify(e)
+			run, err := e.Run(d, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			drv := &wf.RunDriver{
+				Run:         run,
+				Coordinator: wf.Coordinator{Harness: "claude", Session: "coord-sb"},
+				Environ:     []string{"PATH=" + bin},
+				SingleShot:  true,
+				Out:         &bytes.Buffer{},
+			}
+
+			// 1. Scout runs fresh.
+			if _, err := drv.Step(e); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.Done(run, "escScout#1", wf.Submission{Output: json.RawMessage(`{"answer":"s"}`)}); err != nil {
+				t.Fatal(err)
+			}
+			// 2. Work visit 1 runs, then verify (exit 1) triggers SendBack to work.
+			if _, err := drv.Step(e); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.Done(run, "escWork#1", wf.Submission{Output: json.RawMessage(`{"answer":"v1"}`)}); err != nil {
+				t.Fatal(err)
+			}
+			// 3. Work visit 2 runs and succeeds.
+			if _, err := drv.Step(e); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.Done(run, "escWork#2", wf.Submission{Output: json.RawMessage(`{"answer":"v2"}`)}); err != nil {
+				t.Fatal(err)
+			}
+			st, err := e.Status(run)
+			if err != nil || st.Phase != wf.RunEnded || st.Outcome != wf.Success {
+				t.Fatalf("final status = %+v, %v", st, err)
+			}
+			return proc, st
 		}
 
-		e := wf.NewEngine(wf.FileJournal(state), reg, wf.EngineOptions{
-			Defs:            []*wf.Def{d},
-			RunID:           "r-sb-ff",
-			StateRoot:       state,
-			Workspace:       ws,
-			Harness:         "claude",
-			HeadlessProcess: proc,
-			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
-				return wf.HarnessCheckedData{Available: true}
-			},
-			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
-		}).(*wf.Engine)
-		wf.SkipForkSessionVerify(e)
-		run, err := e.Run(d, nil, nil)
-		if err != nil {
-			t.Fatal(err)
+		// Default Codex leaf fork: Visit 1 forks t-scout WITH --ephemeral even with SendBack remaining,
+		// and Visit 2 cleanly re-forks upstream t-scout WITH --ephemeral at escalated effort=high (zero DegradedForkSessionMissing!).
+		epProc, epSt := runSendBackCase(t, false)
+		if !slices.Contains(epProc.argvs[1], "t-scout") || !slices.Contains(epProc.argvs[1], "model_reasoning_effort=medium") || !slices.Contains(epProc.argvs[1], "--ephemeral") {
+			t.Fatalf("default work visit 1 argv = %q, want fork t-scout at medium WITH --ephemeral", epProc.argvs[1])
 		}
-		drv := &wf.RunDriver{
-			Run:         run,
-			Coordinator: wf.Coordinator{Harness: "claude", Session: "coord-sb"},
-			Environ:     []string{"PATH=" + bin},
-			SingleShot:  true,
-			Out:         &bytes.Buffer{},
+		if !slices.Contains(epProc.argvs[2], "t-scout") || slices.Contains(epProc.argvs[2], "t-work-v1") || !slices.Contains(epProc.argvs[2], "model_reasoning_effort=high") || !slices.Contains(epProc.argvs[2], "--ephemeral") {
+			t.Fatalf("default work visit 2 argv = %q, want re-fork upstream t-scout at high WITH --ephemeral", epProc.argvs[2])
+		}
+		if strings.Contains(epProc.stdins[2], "This turn resumes a forked copy of your prior session") {
+			t.Fatalf("upstream fallback visit 2 stdin must not claim prior attempt is in session:\n%s", epProc.stdins[2])
+		}
+		for _, dg := range epSt.Degraded {
+			if dg.Kind == wf.DegradedForkSessionMissing {
+				t.Fatalf("unexpected DegradedForkSessionMissing on ephemeral SendBack fallback: %+v", dg)
+			}
 		}
 
-		// 1. Scout runs fresh.
-		if _, err := drv.Step(e); err != nil {
-			t.Fatal(err)
+		// PersistLeafForks=true: Visit 1 omits --ephemeral, and Visit 2 forks t-work-v1 (precedence over t-scout) at high effort!
+		pProc, _ := runSendBackCase(t, true)
+		if !slices.Contains(pProc.argvs[1], "t-scout") || slices.Contains(pProc.argvs[1], "--ephemeral") {
+			t.Fatalf("persisted work visit 1 argv = %q, want fork t-scout WITHOUT --ephemeral", pProc.argvs[1])
 		}
-		if _, err := e.Done(run, "escScout#1", wf.Submission{Output: json.RawMessage(`{"answer":"s"}`)}); err != nil {
-			t.Fatal(err)
+		if !slices.Contains(pProc.argvs[2], "t-work-v1") || slices.Contains(pProc.argvs[2], "t-scout") || !slices.Contains(pProc.argvs[2], "model_reasoning_effort=high") || slices.Contains(pProc.argvs[2], "--ephemeral") {
+			t.Fatalf("persisted work visit 2 argv = %q, want fork t-work-v1 at high WITHOUT --ephemeral", pProc.argvs[2])
 		}
-
-		// 2. Work visit 1 forks t-scout at medium WITHOUT --ephemeral (because verify.SendBack can still return to work!).
-		if _, err := drv.Step(e); err != nil {
-			t.Fatal(err)
-		}
-		if !slices.Contains(proc.argvs[1], "t-scout") || !slices.Contains(proc.argvs[1], "model_reasoning_effort=medium") || slices.Contains(proc.argvs[1], "--ephemeral") {
-			t.Fatalf("work visit 1 argv = %q, want fork t-scout at medium WITHOUT --ephemeral", proc.argvs[1])
-		}
-		// Done triggers verify (exit 1) -> SendBack to work!
-		if _, err := e.Done(run, "escWork#1", wf.Submission{Output: json.RawMessage(`{"answer":"v1"}`)}); err != nil {
-			t.Fatal(err)
-		}
-
-		// 3. Work visit 2 forks t-work-v1 (NOT t-scout!) at escalated effort=high, WITH --ephemeral (SendBack 1/1 is now spent!).
-		if _, err := drv.Step(e); err != nil {
-			t.Fatal(err)
-		}
-		if !slices.Contains(proc.argvs[2], "t-work-v1") || slices.Contains(proc.argvs[2], "t-scout") || !slices.Contains(proc.argvs[2], "model_reasoning_effort=high") || !slices.Contains(proc.argvs[2], "--ephemeral") {
-			t.Fatalf("work visit 2 argv = %q, want fork t-work-v1 at high WITH --ephemeral", proc.argvs[2])
-		}
-		if !strings.Contains(proc.stdins[2], "This turn resumes a forked copy of your prior session") {
-			t.Fatalf("work visit 2 stdin missing continuation preamble:\n%s", proc.stdins[2])
-		}
-		if _, err := e.Done(run, "escWork#2", wf.Submission{Output: json.RawMessage(`{"answer":"v2"}`)}); err != nil {
-			t.Fatal(err)
-		}
-		st, err := e.Status(run)
-		if err != nil || st.Phase != wf.RunEnded || st.Outcome != wf.Success {
-			t.Fatalf("final status = %+v, %v", st, err)
+		if !strings.Contains(pProc.stdins[2], "This turn resumes a forked copy of your prior session") {
+			t.Fatalf("persisted work visit 2 stdin missing continuation preamble:\n%s", pProc.stdins[2])
 		}
 	})
 
@@ -1272,6 +1309,7 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 		}
 		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
 			Defs: []*wf.Def{d}, RunID: "r-inelig", StateRoot: state, Workspace: ws, Harness: "claude",
+			Headless:        &wf.HeadlessConfig{PersistLeafForks: true},
 			HeadlessProcess: proc,
 			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
 				return wf.HarnessCheckedData{Available: true}
@@ -1492,6 +1530,7 @@ func TestEscalationRetryForkParityAndDisableInteraction(t *testing.T) {
 			StateRoot:       state,
 			Workspace:       ws,
 			Harness:         "claude",
+			Headless:        &wf.HeadlessConfig{PersistLeafForks: true},
 			HeadlessProcess: proc,
 			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
 				return wf.HarnessCheckedData{Available: true}

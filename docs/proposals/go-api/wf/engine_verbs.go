@@ -392,7 +392,7 @@ func (e *Engine) promptFetch(run RunID, name, claim string, who harness.Caller, 
 	var f PromptFetch
 	err := e.withRun(run, func(c *cycle) error {
 		var err error
-		f, err = c.fetchPrompt(name, claim, who, whole, false)
+		f, err = c.fetchPrompt(name, claim, who, whole, forkNone)
 		return err
 	})
 	if err != nil {
@@ -405,7 +405,7 @@ func (e *Engine) promptFetch(run RunID, name, claim string, who harness.Caller, 
 // renders the unit's prompt, claims a handed unit for who and journals the
 // fetch. The prompt verb calls it for a child; the spawn verb calls it for
 // the child it is about to start (single-shot delivery).
-func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, forked bool) (PromptFetch, error) {
+func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole bool, fork forkDelivery) (PromptFetch, error) {
 	var text string
 	var f PromptFetch
 	err := func() error {
@@ -464,7 +464,7 @@ func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, forke
 			file:      fileSubmit,
 		}
 		var fullText, deliveredText string
-		if fullText, deliveredText, f.Inputs, err = p.renderPrompt(c, in, n, submit, target, modelClass, forked); err != nil {
+		if fullText, deliveredText, f.Inputs, err = p.renderPrompt(c, in, n, submit, target, modelClass, fork); err != nil {
 			return refuse(err)
 		}
 		canonicalTail := "\n\n" + c.childRules(name, output, claim, true) + "\n\n" + c.finishLine(name, output, claim, true) + "\n"
@@ -473,7 +473,7 @@ func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole, forke
 		// a replay, and any other fetch, renders that same text.
 		f.PromptHash = "sha256:" + hashBytes([]byte(fullText))
 		f.PromptShapeHash = c.promptShapeHash(in, fullText)
-		if forked || fileSubmit {
+		if fork.forked() || fileSubmit {
 			deliveredTail := canonicalTail
 			if fileSubmit {
 				deliveredTail = "\n\n" + c.childRules(name, output, claim, false) + "\n\n" + c.finishLine(name, output, claim, false) + "\n"

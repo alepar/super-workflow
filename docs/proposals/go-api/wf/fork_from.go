@@ -241,23 +241,71 @@ func (c *cycle) pendingForkUpstreamUnit(in *instance) string {
 	return c.pendingRetiredHeadlessUnit(unitName)
 }
 
-// pendingForkSourceUnit returns the retired headless unit name that SpawnWith
-// should drain before attempting to fork for unit u of in (giving retry-fork
-// precedence over ForkFrom upstream).
-func (c *cycle) pendingForkSourceUnit(in *instance, u *unit, claim string) string {
+// isUnpersistedEphemeralUnit reports whether unitName was launched as an
+// ephemeral headless session on a harness whose ephemeral mode persists no
+// session rollout on disk (e.g. Codex, where EphemeralLeafForks /
+// EphemeralUnresumable is true; historical pre-v0.30 Claude records with
+// Ephemeral=true remain persisted on disk and return false).
+func (st *runState) isUnpersistedEphemeralUnit(unitName string) bool {
+	if st == nil || unitName == "" {
+		return false
+	}
+	var hs HeadlessStartedData
+	switch {
+	case st.endedUnits[unitName].Headless != nil:
+		hs = *st.endedUnits[unitName].Headless
+	default:
+		var ok bool
+		if hs, ok = st.retiredHeadless[unitName]; !ok {
+			return false
+		}
+	}
+	if !hs.Ephemeral {
+		return false
+	}
+	hl := harness.HeadlessFor(normalizeHarness(hs.Harness))
+	if hl == nil {
+		return false
+	}
+	if fk := hl.Fork(); fk != nil && fk.Meta().EphemeralLeafForks {
+		return true
+	}
+	if res := hl.Resume(); res != nil && res.Meta().EphemeralUnresumable {
+		return true
+	}
+	return false
+}
+
+// collectPendingForkSourceUnits records any retired headless unit names that
+// SpawnWith or previewWarmKeys should drain before resolving fork sources for
+// unit u of in.
+func (c *cycle) collectPendingForkSourceUnits(in *instance, u *unit, claim string, dst *map[string]bool) {
 	if c == nil || c.e == nil || c.e.recordedReplay || in == nil || u == nil {
-		return ""
+		return
+	}
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if *dst == nil {
+			*dst = map[string]bool{}
+		}
+		(*dst)[name] = true
 	}
 	if retryUnit := c.retryForkCandidateUnit(in); retryUnit != "" {
 		if !u.firstOfferOfAttempt(claim) {
-			return ""
+			return
 		}
-		return c.pendingRetiredHeadlessUnit(retryUnit)
+		add(c.pendingRetiredHeadlessUnit(retryUnit))
+		if c.st.isUnpersistedEphemeralUnit(retryUnit) {
+			add(c.pendingForkUpstreamUnit(in))
+		}
+		return
 	}
 	if !u.firstChild(claim) {
-		return ""
+		return
 	}
-	return c.pendingForkUpstreamUnit(in)
+	add(c.pendingForkUpstreamUnit(in))
 }
 
 // resolveForkUpstream resolves in's effective ForkFrom upstream session and

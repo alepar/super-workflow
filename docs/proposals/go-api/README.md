@@ -171,14 +171,19 @@ normalized `thread.started` (with model), byte-0 `thread.init` (live MCP status
 and tool catalog before `turn/start`), per-API-call `token_usage` (`last` and
 cumulative `total`), item events, and structured rate-limit codes
 (`HeadlessEndLimit`) directly to `.stdout`. Leaf forked children (forked launches
-that are neither downstream `ForkFrom` targets nor retry/`SendBack`/auto-`Reject`-forkable)
+whose state is not itself a downstream `ForkFrom` target, including retryable
+and `SendBack`/`Reject`-returnable leaves)
 run as ephemeral forks (`thread/fork` with `ephemeral: true, excludeTurns: true`,
 or `--ephemeral` on `codex exec` fallback) by default (`ForkMeta.EphemeralLeafForks`)
-so Codex preserves the parent session's `prompt_cache_key` on Call 1 while still
+so Codex preserves the parent session's `prompt_cache_key` on Call 1 (if an
+ephemeral leaf attempt is refused or returned and retries, the retry cleanly
+re-forks its upstream `ForkFrom` parent — or launches fresh when no `ForkFrom`
+parent is declared — without `DegradedForkSessionMissing`) while still
 reporting exact per-API-call `PerCallTurnUsage` and mid-turn partial usage on
 `.stdout` with zero child rollout files written; pass
 `run --headless-persist-leaf-forks` (`HeadlessConfig.PersistLeafForks`) to
-persist leaf rollouts for post-run debugging and in-place resume. When a launch
+persist leaf rollouts for post-run debugging, prior-attempt retry-forking and
+in-place resume. When a launch
 falls back to `codex exec --json` (older Codex binaries without `app-server`,
 `--headless-profile` launches, or `SUPER_WF_CODEX_TRANSPORT=exec`), non-ephemeral
 sessions still enrich the stdout reading via `Headless.EnrichUsage` from the
@@ -666,10 +671,13 @@ units run a 1-turn read-only bridge fork first), `wf.Forked()` evaluates to
 `{{#if FORKED}}...{{else}}...{{/if}}`) while `PromptHash` stays pinned to the
 `FORKED=false` full prompt and any incompatible launch falls back cleanly to a
 fresh session with `FORKED=false`. Harnesses whose `ForkMeta.EphemeralLeafForks`
-is `true` (Codex) launch leaf forked children with `--ephemeral` by default to
+is `true` (Codex) launch leaf forked children (any forked launch whose state is
+not itself a downstream `ForkFrom` target) with `--ephemeral` by default to
 preserve the parent's prompt-cache routing key (Claude leaves remain persisted
-and resumable); `HeadlessConfig.PersistLeafForks` (`run --headless-persist-leaf-forks`)
-opts a run into persisting leaf rollouts for rollout debugging and resume.
+and resumable, and retries of an ephemeral leaf re-fork the upstream `ForkFrom`
+parent or launch fresh when none is declared); `HeadlessConfig.PersistLeafForks`
+(`run --headless-persist-leaf-forks`) opts a run into persisting leaf rollouts
+for rollout debugging, prior-attempt retry-forking and resume.
 
 Per-role MCP and tool-permission policies (`wf.ToolPolicy`) layer across four
 sources in precedence order: run-wide `HeadlessConfig` (`--headless-no-mcp`,

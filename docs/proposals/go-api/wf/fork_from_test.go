@@ -2,6 +2,7 @@ package wf_test
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"math"
@@ -787,9 +788,9 @@ FULL-STANDALONE-CONTEXT for {{item}}.
 		}
 	})
 
-	// Subtest C: Codex fork reachable by auto-Reject (canReceiveAutoReject) omits --ephemeral
-	// while return budget remains, and enables --ephemeral once that return budget is spent.
-	t.Run("codex_auto_reject_persists_until_return_budget_spent", func(t *testing.T) {
+	// Subtest C: Codex leaf fork reachable by auto-Reject still launches WITH --ephemeral
+	// on Visit 1 and cleanly re-forks its upstream ForkFrom parent WITH --ephemeral on Visit 2.
+	t.Run("codex_auto_reject_ephemeral_leaf_reforks_upstream_on_return", func(t *testing.T) {
 		type rjCheck struct{ wf.State }
 		rjDef := wf.New("ff-cx-autoreject")
 		rjDef.Returns(wf.Const(1))
@@ -851,22 +852,34 @@ FULL-STANDALONE-CONTEXT for {{item}}.
 		if _, err := re.Done(rRun, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
 			t.Fatal(err)
 		}
-		// Visit 1 of rjWork: downstream rjVerify can raise wf.Reject (0 < 1 return spent) -> omits --ephemeral!
+		// Visit 1 of rjWork: leaf fork launches WITH --ephemeral even when downstream rjVerify can raise wf.Reject!
 		if _, err := rDrv.Step(re); err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Contains(rProc.argvs[1], "t-rj-scout") || slices.Contains(rProc.argvs[1], "--ephemeral") {
-			t.Fatalf("visit 1 argv = %q, want fork t-rj-scout WITHOUT --ephemeral", rProc.argvs[1])
+		if !slices.Contains(rProc.argvs[1], "t-rj-scout") || !slices.Contains(rProc.argvs[1], "--ephemeral") {
+			t.Fatalf("visit 1 argv = %q, want fork t-rj-scout WITH --ephemeral", rProc.argvs[1])
 		}
 		if _, err := re.Done(rRun, "ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"bad"}`)}); err != nil {
 			t.Fatal(err)
 		}
-		// Visit 2 of rjWork (after auto-Reject spent 1/1 return budget): forks t-rj-w1 WITH --ephemeral!
+		// Visit 2 of rjWork (after auto-Reject): cleanly re-forks upstream t-rj-scout WITH --ephemeral!
 		if _, err := rDrv.Step(re); err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Contains(rProc.argvs[2], "t-rj-w1") || !slices.Contains(rProc.argvs[2], "--ephemeral") {
-			t.Fatalf("visit 2 argv = %q, want fork t-rj-w1 WITH --ephemeral", rProc.argvs[2])
+		if !slices.Contains(rProc.argvs[2], "t-rj-scout") || slices.Contains(rProc.argvs[2], "t-rj-w1") || !slices.Contains(rProc.argvs[2], "--ephemeral") {
+			t.Fatalf("visit 2 argv = %q, want re-fork t-rj-scout WITH --ephemeral", rProc.argvs[2])
+		}
+		if _, err := re.Done(rRun, "ffReview#2", wf.Submission{Output: json.RawMessage(`{"summary":"good"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		rSt, err := re.Status(rRun)
+		if err != nil || rSt.Phase != wf.RunEnded || rSt.Outcome != wf.Success {
+			t.Fatalf("final status = %+v, %v", rSt, err)
+		}
+		for _, dg := range rSt.Degraded {
+			if dg.Kind == wf.DegradedForkSessionMissing {
+				t.Fatalf("unexpected DegradedForkSessionMissing on ephemeral auto-Reject fallback: %+v", dg)
+			}
 		}
 	})
 }
@@ -1031,10 +1044,10 @@ func TestForkFromCrossModelBridgeDirectBelowMinAndRetryFallback(t *testing.T) {
 						t.Fatalf("claude child %d did not fork bridge %s: %q", i, bridgeSession, proc.argvs[i])
 					}
 				} else {
-					// rev declares Retry(Const(2)), so attempt 1 omits --ephemeral to keep
-					// its rollout available if a submitted refusal triggers retry-forking.
-					if !slices.Contains(proc.argvs[i], bridgeSession) || slices.Contains(proc.argvs[i], "--ephemeral") {
-						t.Fatalf("codex child %d did not fork bridge %s without --ephemeral: %q", i, bridgeSession, proc.argvs[i])
+					// Even though rev declares Retry(Const(2)), leaf forks on Codex launch WITH --ephemeral
+					// on Attempt 1 to preserve the parent bridge's prompt_cache_key.
+					if !slices.Contains(proc.argvs[i], bridgeSession) || !slices.Contains(proc.argvs[i], "--ephemeral") {
+						t.Fatalf("codex child %d did not fork bridge %s with --ephemeral: %q", i, bridgeSession, proc.argvs[i])
 					}
 				}
 				if !strings.Contains(proc.stdins[i], "FORKED-BODY") {
@@ -3365,6 +3378,412 @@ func TestCodexMultiCallRolloutEnrichmentForkParity(t *testing.T) {
 		}
 		if u := epByUnit["ffWave1/high/ffReview#1"]; u.ForkCacheStatus != wf.ForkCacheUnchecked || u.CacheDropCount != 0 {
 			t.Fatalf("ephemeral high row should skip rollout enrichment and remain unchecked: %+v", u)
+		}
+	})
+}
+
+func TestRetryableCodexForkFromLeafLaunchesEphemeralAndReforksUpstreamOnRetry(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+
+	for _, tc := range []struct {
+		name         string
+		attempt1Body string
+	}{
+		{
+			name:         "with_session_id",
+			attempt1Body: codexTurnStream("t-judge-att1-ephemeral", 4500, 3800, 100),
+		},
+		{
+			name:         "empty_session_id_in_stream",
+			attempt1Body: codexTurnStream("", 4500, 3800, 100),
+		},
+		{
+			name:         "empty_stdout_stream",
+			attempt1Body: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assets := t.TempDir()
+			const judgeTmpl = "{{#if FORKED}}FORKED-FROM-SCOUT{{else}}COLD-STANDALONE{{/if}}\n\n{{@contract}}\n\n{{@submission}}\n"
+			if err := os.WriteFile(filepath.Join(assets, "judge.tmpl.md"), []byte(judgeTmpl), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			d := wf.New("ff-ephemeral-retry-leaf")
+			d.Assets(assets)
+			scout := wf.NewAgent[ffScout, ffOut](d)
+			judge := wf.NewAgent[ffReview, ffOut](d)
+			done := wf.NewTerminal[ffDone](d, wf.Success)
+			stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+			d.OnFailure(wf.Blocked, stop)
+			d.OnFailure(wf.Unavailable, stop)
+
+			scout.Dispatch(wf.ModelTier(wf.TierStrong), wf.OnFamily(wf.FamilyNamed("codex")))
+			scout.Spec(wf.PromptText("explore workspace"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+			scout.Then(scout.To(judge, "to-judge"))
+
+			// judge is a retryable ForkFrom leaf (Attempts(2) with a verifier check).
+			judge.Dispatch(wf.ModelTier(wf.TierStrong), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
+			judge.Spec(
+				wf.PromptTemplate("{assets}/judge.tmpl.md", wf.Forked()),
+				wf.Attempts(2, judge.To(stop, "exhausted")),
+				wf.Checkf("require-verdict", func(out ffOut, _ wf.Ctx) error {
+					if out.Summary != "approved" {
+						return errors.New("verdict must be approved")
+					}
+					return nil
+				}),
+			)
+			judge.Then(judge.To(done, "ok"))
+
+			state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+			codexDir, homeDir := t.TempDir(), t.TempDir()
+			proc := newFFProc()
+			proc.onStart = func(idx, _ int, _ []string, out string) {
+				switch idx {
+				case 1:
+					// Scout is a ForkFrom target (Ephemeral=false), so Codex persists its rollout on disk.
+					writeSyntheticCodexRollout(t, codexDir, "t-scout-parent", "gpt-6.2-astra", [3]int64{}, [][3]int64{{4000, 0, 200}})
+					_ = os.WriteFile(out, []byte(codexTurnStream("t-scout-parent", 4000, 0, 200)), 0o600)
+				case 2:
+					// Attempt 1 of judge is ephemeral: intentionally write NO rollout file to codexDir!
+					_ = os.WriteFile(out, []byte(tc.attempt1Body), 0o600)
+				case 3:
+					// Attempt 2 of judge also runs ephemerally against t-scout-parent (baseline 4200 -> delta 400).
+					_ = os.WriteFile(out, []byte(codexTurnStream("t-judge-att2-ephemeral", 4500, 3900, 100)), 0o600)
+				}
+			}
+
+			// Do NOT call wf.SkipForkSessionVerify(e): exercise real disk rollout checks in $CODEX_HOME/sessions!
+			e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+				Defs:            []*wf.Def{d},
+				RunID:           "r-ephem-retry-leaf",
+				StateRoot:       state,
+				Workspace:       ws,
+				Harness:         "claude",
+				HeadlessProcess: proc,
+				HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+					return wf.HarnessCheckedData{Available: true}
+				},
+				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+			}).(*wf.Engine)
+
+			run, err := e.Run(d, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			co := wf.Coordinator{Harness: "claude", Session: "coord-erl"}
+			environ := []string{"PATH=" + bin, "CODEX_HOME=" + codexDir, "HOME=" + homeDir}
+
+			// 1. Run and settle Scout (non-ephemeral ForkFrom target).
+			insScout, err := e.HandOutAs(run, 1, co)
+			if err != nil || len(insScout) != 1 {
+				t.Fatalf("HandOut scout = %+v, %v", insScout, err)
+			}
+			if _, err := e.SpawnWith(run, insScout[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true}); err != nil {
+				t.Fatal(err)
+			}
+			if slices.Contains(proc.argvs[0], "--ephemeral") {
+				t.Fatalf("Scout (ForkFrom target) must not pass --ephemeral: %q", proc.argvs[0])
+			}
+			if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"explored"}`)}); err != nil {
+				t.Fatal(err)
+			}
+
+			// 2. Attempt 1 of retryable ForkFrom leaf: MUST launch WITH Ephemeral=true and --ephemeral!
+			insJ1, err := e.HandOutAs(run, 1, co)
+			if err != nil || len(insJ1) != 1 {
+				t.Fatalf("HandOut judge#1 = %+v, %v", insJ1, err)
+			}
+			sr1, err := e.SpawnWith(run, insJ1[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sr1.ForkOf != "t-scout-parent" {
+				t.Fatalf("judge#1 ForkOf = %q, want t-scout-parent", sr1.ForkOf)
+			}
+			if !slices.Contains(proc.argvs[1], "fork") || !slices.Contains(proc.argvs[1], "t-scout-parent") || !slices.Contains(proc.argvs[1], "--ephemeral") || !slices.Contains(proc.argvs[1], "model_reasoning_effort=high") {
+				t.Fatalf("judge#1 argv = %q, want fork t-scout-parent at high WITH --ephemeral", proc.argvs[1])
+			}
+			if !strings.Contains(proc.stdins[1], "FORKED-FROM-SCOUT") || strings.Contains(proc.stdins[1], "COLD-STANDALONE") {
+				t.Fatalf("judge#1 stdin did not render FORKED=true:\n%s", proc.stdins[1])
+			}
+
+			// Submit output that fails wf.Checkf -> Refused, advancing to Attempt 2 (escalated high -> xhigh).
+			res1, err := e.Done(run, "ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"draft"}`)})
+			if err != nil || res1.Class != wf.Refused {
+				t.Fatalf("judge#1 Done = %+v, %v, want Refused", res1, err)
+			}
+
+			// 3. Attempt 2: Attempt 1 had Ephemeral=true (no rollout on disk, even if no session ID was emitted),
+			// so both PreviewWarmForkIDs and SpawnWith must cleanly fall back to upstream t-scout-parent with
+			// Ephemeral=true and ZERO DegradedForkSessionMissing!
+			insJ2, err := e.HandOutAs(run, 1, co)
+			if err != nil || len(insJ2) != 1 {
+				t.Fatalf("HandOut judge#2 = %+v, %v", insJ2, err)
+			}
+			warmIDs := wf.PreviewWarmForkIDs(e, run, []string{insJ2[0].Claim}, co, environ, wf.SpawnOptions{SingleShot: true})
+			if warmIDs[insJ2[0].Claim] != "t-scout-parent" {
+				t.Fatalf("judge#2 PreviewWarmForkIDs = %+v, want t-scout-parent", warmIDs)
+			}
+			sr2, err := e.SpawnWith(run, insJ2[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sr2.ForkOf != "t-scout-parent" {
+				t.Fatalf("judge#2 ForkOf = %q, want t-scout-parent", sr2.ForkOf)
+			}
+			if !slices.Contains(proc.argvs[2], "fork") || !slices.Contains(proc.argvs[2], "t-scout-parent") || slices.Contains(proc.argvs[2], "t-judge-att1-ephemeral") || !slices.Contains(proc.argvs[2], "--ephemeral") || !slices.Contains(proc.argvs[2], "model_reasoning_effort=xhigh") {
+				t.Fatalf("judge#2 argv = %q, want fork t-scout-parent at xhigh WITH --ephemeral", proc.argvs[2])
+			}
+			if !strings.Contains(proc.stdins[2], "FORKED-FROM-SCOUT") || !strings.Contains(proc.stdins[2], "Your predecessor's output was refused") || strings.Contains(proc.stdins[2], "resumes a forked copy of your prior session") {
+				t.Fatalf("judge#2 stdin unexpected:\n%s", proc.stdins[2])
+			}
+
+			if _, err := e.Done(run, "ffReview#2", wf.Submission{Output: json.RawMessage(`{"summary":"approved"}`)}); err != nil {
+				t.Fatal(err)
+			}
+			e.DrainEndedHeadless(run, time.Second)
+
+			st, err := e.Status(run)
+			if err != nil || st.Phase != wf.RunEnded || st.Outcome != wf.Success {
+				t.Fatalf("final status = %+v, %v", st, err)
+			}
+			if len(st.Degraded) != 0 {
+				t.Fatalf("expected zero Degraded records (no DegradedForkSessionMissing), got %+v", st.Degraded)
+			}
+
+			recs, err := wf.ReadJournal(state, run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ephemByUnit := map[string]int{}
+			for _, r := range recs {
+				if r.Kind == wf.JournalDegraded {
+					t.Fatalf("unexpected JournalDegraded record: %s", r.Data)
+				}
+				if r.Kind != wf.JournalHeadlessStarted {
+					continue
+				}
+				var hs wf.HeadlessStartedData
+				if err := json.Unmarshal(r.Data, &hs); err != nil {
+					t.Fatal(err)
+				}
+				switch hs.Name {
+				case "ffScout#1":
+					if hs.Ephemeral {
+						t.Fatalf("ffScout#1 unexpectedly recorded Ephemeral=true: %+v", hs)
+					}
+				case "ffReview#1", "ffReview#2":
+					if !hs.Ephemeral || hs.ForkOf != "t-scout-parent" {
+						t.Fatalf("%s HeadlessStartedData = %+v, want Ephemeral=true ForkOf=t-scout-parent", hs.Name, hs)
+					}
+					ephemByUnit[hs.Name]++
+				}
+			}
+			if ephemByUnit["ffReview#1"] != 2 || ephemByUnit["ffReview#2"] != 2 {
+				t.Fatalf("expected pending+started Ephemeral=true records for both attempts, got %+v", ephemByUnit)
+			}
+
+			rep, err := wf.Replay(recs, d, filepath.Join(state, "runs", string(run)))
+			if err != nil || rep.Stop.Kind != "ended" || len(rep.Differences) != 0 {
+				t.Fatalf("Replay = %s, err = %v", rep, err)
+			}
+		})
+	}
+
+	t.Run("historical_claude_ephemeral_true_persisted_attempt1_still_retry_forks_prior_attempt", func(t *testing.T) {
+		assets := t.TempDir()
+		const judgeTmpl = "{{#if FORKED}}FORKED-FROM-CLAUDE{{else}}COLD-CLAUDE{{/if}}\n\n{{@contract}}\n\n{{@submission}}\n"
+		if err := os.WriteFile(filepath.Join(assets, "judge.tmpl.md"), []byte(judgeTmpl), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		d := wf.New("ff-hist-cl-ephem-retry")
+		d.Assets(assets)
+		scout := wf.NewAgent[ffScout, ffOut](d)
+		judge := wf.NewAgent[ffReview, ffOut](d)
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+
+		scout.Dispatch(wf.ModelTier(wf.TierStrong), wf.OnFamily(wf.FamilyNamed("claude")))
+		scout.Spec(wf.PromptText("claude scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Then(scout.To(judge, "to-judge"))
+
+		judge.Dispatch(wf.ModelTier(wf.TierStrong), wf.OnFamily(wf.FamilyNamed("claude")), wf.ForkFrom(scout))
+		judge.Spec(
+			wf.PromptTemplate("{assets}/judge.tmpl.md", wf.Forked()),
+			wf.Attempts(2, judge.To(stop, "exhausted")),
+			wf.Checkf("require-verdict", func(out ffOut, _ wf.Ctx) error {
+				if out.Summary != "approved" {
+					return errors.New("verdict must be approved")
+				}
+				return nil
+			}),
+		)
+		judge.Then(judge.To(done, "ok"))
+
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		claudeDir, homeDir := t.TempDir(), t.TempDir()
+		writeClaude := func(sessionID string) {
+			projSlug := strings.ReplaceAll(ws, string(filepath.Separator), "-")
+			dir := filepath.Join(claudeDir, "projects", projSlug)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, sessionID+".jsonl"), []byte(`{"type":"user"}`+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		proc := newFFProc()
+		proc.onStart = func(_ int, _ int, argv []string, out string) {
+			sid := argAfter(argv, "--session-id")
+			writeClaude(sid)
+			_ = os.WriteFile(out, []byte(claudeAgentTurnStream(sid, "claude-opus-4-6", 500, 0, 0, 50)), 0o600)
+		}
+
+		mkEng := func() *wf.Engine {
+			return wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+				Defs:            []*wf.Def{d},
+				RunID:           "r-hist-cl-retry",
+				StateRoot:       state,
+				Workspace:       ws,
+				Harness:         "codex",
+				HeadlessProcess: proc,
+				HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+					return wf.HarnessCheckedData{Available: true}
+				},
+				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+			}).(*wf.Engine)
+		}
+
+		e1 := mkEng()
+		run, err := e1.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := wf.Coordinator{Harness: "codex", Session: "coord-cl-hist"}
+		environ := []string{"PATH=" + bin, "CLAUDE_CONFIG_DIR=" + claudeDir, "HOME=" + homeDir}
+
+		insScout, err := e1.HandOutAs(run, 1, co)
+		if err != nil || len(insScout) != 1 {
+			t.Fatalf("HandOut scout = %+v, %v", insScout, err)
+		}
+		srScout, err := e1.SpawnWith(run, insScout[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e1.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"explored"}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		insJ1, err := e1.HandOutAs(run, 1, co)
+		if err != nil || len(insJ1) != 1 {
+			t.Fatalf("HandOut judge#1 = %+v, %v", insJ1, err)
+		}
+		sr1, err := e1.SpawnWith(run, insJ1[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sr1.ForkOf != srScout.Session {
+			t.Fatalf("judge#1 ForkOf = %q, want %q", sr1.ForkOf, srScout.Session)
+		}
+
+		// Patch ffReview#1's JournalHeadlessStarted rows in run.db with Ephemeral: true
+		// (simulating a historical pre-v0.30 Claude journal where Ephemeral=true was recorded
+		// even though Claude -p always persisted its session file on disk).
+		dbPath := filepath.Join(state, "runs", string(run), "run.db")
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := db.Query(`SELECT seq, data FROM events WHERE kind = ?`, int(wf.JournalHeadlessStarted))
+		if err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		type patch struct {
+			seq  int64
+			data []byte
+		}
+		var patches []patch
+		for rows.Next() {
+			var seq int64
+			var raw string
+			if err := rows.Scan(&seq, &raw); err != nil {
+				rows.Close()
+				db.Close()
+				t.Fatal(err)
+			}
+			var hs wf.HeadlessStartedData
+			if err := json.Unmarshal([]byte(raw), &hs); err != nil {
+				rows.Close()
+				db.Close()
+				t.Fatal(err)
+			}
+			if hs.Name != "ffReview#1" {
+				continue
+			}
+			hs.Ephemeral = true
+			patched, err := json.Marshal(hs)
+			if err != nil {
+				rows.Close()
+				db.Close()
+				t.Fatal(err)
+			}
+			patches = append(patches, patch{seq: seq, data: patched})
+		}
+		rows.Close()
+		if len(patches) == 0 {
+			db.Close()
+			t.Fatal("found no ffReview#1 JournalHeadlessStarted rows to patch")
+		}
+		for _, p := range patches {
+			if _, err := db.Exec(`UPDATE events SET data = ? WHERE seq = ?`, string(p.data), p.seq); err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+		}
+		if _, err := db.Exec(`UPDATE store_meta SET cache_schema_version = 0 WHERE id = 1; PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		db.Close()
+
+		// Reopen fresh Engine so endedUnits folds the historical Ephemeral=true record, then refuse Attempt 1.
+		e2 := mkEng()
+		res1, err := e2.Done(run, "ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"draft"}`)})
+		if err != nil || res1.Class != wf.Refused {
+			t.Fatalf("judge#1 Done = %+v, %v, want Refused", res1, err)
+		}
+
+		insJ2, err := e2.HandOutAs(run, 1, co)
+		if err != nil || len(insJ2) != 1 {
+			t.Fatalf("HandOut judge#2 = %+v, %v", insJ2, err)
+		}
+		// Because Claude's EphemeralLeafForks and EphemeralUnresumable are both false, Attempt 2 MUST
+		// retry-fork Attempt 1's persisted Claude session (sr1.Session), NOT skip back to srScout.Session!
+		warmIDs := wf.PreviewWarmForkIDs(e2, run, []string{insJ2[0].Claim}, co, environ, wf.SpawnOptions{SingleShot: true})
+		if warmIDs[insJ2[0].Claim] != sr1.Session {
+			t.Fatalf("historical Claude PreviewWarmForkIDs = %+v, want retry-fork of %s", warmIDs, sr1.Session)
+		}
+		sr2, err := e2.SpawnWith(run, insJ2[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sr2.ForkOf != sr1.Session {
+			t.Fatalf("historical Claude judge#2 ForkOf = %q, want retry-fork of %q (not scout %q)", sr2.ForkOf, sr1.Session, srScout.Session)
+		}
+		if argAfter(proc.argvs[2], "--resume") != sr1.Session || !slices.Contains(proc.argvs[2], "--fork-session") {
+			t.Fatalf("historical Claude judge#2 argv = %q, want --resume %s --fork-session", proc.argvs[2], sr1.Session)
+		}
+		if !strings.Contains(proc.stdins[2], "FORKED-FROM-CLAUDE") || !strings.Contains(proc.stdins[2], "This turn resumes a forked copy of your prior session") {
+			t.Fatalf("historical Claude judge#2 stdin missing continuation preamble:\n%s", proc.stdins[2])
 		}
 	})
 }
