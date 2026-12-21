@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.34.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.34.0`. GitHub installs use `plugin-v0.34.0`.
+
+### What changed
+
+- Codex leaf forks preserve prompt-cache routing by default even when the state has retries or returns available.
+- A retry after an ephemeral launch re-forks the declared upstream session where compatible, including when prior session telemetry is missing. Without an upstream session it starts fresh. Retry feedback and fork-aware prompt rendering identify the correct context.
+- Persistent fork targets and opt-in persisted leaf forks retain prior-attempt retry-forking. Historical Claude sessions remain eligible for reuse.
+
 ## v0.33.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
