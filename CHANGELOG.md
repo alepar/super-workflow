@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.35.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.35.0`. GitHub installs use `plugin-v0.35.0`.
+
+### What changed
+
+- Repeatable `--model-map` flags accept ordered `@<label>` model, effort and harness rules for `run`, `resume`, `dev rewind` and `dev fanout`. Forks fall back to fresh launches with a diagnostic when routing makes the upstream session incompatible.
+- Interactive Antigravity children accept model display names. Mapped models are checked against the target harness's available catalog, with structural checks offline and discovery instructions on refusal.
+- `workflow models <def> [--json]` lists the definition's tiers, agent labels and model discovery commands. Bootstrap, status and usage show the active label rules.
+- SQLite fold caches upgrade automatically to version 11.
+
 ## v0.34.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
