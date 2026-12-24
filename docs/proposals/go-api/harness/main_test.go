@@ -7,6 +7,7 @@ package harness
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -33,7 +34,34 @@ func TestMain(m *testing.M) {
 	for _, k := range harnessEnvVars() {
 		os.Unsetenv(k)
 	}
-	os.Exit(m.Run())
+	for _, k := range []string{"OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"} {
+		os.Unsetenv(k)
+	}
+	var tempDirs []string
+	for _, k := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME", "PI_CODING_AGENT_DIR"} {
+		dir, err := os.MkdirTemp("", "harness-test-"+strings.ToLower(k))
+		if err != nil {
+			panic(err)
+		}
+		tempDirs = append(tempDirs, dir)
+		os.Setenv(k, dir)
+	}
+	stubBins, err := os.MkdirTemp("", "harness-test-stub-bins")
+	if err != nil {
+		panic(err)
+	}
+	tempDirs = append(tempDirs, stubBins)
+	for _, bin := range []string{"agy", "pi"} {
+		if err := os.WriteFile(filepath.Join(stubBins, bin), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			panic(err)
+		}
+	}
+	os.Setenv("PATH", stubBins+string(os.PathListSeparator)+os.Getenv("PATH"))
+	code := m.Run()
+	for _, d := range tempDirs {
+		os.RemoveAll(d)
+	}
+	os.Exit(code)
 }
 
 // TestAmbientHarnessEnvIsCleared: re-executed under an agy shell's variables,

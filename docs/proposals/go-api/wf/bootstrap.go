@@ -47,7 +47,11 @@ func bootstrap(rs RunStatus, stateDir, nextLine string) string {
 	fmt.Fprintf(&b, "%s: this text replaces anything you remember or were told elsewhere about this tool.\n", ProtocolVersion)
 	fmt.Fprintf(&b, "You are the coordinator of workflow run %s.\nrun: %s\nstate dir: %s\n", rs.Run, rs.Run, stateDir)
 	b.WriteString(harnessLine(rs) + "\n")
-	if line := modelsLine(rs.Models, segmentHarnessOf(rs)); line != "" {
+	segH := segmentHarnessOf(rs)
+	if line := modelsLine(rs.Models, segH); line != "" {
+		b.WriteString(line + "\n")
+	}
+	if line := labelRoutesLine(rs.Models, segH); line != "" {
 		b.WriteString(line + "\n")
 	}
 	b.WriteString(toolWorkdirAdvice(rs.Workspace))

@@ -1144,6 +1144,7 @@ func (st *runState) apply(r JournalRecord) error {
 		}
 		st.openSegment(r.Seq, SegmentResume)
 		st.segment().mapGiven = d.ModelMap
+		st.segment().rulesGiven = slices.Clone(d.LabelRules)
 	case *CoordinatorData:
 		st.noteCoordinator(d.Session)
 		if d.Session != "" {
@@ -1193,6 +1194,7 @@ func (st *runState) apply(r JournalRecord) error {
 		}
 		st.openSegment(r.Seq, cause)
 		st.segment().mapGiven = d.ModelMap
+		st.segment().rulesGiven = slices.Clone(d.LabelRules)
 		st.clearUnfinalizedCoordOnRewind()
 		applyRewoundOverrides(st.started, *d)
 
@@ -1989,11 +1991,16 @@ type harnessSegment struct {
 	Harness, Root, Session string // its binding; Harness "" while unbound. Root follows a coordinator's move (DegradedRootChanged)
 	units                  map[string]bool
 	degradedStart          int // how many degraded records precede this segment
-	// mapGiven is the --model-map its boundary record gave, nil
-	// when none was given; models is what its binding record journaled,
+	// mapGiven and rulesGiven are the --model-map its boundary record gave,
+	// nil when none was given; models is what its binding record journaled,
 	// nil while unbound or for a binding from before per-segment maps.
-	mapGiven map[string]string
-	models   *SegmentModels
+	mapGiven   map[string]string
+	rulesGiven []LabelRule
+	models     *SegmentModels
+}
+
+func (s *harnessSegment) hasMapGiven() bool {
+	return s.mapGiven != nil || len(s.rulesGiven) > 0
 }
 
 // segment is the current harness segment; nil before run_started.

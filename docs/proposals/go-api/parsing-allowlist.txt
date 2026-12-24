@@ -278,7 +278,6 @@ call	wf/enum_validation.go	embeddedEnums	strings.Cut	1	seed, unclassified
 call	wf/enum_validation.go	validateEnumValue	strings.Join	1	seed, unclassified
 call	wf/event.go	Event.Line	strings.Join	1	seed, unclassified
 call	wf/event.go	cycle.qualifiedState	strings.Join	1	seed, unclassified
-call	wf/family.go	qualifiedHarness	strings.Cut	1	F8 model-map keys
 call	wf/fanout_plan.go	Engine.PlanFanout	strings.Join	1	seed, unclassified
 call	wf/fanout_plan.go	Engine.checkFanoutSnapshot	strings.HasPrefix	1	seed, unclassified
 call	wf/fanout_plan.go	selectFanout	strings.Split	1	seed, unclassified
@@ -293,11 +292,8 @@ call	wf/handout.go	BriefCommand	strings.HasPrefix	2	F7 brief
 call	wf/handout.go	cycle.legacyOutputPath	strings.Split	1	F7 brief
 call	wf/handout.go	cycle.segmentModelsNote	strings.Join	1	F7 brief
 call	wf/handout.go	relistEvidence	strings.Join	1	F7 brief
-call	wf/harness_defaults.go	checkEfforts	strings.HasSuffix	1	F8 model-map keys
 call	wf/harness_defaults.go	checkEfforts	strings.Join	1	F8 model-map keys
-call	wf/harness_defaults.go	checkModelMap	strings.CutSuffix	2	F8 model-map keys
 call	wf/harness_defaults.go	checkModelMap	strings.Join	2	F8 model-map keys
-call	wf/harness_defaults.go	checkModelValues	strings.HasSuffix	1	F8 model-map keys
 call	wf/harness_defaults.go	unresolvedTiersNote	strings.Join	2	F8 model-map keys
 call	wf/harvest.go	-	regexp.MustCompile	1	F11 run dir recovered from paths
 call	wf/harvest.go	Harvest	strings.HasPrefix	1	F11 run dir recovered from paths
@@ -368,8 +364,6 @@ call	wf/main_params.go	Registration.resolveParams	strings.HasPrefix	1	seed, uncl
 call	wf/main_params.go	Registration.resolveParams	strings.Join	1	seed, unclassified
 call	wf/main_params.go	Registration.shape	strings.HasPrefix	1	seed, unclassified
 call	wf/main_run.go	-	strings.Split	1	seed, unclassified
-call	wf/main_run.go	ParseModelMap	strings.Cut	1	F8 CLI flag value
-call	wf/main_run.go	ParseModelMap	strings.Split	1	F8 CLI flag value
 call	wf/main_run.go	applyStateEnv	strings.Cut	1	F8 state env file
 call	wf/main_run.go	applyStateEnv	strings.CutPrefix	1	F8 state env file
 call	wf/main_run.go	applyStateEnv	strings.Split	1	F8 state env file
@@ -480,7 +474,6 @@ call	wf/routing.go	shellWordText	strings.IndexFunc	1	seed, unclassified
 call	wf/run_path.go	RunPath.validate	strings.HasPrefix	1	RunPath validation
 call	wf/run_path.go	confinedRunPath	strings.HasPrefix	1	RunPath validation
 call	wf/run_path.go	confinedRunPath	strings.Split	1	RunPath validation
-call	wf/segment_models.go	mapText	strings.Join	1	seed, unclassified
 call	wf/segment_models.go	tiersOf	strings.Join	1	seed, unclassified
 call	wf/snapshot_paths.go	commandAcceptances	strings.HasPrefix	1	F11 substring root detection
 call	wf/snapshot_paths.go	engineOutputFile	strings.HasPrefix	1	F11 substring root detection

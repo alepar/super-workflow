@@ -26,7 +26,7 @@ var devFanout = Subcommand{
 		fs.IntVar(&f.parallel, "parallel", 0, "parallel coordinators; required for an arbitrary coordinator argv template")
 		fs.DurationVar(&f.timeout, "timeout", 15*time.Minute, "wall-clock limit per coordinator; stops fork then kills process group")
 		fs.BoolVar(&f.dryRun, "dry-run", false, "print planned forks and argv without creating forks or launching commands")
-		fs.StringVar(&f.modelMap, "model-map", "", "tier, all or model = model[,...]: the models every fork spawns with")
+		fs.Var(&f.modelMap, "model-map", "tier, all, model or @label[.effort|.harness] = value[,...] (repeatable): the models, efforts and target harnesses every fork spawns with")
 	},
 	act: func(c *cli, row Subcommand, stateDir string, run RunID, f *flags) int {
 		if code := c.takeBoundaryModelMap("fanout", f); code != exitOK {

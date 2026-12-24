@@ -94,14 +94,18 @@ type EngineOptions struct {
 	// (harness.WeakHints), journaled at the run's start.
 	HarnessHints []string
 
-	Defs      []*Def            // name to Def lookup for a fresh process
-	Workspace string            // journaled in run_started
-	ModelMap  map[string]string // journaled in run_started; the CLI's PreflightContext map
+	Defs       []*Def            // name to Def lookup for a fresh process
+	Workspace  string            // journaled in run_started
+	ModelMap   map[string]string // journaled in run_started; the CLI's PreflightContext map
+	LabelRules []LabelRule       // ordered @<label> rules from --model-map, journaled in run_started
 	// ModelClass, when non-empty, pins the resolved wf.ModelClass() value
 	// ("compact", "standard", "frontier", or "unknown") for every unit issued
 	// or offered by this engine. Intended for deterministic tests and
 	// simulations; ignored during journal replay (which uses recorded values).
 	ModelClass string
+	// SkipModelDiscovery disables live CLI and on-disk cache model discovery
+	// during --model-map validation (used by deterministic wftest simulations).
+	SkipModelDiscovery bool
 	// Headless configures the run's cross-harness children (journaled in
 	// run_started).
 	Headless *HeadlessConfig
@@ -114,9 +118,11 @@ type EngineOptions struct {
 	HeadlessCheck func(child, coordinator string, cfg *HeadlessConfig, spawn string) HarnessCheckedData
 	// HeadlessProcess starts and checks headless children; nil is the host's.
 	HeadlessProcess HeadlessProcess
-	// BoundaryModelMap is the --model-map a resume, rewind or fork journals
-	// on the segment boundary it opens; nil carries the map on.
-	BoundaryModelMap map[string]string
+	// BoundaryModelMap and BoundaryLabelRules are the --model-map a resume,
+	// rewind or fork journals on the segment boundary it opens; both empty
+	// carries the map and label rules on.
+	BoundaryModelMap   map[string]string
+	BoundaryLabelRules []LabelRule
 	// BoundaryHaltBefore and BoundaryHaltBeforeSet are the --halt-before
 	// override a rewind or fork journals on RewoundData. When
 	// BoundaryHaltBeforeSet is true with an empty slice, the fork clears any
@@ -189,6 +195,7 @@ type EngineOptions struct {
 	// external effects, world snapshots, or downstream states (Compute, Command,
 	// Map joins); those run in the coordinator's next cycle.
 	deferPostSubmit bool
+	env             harness.Env
 }
 
 // Engine is the event-sourced Executor.
@@ -345,6 +352,28 @@ func NewEngine(j Journal, reg *Adapters, opts EngineOptions) Executor {
 		d.freeze()
 	}
 	return e
+}
+
+func (e *Engine) modelCheckOpts(cfg *HeadlessConfig) modelCheckOpts {
+	if e == nil {
+		return modelCheckOpts{cfg: cfg}
+	}
+	return modelCheckOpts{
+		cfg:           cfg,
+		env:           e.opts.env,
+		skipDiscovery: e.opts.SkipModelDiscovery || e.recordedReplay,
+	}
+}
+
+func (c *cycle) modelCheckOpts() modelCheckOpts {
+	if c == nil || c.e == nil {
+		var cfg *HeadlessConfig
+		if c != nil {
+			cfg = c.headless()
+		}
+		return modelCheckOpts{cfg: cfg}
+	}
+	return c.e.modelCheckOpts(c.headless())
 }
 
 // cycle is one locked read-fold-append pass over a run.
@@ -1244,6 +1273,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 	// caller says otherwise: its options, delegations, model map and
 	// workspace. The harness is the current coordinator's.
 	modelMap, delegations, workspace := e.opts.ModelMap, e.opts.Delegations, e.opts.Workspace
+	labelRules := slices.Clone(e.opts.LabelRules)
 	snapshots := e.opts.Snapshots
 	pagedPrompts := e.opts.PagedPrompts
 	noEscalateRetries := e.opts.NoEscalateRetries
@@ -1272,8 +1302,9 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		if len(delegations) == 0 {
 			delegations = pred.Delegations
 		}
-		if len(modelMap) == 0 {
+		if len(modelMap) == 0 && len(labelRules) == 0 {
 			modelMap = pred.ModelMap
+			labelRules = slices.Clone(pred.LabelRules)
 		}
 		if pred.Workspace != "" {
 			workspace = pred.Workspace
@@ -1295,23 +1326,36 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		if err := headlessCfg.problem(); err != nil {
 			return "", nil, err
 		}
+		if err := checkNoAtKeysInModelMap(modelMap); err != nil {
+			return "", nil, err
+		}
+		if err := checkLabelRules(d, labelRules); err != nil {
+			return "", nil, err
+		}
+		mcOpts := e.modelCheckOpts(headlessCfg)
+		if err := checkExplicitHarnessModelValues(modelMap, labelRules, headlessCfg, mcOpts); err != nil {
+			return "", nil, err
+		}
 		var resolved map[string]TierModel
 		var unresolved []Tier
 		if all := headlessAll(headlessCfg); all != "" {
 			if err := checkEfforts(modelMap); err != nil {
 				return "", nil, err
 			}
-			if err := checkModelValues(all, ownKeys(modelMap), true); err != nil {
+			if err := checkModelValuesWith(all, ownKeys(modelMap), true, mcOpts); err != nil {
 				return "", nil, err
 			}
 		} else {
-			resolved, unresolved, err = resolveTiers(harness, coordinatorTiers(d, harness, headlessCfg), modelMap)
+			resolved, unresolved, err = resolveTiersWith(harness, coordinatorTiers(d, harness, headlessCfg, labelRules), modelMap, false, mcOpts)
 			if err != nil {
 				return "", nil, err
 			}
 			// Model tiers are hints (A3c): a harness with no model for a tier runs
 			// those children on the session's own model, and the run says so.
-			tiersNote = unresolvedTiersNote(harness, unresolved, len(ownKeys(modelMap)) > 0)
+			tiersNote = unresolvedTiersNote(harness, unresolved, len(ownKeys(modelMap)) > 0 || len(labelRules) > 0)
+		}
+		if err := checkLabelTargetValuesWith(d, harness, headlessCfg, labelRules, mcOpts); err != nil {
+			return "", nil, err
 		}
 		models, efforts = map[string]string{}, map[string]string{}
 		for t, tm := range resolved {
@@ -1321,7 +1365,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 				efforts[t] = EffortHarnessDefault
 			}
 		}
-		childModels, err = childTables(d, harness, modelMap, headlessCfg)
+		childModels, err = childTablesWith(d, harness, modelMap, headlessCfg, mcOpts, labelRules)
 		if err != nil {
 			return "", nil, err
 		}
@@ -1386,7 +1430,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		PagedPrompts: pagedPrompts, HaltBefore: haltBefore, HaltBeforeLaunch: haltBeforeLaunch, Snapshots: snapshots, NoEscalateRetries: noEscalateRetries, NoForkRetries: noForkRetries, Def: d.name, Version: d.version, Params: nilIfEmpty(normalizedParams), ParamPaths: paramPaths, Options: opts,
 		Assets: assets, AssetRoots: roots, Worktrees: successorWorktrees(pred),
 		Harness: harness, HarnessFromEnv: e.opts.HarnessFromEnv && harness == e.opts.Harness,
-		Workspace: workspace, ModelMap: modelMap, Models: nilIfEmpty(models), Efforts: nilIfEmpty(efforts), ChildModels: childModels, Headless: headlessCfg, Budget: e.opts.RunBudget,
+		Workspace: workspace, ModelMap: modelMap, LabelRules: slices.Clone(labelRules), Models: nilIfEmpty(models), Efforts: nilIfEmpty(efforts), ChildModels: childModels, Headless: headlessCfg, Budget: e.opts.RunBudget,
 		Delegations: nilIfEmpty(delegations), Predecessor: predID, Given: given(e.opts.GivenParams, params),
 		Detach: e.detachFact(), Shape: defShape(d), StateIDs: stateIDs(d, roots), Manufactured: e.opts.manufactured, Build: &build,
 	})
@@ -1833,7 +1877,7 @@ func (e *Engine) status(run RunID, strict bool) (RunStatus, error) {
 			}
 			if s.Harness != "" {
 				sm := shown(c.segmentModels(i, s.Harness)) // bound: its journaled models, no refusal
-				v.ModelMap, v.Models, v.ModelsFrom = sm.ModelMap, sm.Models, sm.From
+				v.ModelMap, v.LabelRules, v.Models, v.ModelsFrom = sm.ModelMap, slices.Clone(sm.LabelRules), sm.Models, sm.From
 			}
 			rs.Segments = append(rs.Segments, v)
 		}

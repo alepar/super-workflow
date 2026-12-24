@@ -573,94 +573,141 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			if fork != nil {
 				forkMeta = fork.Meta()
 			}
-			if o.SingleShot && fork != nil && (!d.Writable || forkMeta.WritableFork) {
-				tryUpstreamFork := false
-				switch {
-				case retryCand != "":
-					if u.firstOfferOfAttempt(claim) {
-						if c.st.isUnpersistedEphemeralUnit(retryCand) {
-							tryUpstreamFork = true
-						} else if prev, ok := c.resolveForkUnit(retryCand); ok &&
-							prev.matchesContext(target, c.workspace(), program, home) &&
-							((d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || forkMeta.CrossModel) {
-							if c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
-								forkOf = prev.Session
-								forkBaseline = prev.CumulativeUsage
-								started.ForkCrossModel = d.Model != prev.Model || d.Effort != prev.Effort || toolSig != prev.ToolSig
-								forkMode = forkPriorAttempt
-								if toolSig == prev.ToolSig && prev.Init.Observed {
-									snap := prev.Init
-									expectedInit = &snap
-									expectKind = "fork"
-									expectCrossModel = d.Model != prev.Model || d.Effort != prev.Effort
+			if o.SingleShot {
+				normTarget := normalizeHarness(target)
+				canForkTarget := fork != nil && (!d.Writable || forkMeta.WritableFork)
+				checkRetry := retryCand != "" && u.firstOfferOfAttempt(claim) && !c.st.isUnpersistedEphemeralUnit(retryCand)
+				checkUpstream := (retryCand == "" && u.firstChild(claim)) ||
+					(retryCand != "" && u.firstOfferOfAttempt(claim) && c.st.isUnpersistedEphemeralUnit(retryCand))
+
+				if checkRetry {
+					if prev, ok := c.resolveForkUnit(retryCand); ok {
+						switch {
+						case prev.Harness != normTarget:
+							if err := c.emit(in, JournalDegraded, 0, DegradedData{
+								Unit:   u.Name,
+								Kind:   DegradedForkSkipped,
+								Cause:  fmt.Sprintf("retry parent %s ran on %s, child targets %s", prev.Unit, prev.Harness, normTarget),
+								Action: "launched fresh (FORKED=false)",
+							}); err != nil {
+								return err
+							}
+						case canForkTarget && prev.matchesContext(target, c.workspace(), program, home):
+							if (d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || forkMeta.CrossModel {
+								if c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
+									forkOf = prev.Session
+									forkBaseline = prev.CumulativeUsage
+									started.ForkCrossModel = d.Model != prev.Model || d.Effort != prev.Effort || toolSig != prev.ToolSig
+									forkMode = forkPriorAttempt
+									if toolSig == prev.ToolSig && prev.Init.Observed {
+										snap := prev.Init
+										expectedInit = &snap
+										expectKind = "fork"
+										expectCrossModel = d.Model != prev.Model || d.Effort != prev.Effort
+									}
+								} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
+									Unit:   u.Name,
+									Kind:   DegradedForkSessionMissing,
+									Cause:  fmt.Sprintf("retry parent %s session %s not found on disk", target, prev.Session),
+									Action: "launched fresh (FORKED=false)",
+								}); err != nil {
+									return err
 								}
 							} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
 								Unit:   u.Name,
-								Kind:   DegradedForkSessionMissing,
-								Cause:  fmt.Sprintf("retry parent %s session %s not found on disk", target, prev.Session),
+								Kind:   DegradedForkSkipped,
+								Cause:  fmt.Sprintf("retry parent %s used model=%s effort=%s, child targets model=%s effort=%s on %s without cross-model fork support", prev.Unit, prev.Model, prev.Effort, d.Model, d.Effort, normTarget),
 								Action: "launched fresh (FORKED=false)",
 							}); err != nil {
 								return err
 							}
 						}
 					}
-				case u.firstChild(claim):
-					tryUpstreamFork = true
 				}
-				if tryUpstreamFork {
-					if up, ok := c.resolveForkUpstream(in); ok && up.matchesContext(target, c.workspace(), program, home) {
+				if checkUpstream {
+					if up, ok := c.resolveForkUpstream(in); ok {
 						switch {
-						case d.Model == up.Model && d.Effort == up.Effort && toolSig == up.ToolSig:
-							if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
-								forkOf = up.Session
-								forkBaseline = up.CumulativeUsage
-								forkMode = forkUpstreamSession
-								if up.Init.Observed {
-									snap := up.Init
-									expectedInit = &snap
-									expectKind = "fork"
-								}
-							} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
+						case up.Harness != normTarget:
+							if err := c.emit(in, JournalDegraded, 0, DegradedData{
 								Unit:   u.Name,
-								Kind:   DegradedForkSessionMissing,
-								Cause:  fmt.Sprintf("upstream %s session %s not found on disk", target, up.Session),
+								Kind:   DegradedForkSkipped,
+								Cause:  fmt.Sprintf("upstream %s ran on %s, child targets %s", up.Unit, up.Harness, normTarget),
 								Action: "launched fresh (FORKED=false)",
 							}); err != nil {
 								return err
 							}
-						case forkMeta.CrossModel:
-							wantBridge := HeadlessSeedData{
-								ForkOf:          up.Session,
-								Harness:         target,
-								Model:           d.Model,
-								Effort:          d.Effort,
-								Workspace:       c.workspace(),
-								Program:         program,
-								Home:            home,
-								NoMCP:           eff.NoMCP,
-								MCPConfig:       eff.MCPConfig,
-								DisallowedTools: canonicalToolList(eff.DisallowedTools),
-							}
-							if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridge.Session != "" && slices.Contains(o.Seeds, bridge.Session) {
-								if c.forkSessionExists(fork, env, c.workspace(), bridge.Session) {
-									forkOf = bridge.Session
-									started.Seed = bridge.Session
-									forkBaseline = bridge.CumulativeUsage
+						case canForkTarget && up.matchesContext(target, c.workspace(), program, home):
+							switch {
+							case d.Model == up.Model && d.Effort == up.Effort && toolSig == up.ToolSig:
+								if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
+									forkOf = up.Session
+									forkBaseline = up.CumulativeUsage
 									forkMode = forkUpstreamSession
-									if bridge.Init != nil && bridge.Init.Observed {
-										snap := *bridge.Init
+									if up.Init.Observed {
+										snap := up.Init
 										expectedInit = &snap
 										expectKind = "fork"
 									}
-								} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
-									if err := c.emit(in, JournalDegraded, 0, DegradedData{
+								} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
+									Unit:   u.Name,
+									Kind:   DegradedForkSessionMissing,
+									Cause:  fmt.Sprintf("upstream %s session %s not found on disk", target, up.Session),
+									Action: "launched fresh (FORKED=false)",
+								}); err != nil {
+									return err
+								}
+							case forkMeta.CrossModel:
+								wantBridge := HeadlessSeedData{
+									ForkOf:          up.Session,
+									Harness:         target,
+									Model:           d.Model,
+									Effort:          d.Effort,
+									Workspace:       c.workspace(),
+									Program:         program,
+									Home:            home,
+									NoMCP:           eff.NoMCP,
+									MCPConfig:       eff.MCPConfig,
+									DisallowedTools: canonicalToolList(eff.DisallowedTools),
+								}
+								if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridge.Session != "" && slices.Contains(o.Seeds, bridge.Session) {
+									if c.forkSessionExists(fork, env, c.workspace(), bridge.Session) {
+										forkOf = bridge.Session
+										started.Seed = bridge.Session
+										forkBaseline = bridge.CumulativeUsage
+										forkMode = forkUpstreamSession
+										if bridge.Init != nil && bridge.Init.Observed {
+											snap := *bridge.Init
+											expectedInit = &snap
+											expectKind = "fork"
+										}
+									} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
+										if err := c.emit(in, JournalDegraded, 0, DegradedData{
+											Unit:   u.Name,
+											Kind:   DegradedForkSessionMissing,
+											Cause:  fmt.Sprintf("bridge %s session %s not found on disk", target, bridge.Session),
+											Action: "fell back to direct fork of upstream session",
+										}); err != nil {
+											return err
+										}
+										forkOf = up.Session
+										forkBaseline = up.CumulativeUsage
+										started.ForkCrossModel = true
+										forkMode = forkUpstreamSession
+										if toolSig == up.ToolSig && up.Init.Observed {
+											snap := up.Init
+											expectedInit = &snap
+											expectKind = "fork"
+											expectCrossModel = true
+										}
+									} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
 										Unit:   u.Name,
 										Kind:   DegradedForkSessionMissing,
-										Cause:  fmt.Sprintf("bridge %s session %s not found on disk", target, bridge.Session),
-										Action: "fell back to direct fork of upstream session",
+										Cause:  fmt.Sprintf("bridge %s session %s and upstream session %s not found on disk", target, bridge.Session, up.Session),
+										Action: "launched fresh (FORKED=false)",
 									}); err != nil {
 										return err
 									}
+								} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
 									forkOf = up.Session
 									forkBaseline = up.CumulativeUsage
 									started.ForkCrossModel = true
@@ -674,29 +721,20 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 								} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
 									Unit:   u.Name,
 									Kind:   DegradedForkSessionMissing,
-									Cause:  fmt.Sprintf("bridge %s session %s and upstream session %s not found on disk", target, bridge.Session, up.Session),
+									Cause:  fmt.Sprintf("upstream %s session %s not found on disk", target, up.Session),
 									Action: "launched fresh (FORKED=false)",
 								}); err != nil {
 									return err
 								}
-							} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
-								forkOf = up.Session
-								forkBaseline = up.CumulativeUsage
-								started.ForkCrossModel = true
-								forkMode = forkUpstreamSession
-								if toolSig == up.ToolSig && up.Init.Observed {
-									snap := up.Init
-									expectedInit = &snap
-									expectKind = "fork"
-									expectCrossModel = true
+							default:
+								if err := c.emit(in, JournalDegraded, 0, DegradedData{
+									Unit:   u.Name,
+									Kind:   DegradedForkSkipped,
+									Cause:  fmt.Sprintf("upstream %s used model=%s effort=%s, child targets model=%s effort=%s on %s without cross-model fork support", up.Unit, up.Model, up.Effort, d.Model, d.Effort, normTarget),
+									Action: "launched fresh (FORKED=false)",
+								}); err != nil {
+									return err
 								}
-							} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
-								Unit:   u.Name,
-								Kind:   DegradedForkSessionMissing,
-								Cause:  fmt.Sprintf("upstream %s session %s not found on disk", target, up.Session),
-								Action: "launched fresh (FORKED=false)",
-							}); err != nil {
-								return err
 							}
 						}
 					}

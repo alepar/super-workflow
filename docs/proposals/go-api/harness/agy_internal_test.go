@@ -69,7 +69,7 @@ func TestAgySpawnLineIsTheFlatCall(t *testing.T) {
 			t.Fatalf("model %q: no Model, exactly three keys: %v", model, args)
 		}
 	}
-	for _, model := range []string{"flash_lite", "flash", "pro"} {
+	for _, model := range []string{"flash_lite", "flash", "pro", "Gemini Neon (High)", "Gemini Carbon (High)", "Orchestrator (Neon)"} {
 		args := agyArgs(t, a.SpawnLine(Spawn{Brief: agyBrief, Model: model}), "invoke_subagent")
 		if args["Model"] != model || args["TypeName"] != "self" || args["Role"] != "wf-unit" || args["Prompt"] != agyBrief {
 			t.Fatalf("model %q: %v", model, args)

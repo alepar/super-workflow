@@ -51,6 +51,7 @@ type Sim struct {
 	headless        *FakeHeadless     // WithHeadless: in-process headless process stub
 	harness         string            // WithHarness: simulated run harness
 	modelMap        map[string]string // WithModelMap: simulated --model-map
+	labelRules      []wf.LabelRule    // WithLabelRules / WithModelMapSpec: simulated ordered @<label> rules
 	modelClass      string            // WithModelClass: pinned wf.ModelClass() value
 }
 
@@ -152,6 +153,28 @@ func WithHarness(name string) Option {
 func WithModelMap(m map[string]string) Option {
 	cp := maps.Clone(m)
 	return Option{func(s *Sim) { s.modelMap = cp }}
+}
+
+// WithLabelRules sets the simulated run's ordered @<label> routing rules
+// (wf.EngineOptions.LabelRules).
+func WithLabelRules(rules ...wf.LabelRule) Option {
+	cp := slices.Clone(rules)
+	return Option{func(s *Sim) { s.labelRules = cp }}
+}
+
+// WithModelMapSpec parses a CLI-formatted --model-map spec (supporting both
+// tier/all/model entries and ordered @<label>[.effort|.harness]=<value> rules)
+// and sets both ModelMap and LabelRules on the simulation. Panics on a
+// malformed spec.
+func WithModelMapSpec(spec string) Option {
+	m, rules, err := wf.ParseModelMapSpec(spec)
+	if err != nil {
+		panic("wftest: WithModelMapSpec: " + err.Error())
+	}
+	return Option{func(s *Sim) {
+		s.modelMap = m
+		s.labelRules = rules
+	}}
 }
 
 // WithModelClass pins wf.ModelClass() for every unit issued or offered in
@@ -1074,7 +1097,7 @@ type runner struct {
 }
 
 func (r *runner) engine() wf.Executor {
-	opts := wf.EngineOptions{Assets: r.s.assets, Defs: []*wf.Def{r.s.def}, RunDir: func(wf.RunID) string { return r.dir }}
+	opts := wf.EngineOptions{Assets: r.s.assets, Defs: []*wf.Def{r.s.def}, RunDir: func(wf.RunID) string { return r.dir }, SkipModelDiscovery: true}
 	if r.s.workspace != "" {
 		opts.Workspace = r.s.workspace
 	}
@@ -1085,6 +1108,9 @@ func (r *runner) engine() wf.Executor {
 	}
 	if len(r.s.modelMap) > 0 {
 		opts.ModelMap = maps.Clone(r.s.modelMap)
+	}
+	if len(r.s.labelRules) > 0 {
+		opts.LabelRules = slices.Clone(r.s.labelRules)
 	}
 	opts.ModelClass = r.s.modelClass
 	if r.s.runner != nil {

@@ -101,6 +101,28 @@ func applyDefaultEffortEscalation(d DispatchHints, r *retryData, k int, target s
 	return d
 }
 
+// escalatePinnedEffort returns base on k <= 0 (or when retry escalation is
+// disabled), and steps base up target's effort ladder by k steps on k >= 1.
+func escalatePinnedEffort(base string, r *retryData, k int, target string, headless, noEscalateRun bool) string {
+	if base == "" || k <= 0 || noEscalateRun || (r != nil && r.noEscalate) {
+		return base
+	}
+	ladder := harness.EffortLadder(target, headless)
+	if len(ladder) == 0 {
+		return base
+	}
+	topRank := effortRank(ladder[len(ladder)-1])
+	if baseRank := effortRank(base); baseRank >= 0 && topRank >= 0 && baseRank >= topRank {
+		return base
+	}
+	snapped := snapEffort(base, ladder)
+	idx := slices.Index(ladder, snapped)
+	if idx < 0 {
+		idx = 0
+	}
+	return ladder[min(idx+k, len(ladder)-1)]
+}
+
 func effortRank(e string) int {
 	return slices.Index(dispatchEfforts, e)
 }

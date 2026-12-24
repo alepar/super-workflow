@@ -339,7 +339,7 @@ func (c *cycle) segmentModelsNote(h string, sm SegmentModels) error {
 	if headlessAll(c.headless()) != "" {
 		return nil
 	}
-	ownTiers := coordinatorTiers(c.st.def, h, c.headless())
+	ownTiers := coordinatorTiers(c.st.def, h, c.headless(), sm.LabelRules)
 	var missing []string
 	for _, t := range ownTiers {
 		if _, ok := sm.Models[string(t)]; !ok {
@@ -351,7 +351,7 @@ func (c *cycle) segmentModelsNote(h string, sm SegmentModels) error {
 	switch {
 	case noModel:
 		if sm.From != ModelsFromStart {
-			dg = unresolvedTiersNote(h, missingTiers(missing), sm.From == ModelsFromMap && len(ownKeys(sm.ModelMap)) > 0)
+			dg = unresolvedTiersNote(h, missingTiers(missing), sm.From == ModelsFromMap && (len(ownKeys(sm.ModelMap)) > 0 || (len(sm.LabelRules) > 0 && len(sm.Children) == 0)))
 		}
 	case sm.From == ModelsFromDefaults:
 		if len(ownTiers) > 0 {
@@ -878,12 +878,29 @@ func (c *cycle) callerDispatch(in *instance) DispatchHints {
 		d := spawnDispatch(hints, target, c.childModels(sm, h, target))
 		d.AgentType, d.Family = "", Family(target)
 		d = c.resolveDynamicNodeTier(in, d, h, sm)
-		d = applyDefaultEffortEscalation(d, r, stepK, target, true, noEsc, ov.effort)
+
+		var labels []string
+		if c.st != nil {
+			labels = c.st.effectiveLabels(in, in.Cur)
+		}
+		m := matchLabelRules(labels, sm.LabelRules)
+		primaryHarness := normalizeHarness(h)
+		if all := headlessAll(c.headless()); all != "" {
+			primaryHarness = all
+		}
+		if m.modelSet && (!m.harnessSet || m.harness == target) && (m.harnessSet || primaryHarness == "" || target == primaryHarness) {
+			d.Model = m.model
+		}
+		if m.effortSet && (!m.harnessSet || m.harness == target) {
+			d.Effort = escalatePinnedEffort(m.effort, r, stepK, target, true, noEsc)
+		} else {
+			d = applyDefaultEffortEscalation(d, r, stepK, target, true, noEsc, ov.effort)
+			if d.Effort == "" {
+				d.Effort = prior.Effort
+			}
+		}
 		if d.Model == "" {
 			d.Model = prior.Model
-		}
-		if d.Effort == "" {
-			d.Effort = prior.Effort
 		}
 		return d
 	}

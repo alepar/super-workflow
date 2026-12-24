@@ -25,19 +25,20 @@ import (
 // wiring sets: a test seam or a tuning default of the engine itself. A field
 // not here and not set by main_run.go is unwired.
 var engineOnlyOptions = map[string]string{
-	"Clock":           "test seam: default time.Now",
-	"Nonce":           "test seam: default crypto/rand hex",
-	"HandOutWindow":   "tuning default (2m)",
-	"SpawnWindow":     "tuning default (3m)",
-	"FetchedLease":    "tuning default (30m)",
-	"UnstartedGrace":  "tuning default (5m)",
-	"LostCap":         "tuning default (5)",
-	"EffectPoll":      "tuning default (2s)",
-	"ProgressEvery":   "tuning default (30s)",
-	"StallDefault":    "tuning default (20m)",
-	"TranscriptMtime": "test seam: default os.Stat's ModTime",
-	"HeadlessProcess": "test seam: default the host's processes (setsid start, /proc liveness)",
-	"ModelClass":      "test seam: pins wf.ModelClass() in wftest simulations",
+	"Clock":              "test seam: default time.Now",
+	"Nonce":              "test seam: default crypto/rand hex",
+	"HandOutWindow":      "tuning default (2m)",
+	"SpawnWindow":        "tuning default (3m)",
+	"FetchedLease":       "tuning default (30m)",
+	"UnstartedGrace":     "tuning default (5m)",
+	"LostCap":            "tuning default (5)",
+	"EffectPoll":         "tuning default (2s)",
+	"ProgressEvery":      "tuning default (30s)",
+	"StallDefault":       "tuning default (20m)",
+	"TranscriptMtime":    "test seam: default os.Stat's ModTime",
+	"HeadlessProcess":    "test seam: default the host's processes (setsid start, /proc liveness)",
+	"ModelClass":         "test seam: pins wf.ModelClass() in wftest simulations",
+	"SkipModelDiscovery": "test seam: disables host CLI/cache model discovery in wftest simulations",
 }
 
 func readSource(t *testing.T, name string) string {
@@ -540,8 +541,8 @@ func TestEveryFlagReachesTheEngine(t *testing.T) {
 		// The parser defines exactly the flags the row documents.
 		localHook := row.Name == "coordinator-stop" || row.Name == "install-coordinator-stop"
 		// version takes no run: its --json is exercised by TestVersionVerb.
-		// setup-codex-rules: TestSetupCodexRules; dead-ends reads no run: TestDeadEndsCommand
-		selfOnly := row.Name == "version" || row.Name == "setup-codex-rules" || row.Name == "dead-ends"
+		// setup-codex-rules: TestSetupCodexRules; dead-ends & models read no run.
+		selfOnly := row.Name == "version" || row.Name == "setup-codex-rules" || row.Name == "dead-ends" || row.Name == "models"
 		args := []string{row.Name, "x"}
 		if localHook || selfOnly {
 			args = args[:1]
@@ -928,9 +929,13 @@ func TestStatusSchemaRoundTrips(t *testing.T) {
 	}
 	statuses = append(statuses, string(madeJSON))
 
-	// A run with a --model-map whose segment a coordinator bound.
-	tierFan := tieredFan("models-status", 1, wf.TierStrong, 1)
-	mapped := newHarnessOpts(t, tierFan, nil, wf.EngineOptions{Harness: "codex", ModelMap: map[string]string{"all": "gpt-6.1-terra"}})
+	// A run with a --model-map (including ordered @label rules) whose segment a coordinator bound.
+	tierFan := tieredFan("models-status", 1, wf.TierStrong, 1).Labels("work")
+	mapped := newHarnessOpts(t, tierFan, nil, wf.EngineOptions{
+		Harness:    "codex",
+		ModelMap:   map[string]string{"all": "gpt-6.1-terra"},
+		LabelRules: []wf.LabelRule{{Label: "work", Attr: wf.LabelRuleModel, Value: "gpt-6.1-terra"}},
+	})
 	mappedRun := mapped.run(tierFan, nil)
 	// Its coordinator then moves to another records root: the note's Root.
 	for _, root := range []string{"/codex/a", "/codex/b"} {

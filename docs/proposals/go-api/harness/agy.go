@@ -2,10 +2,16 @@ package harness
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 )
 
 // agy is the adapter for the Antigravity CLI, agy 1.5.12. A child is a
@@ -43,20 +49,94 @@ func (agy) Coordinator() CoordinatorSpec {
 	}
 }
 
-// CheckModel: invoke_subagent's Model takes only agy's tier names
-// (agyTiers); a model id is refused before any spawn line names it.
+// CheckModel: invoke_subagent's Model takes agy's short tier aliases (agyTiers)
+// or an explicit Antigravity model display name (e.g. "Gemini Neon (High)").
 func (agy) CheckModel(model string) error {
-	if slices.Contains(agyTiers, model) {
+	if slices.Contains(agyTiers, model) || isAgyDisplayModel(model) {
 		return nil
 	}
-	return fmt.Errorf("agy takes only %s", strings.Join(agyTiers, ", "))
+	return fmt.Errorf("agy takes %s, or an explicit Antigravity model name (e.g. \"Gemini Neon (High)\")", strings.Join(agyTiers, ", "))
+}
+
+// isAgyDisplayModel checks whether model has the structural form of an explicit
+// Antigravity invoke_subagent display name (such as "Gemini Neon (High)" or
+// "Orchestrator (Neon)"): valid UTF-8, starts with an ASCII uppercase letter,
+// contains at least one interior ASCII space, and has no control bytes,
+// non-space whitespace, leading/trailing spaces, or consecutive spaces.
+func isAgyDisplayModel(model string) bool {
+	if model == "" || !utf8.ValidString(model) {
+		return false
+	}
+	if model[0] < 'A' || model[0] > 'Z' || model[len(model)-1] == ' ' {
+		return false
+	}
+	hasSpace := false
+	for i := 0; i < len(model); i++ {
+		b := model[i]
+		if b < 0x20 || b == 0x7f {
+			return false
+		}
+		if b == ' ' {
+			if i > 0 && model[i-1] == ' ' {
+				return false
+			}
+			hasSpace = true
+		}
+	}
+	if !hasSpace {
+		return false
+	}
+	for _, r := range model {
+		if unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ') {
+			return false
+		}
+	}
+	return true
+}
+
+const agyModelDiscoveryHint = "agy models (column 2 display names for interactive invoke_subagent plus inherit, flash_lite, flash, pro; column 1 canonical slugs plus inherit for headless)"
+
+func agyListModels(ctx context.Context, env Env, bin string, headless bool) ([]string, error) {
+	out, err := runDiscoveryCommand(ctx, env, cmp.Or(bin, "agy"), "models")
+	if err != nil {
+		return nil, nil
+	}
+	entries := form.ParseAgyModelsOutput(string(out))
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	var models []string
+	seen := map[string]bool{}
+	add := func(m string) {
+		if m != "" && !seen[m] {
+			seen[m] = true
+			models = append(models, m)
+		}
+	}
+	if headless {
+		add(agyInherit)
+		for _, e := range entries {
+			add(e.Slug)
+		}
+		return models, nil
+	}
+	for _, tier := range agyTiers {
+		add(tier)
+	}
+	for _, e := range entries {
+		add(e.DisplayName)
+	}
+	return models, nil
 }
 
 func (a agy) Models() ModelSpec {
 	return ModelSpec{
-		Classify: a.modelClass,
-		Aliases:  agyModelAliases,
-		Check:    a.CheckModel,
+		Classify:      a.modelClass,
+		Aliases:       agyModelAliases,
+		Lookup:        agyLookupModelTarget,
+		Check:         a.CheckModel,
+		DiscoveryHint: agyModelDiscoveryHint,
+		ListModels:    agyListModels,
 	}
 }
 
@@ -96,11 +176,12 @@ type agySpawnArgs struct {
 
 // SpawnLine is the literal invoke_subagent call that starts one unit: the
 // brief verbatim as Prompt, its leading command the engine's one unchained
-// command; Model only for a tier other than inherit. Effort and an agent type
-// have no agy argument and are not passed.
+// command; Model is set for any tier or explicit display name other than
+// inherit (and omitted when empty or inherit). Effort and an agent type have no
+// agy argument and are not passed.
 func (agy) SpawnLine(s Spawn) string {
 	args := agySpawnArgs{TypeName: agyAgentType, Role: "wf-unit", Prompt: s.Brief}
-	if s.Model != agyInherit {
+	if s.Model != "" && s.Model != agyInherit {
 		args.Model = s.Model
 	}
 	return "invoke_subagent " + agyJSON(args)

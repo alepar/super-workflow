@@ -532,9 +532,10 @@ type SegmentView struct {
 	Cause      string
 	Harness    string `json:",omitempty"`
 	Units      int
-	// ModelMap, Models and ModelsFrom are the segment's SegmentModels; empty
-	// for a segment no coordinator bound yet.
+	// ModelMap, LabelRules, Models and ModelsFrom are the segment's
+	// SegmentModels; empty for a segment no coordinator bound yet.
 	ModelMap   map[string]string `json:",omitempty"`
+	LabelRules []LabelRule       `json:",omitempty"`
 	Models     map[string]string `json:",omitempty"`
 	ModelsFrom string            `json:",omitempty"`
 }
@@ -891,6 +892,7 @@ type RunStartedData struct {
 	Options    json.RawMessage     `json:",omitempty"`
 	Workspace  string              `json:",omitempty"`
 	ModelMap   map[string]string   `json:",omitempty"`
+	LabelRules []LabelRule         `json:",omitempty"`
 	// Models is the tier -> concrete model map resolved at creation (already
 	// post --model-map). It governs the whole run, resume included; a journal
 	// without it predates tiers.
@@ -1221,6 +1223,12 @@ const (
 	// parent session; the child was terminated and its attempt lost so the unit
 	// retries as a fresh non-forked launch without spending retry budget.
 	DegradedForkMCPMismatch DegradedKind = "fork mcp mismatch"
+	// DegradedForkSkipped: a state declaring ForkFrom (or retry-forking a prior
+	// attempt) could not fork its upstream session because the resolved harness
+	// differed from the upstream's harness, or model/effort/tool policy differed
+	// on a harness without CrossModelFork support; the child launched fresh
+	// (FORKED=false).
+	DegradedForkSkipped DegradedKind = "fork skipped"
 )
 
 // DegradedData is the payload of degraded: one recovered failure or
@@ -1557,10 +1565,11 @@ type BreakpointStatus struct {
 
 // ResumedData is the payload of resumed (wf resume).
 type ResumedData struct {
-	// ModelMap is the --model-map the person gave at this resume:
-	// the segment it opens resolves it for its harness. Nil carries the
-	// previous segment's map on.
-	ModelMap map[string]string `json:",omitempty"`
+	// ModelMap and LabelRules are the --model-map the person gave at this
+	// resume: the segment it opens resolves them for its harness. Both empty
+	// carries the previous segment's map and label rules on.
+	ModelMap   map[string]string `json:",omitempty"`
+	LabelRules []LabelRule       `json:",omitempty"`
 	// Budget is the run budget from this resume on (resume --budget), nil
 	// when the resume left it as it was. A resume that clears a budget stop
 	// raises it past what the run has spent.
@@ -1602,12 +1611,14 @@ type CoordinatorData struct {
 // with: what --model-map, carried or given at the boundary, made of
 // the harness's tier table. Hides how it was chosen behind From.
 type SegmentModels struct {
-	// ModelMap is the --model-map in force: given at the boundary, carried
-	// from the previous segment, or the start's; nil for harness defaults.
-	ModelMap map[string]string `json:",omitempty"`
-	Models   map[string]string `json:",omitempty"`
-	Efforts  map[string]string `json:",omitempty"`
-	From     string            // one of the ModelsFrom constants
+	// ModelMap and LabelRules are the --model-map in force: given at the
+	// boundary, carried from the previous segment, or the start's; nil for
+	// harness defaults.
+	ModelMap   map[string]string `json:",omitempty"`
+	LabelRules []LabelRule       `json:",omitempty"`
+	Models     map[string]string `json:",omitempty"`
+	Efforts    map[string]string `json:",omitempty"`
+	From       string            // one of the ModelsFrom constants
 	// Harness is the harness they were resolved for; a snapshot fork's note
 	// keeps it with the models, so the fork's history keeps its harness
 	// without inheriting its coordinator.

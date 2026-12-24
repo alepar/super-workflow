@@ -521,7 +521,7 @@ func runFuzz(factory func() *Sim, config FuzzConfig, script []FuzzAction, replay
 		f.find("adapter-error", err.Error())
 		return
 	}
-	opts := wf.EngineOptions{Assets: s.assets, Defs: []*wf.Def{s.def}, RunID: r.id, Harness: "claude", Clock: func() time.Time { return f.now }, RunDir: func(wf.RunID) string { return dir }, EffectRunner: s.runner, Nonce: func() string { return fmt.Sprintf("%016x", f.random.Uint64()) }, RunBudget: config.RunBudget, PagedPrompts: s.paged}
+	opts := wf.EngineOptions{Assets: s.assets, Defs: []*wf.Def{s.def}, RunID: r.id, Harness: "claude", Clock: func() time.Time { return f.now }, RunDir: func(wf.RunID) string { return dir }, EffectRunner: s.runner, Nonce: func() string { return fmt.Sprintf("%016x", f.random.Uint64()) }, RunBudget: config.RunBudget, PagedPrompts: s.paged, SkipModelDiscovery: true}
 	if s.workspace != "" {
 		opts.Workspace = s.workspace
 	}

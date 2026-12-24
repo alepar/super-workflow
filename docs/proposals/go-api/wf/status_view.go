@@ -99,7 +99,11 @@ func RenderStatus(rs RunStatus) string {
 		fmt.Fprintf(&b, "workspace: %s\n", rs.Workspace)
 	}
 	b.WriteString(buildLine(rs))
-	if line := modelsLine(rs.Models, segmentHarnessOf(rs)); line != "" {
+	segH := segmentHarnessOf(rs)
+	if line := modelsLine(rs.Models, segH); line != "" {
+		b.WriteString(line + "\n")
+	}
+	if line := labelRoutesLine(rs.Models, segH); line != "" {
 		b.WriteString(line + "\n")
 	}
 	b.WriteString(unitCountsLine(rs.UnitCounts) + "\n")

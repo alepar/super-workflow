@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	hn "github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
@@ -3784,6 +3785,354 @@ func TestRetryableCodexForkFromLeafLaunchesEphemeralAndReforksUpstreamOnRetry(t 
 		}
 		if !strings.Contains(proc.stdins[2], "FORKED-FROM-CLAUDE") || !strings.Contains(proc.stdins[2], "This turn resumes a forked copy of your prior session") {
 			t.Fatalf("historical Claude judge#2 stdin missing continuation preamble:\n%s", proc.stdins[2])
+		}
+	})
+}
+
+type noCrossModelForker struct {
+	hn.Forker
+}
+
+func (f noCrossModelForker) Meta() hn.ForkMeta {
+	m := f.Forker.Meta()
+	m.CrossModel = false
+	return m
+}
+
+func TestForkFromLabelRoutingMismatchFallbacks(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+
+	buildLabeledForkPair := func(t *testing.T, name string, retryAttempts int, rejectDraft bool) *wf.Def {
+		t.Helper()
+		assets := t.TempDir()
+		const revTmpl = `{{#if FORKED}}FORKED-REVIEW{{else}}FRESH-REVIEW{{/if}}` + "\n"
+		if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte(revTmpl), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(assets, "scout.tmpl.md"), []byte("Scout prompt.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		d := wf.New(name)
+		d.Assets(assets)
+		scout := wf.NewAgent[ffScout, ffOut](d).Labels("scout")
+		rev := wf.NewAgent[ffReview, ffOut](d).Labels("review")
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+
+		scout.Spec(wf.PromptTemplate("{assets}/scout.tmpl.md"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Dispatch(wf.ModelTier(wf.TierTop))
+		scout.Then(scout.To(rev, "to-rev"))
+
+		var checks []wf.Check[ffOut]
+		if rejectDraft {
+			checks = append(checks, wf.Checkf[ffOut]("not-draft", func(o ffOut, _ wf.Ctx) error {
+				if o.Summary == "draft" {
+					return errors.New("draft refused")
+				}
+				return nil
+			}))
+		}
+		rev.Spec(
+			wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()),
+			wf.Retry[ffReview](wf.Const(retryAttempts), rev.To(stop, "x")),
+			checks...,
+		)
+		rev.Dispatch(wf.ModelTier(wf.TierTop), wf.ForkFrom(scout))
+		rev.Then(rev.To(done, "done"))
+		return d
+	}
+
+	forkSkippedRecords := func(t *testing.T, state string, run wf.RunID) []wf.DegradedData {
+		t.Helper()
+		recs, err := wf.ReadJournal(state, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []wf.DegradedData
+		for _, r := range recs {
+			if r.Kind != wf.JournalDegraded {
+				continue
+			}
+			var dg wf.DegradedData
+			if err := json.Unmarshal(r.Data, &dg); err == nil && dg.Kind == wf.DegradedForkSkipped {
+				out = append(out, dg)
+			}
+		}
+		return out
+	}
+
+	t.Run("cross_harness_upstream_claude_to_codex_and_agy_launches_fresh", func(t *testing.T) {
+		for _, targetH := range []string{"codex", "agy"} {
+			t.Run("claude_to_"+targetH, func(t *testing.T) {
+				def := buildLabeledForkPair(t, "ff-lr-xh-"+targetH, 1, false)
+				state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+				if err := os.WriteFile(filepath.Join(bin, "agy"), []byte("#!/bin/sh\necho 'agy 1.6.0'\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				_, rules, err := wf.ParseModelMapSpec("@review.harness=" + targetH)
+				if err != nil {
+					t.Fatal(err)
+				}
+				proc := newFFProc()
+				proc.onStart = func(idx int, _ int, argv []string, out string) {
+					if idx == 1 {
+						sid := argAfter(argv, "--session-id")
+						_ = os.WriteFile(out, []byte(claudeAgentTurnStream(sid, "claude-opus-4-6", 300, 0, 0, 30)), 0o600)
+					} else if targetH == "codex" {
+						_ = os.WriteFile(out, []byte(codexTurnStream("cx-rev-1", 300, 0, 30)), 0o600)
+					}
+				}
+
+				e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+					Defs:            []*wf.Def{def},
+					RunID:           wf.RunID("r-xh-" + targetH),
+					StateRoot:       state,
+					Workspace:       ws,
+					Headless:        &wf.HeadlessConfig{All: "claude"},
+					LabelRules:      rules,
+					HeadlessProcess: proc,
+					HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+						return wf.HarnessCheckedData{Available: true}
+					},
+					RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+				}).(*wf.Engine)
+				wf.SkipForkSessionVerify(e)
+
+				run, err := e.Run(def, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				co := wf.Coordinator{Harness: "claude", Session: "co-xh"}
+				environ := []string{"PATH=" + bin, "CODEX_HOME=" + t.TempDir()}
+
+				ins1, err := e.HandOutAs(run, 1, co)
+				if err != nil || len(ins1) != 1 {
+					t.Fatalf("scout HandOutAs = %+v, %v", ins1, err)
+				}
+				if _, err := e.SpawnWith(run, ins1[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"scout-ok"}`)}); err != nil {
+					t.Fatal(err)
+				}
+
+				ins2, err := e.HandOutAs(run, 1, co)
+				if err != nil || len(ins2) != 1 {
+					t.Fatalf("review HandOutAs = %+v, %v", ins2, err)
+				}
+				if warm := wf.PreviewWarmForkIDs(e, run, []string{ins2[0].Claim}, co, environ, wf.SpawnOptions{SingleShot: true}); len(warm) != 0 {
+					t.Fatalf("cross-harness PreviewWarmForkIDs = %+v, want empty", warm)
+				}
+				if seeds, err := e.SeedShared(run, []string{ins2[0].Claim}, 1, co, environ); err != nil || len(seeds) != 0 {
+					t.Fatalf("cross-harness SeedShared = %v, %v, want no bridge seeds", seeds, err)
+				}
+				sr2, err := e.SpawnWith(run, ins2[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if sr2.Harness != targetH || sr2.ForkOf != "" {
+					t.Fatalf("review SpawnResult = %+v, want harness=%s ForkOf=\"\"", sr2, targetH)
+				}
+				if slices.Contains(proc.argvs[1], "fork") || slices.Contains(proc.argvs[1], "--fork-session") {
+					t.Fatalf("cross-harness child argv unexpectedly passed fork flags: %q", proc.argvs[1])
+				}
+				if !strings.Contains(proc.stdins[1], "FRESH-REVIEW") || strings.Contains(proc.stdins[1], "FORKED-REVIEW") {
+					t.Fatalf("cross-harness child stdin did not render FORKED=false:\n%s", proc.stdins[1])
+				}
+				dgs := forkSkippedRecords(t, state, run)
+				if len(dgs) != 1 || !strings.Contains(dgs[0].Cause, "ran on claude") || !strings.Contains(dgs[0].Cause, "child targets "+targetH) {
+					t.Fatalf("DegradedForkSkipped = %+v, want 1 record naming claude -> %s", dgs, targetH)
+				}
+			})
+		}
+	})
+
+	t.Run("same_harness_cross_model_via_label_rules_forks_when_supported_and_skips_when_not", func(t *testing.T) {
+		for _, crossModelSupported := range []bool{true, false} {
+			mode := "cross_model_supported"
+			if !crossModelSupported {
+				mode = "cross_model_unsupported"
+			}
+			t.Run(mode, func(t *testing.T) {
+				if !crossModelSupported {
+					baseFk := hn.HeadlessFor("claude").Fork()
+					defer wf.SetForkerOverride("claude", noCrossModelForker{baseFk})()
+				}
+				def := buildLabeledForkPair(t, "ff-lr-xm-"+mode, 1, false)
+				state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+				_, rules, err := wf.ParseModelMapSpec("@scout=opus,@review=sonnet")
+				if err != nil {
+					t.Fatal(err)
+				}
+				proc := newFFProc()
+				proc.onStart = func(_ int, _ int, argv []string, out string) {
+					sid := argAfter(argv, "--session-id")
+					_ = os.WriteFile(out, []byte(claudeAgentTurnStream(sid, "claude-opus-4-6", 300, 0, 0, 30)), 0o600)
+				}
+
+				e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+					Defs:            []*wf.Def{def},
+					RunID:           wf.RunID("r-xm-" + mode),
+					StateRoot:       state,
+					Workspace:       ws,
+					Headless:        &wf.HeadlessConfig{All: "claude"},
+					LabelRules:      rules,
+					HeadlessProcess: proc,
+					HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+						return wf.HarnessCheckedData{Available: true}
+					},
+					RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+				}).(*wf.Engine)
+				wf.SkipForkSessionVerify(e)
+
+				run, err := e.Run(def, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				co := wf.Coordinator{Harness: "claude", Session: "co-xm"}
+				environ := []string{"PATH=" + bin}
+
+				ins1, err := e.HandOutAs(run, 1, co)
+				if err != nil || len(ins1) != 1 {
+					t.Fatal(err)
+				}
+				sr1, err := e.SpawnWith(run, ins1[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+					t.Fatal(err)
+				}
+
+				ins2, err := e.HandOutAs(run, 1, co)
+				if err != nil || len(ins2) != 1 {
+					t.Fatal(err)
+				}
+				sr2, err := e.SpawnWith(run, ins2[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				dgs := forkSkippedRecords(t, state, run)
+				if crossModelSupported {
+					if sr2.ForkOf != sr1.Session || !slices.Contains(proc.argvs[1], "--fork-session") {
+						t.Fatalf("expected cross-model fork of %s, got ForkOf=%q argv=%q", sr1.Session, sr2.ForkOf, proc.argvs[1])
+					}
+					if !strings.Contains(proc.stdins[1], "FORKED-REVIEW") {
+						t.Fatalf("expected FORKED=true stdin:\n%s", proc.stdins[1])
+					}
+					if len(dgs) != 0 {
+						t.Fatalf("unexpected DegradedForkSkipped = %+v", dgs)
+					}
+				} else {
+					if sr2.ForkOf != "" || slices.Contains(proc.argvs[1], "--fork-session") {
+						t.Fatalf("expected fresh launch without cross-model support, got ForkOf=%q argv=%q", sr2.ForkOf, proc.argvs[1])
+					}
+					if !strings.Contains(proc.stdins[1], "FRESH-REVIEW") {
+						t.Fatalf("expected FORKED=false stdin:\n%s", proc.stdins[1])
+					}
+					if len(dgs) != 1 || !strings.Contains(dgs[0].Cause, "without cross-model fork support") {
+						t.Fatalf("expected DegradedForkSkipped naming cross-model incompatibility, got %+v", dgs)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("retry_after_resume_harness_switch_skips_prior_attempt_fork", func(t *testing.T) {
+		def := buildLabeledForkPair(t, "ff-lr-retry-xh", 2, true)
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		proc := newFFProc()
+		proc.onStart = func(idx int, _ int, argv []string, out string) {
+			if idx <= 2 {
+				sid := argAfter(argv, "--session-id")
+				_ = os.WriteFile(out, []byte(claudeAgentTurnStream(sid, "claude-opus-4-6", 300, 0, 0, 30)), 0o600)
+			} else {
+				_ = os.WriteFile(out, []byte(codexTurnStream("cx-retry-2", 300, 0, 30)), 0o600)
+			}
+		}
+
+		mkEngine := func(boundaryRules []wf.LabelRule) *wf.Engine {
+			e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+				Defs:               []*wf.Def{def},
+				RunID:              "r-retry-xh",
+				StateRoot:          state,
+				Workspace:          ws,
+				Headless:           &wf.HeadlessConfig{All: "claude"},
+				BoundaryLabelRules: boundaryRules,
+				HeadlessProcess:    proc,
+				HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+					return wf.HarnessCheckedData{Available: true}
+				},
+				RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+			}).(*wf.Engine)
+			wf.SkipForkSessionVerify(e)
+			return e
+		}
+
+		e := mkEngine(nil)
+		run, err := e.Run(def, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := wf.Coordinator{Harness: "claude", Session: "co-r1"}
+		environ := []string{"PATH=" + bin, "CODEX_HOME=" + t.TempDir()}
+
+		// Scout + Review#1 both run on claude; Review#1 is forked from Scout and then refused ("draft").
+		insS, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(insS) != 1 {
+			t.Fatal(err)
+		}
+		if _, err := e.SpawnWith(run, insS[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Done(run, "ffScout#1", wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		insR1, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(insR1) != 1 {
+			t.Fatal(err)
+		}
+		if sr1, err := e.SpawnWith(run, insR1[0].Claim, co, environ, wf.SpawnOptions{SingleShot: true}); err != nil || sr1.ForkOf == "" {
+			t.Fatalf("Review#1 SpawnWith = %+v, %v, want forked on claude", sr1, err)
+		}
+		if res, err := e.Done(run, "ffReview#1", wf.Submission{Output: json.RawMessage(`{"summary":"draft"}`)}); err != nil || res.Class != wf.Refused {
+			t.Fatalf("Review#1 Done = %+v, %v, want Refused", res, err)
+		}
+
+		// Stop and resume routing @review onto codex.
+		if err := e.Stop(run, "switch-review-harness"); err != nil {
+			t.Fatal(err)
+		}
+		_, resumeRules, err := wf.ParseModelMapSpec("@review.harness=codex")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mkEngine(resumeRules).Resume(run); err != nil {
+			t.Fatalf("Resume with @review.harness=codex: %v", err)
+		}
+
+		insR2, err := e.HandOutAs(run, 1, wf.Coordinator{Harness: "claude", Session: "co-r2"})
+		if err != nil || len(insR2) != 1 {
+			t.Fatalf("Review#2 HandOutAs = %+v, %v", insR2, err)
+		}
+		sr2, err := e.SpawnWith(run, insR2[0].Claim, wf.Coordinator{Harness: "claude", Session: "co-r2"}, environ, wf.SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sr2.Harness != "codex" || sr2.ForkOf != "" || slices.Contains(proc.argvs[2], "fork") {
+			t.Fatalf("Review#2 SpawnWith = %+v argv=%q, want fresh codex launch", sr2, proc.argvs[2])
+		}
+		if !strings.Contains(proc.stdins[2], "FRESH-REVIEW") || strings.Contains(proc.stdins[2], "FORKED-REVIEW") {
+			t.Fatalf("Review#2 stdin did not render FORKED=false:\n%s", proc.stdins[2])
+		}
+		dgs := forkSkippedRecords(t, state, run)
+		if len(dgs) != 1 || !strings.Contains(dgs[0].Cause, "retry parent ffReview#1 ran on claude, child targets codex") {
+			t.Fatalf("DegradedForkSkipped = %+v, want retry parent claude -> codex record", dgs)
 		}
 	})
 }

@@ -25,7 +25,7 @@ const (
 
 	// sqliteCacheVersion versions the JSON layout of run_meta and instances
 	// rows. A mismatch is never an error: the cache is rebuilt from events.
-	sqliteCacheVersion = 10
+	sqliteCacheVersion = 11
 )
 
 type cachedSegment struct {
@@ -37,6 +37,7 @@ type cachedSegment struct {
 	Units         map[string]bool
 	DegradedStart int
 	MapGiven      map[string]string
+	RulesGiven    []LabelRule
 	Models        *SegmentModels
 }
 
@@ -198,6 +199,7 @@ func encodeRunMeta(st *runState) ([]byte, error) {
 				Units:         seg.units,
 				DegradedStart: seg.degradedStart,
 				MapGiven:      seg.mapGiven,
+				RulesGiven:    seg.rulesGiven,
 				Models:        seg.models,
 			}
 		}
@@ -290,6 +292,7 @@ func decodeRunMeta(raw []byte, def *Def) (*runState, error) {
 				units:         seg.Units,
 				degradedStart: seg.DegradedStart,
 				mapGiven:      seg.MapGiven,
+				rulesGiven:    seg.RulesGiven,
 				models:        seg.Models,
 			}
 		}

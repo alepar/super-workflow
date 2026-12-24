@@ -28,6 +28,10 @@ not ending in success) takes it. A Sub exit or a Map join lists the child
 routes behind it. Pass `--variant name=JSON` once per options value to see
 which routes each value leaves open and which gate answers its policy gives.
 Read it for stops you did not intend; `Ends` documents the ones you did.
+`go run ./cmd/workflow models tour` (`wf.InspectModels` / `wf.RenderModelsHelp`)
+lists the model tiers, effective `@<label>` agent labels across child definitions,
+static per-state efforts, `--model-map` routing syntax, and per-harness model
+discovery commands a definition uses.
 
 To start it with an agent coordinator, supply the goal and suite command:
 
@@ -128,6 +132,20 @@ and `Def`; prompt-cache seed sessions (`seed:<session>`) inherit the label
 intersection of their seeded group, and driving LLM coordinator sessions carry
 `"coordinator"` (computed as `after - before` across coordinator snapshots, with
 `Coordinator.Program` suppressing outer-shell attribution under `wf drive`).
+The same effective labels also power ordered operator routing in repeatable
+`--model-map`: `@<label>=<model>`, `@<label>.effort=<effort>` (or
+`harness default`), and `@<label>.harness=<harness>` (evaluated left-to-right,
+first match wins per dimension, with a cross-harness model barrier and a static
+`OnFamily` primary-harness guard), inspected offline via
+`workflow models <def> [--json]` and surfaced on `wf status`, bootstrap, and
+`wf usage`. Mapped models (tier, `all`, `<harness>.<tier>`, and `@<label>`) are
+validated immediately at `run` and `resume` against the target harness's
+supported catalog (`harness.DiscoverModels` / `ModelSpec.ListModels` plus
+structural checks), failing fast with exit 2 (`refused:`) and a `fix:` hint
+naming the harness's exact discovery command (`agy models`,
+`jq -r '.models[].slug' "${CODEX_HOME:-$HOME/.codex}/models_cache.json"`,
+Claude aliases `opus`/`sonnet`/`haiku`/`opusplan`/`default` or `claude-*` IDs,
+and `pi --list-models`).
 
 Adapters that read transcripts implement `harness.UsageDetailer`
 (`UsageDetail(transcript) (harness.Usage, bool)`), queried via
@@ -654,9 +672,10 @@ so `PromptTemplate`s and `PromptTemplateFor` sections can branch with
 `wf.ModelClass()` and `wf.Forked()` are control inputs: sections of
 `PromptTemplateFor` (or `PromptFor`) that do not reference them neither fail
 `UnusedInput` nor emit them under `## Inputs`. In `wftest`, pass
-`wftest.WithModelClass(...)`, `wftest.WithHarness(...)`, or
-`wftest.WithModelMap(...)` to exercise model-class branches and tier/model-map
-resolution deterministically in wave play or `Cap(n)`.
+`wftest.WithModelClass(...)`, `wftest.WithHarness(...)`,
+`wftest.WithModelMap(...)`, `wftest.WithLabelRules(...)`, or
+`wftest.WithModelMapSpec(...)` to exercise model-class branches, tier/model-map
+resolution, and ordered `@<label>` routing deterministically in wave play or `Cap(n)`.
 
 Per-role agent capability hints (`wf.Writable()`, `wf.Network()`, `wf.Shell()`,
 `wf.Browser()`) and trajectory forking (`wf.ForkFrom(upstream)`) are closed
@@ -996,7 +1015,7 @@ claim. Unknown and inherited models use the `#otherwise` arms.
 | --- | --- | --- | --- | --- |
 | `claude` | `claude-haiku-5-5`, `haiku` | `claude-sonnet-5-5`, `sonnet` | `claude-opus-5-5`, `opus` | `fable` |
 | `gpt` | `gpt-6-luna` | `gpt-6.2-sol` | `gpt-6.1-terra` | `gpt-6.2-astra` |
-| `gemini` | `flash_lite` | `gemini-3.8-flash-low`, `gemini-3.8-flash-high`, `flash` | `pro`, `carbon` | `neon` |
+| `gemini` | `flash_lite`, `hydrogen`, `Gemini Hydrogen (...)`, `gemini-4-hydrogen-*` | `gemini-3.8-flash-low`, `gemini-3.8-flash-high`, `flash`, `helium`, `Gemini Helium (...)`, `gemini-4-helium-*` | `pro`, `carbon`, `Gemini Carbon (...)`, `Orchestrator (Carbon)`, `gemini-4-carbon-*` | `neon`, `Gemini Neon (...)`, `Orchestrator (Neon)`, `gemini-4-neon-*` |
 | `open` | `openrouter/deepseek/deepseek-v4.1-flash-1017` | | `openrouter/z-ai/glm-5.3-flash` | |
 
 The short aliases in the Claude and Gemini rows apply only to the `claude`

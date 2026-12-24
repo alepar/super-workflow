@@ -104,6 +104,7 @@ type UsageReport struct {
 	Units              []UnitUsageRow     `json:"units"`
 	CoordinatorPartial bool               `json:"coordinatorPartial,omitempty"`
 	ForkCacheWarnings  []ForkCacheWarning `json:"forkCacheWarnings,omitempty"`
+	LabelRules         []LabelRule        `json:"labelRules,omitempty"`
 }
 
 // canonicalLabels returns a sorted, deduplicated copy of labels, or nil when

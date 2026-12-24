@@ -2,6 +2,7 @@ package harness
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 )
 
@@ -54,8 +56,27 @@ func (p pi) Coordinator() CoordinatorSpec {
 
 func (pi) AgentType() string { return "" }
 
+const piModelDiscoveryHint = "pi --list-models"
+
+func piListModels(ctx context.Context, env Env, bin string, _ bool) ([]string, error) {
+	out, err := runDiscoveryCommand(ctx, env, cmp.Or(bin, "pi"), "--list-models")
+	if err != nil {
+		return nil, nil
+	}
+	models := form.ParsePiModelsOutput(string(out))
+	if len(models) == 0 {
+		return nil, nil
+	}
+	return models, nil
+}
+
 func (pi) Models() ModelSpec {
-	return ModelSpec{Classify: genericModelClass}
+	return ModelSpec{
+		Classify:      genericModelClass,
+		Check:         func(model string) error { return validateSlugModel("pi", model) },
+		DiscoveryHint: piModelDiscoveryHint,
+		ListModels:    piListModels,
+	}
 }
 
 // Caller: the session of the pi process whose bash ran the command, and the

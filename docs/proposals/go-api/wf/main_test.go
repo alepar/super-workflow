@@ -176,16 +176,32 @@ func TestMain(m *testing.M) {
 	// Nor does it read this machine's harness configuration or records (a
 	// Codex max_threads, a Claude Code output setting, transcripts): each
 	// home points at an empty directory; tests of them set their own.
-	for _, k := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME"} {
+	for _, k := range []string{"OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"} {
+		os.Unsetenv(k)
+	}
+	var tempDirs []string
+	for _, k := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME", "PI_CODING_AGENT_DIR"} {
 		dir, err := os.MkdirTemp("", "wf-test-"+strings.ToLower(k))
 		if err != nil {
 			panic(err)
 		}
+		tempDirs = append(tempDirs, dir)
 		os.Setenv(k, dir)
 	}
+	stubBins, err := os.MkdirTemp("", "wf-test-stub-bins")
+	if err != nil {
+		panic(err)
+	}
+	tempDirs = append(tempDirs, stubBins)
+	for _, bin := range []string{"agy", "pi"} {
+		if err := os.WriteFile(filepath.Join(stubBins, bin), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			panic(err)
+		}
+	}
+	os.Setenv("PATH", stubBins+string(os.PathListSeparator)+os.Getenv("PATH"))
 	code := m.Run()
-	for _, k := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME"} {
-		os.RemoveAll(os.Getenv(k))
+	for _, d := range tempDirs {
+		os.RemoveAll(d)
 	}
 	os.Exit(code)
 }
@@ -1003,6 +1019,7 @@ usage: workflow <subcommand> [args]
   outputs  --state-dir dir --assets dir --workspace dir --run-id id --since-seq N --since-rewind --json print accepted state outputs, accepted-submission artifacts, and settled child yields ordered by journal seq (--since-seq N or --since-rewind scopes to records after that point; --json: the OutputsReport as JSON)
   dead-ends --variant name=JSON --json list every route of <definition> into a stopped or stalled terminal: its trigger and whether one answer takes it (--variant: per options value)
   check     check <definition> without a model: lint, calibration and simulation
+  models   --json list the model tiers, agent labels, and --model-map routing keys <definition> uses (--json: DefModels)
 Read this command's --help and correct its arguments, then run it again.
 `
 	var er bytes.Buffer

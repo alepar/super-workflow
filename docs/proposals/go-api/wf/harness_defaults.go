@@ -1,8 +1,10 @@
 package wf
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"os"
 	"slices"
@@ -147,16 +149,174 @@ func collectTiers(def *Def) []Tier {
 // empty only when the harness has no row for the tier and no ".effort" key
 // gives one. A "<tier>.effort" value outside dispatchEfforts and
 // EffortHarnessDefault is an error, returned before anything is resolved.
+type modelCheckOpts struct {
+	cfg           *HeadlessConfig
+	env           harness.Env
+	skipDiscovery bool
+}
+
+type badModelValueError struct {
+	cause string
+	hint  string
+}
+
+func (e *badModelValueError) Error() string {
+	if e.hint != "" {
+		return fmt.Sprintf("%s: refused: %s; fix: run %s to list supported models", errBadModelMap, e.cause, e.hint)
+	}
+	return fmt.Sprintf("%s: %s", errBadModelMap, e.cause)
+}
+
+func (e *badModelValueError) Unwrap() error { return errBadModelMap }
+
+func envForTargetHarness(base harness.Env, target string, cfg *HeadlessConfig) harness.Env {
+	if base == nil {
+		base = os.Getenv
+	}
+	if cfg == nil || len(cfg.Homes) == 0 {
+		return base
+	}
+	homeOverride := cfg.Homes[target]
+	if homeOverride == "" {
+		return base
+	}
+	hl := harness.HeadlessFor(target)
+	if hl == nil {
+		return base
+	}
+	homeVar := hl.EnvSpec().LoginHomeVar
+	if homeVar == "" {
+		return base
+	}
+	return func(k string) string {
+		if k == homeVar {
+			return homeOverride
+		}
+		return base(k)
+	}
+}
+
+func validateTargetModel(key, model, targetHarness string, isHeadless bool, opts modelCheckOpts) error {
+	norm := normalizeHarness(targetHarness)
+	if norm == "" || norm == "generic" || norm == ScriptedHarness || !harness.Known(norm) {
+		return nil
+	}
+	if _, ok := noModelHarness(norm); ok {
+		return nil
+	}
+	adapter := harness.For(norm)
+	hint := harness.ModelDiscoveryHint(adapter)
+	var check func(string) error
+	if isHeadless {
+		if hl := harness.HeadlessFor(norm); hl != nil {
+			check = hl.ValidateModel
+		}
+	}
+	if check == nil {
+		check = adapter.Models().Check
+	}
+	if check != nil {
+		if err := check(model); err != nil {
+			return &badModelValueError{
+				cause: fmt.Sprintf("%s=%s: %v", key, model, err),
+				hint:  hint,
+			}
+		}
+	}
+	if opts.skipDiscovery {
+		return nil
+	}
+	bin := opts.cfg.bin(norm)
+	env := envForTargetHarness(opts.env, norm, opts.cfg)
+	supported, err := harness.DiscoverModels(context.Background(), adapter, env, bin, isHeadless)
+	if err != nil || len(supported) == 0 {
+		return nil
+	}
+	if slices.Contains(supported, model) {
+		return nil
+	}
+	return &badModelValueError{
+		cause: fmt.Sprintf("%s=%s: model %q is not in %s's supported models (%s)", key, model, model, norm, form.FormatModelPreview(supported, 10)),
+		hint:  hint,
+	}
+}
+
+func checkExplicitHarnessModelValues(modelMap map[string]string, labelRules []LabelRule, cfg *HeadlessConfig, opts modelCheckOpts) error {
+	opts.cfg = cfg
+	if len(modelMap) > 0 {
+		keys := make([]string, 0, len(modelMap))
+		for k := range modelMap {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			h, rest := qualifiedHarness(k)
+			if h == "" {
+				continue
+			}
+			if _, isEffort := form.CutEffortSuffix(rest); isEffort {
+				continue
+			}
+			if err := validateTargetModel(k, modelMap[k], h, true, opts); err != nil {
+				return err
+			}
+		}
+	}
+	if len(labelRules) == 0 {
+		return nil
+	}
+	labelHarness := map[string]string{}
+	for _, r := range labelRules {
+		if r.Attr == LabelRuleHarness {
+			if _, exists := labelHarness[r.Label]; !exists {
+				labelHarness[r.Label] = normalizeHarness(r.Value)
+			}
+		}
+	}
+	all := headlessAll(cfg)
+	for _, r := range labelRules {
+		if r.Attr != LabelRuleModel {
+			continue
+		}
+		lh, ok := labelHarness[r.Label]
+		if !ok || lh == "" {
+			continue
+		}
+		rawKey := "@" + r.Label
+		switch {
+		case all != "":
+			if err := validateTargetModel(rawKey, r.Value, lh, true, opts); err != nil {
+				return err
+			}
+		case harness.HeadlessFor(lh) == nil:
+			if err := validateTargetModel(rawKey, r.Value, lh, false, opts); err != nil {
+				return err
+			}
+		default:
+			if errInt := validateTargetModel(rawKey, r.Value, lh, false, opts); errInt != nil {
+				if errHL := validateTargetModel(rawKey, r.Value, lh, true, opts); errHL != nil {
+					return errInt
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func resolveTiers(harness string, tiers []Tier, modelMap map[string]string) (models map[string]TierModel, unresolved []Tier, err error) {
-	return resolveTiersFor(harness, tiers, modelMap, false)
+	return resolveTiersWith(harness, tiers, modelMap, false, modelCheckOpts{})
 }
 
 func resolveTiersFor(harness string, tiers []Tier, modelMap map[string]string, headless bool) (models map[string]TierModel, unresolved []Tier, err error) {
+	return resolveTiersWith(harness, tiers, modelMap, headless, modelCheckOpts{})
+}
+
+func resolveTiersWith(harness string, tiers []Tier, modelMap map[string]string, headless bool, opts modelCheckOpts) (models map[string]TierModel, unresolved []Tier, err error) {
 	modelMap = ownKeys(modelMap) // keys qualified with a harness are its children's (keysFor)
 	if err := checkEfforts(modelMap); err != nil {
 		return nil, nil, err
 	}
-	if err := checkModelValues(harness, modelMap, headless); err != nil {
+	if err := checkModelValuesWith(harness, modelMap, headless, opts); err != nil {
 		return nil, nil, err
 	}
 	models = map[string]TierModel{}
@@ -212,7 +372,8 @@ func checkEfforts(modelMap map[string]string) error {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if e := modelMap[k]; strings.HasSuffix(k, effortKeySuffix) && e != EffortHarnessDefault && !slices.Contains(dispatchEfforts, e) {
+		_, isEffort := form.CutEffortSuffix(k)
+		if e := modelMap[k]; isEffort && e != EffortHarnessDefault && !slices.Contains(dispatchEfforts, e) {
 			return fmt.Errorf("%w: %s=%s: effort %q is not one of %s, %s", errBadModelMap,
 				k, e, e, strings.Join(dispatchEfforts, ", "), EffortHarnessDefault)
 		}
@@ -227,20 +388,12 @@ func checkEfforts(modelMap map[string]string) error {
 // ".effort" values are efforts (checkEfforts). A harness without a checker,
 // or none named, takes any value.
 func checkModelValues(h string, modelMap map[string]string, headless ...bool) error {
-	if h == "" {
-		return nil
-	}
-	norm := normalizeHarness(h)
-	var check func(string) error
-	if len(headless) > 0 && headless[0] {
-		if hl := harness.HeadlessFor(norm); hl != nil {
-			check = hl.ValidateModel
-		}
-	}
-	if check == nil {
-		check = harness.For(norm).Models().Check
-	}
-	if check == nil {
+	isHL := len(headless) > 0 && headless[0]
+	return checkModelValuesWith(h, modelMap, isHL, modelCheckOpts{})
+}
+
+func checkModelValuesWith(h string, modelMap map[string]string, isHeadless bool, opts modelCheckOpts) error {
+	if h == "" || len(modelMap) == 0 {
 		return nil
 	}
 	keys := make([]string, 0, len(modelMap))
@@ -249,11 +402,11 @@ func checkModelValues(h string, modelMap map[string]string, headless ...bool) er
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if strings.HasSuffix(k, effortKeySuffix) {
+		if _, isEffort := form.CutEffortSuffix(k); isEffort {
 			continue
 		}
-		if err := check(modelMap[k]); err != nil {
-			return fmt.Errorf("%w: %s=%s: %v", errBadModelMap, k, modelMap[k], err)
+		if err := validateTargetModel(k, modelMap[k], h, isHeadless, opts); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -267,7 +420,10 @@ func checkModelValues(h string, modelMap map[string]string, headless ...bool) er
 // the harness that binds the segment, in resolveTiers (checkModelValues), so
 // no verb entry has to guess which harness that will be.
 // It does not resolve anything; resolveTiers does, for one harness.
-func checkModelMap(def *Def, modelMap map[string]string) error {
+func checkModelMap(def *Def, modelMap map[string]string, labelRules ...[]LabelRule) error {
+	if err := checkNoAtKeysInModelMap(modelMap); err != nil {
+		return err
+	}
 	if err := checkEfforts(modelMap); err != nil {
 		return err
 	}
@@ -280,13 +436,13 @@ func checkModelMap(def *Def, modelMap map[string]string) error {
 	for _, k := range keys {
 		if h, rest := qualifiedHarness(k); h != "" {
 			// A child harness's key: a tier or all, either with .effort.
-			base, _ := strings.CutSuffix(rest, effortKeySuffix)
+			base, _ := form.CutEffortSuffix(rest)
 			if base == allTiersKey || slices.Contains(dispatchTiers, Tier(base)) {
 				continue
 			}
 			return fmt.Errorf("%w: key %q: a key qualified with harness %s names a tier or all (each also as <key>%s)", errBadModelMap, k, h, effortKeySuffix)
 		}
-		base, isEffort := strings.CutSuffix(k, effortKeySuffix)
+		base, isEffort := form.CutEffortSuffix(k)
 		if base == allTiersKey || slices.Contains(dispatchTiers, Tier(base)) || (!isEffort && slices.Contains(known, k)) {
 			continue
 		}
@@ -294,10 +450,10 @@ func checkModelMap(def *Def, modelMap map[string]string) error {
 		for i, t := range dispatchTiers {
 			tiers[i] = string(t)
 		}
-		return fmt.Errorf("%w: key %q is not a tier or a known model; valid keys: %s, %s (each also as <key>%s), or a model: %s",
+		return fmt.Errorf("%w: key %q is not a tier or a known model; valid keys: %s, %s (each also as <key>%s), @<label>[.effort|.harness], or a model: %s",
 			errBadModelMap, k, strings.Join(tiers, ", "), allTiersKey, effortKeySuffix, strings.Join(known, ", "))
 	}
-	return nil
+	return checkLabelRules(def, flattenLabelRules(labelRules...))
 }
 
 // knownModels are the models a --model-map model key may name, sorted: every

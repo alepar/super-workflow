@@ -2102,11 +2102,19 @@ func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, 
 	}
 
 	phase := c.runPhase()
+	var activeLabelRules []LabelRule
+	if len(c.st.segments) > 0 {
+		if sm, err := c.currentModels(""); err == nil && len(sm.LabelRules) > 0 {
+			activeLabelRules = slices.Clone(sm.LabelRules)
+		}
+	}
 	rep = c.st.usageReport(run, phase, liveCoord, liveHeadless)
+	rep.LabelRules = slices.Clone(activeLabelRules)
 	ended = c.st.ended
 	lastSeq = c.lastSeq
 	if !ended {
 		committedRep = c.st.usageReport(run, phase, nil, nil)
+		committedRep.LabelRules = slices.Clone(activeLabelRules)
 		complete = true
 		resolvedAnyLive = false
 	} else {

@@ -351,7 +351,7 @@ var Subcommands = []Subcommand{
 			fs.StringVar(&f.options, "options", "", "JSON file holding the definition's options")
 			fs.StringVar(&f.workspace, "workspace", "", "workspace directory (default: the current directory)")
 			fs.Func("run-id", "run id (resumes when its journal exists)", runIDFlag(&f.runID))
-			fs.StringVar(&f.modelMap, "model-map", "", "tier, all or model = model[,...]: the models the run spawns with")
+			fs.Var(&f.modelMap, "model-map", "tier, all, model or @label[.effort|.harness] = value[,...] (repeatable): the models, efforts and target harnesses the run spawns with")
 			fs.StringVar(&f.budget, "budget", "", "turns=N,tokens=N,wall=D: the run budget, each named limit over the definition's default (0: no limit); journaled at creation")
 			fs.Var(&f.delegates, "delegate", "delegate a gate's answer to the coordinator, gate=value (repeatable)")
 			fs.Func("continue", "the ended run this call continues as its successor (status's resume command names it): params derive from its recorded assets, and a run key outside its chain is refused", runIDFlag(&f.cont))
@@ -504,7 +504,7 @@ var Subcommands = []Subcommand{
 		subject: "run id",
 		define: func(fs *flag.FlagSet, f *flags) {
 			fs.BoolVar(&f.adopt, "adopt", false, "adopt a changed definition with no declared Migration when every live state still exists with the same kind and result type (journaled as migrated)")
-			fs.StringVar(&f.modelMap, "model-map", "", "tier, all or model = model[,...]: the models the run spawns from this resume on")
+			fs.Var(&f.modelMap, "model-map", "tier, all, model or @label[.effort|.harness] = value[,...] (repeatable): the models, efforts and target harnesses the run spawns from this resume on")
 			fs.StringVar(&f.budget, "budget", "", "turns=N,tokens=N,wall=D: the run budget from this resume on, each named limit replaced (0: no limit); journaled")
 			fs.StringVar(&f.operator, "operator", "", "who clears the stop: your name as the run's operator (journaled)")
 			fs.StringVar(&f.reason, "reason", "", "why the stop is cleared (journaled)")
@@ -1457,9 +1457,10 @@ type cli struct {
 	adopt bool
 	// disposition is how a refusal this command prints ends.
 	disposition *refusalDisposition
-	// boundaryModelMap: the --model-map a resume, rewind or fork journals on
-	// the segment boundary it opens.
+	// boundaryModelMap and boundaryLabelRules: the --model-map a resume, rewind
+	// or fork journals on the segment boundary it opens.
 	boundaryModelMap      map[string]string
+	boundaryLabelRules    []LabelRule
 	boundaryHaltBefore    []string
 	boundaryHaltBeforeSet bool
 	boundaryParams        map[string]string
@@ -1553,7 +1554,8 @@ type flags struct {
 	stateDir, child, token, output, usage, reason, gate, value, class string
 	harness, session, agent, transcript, claim, note, resumeText      string
 	context                                                           ContextMode
-	workspace, options, modelMap, budget                              string
+	workspace, options, budget                                        string
+	modelMap                                                          multiFlag
 	// runID (--run-id) and cont (--continue) are run ids, parsed when the
 	// flag is read (ParseRunID).
 	runID, cont                                        RunID
@@ -2003,6 +2005,7 @@ func (c *cli) withEngine(row Subcommand, stateDir string, do func(Executor) int)
 	x, err := c.engine(stateDir, EngineOptions{
 		Adopt:                 c.adopt,
 		BoundaryModelMap:      c.boundaryModelMap,
+		BoundaryLabelRules:    c.boundaryLabelRules,
 		BoundaryHaltBefore:    c.boundaryHaltBefore,
 		BoundaryHaltBeforeSet: c.boundaryHaltBeforeSet,
 		BoundaryParams:        c.boundaryParams,
@@ -2339,6 +2342,7 @@ func (c *cli) engine(stateDir string, opts EngineOptions) (Executor, error) {
 		}
 	}
 	opts.caller = harness.For(envHarness(c.env)).Caller(c.env)
+	opts.env = c.env
 	opts.oneVerb = true
 	bin, err := os.Executable()
 	if err != nil {
@@ -2529,31 +2533,26 @@ func isSlot(s string) bool {
 // takeBoundaryModelMap parses f's --model-map for the boundary this verb
 // opens; a malformed one is a usage error.
 func (c *cli) takeBoundaryModelMap(verb string, f *flags) int {
-	m, err := ParseModelMap(f.modelMap)
+	m, rules, err := ParseModelMapSpec(f.modelMap...)
 	if err != nil {
 		return c.failf(exitUsage, "%s: %v", verb, err)
 	}
 	c.boundaryModelMap = m
+	c.boundaryLabelRules = rules
 	return exitOK
 }
 
-// ParseModelMap parses "key=model[,key=model]". An empty string is no map.
+// ParseModelMap parses "key=model[,key=model]" without @<label> rules. An empty
+// string is no map. For ordered @<label> rules, use ParseModelMapSpec.
 func ParseModelMap(s string) (map[string]string, error) {
-	if s == "" {
-		return nil, nil
+	parsed, err := form.ParseModelMapSpec(s)
+	if err != nil {
+		return nil, err
 	}
-	m := map[string]string{}
-	for _, pair := range strings.Split(s, ",") {
-		from, to, ok := strings.Cut(pair, "=")
-		if !ok || from == "" || to == "" {
-			return nil, fmt.Errorf("--model-map entry %q is not key=model", pair)
-		}
-		if _, dup := m[from]; dup {
-			return nil, fmt.Errorf("--model-map maps %q twice", from)
-		}
-		m[from] = to
+	if len(parsed.LabelRules) > 0 {
+		return nil, fmt.Errorf("--model-map entry %q is an ordered @label rule; use ParseModelMapSpec", form.FormatLabelRule(parsed.LabelRules[0]))
 	}
-	return m, nil
+	return parsed.Map, nil
 }
 
 // registration is the registration of the named definition, nil if none.
@@ -2644,7 +2643,7 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 			}
 		}
 	}
-	modelMap, err := ParseModelMap(f.modelMap)
+	modelMap, labelRules, err := ParseModelMapSpec(f.modelMap...)
 	if err != nil {
 		return c.failf(exitUsage, "run: %v", err)
 	}
@@ -2739,9 +2738,9 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		if st.started.Workspace != "" && !sameRealPath(st.started.Workspace, workspace) {
 			return c.failf(exitUsage, "run: run %s uses workspace %s; use next or resume with --workspace to relocate it", live, st.started.Workspace)
 		}
-		if f.modelMap != "" {
+		if len(f.modelMap) > 0 {
 			// an earlier revision: an attach never changes the map, and never ignores one.
-			if err := checkModelMap(d, modelMap); err != nil {
+			if err := checkModelMap(d, modelMap, labelRules); err != nil {
 				return c.failf(exitUsage, "run: %s", strings.TrimPrefix(err.Error(), errBadModelMap.Error()+": "))
 			}
 			// The map in force is the one the attaching caller would bind
@@ -2754,12 +2753,12 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 					caller = h
 				}
 			}
-			cur, err := (&cycle{st: st}).currentModels(caller)
+			cur, err := (&cycle{e: &Engine{opts: EngineOptions{env: c.env}}, st: st}).currentModels(caller)
 			if err != nil {
 				return c.failf(exitUsage, "run: run %s's current --model-map is refused by the harness that would bind it (%s): re-issue the boundary verb (wf resume, rewind or fork) with a corrected --model-map", live, strings.TrimPrefix(err.Error(), errBadModelMap.Error()+": "))
 			}
-			if !maps.Equal(cur.ModelMap, modelMap) {
-				return c.failf(exitUsage, "run: run %s is already running with --model-map %q; its map changes only at a segment boundary: stop it (wf stop), then resume it with --model-map", live, mapText(cur.ModelMap))
+			if !maps.Equal(cur.ModelMap, modelMap) || !slices.Equal(cur.LabelRules, labelRules) {
+				return c.failf(exitUsage, "run: run %s is already running with --model-map %q; its map changes only at a segment boundary: stop it (wf stop), then resume it with --model-map", live, modelMapSpecText(cur.ModelMap, cur.LabelRules))
 			}
 		}
 		roots = (&cycle{e: &Engine{opts: EngineOptions{Assets: c.assets}}, st: st}).selectedAssetRoots(d)
@@ -2783,8 +2782,9 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		if pred.Workspace != "" && pred.Workspace != workspace {
 			return c.failf(exitUsage, "run: run %s ended in workspace %s; its successor runs there: run from it or pass --workspace %s", pred.self, pred.Workspace, pred.Workspace)
 		}
-		if f.modelMap == "" {
+		if len(f.modelMap) == 0 {
 			modelMap = pred.ModelMap
+			labelRules = slices.Clone(pred.LabelRules)
 		}
 	}
 	switch {
@@ -2832,7 +2832,7 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		if runHarness == "" {
 			runHarness = envHarness(c.env)
 		}
-		if code := runPreflight(reg, PreflightContext{Workspace: workspace, WorkspaceImplicit: implicitWorkspace, Harness: runHarness, ModelMap: modelMap, Headless: f.headless.orNil(), Params: maps.Clone(params)}, c.stderr); code != exitOK {
+		if code := runPreflight(reg, PreflightContext{Workspace: workspace, WorkspaceImplicit: implicitWorkspace, Harness: runHarness, ModelMap: modelMap, LabelRules: labelRules, Headless: f.headless.orNil(), Params: maps.Clone(params), Env: c.env}, c.stderr); code != exitOK {
 			return code
 		}
 	}
@@ -2856,7 +2856,7 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 	if !f.pagedPromptsSet {
 		paged = reg.PagedPrompts
 	}
-	x, err := c.engine(stateDir, EngineOptions{PagedPrompts: paged, HaltBefore: f.haltBefore, HaltBeforeLaunch: f.haltBeforeLaunch, Snapshots: f.snapshots, NoEscalateRetries: !f.escalateRetries, NoForkRetries: !f.forkRetries, Workspace: workspace, ModelMap: modelMap, RunID: f.runID, RunBudget: budget, Delegations: delegations, Harness: runHarness, HarnessFromEnv: fromEnv, GivenParams: givenNames, HarnessHints: hints,
+	x, err := c.engine(stateDir, EngineOptions{PagedPrompts: paged, HaltBefore: f.haltBefore, HaltBeforeLaunch: f.haltBeforeLaunch, Snapshots: f.snapshots, NoEscalateRetries: !f.escalateRetries, NoForkRetries: !f.forkRetries, Workspace: workspace, ModelMap: modelMap, LabelRules: labelRules, RunID: f.runID, RunBudget: budget, Delegations: delegations, Harness: runHarness, HarnessFromEnv: fromEnv, GivenParams: givenNames, HarnessHints: hints,
 		Headless: f.headless.orNil()})
 	if err != nil {
 		return c.failf(exitInfra, "run: %v", err)
@@ -3242,7 +3242,7 @@ var DevSubcommands = []Subcommand{
 			fs.StringVar(&f.to, "to", "", "where to fork: died, a checkpoint's journal seq (with --out), before:<state> (with --out), or unchanged")
 			fs.StringVar(&f.forkOut, "out", "", "restore a snapshot into a new directory containing workspace and state")
 			fs.StringVar(&f.changed, "changed", "", "with --to unchanged: states whose code changed in ways their declaration does not show (<definition>/<state>, comma-separated); the cut lands before the first run of any of them")
-			fs.StringVar(&f.modelMap, "model-map", "", "tier, all or model = model[,...]: the models the fork spawns with")
+			fs.Var(&f.modelMap, "model-map", "tier, all, model or @label[.effort|.harness] = value[,...] (repeatable): the models, efforts and target harnesses the fork spawns with")
 			fs.Func("halt-before", "override the fork's --halt-before breakpoint states (comma-separated names or qualified paths; empty clears)", func(v string) error {
 				f.haltBeforeSet = true
 				f.haltBefore = append(f.haltBefore, form.SplitCommaList(v)...)
@@ -3535,7 +3535,7 @@ func (c *cli) wfVerb(args []string) int {
 		return exitUsage
 	}
 	if row.act == nil {
-		if row.Name == "coordinator-stop" || row.Name == "install-coordinator-stop" {
+		if row.Name == "coordinator-stop" || row.Name == "install-coordinator-stop" || row.Name == "models" {
 			return row.handle(c, row, args[1:])
 		}
 		if args0 == "dev" {

@@ -64,6 +64,8 @@ func (u *unit) firstChild(claim string) bool {
 	return u.Attempt <= 1 && u.firstOfferOfAttempt(claim)
 }
 
+var testForkOverrides map[string]harness.Forker
+
 // forks reports whether a child of harness target can be started as a copy
 // of a seed session: the adapter's own launch, where its Forker says so.
 // A launch of the user's own, and a paged run, never fork.
@@ -71,7 +73,11 @@ func (c *cycle) forks(target string) harness.Forker {
 	if c.st.started.PagedPrompts || c.headless().customCmd(target) != nil {
 		return nil
 	}
-	if hl := harness.HeadlessFor(normalizeHarness(target)); hl != nil {
+	norm := normalizeHarness(target)
+	if fk, ok := testForkOverrides[norm]; ok {
+		return fk
+	}
+	if hl := harness.HeadlessFor(norm); hl != nil {
 		return hl.Fork()
 	}
 	return nil

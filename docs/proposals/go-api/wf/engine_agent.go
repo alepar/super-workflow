@@ -923,26 +923,59 @@ func (c *cycle) resolveDispatch(in *instance, h DispatchHints, coord string, sm 
 	if in != nil && in.def != nil {
 		n = in.node()
 	}
+	var labels []string
+	if c.st != nil && in != nil {
+		labels = c.st.effectiveLabels(in, in.Cur)
+	}
+	m := matchLabelRules(labels, sm.LabelRules)
+	if m.harnessSet {
+		h.Family = Family(m.harness)
+	}
+
 	k := escalationIndex(in, n)
 	r := retryOf(n)
 	noEscalateRun := c.st != nil && c.st.started != nil && c.st.started.NoEscalateRetries
 	ov := c.st.nodeDispatchOverrides(in)
 	h = applyEscalationHints(h, r, k, noEscalateRun, ov)
 	target, ok := resolveFamily(h.Family, coord, c.headless())
-	switch {
-	case !ok:
+	if !ok {
 		return DispatchHints{}, errNoFamily(normalizeHarness(coord))
-	case target == "":
-		h.Family = ""
-		d := spawnDispatch(h, coord, sm)
-		d = c.resolveDynamicNodeTier(in, d, coord, sm)
-		d = applyDefaultEffortEscalation(d, r, k, coord, false, noEscalateRun, ov.effort)
-		return d, nil
 	}
-	d := spawnDispatch(h, target, c.childModels(sm, coord, target))
-	d.AgentType, d.Family = "", Family(target)
-	d = c.resolveDynamicNodeTier(in, d, coord, sm)
-	d = applyDefaultEffortEscalation(d, r, k, target, true, noEscalateRun, ov.effort)
+
+	primaryHarness := normalizeHarness(coord)
+	if all := headlessAll(c.headless()); all != "" {
+		primaryHarness = all
+	}
+	effH := normalizeHarness(coord)
+	isHeadless := target != ""
+	if isHeadless {
+		effH = target
+	}
+	applyLabelModel := m.modelSet && (m.harnessSet || primaryHarness == "" || effH == "" || effH == primaryHarness)
+	if !isHeadless {
+		if _, noModel := noModelHarness(coord); noModel {
+			applyLabelModel = false
+		}
+	}
+
+	var d DispatchHints
+	if !isHeadless {
+		h.Family = ""
+		d = spawnDispatch(h, coord, sm)
+		d = c.resolveDynamicNodeTier(in, d, coord, sm)
+	} else {
+		d = spawnDispatch(h, target, c.childModels(sm, coord, target))
+		d.AgentType, d.Family = "", Family(target)
+		d = c.resolveDynamicNodeTier(in, d, coord, sm)
+	}
+	if applyLabelModel {
+		d.Model = m.model
+	}
+	if m.effortSet {
+		d.Effort = escalatePinnedEffort(m.effort, r, k, effH, isHeadless, noEscalateRun)
+	} else {
+		d = applyDefaultEffortEscalation(d, r, k, effH, isHeadless, noEscalateRun, ov.effort)
+	}
 	return d, nil
 }
 

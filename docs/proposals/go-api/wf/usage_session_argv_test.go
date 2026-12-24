@@ -1217,8 +1217,8 @@ func TestUsageNativeEffortOnlyLateAgentBackfillCoordinatorSessionAndSQLiteV5V6V7
 			if err := db.QueryRow(`SELECT cache_schema_version FROM store_meta WHERE id = 1`).Scan(&cacheVer); err != nil {
 				return err
 			}
-			if cacheVer != sqliteCacheVersion || sqliteCacheVersion != 10 {
-				t.Fatalf("%s cache_schema_version = %d, want 10", label, cacheVer)
+			if cacheVer != sqliteCacheVersion || sqliteCacheVersion != 11 {
+				t.Fatalf("%s cache_schema_version = %d, want 11", label, cacheVer)
 			}
 			colsOK, err := sqliteUsageTablesHaveCurrentCols(db)
 			if err != nil || !colsOK {

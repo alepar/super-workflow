@@ -17,6 +17,7 @@ package harness
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // Env reads one environment variable; os.Getenv in production.
@@ -117,12 +119,16 @@ type IdentitySpec struct {
 	SessionHint               func(env Env) string
 }
 
-// ModelSpec describes a harness's model classification, alias catalog, and
-// interactive --model-map validator.
+// ModelSpec describes a harness's model classification, alias catalog,
+// structured target lookup, live catalog discovery, and interactive --model-map
+// validator.
 type ModelSpec struct {
-	Classify func(model string) string // required; non-nil validated at Register and completeness tests
-	Aliases  map[string]ModelTarget
-	Check    func(model string) error // nil means any model is accepted
+	Classify      func(model string) string                                                       // required; non-nil validated at Register and completeness tests
+	Aliases       map[string]ModelTarget                                                          // exact harness-scoped alias -> target map
+	Lookup        func(model string) ModelTarget                                                  // optional fallback target lookup (e.g. display names)
+	Check         func(model string) error                                                        // nil means any model is accepted
+	DiscoveryHint string                                                                          // exact command or source to list supported models
+	ListModels    func(ctx context.Context, env Env, bin string, headless bool) ([]string, error) // optional live supported-model discovery
 }
 
 // Limits describes tool-output, tool-timeout, and subagent concurrency caps.
@@ -504,10 +510,36 @@ func (claude) Coordinator() CoordinatorSpec {
 	}
 }
 
+const (
+	claudeModelDiscoveryHint = "aliases (opus, sonnet, haiku, opusplan, default) or full claude-* model IDs"
+	codexModelDiscoveryHint  = `jq -r '.models[].slug' "${CODEX_HOME:-$HOME/.codex}/models_cache.json"`
+)
+
+func validateSlugModel(harnessName, model string) error {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		return fmt.Errorf("%s model must not be empty", harnessName)
+	}
+	if trimmed[0] == '-' {
+		return fmt.Errorf("%s model %q must not start with '-'", harnessName, model)
+	}
+	if trimmed != model || !utf8.ValidString(model) {
+		return fmt.Errorf("%s model %q contains whitespace or invalid UTF-8", harnessName, model)
+	}
+	for i := 0; i < len(model); i++ {
+		if b := model[i]; b <= ' ' || b == 0x7f {
+			return fmt.Errorf("%s model %q contains whitespace or control characters", harnessName, model)
+		}
+	}
+	return nil
+}
+
 func (c claude) Models() ModelSpec {
 	return ModelSpec{
-		Classify: c.modelClass,
-		Aliases:  claudeModelAliases,
+		Classify:      c.modelClass,
+		Aliases:       claudeModelAliases,
+		Check:         func(model string) error { return validateSlugModel("claude", model) },
+		DiscoveryHint: claudeModelDiscoveryHint,
 	}
 }
 
@@ -684,8 +716,48 @@ func (c codex) Coordinator() CoordinatorSpec {
 	}
 }
 
+func codexListModels(_ context.Context, env Env, _ string, _ bool) ([]string, error) {
+	if env == nil {
+		env = os.Getenv
+	}
+	codexDir := home(env, "CODEX_HOME", ".codex")
+	if codexDir == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(filepath.Join(codexDir, "models_cache.json"))
+	if err != nil {
+		return nil, nil
+	}
+	var doc struct {
+		Models []struct {
+			Slug string `json:"slug"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, m := range doc.Models {
+		slug := strings.TrimSpace(m.Slug)
+		if slug != "" && !seen[slug] {
+			seen[slug] = true
+			out = append(out, slug)
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
 func (c codex) Models() ModelSpec {
-	return ModelSpec{Classify: c.modelClass}
+	return ModelSpec{
+		Classify:      c.modelClass,
+		Check:         func(model string) error { return validateSlugModel("codex", model) },
+		DiscoveryHint: codexModelDiscoveryHint,
+		ListModels:    codexListModels,
+	}
 }
 
 func (codex) Caller(env Env) Caller {

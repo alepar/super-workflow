@@ -39,9 +39,10 @@ type RewoundData struct {
 	Seq     int64
 	State   string
 	Applied []string `json:",omitempty"`
-	// ModelMap is the --model-map given for the fork, as on
-	// ResumedData: nil carries the source's map on.
-	ModelMap map[string]string `json:",omitempty"`
+	// ModelMap and LabelRules are the --model-map given for the fork, as on
+	// ResumedData: both empty carries the source's map and label rules on.
+	ModelMap   map[string]string `json:",omitempty"`
+	LabelRules []LabelRule       `json:",omitempty"`
 	// Source is a snapshot fork's source roots: a value from history bound
 	// into an operational field is rebased from them (fork_rebase.go).
 	Source *ForkSource `json:",omitempty"`
@@ -135,6 +136,8 @@ func (e *Engine) Rewind(run RunID, to string) (RewindReport, error) {
 // writeRewind writes kept and d as the run's next free fork id
 // (<run>.rw<k>) and carries the source's run dir to it.
 func (e *Engine) writeRewind(run RunID, kept []JournalRecord, d RewoundData) (RewindReport, error) {
+	d.ModelMap = e.opts.BoundaryModelMap
+	d.LabelRules = slices.Clone(e.opts.BoundaryLabelRules)
 	for k := 1; k <= rewindLimit; k++ {
 		fork := forkRunID(run, k)
 		done, err := e.writeFork(fork, kept, d)
@@ -189,6 +192,7 @@ func (e *Engine) withRecords(run RunID, f func([]JournalRecord)) error {
 func (e *Engine) writeFork(fork RunID, prefix []JournalRecord, d RewoundData) (bool, error) {
 	// The map was checked before any side effect (checkBoundaryModelMap).
 	d.ModelMap = e.opts.BoundaryModelMap
+	d.LabelRules = slices.Clone(e.opts.BoundaryLabelRules)
 	unlock, err := e.j.Lock(fork)
 	if err != nil {
 		return false, err
@@ -289,8 +293,8 @@ func (e *Engine) forkPending(fork RunID, d RewoundData) bool {
 // map keeps the identity it had before maps.
 func forkIdentity(d RewoundData) string {
 	id := fmt.Sprintf("%s %d", d.From, d.Seq)
-	if len(d.ModelMap) > 0 {
-		id += " model-map " + mapText(d.ModelMap)
+	if spec := modelMapSpecText(d.ModelMap, d.LabelRules); spec != "" {
+		id += " model-map " + spec
 	}
 	if d.HaltBeforeSet || len(d.Params) > 0 || len(d.ParamPaths) > 0 {
 		haltBefore := slices.Clone(d.HaltBefore)
@@ -398,7 +402,7 @@ func collectDeclaredParams(def *Def) map[string]bool {
 // (bindSegment), and a corrupt run_started is the bind's to find too. No map
 // is never refused.
 func (e *Engine) CheckBoundaryModelMap(run RunID) error {
-	if len(e.opts.BoundaryModelMap) == 0 {
+	if len(e.opts.BoundaryModelMap) == 0 && len(e.opts.BoundaryLabelRules) == 0 {
 		return nil
 	}
 	var first JournalRecord
@@ -409,7 +413,27 @@ func (e *Engine) CheckBoundaryModelMap(run RunID) error {
 	if err != nil {
 		return err
 	}
-	return checkModelMap(def, e.opts.BoundaryModelMap)
+	if err := checkModelMap(def, e.opts.BoundaryModelMap, e.opts.BoundaryLabelRules); err != nil {
+		return err
+	}
+	var started RunStartedData
+	_ = json.Unmarshal(first.Data, &started)
+	mcOpts := e.modelCheckOpts(started.Headless)
+	if err := checkExplicitHarnessModelValues(e.opts.BoundaryModelMap, e.opts.BoundaryLabelRules, started.Headless, mcOpts); err != nil {
+		return err
+	}
+	if all := headlessAll(started.Headless); all != "" {
+		if err := checkModelValuesWith(all, ownKeys(e.opts.BoundaryModelMap), true, mcOpts); err != nil {
+			return err
+		}
+		if err := checkLabelTargetValuesWith(def, "", started.Headless, e.opts.BoundaryLabelRules, mcOpts); err != nil {
+			return err
+		}
+		if _, err := childTablesWith(def, "", e.opts.BoundaryModelMap, started.Headless, mcOpts, e.opts.BoundaryLabelRules); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // unmarkFork removes fork's marker once its rewound record is written.

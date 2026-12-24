@@ -70,25 +70,52 @@ short form of them, so a child that never fetches its prompt has them too:
 
 Running again with the same run key or `--run-id` resumes the run, so a crashed
 coordinator restarts from the bootstrap. `--model-map key=model[,key=model]`
-sets the models the run's children spawn with. A key is a tier (`light`,
-`standard`, `strong`, `top`), `all` (every tier), `<tier>.effort` or
-`all.effort` (an effort: low, medium, high, xhigh, or `harness default`), or a
+(repeatable across flags, preserving left-to-right order) sets the models,
+reasoning efforts and target harnesses the run's children spawn with. A key is a
+tier (`light`, `standard`, `strong`, `top`), `all` (every tier), `<tier>.effort`
+or `all.effort` (an effort: low, medium, high, xhigh, max, or `harness default`),
+`<harness>.<tier>[.effort]` or `<harness>.all[.effort]` for a child harness, a
 model the harness's tier table or an untiered state names (rewritten once, not
-chained). Per tier a tier key wins over `all`, `all` over a model key, and a
-model key over the table; `<tier>.effort` wins over `all.effort`. Any other
-key is a usage error listing the valid ones. The map can change only at a
-harness segment's boundary (below): `resume --model-map` after `wf stop`,
-`dev rewind --model-map`, `fanout --model-map`. A resume with no map keeps the
-segment's map on the same harness; on another harness the map is dropped, that
-harness's defaults apply, and a degraded `tiers` record says so. The bootstrap
-and `status` print the segment's resolution after the harness line, e.g.
+chained), or an ordered label rule `@<label>=<model>`,
+`@<label>.effort=<effort>` or `@<label>.harness=<harness>` matching any agent
+unit whose effective labels contain `<label>` (evaluated in CLI priority order:
+first match wins independently for harness, model and effort; a lower-priority
+`@<other>=<model>` rule never leaks across an earlier `@<winner>.harness=<h>`
+switch unless `@<other>.harness` targets the same `<h>`, and an unqualified
+`@<label>=<model>` rule without `@<label>.harness` stays on the run's primary
+harness rather than crossing onto static `OnFamily` peer children). `@<label>`
+rules win over `NodeSpec` overrides, static `Agent.Dispatch` hints (including
+untiered states and static `wf.Effort`), and tier/`all` keys; per tier, a tier
+key wins over `all`, `all` over a model key, and a model key over the table;
+`<tier>.effort` wins over `all.effort`. Any other key (including an `@<label>`
+not declared on any reachable agent state of the definition) is a usage error
+listing the valid ones. The map can change only at a harness segment's boundary
+(below): after `wf stop`, `wf resume --model-map`, `wf dev rewind --model-map`,
+`wf dev fanout --model-map`. A resume with no map keeps the segment's map and label
+rules on the same harness; on another harness they are dropped, that harness's
+defaults apply, and a degraded `tiers` record says so. The bootstrap and
+`status` print the segment's resolution after the harness line, e.g.
 `models: strong=gpt-6.1-terra top=gpt-6.1-terra (--model-map all=gpt-6.1-terra)`
-or `models: light=haiku standard=sonnet (claude defaults)`.
-A harness that takes only some model values refuses any other: interactive agy
-takes `inherit`, `flash_lite`, `flash` and `pro` (every agy tier defaults to
-`inherit`, the coordinator's own model), and a real model id is refused there
-(headless agy children take canonical model ids from `agy models` or `inherit`,
-and refuse those subagent aliases; section 4a).
+or `models: light=haiku standard=sonnet (claude defaults)`, quoting any model
+name that contains spaces, followed by
+`label routes (priority order): @design=..., ...` whenever label rules are in
+force.
+A harness that takes only some model values refuses any other, and `--model-map`
+validates mapped models immediately against each target harness's live supported
+model catalog when available (falling back to structural validation offline) and
+prints a `fix:` line naming the exact discovery command:
+- **agy:** run `agy models` — interactive `invoke_subagent` takes column 2
+  display names (such as `"Gemini Neon (High)"` or `"Gemini Carbon (High)"`)
+  plus `inherit`, `flash_lite`, `flash` and `pro` (every agy tier defaults to
+  `inherit`, the coordinator's own model), while headless agy children take
+  column 1 canonical model slugs or `inherit` (section 4a).
+- **codex:** run `jq -r '.models[].slug' "${CODEX_HOME:-$HOME/.codex}/models_cache.json"`
+  to list the exact supported model slugs.
+- **claude:** takes aliases (`opus`, `sonnet`, `haiku`, `opusplan`, `default`)
+  or full `claude-*` model IDs.
+- **pi:** run `pi --list-models` to list configured `<provider>/<model>` IDs.
+`workflow models <def> [--json]` prints a definition's tiers, `@<label>` targets,
+and these per-harness model discovery hints.
 opencode takes none: its `task` tool has no model parameter, so every opencode
 unit runs on the coordinator's model, no tier resolves, and a `--model-map`
 (given or carried over) is not applied; one degraded `tiers` record per run or
@@ -446,8 +473,9 @@ verbatim:
   to `"all"`). Source: https://github.com/openai/codex/blob/rust-v0.167.1/codex-rs/core/src/tools/handlers/multi_agents_spec.rs
   (Codex CLI 0.167.1; the spawn schema is version-dependent).
 - agy: `invoke_subagent {"TypeName":"self","Role":"wf-unit","Prompt":<the text between the lines>}`,
-  with `"Model":<tier>` added only when the offer's line has it (a tier other
-  than `inherit`). Effort and agent type have no agy argument. One call per
+  with `"Model":<model>` added only when the offer's line has it (a tier or
+  explicit Antigravity display name other than `inherit`). Effort and agent type
+  have no agy argument. One call per
   unit; several units may be several `invoke_subagent` calls in one response or
   in several. The engine pairs each call with its result in call order, and a
   child whose result is written is found while a sibling in the same response
@@ -546,10 +574,15 @@ A definition can run an agent state's units on another harness than the
 coordinator's: `wf.OnFamily(wf.FamilyNamed("codex"))` names one, and
 `wf.OnFamily(wf.FamilyOther)` means the run's other family (codex for a claude
 coordinator, claude for a codex one; `run --family coord=harness`, or
-`--family other=harness` for every coordinator, changes it). With a tier
-(`wf.ModelTier`), the unit runs at that harness's model for the tier: "a top
+`--family other=harness` for every coordinator, changes it), and an operator
+can route any labeled unit to a target harness at runtime via
+`--model-map @<label>.harness=<harness>`. With a tier
+(`wf.ModelTier`), the unit runs at that harness's model for the tier (unless
+overridden by `@<label>=<model>`): "a top
 class subagent on codex" is `OnFamily(FamilyNamed("codex"))` plus
-`ModelTier(TierTop)`. Harnesses with a headless launch: claude, codex and agy.
+`ModelTier(TierTop)`. Harnesses with a headless launch: claude, codex and agy
+(routing a unit to a harness without a headless launch when it runs headless or
+differs from the interactive coordinator's own harness is refused).
 
 Such a unit's offer is one command, alone on its line:
 
@@ -691,7 +724,7 @@ Drive gives each child its prompt on stdin (`--single-shot`, on by default; turn
 `--single-shot=false`), and seeds 1-turn cross-model/cross-effort `ForkFrom` bridges
 when `--seed-fork` is on (default true; turn off with `--seed-fork=false`). A
 child launched without `--single-shot` is started with the brief that tells it to fetch its
-prompt, as `spawn` without `--single-shot` does. When a state declares `ForkFrom` of an earlier agent state whose headless child ran in the same workspace, program, and login home, a single-shot first attempt forks that upstream session directly when model and effort match, or runs one 1-turn read-only bridge fork first when model or effort changes across at least `--fork-min` (default 3) sibling units (falling back to a direct cross-model fork below `--fork-min`, or to a fresh session on harness/context mismatch or unsupported CLI version). On a verifier-driven retry or `SendBack`/`Reject` return, when the state's own prior cleanly-settled headless launch persisted a session (an unforked first attempt, a downstream `ForkFrom` target, a Claude leaf, or a Codex leaf under `--headless-persist-leaf-forks`), a single-shot launch instead forks that prior session directly with the escalated model or effort when compatible and `WritableFork` permits (taking precedence over `ForkFrom`, and falling back cleanly to a fresh session if any check fails, if re-offered after a crash, or when disabled by `NoForkRetry` or `--fork-retries=false`); when the prior launch was an ephemeral leaf fork (no rollout persisted on disk), the retry cleanly re-forks its upstream `ForkFrom` parent (or launches fresh when no `ForkFrom` is declared) without recording `DegradedForkSessionMissing`. Units are counted
+prompt, as `spawn` without `--single-shot` does. When a state declares `ForkFrom` of an earlier agent state whose headless child ran in the same workspace, program, and login home, a single-shot first attempt forks that upstream session directly when model and effort match, or runs one 1-turn read-only bridge fork first when model or effort changes across at least `--fork-min` (default 3) sibling units (falling back to a direct cross-model fork below `--fork-min`, or to a fresh session on harness/context mismatch, unsupported cross-model fork, or unsupported CLI version; when an upstream or retry-fork parent ran on a different harness or with an incompatible model/effort on a harness without cross-model fork support, the child launches fresh with `FORKED=false` and journals a degraded `fork skipped` record). On a verifier-driven retry or `SendBack`/`Reject` return, when the state's own prior cleanly-settled headless launch persisted a session (an unforked first attempt, a downstream `ForkFrom` target, a Claude leaf, or a Codex leaf under `--headless-persist-leaf-forks`), a single-shot launch instead forks that prior session directly with the escalated model or effort when compatible and `WritableFork` permits (taking precedence over `ForkFrom`, and falling back cleanly to a fresh session if any check fails, if re-offered after a crash, or when disabled by `NoForkRetry` or `--fork-retries=false`); when the prior launch was an ephemeral leaf fork (no rollout persisted on disk), the retry cleanly re-forks its upstream `ForkFrom` parent (or launches fresh when no `ForkFrom` is declared) without recording `DegradedForkSessionMissing`. Units are counted
 together for bridge seeding only when their children are launched alike: same upstream session, harness,
 model, effort, workspace, program, login home and prompt-prefix tool policy (`noMCP`, `mcpConfig` and `disallowedTools`, which the bridge seed also carries while omitting extra `allowedTools`; a bridge seed whose `init` reports a failed MCP server is rejected and never copied). Only a unit's first child is a
 bridge copy: one started again gets the prompt in full. Each bridge seed is launched to run
@@ -1816,8 +1849,9 @@ cost totals grouped by label, with an inclusive row per label, a deduped
 coordinator usage is partial (baseline unavailable, or transcript rotated or
 compacted), plus warnings for mid-session prompt-cache drops (>5,000 cached
 tokens lost between consecutive comparable per-call headless turns) and confirmed
-same-model turn-1 fork cache-parity summaries and misses (`--json` prints the `UsageReport`
-with `byLabel`, `total`, per-attempt `units` and any `forkCacheWarnings` entries). Pass `--since-seq N` or
+same-model turn-1 fork cache-parity summaries and misses, and a
+`Label routing (priority order): ...` footer when label routing rules are active (`--json` prints the `UsageReport`
+with `byLabel`, `total`, per-attempt `units`, any `forkCacheWarnings`, and `labelRules` when active). Pass `--since-seq N` or
 `--since-rewind` (mutually exclusive) to scope the report to work strictly after
 that journal sequence number or the latest `rewound` record. Like `status`, it
 works on live and ended runs and is open to operators, coordinators and children.
@@ -1918,6 +1952,11 @@ every route of a definition into a stopped or stalled terminal, with the
 trigger that selects it and whether one answer alone takes it; a Sub exit or
 a Map join lists its child's routes. It reads no run and always exits 0 on a
 known definition; it is a report for the author, not a gate.
+
+`workflow models <definition> [--json]` lists the model tiers, effective agent
+labels across child definitions, static per-state efforts, and `--model-map`
+routing keys `<definition>` uses (`--json` prints `DefModels`). Like
+`dead-ends`, it reads no run and exits 0 on a known definition.
 
 `workflow dev harvest <run> --into <corpus dir>` extracts accepted agent
 results from a kept run for use as calibration and simulation corpus entries.

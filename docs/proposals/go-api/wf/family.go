@@ -353,64 +353,83 @@ func familyStates(def *Def) map[Family][]Tier {
 	return res
 }
 
-// childTargets are the harnesses def's family hints resolve to for a
-// coordinator of harness coord, each with the tiers its states use, the
-// coordinator's own harness left out.
-func childTargets(def *Def, coord string, cfg *HeadlessConfig) map[string][]Tier {
-	out := map[string][]Tier{}
-	for f, tiers := range familyStates(def) {
-		t, ok := resolveFamily(f, coord, cfg)
-		if !ok || t == "" {
-			continue
+func resolvedStateTargets(def *Def, coord string, cfg *HeadlessConfig, rules []LabelRule) (children map[string][]Tier, own []Tier) {
+	children = map[string][]Tier{}
+	ownUsed := map[Tier]bool{}
+	walkDefAgentStates(def, func(_ string, _ *node, k *agentKind, effLabels []string) {
+		h := hintsOf(k.dispatch)
+		m := matchLabelRules(effLabels, rules)
+		fam := h.Family
+		if m.harnessSet {
+			fam = Family(m.harness)
 		}
-		for _, tier := range tiers {
-			if !slices.Contains(out[t], tier) {
-				out[t] = append(out[t], tier)
+		t, ok := resolveFamily(fam, coord, cfg)
+		if !ok {
+			return
+		}
+		var stateTiers []Tier
+		if h.Tier != "" {
+			stateTiers = append(stateTiers, h.Tier)
+		}
+		if k.retry != nil {
+			for _, step := range k.retry.escalate {
+				if step.Tier != "" {
+					stateTiers = append(stateTiers, step.Tier)
+				}
 			}
 		}
-		if out[t] == nil {
-			out[t] = []Tier{}
+		if t == "" {
+			for _, tier := range stateTiers {
+				ownUsed[tier] = true
+			}
+			return
+		}
+		if children[t] == nil {
+			children[t] = []Tier{}
+		}
+		for _, tier := range stateTiers {
+			if !slices.Contains(children[t], tier) {
+				children[t] = append(children[t], tier)
+			}
+		}
+	})
+	for t := range children {
+		slices.SortFunc(children[t], func(a, b Tier) int {
+			return slices.Index(dispatchTiers, a) - slices.Index(dispatchTiers, b)
+		})
+	}
+	for _, t := range dispatchTiers {
+		if ownUsed[t] {
+			own = append(own, t)
 		}
 	}
-	for t := range out {
-		slices.SortFunc(out[t], func(a, b Tier) int { return slices.Index(dispatchTiers, a) - slices.Index(dispatchTiers, b) })
-	}
-	return out
+	return children, own
+}
+
+// childTargets are the harnesses def's family hints and @<label>.harness rules
+// resolve to for a coordinator of harness coord, each with the tiers its states
+// use, the coordinator's own harness left out.
+func childTargets(def *Def, coord string, cfg *HeadlessConfig, labelRules ...[]LabelRule) map[string][]Tier {
+	children, _ := resolvedStateTargets(def, coord, cfg, flattenLabelRules(labelRules...))
+	return children
 }
 
 // coordinatorTiers are the tiers used by def's coordinator-owned agent states
-// (those whose family resolves to the coordinator itself, not to a headless
-// child harness), in dispatchTiers order. Under HeadlessConfig.All there are
-// none.
-func coordinatorTiers(def *Def, coord string, cfg *HeadlessConfig) []Tier {
-	used := map[Tier]bool{}
-	for f, tiers := range familyStates(def) {
-		t, ok := resolveFamily(f, coord, cfg)
-		if !ok || t != "" {
-			continue
-		}
-		for _, tier := range tiers {
-			used[tier] = true
-		}
-	}
-	var out []Tier
-	for _, t := range dispatchTiers {
-		if used[t] {
-			out = append(out, t)
-		}
-	}
-	return out
+// (those whose family and @<label>.harness rules resolve to the coordinator
+// itself, not to a headless child harness), in dispatchTiers order. Under
+// HeadlessConfig.All there are none.
+func coordinatorTiers(def *Def, coord string, cfg *HeadlessConfig, labelRules ...[]LabelRule) []Tier {
+	_, own := resolvedStateTargets(def, coord, cfg, flattenLabelRules(labelRules...))
+	return own
 }
 
 // qualifiedHarness is the harness a --model-map key is qualified with
 // ("codex.strong" -> codex, "strong"), or "" for an unqualified key. Only a
 // registered harness name qualifies: a model with a dot stays a model.
 func qualifiedHarness(key string) (h, rest string) {
-	pre, rest, ok := strings.Cut(key, ".")
-	if !ok || !harness.Known(pre) || harness.Canonical(pre) != pre {
-		return "", key
-	}
-	return pre, rest
+	return form.ParseQualifiedHarnessKey(key, func(pre string) bool {
+		return harness.Known(pre) && harness.Canonical(pre) == pre
+	})
 }
 
 // ownKeys is modelMap without its harness-qualified keys: the map the
@@ -504,15 +523,21 @@ func keysForTarget(modelMap map[string]string, target string, cfg *HeadlessConfi
 // harness def's family hints reach: its tier table under the map's keys
 // for that target (keysForTarget). A value the child harness refuses is
 // errBadModelMap.
-func childTables(def *Def, coord string, modelMap map[string]string, cfg *HeadlessConfig) (map[string]SegmentModels, error) {
-	targets := childTargets(def, coord, cfg)
+func childTables(def *Def, coord string, modelMap map[string]string, cfg *HeadlessConfig, labelRules ...[]LabelRule) (map[string]SegmentModels, error) {
+	return childTablesWith(def, coord, modelMap, cfg, modelCheckOpts{cfg: cfg}, labelRules...)
+}
+
+func childTablesWith(def *Def, coord string, modelMap map[string]string, cfg *HeadlessConfig, opts modelCheckOpts, labelRules ...[]LabelRule) (map[string]SegmentModels, error) {
+	opts.cfg = cfg
+	rules := flattenLabelRules(labelRules...)
+	targets := childTargets(def, coord, cfg, rules)
 	if len(targets) == 0 {
 		return nil, nil
 	}
 	out := map[string]SegmentModels{}
 	for t, tiers := range targets {
 		own := keysForTarget(modelMap, t, cfg)
-		resolved, _, err := resolveTiersFor(t, tiers, own, true)
+		resolved, _, err := resolveTiersWith(t, tiers, own, true, opts)
 		if err != nil {
 			return nil, fmt.Errorf("%s children: %w", t, err)
 		}
@@ -541,7 +566,7 @@ func (c *cycle) childModels(sm SegmentModels, coord, target string) SegmentModel
 	if cm, ok := sm.Children[target]; ok {
 		return cm
 	}
-	tables, err := childTables(c.st.def, coord, sm.ModelMap, c.headless())
+	tables, err := childTables(c.st.def, coord, sm.ModelMap, c.headless(), sm.LabelRules)
 	if err == nil {
 		if cm, ok := tables[target]; ok {
 			return cm
@@ -586,7 +611,11 @@ func (c *cycle) checkChildHarnesses(coord string) error {
 	if check == nil {
 		return nil
 	}
-	targets := childTargets(c.st.def, coord, c.headless())
+	var rules []LabelRule
+	if sm, err := c.currentModels(coord); err == nil {
+		rules = sm.LabelRules
+	}
+	targets := childTargets(c.st.def, coord, c.headless(), rules)
 	names := slices.Sorted(maps.Keys(targets))
 	for _, t := range names {
 		// A literal stand-in claim, as the hand-out sizes its offers: the

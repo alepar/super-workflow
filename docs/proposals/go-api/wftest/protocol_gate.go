@@ -77,7 +77,7 @@ func checkReservedGateCase(report *GateDeliveryReport, factory func() *Sim, root
 	if h == "sessionless" {
 		recordedHarness = "claude"
 	}
-	r.e = wf.NewEngine(cj, reg, wf.EngineOptions{Defs: []*wf.Def{s.def}, Assets: s.assets, Workspace: s.workspace, Harness: recordedHarness, RunID: "gate-protocol", RunDir: func(wf.RunID) string { return root }, Clock: s.clock, EffectRunner: s.runner})
+	r.e = wf.NewEngine(cj, reg, wf.EngineOptions{Defs: []*wf.Def{s.def}, Assets: s.assets, Workspace: s.workspace, Harness: recordedHarness, RunID: "gate-protocol", RunDir: func(wf.RunID) string { return root }, Clock: s.clock, EffectRunner: s.runner, SkipModelDiscovery: true})
 	if r.id, err = r.e.Run(s.def, s.params, s.options); err != nil {
 		return err
 	}

@@ -1,6 +1,12 @@
 package wf
 
-import "strings"
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+)
 
 // PreflightCheck is one named host preflight check: a name plus a closure over
 // a PreflightContext that returns a Refusal, or nil when the host fact holds.
@@ -32,11 +38,14 @@ type PreflightContext struct {
 	WorkspaceImplicit bool
 	Harness           string            // resolved harness
 	ModelMap          map[string]string // the run's --model-map
+	LabelRules        []LabelRule       // ordered @<label> rules from --model-map
 	Headless          *HeadlessConfig   // the run's headless child configuration, if any
 	// Params are the run params resolved before preflight: those given with
 	// --param and those derived (e.g. base), as the run will journal them.
 	// Checks must not modify it.
 	Params map[string]string
+	// Env reads the invoking CLI process environment (nil uses os.Getenv).
+	Env harness.Env
 }
 
 // Refusal explains why a check failed and how to fix it. A Warn refusal is
@@ -56,21 +65,35 @@ type Refusal struct {
 // (A3c). Resolution is resolveTiers, the same call run creation makes.
 func modelTiersCheck(def *Def) PreflightCheck {
 	return PreflightCheck{Name: "model-tiers", Run: func(c PreflightContext) *Refusal {
-		err := checkModelMap(def, c.ModelMap)
+		opts := modelCheckOpts{cfg: c.Headless, env: c.Env}
+		err := checkModelMap(def, c.ModelMap, c.LabelRules)
+		if err == nil {
+			err = checkExplicitHarnessModelValues(c.ModelMap, c.LabelRules, c.Headless, opts)
+		}
 		if err == nil {
 			if all := headlessAll(c.Headless); all != "" {
-				err = checkModelValues(all, ownKeys(c.ModelMap), true)
+				err = checkModelValuesWith(all, ownKeys(c.ModelMap), true, opts)
 			} else {
 				// The start harness is the one that binds the first segment, so
-				// resolveTiers (the call run creation makes) checks its values.
-				_, _, err = resolveTiers(c.Harness, collectTiers(def), c.ModelMap)
+				// resolveTiersWith (the call run creation makes) checks its values.
+				_, _, err = resolveTiersWith(c.Harness, collectTiers(def), c.ModelMap, false, opts)
 			}
 		}
+		if err == nil {
+			err = checkLabelTargetValuesWith(def, c.Harness, c.Headless, c.LabelRules, opts)
+		}
 		if err == nil && def != nil {
-			_, err = childTables(def, c.Harness, c.ModelMap, c.Headless)
+			_, err = childTablesWith(def, c.Harness, c.ModelMap, c.Headless, opts, c.LabelRules)
 		}
 		if err != nil {
-			return &Refusal{Cause: strings.TrimPrefix(err.Error(), errBadModelMap.Error()+": "), Remedy: "fix --model-map: keys are a tier (light, standard, strong, top), all, <tier>.effort or all.effort, or a model the refusal lists; a value the harness takes (agy: its tier names)"}
+			var mvErr *badModelValueError
+			if errors.As(err, &mvErr) && mvErr.hint != "" {
+				return &Refusal{
+					Cause:  errBadModelMap.Error() + ": " + mvErr.cause,
+					Remedy: fmt.Sprintf("run %s to list supported models", mvErr.hint),
+				}
+			}
+			return &Refusal{Cause: strings.TrimPrefix(err.Error(), errBadModelMap.Error()+": "), Remedy: "fix --model-map: keys are a tier (light, standard, strong, top), all, <tier>.effort or all.effort, @<label>[.effort|.harness], or a model the refusal lists; a value the harness takes"}
 		}
 		return nil
 	}}

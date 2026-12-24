@@ -169,6 +169,24 @@ var (
 // session directories on disk, for tests.
 func SkipForkSessionVerify(e Executor) { e.(*Engine).skipForkSessionVerify = true }
 
+// SetForkerOverride overrides the Forker returned for target in tests; the
+// returned func restores the previous state.
+func SetForkerOverride(target string, fk harness.Forker) (restore func()) {
+	norm := normalizeHarness(target)
+	if testForkOverrides == nil {
+		testForkOverrides = map[string]harness.Forker{}
+	}
+	old, had := testForkOverrides[norm]
+	testForkOverrides[norm] = fk
+	return func() {
+		if had {
+			testForkOverrides[norm] = old
+		} else {
+			delete(testForkOverrides, norm)
+		}
+	}
+}
+
 // PreviewWarmForkIDs returns the warmFork session IDs resolved by
 // previewWarmKeys by claim, for tests.
 func PreviewWarmForkIDs(e *Engine, run RunID, claims []string, co Coordinator, environ []string, o SpawnOptions) map[string]string {

@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 )
 
@@ -35,11 +37,11 @@ func (c *cycle) segmentModels(i int, h string) (SegmentModels, error) {
 	if h == "" {
 		h = c.segmentHarness(i)
 	}
-	if s.mapGiven != nil {
-		return c.resolveSegment(h, s.mapGiven, ModelsFromMap)
+	if s.hasMapGiven() {
+		return c.resolveSegment(h, s.mapGiven, ModelsFromMap, s.rulesGiven)
 	}
 	rec, _ := recordedHarness(*st.started)
-	start := SegmentModels{ModelMap: st.started.ModelMap, Models: st.started.Models, Efforts: st.started.Efforts, From: ModelsFromStart, Harness: rec, Children: st.started.ChildModels}
+	start := SegmentModels{ModelMap: st.started.ModelMap, LabelRules: slices.Clone(st.started.LabelRules), Models: st.started.Models, Efforts: st.started.Efforts, From: ModelsFromStart, Harness: rec, Children: st.started.ChildModels}
 	if s.Harness != "" {
 		// A binding from before per-segment maps recorded no resolution: the
 		// only recorded models are the start's, whatever harness bound it
@@ -52,7 +54,7 @@ func (c *cycle) segmentModels(i int, h string) (SegmentModels, error) {
 		}
 		// Not bound yet, on another harness: a fresh resolution of the start
 		// map, which binding will record.
-		return c.resolveSegment(h, st.started.ModelMap, ModelsFromStart)
+		return c.resolveSegment(h, st.started.ModelMap, ModelsFromStart, st.started.LabelRules)
 	}
 	prevH := c.segmentHarness(i - 1)
 	if h == prevH {
@@ -86,24 +88,32 @@ func (st *runState) segmentHarness(i int) string {
 // A map h refuses (a value it does not take: errBadModelMap) yields the zero
 // SegmentModels and the error, never a models-less value that a binding would
 // journal: keys and efforts were refused where the map was given.
-func (c *cycle) resolveSegment(h string, modelMap map[string]string, from string) (SegmentModels, error) {
-	sm := SegmentModels{ModelMap: maps.Clone(modelMap), From: from, Harness: h}
+func (c *cycle) resolveSegment(h string, modelMap map[string]string, from string, labelRuleSets ...[]LabelRule) (SegmentModels, error) {
+	labelRules := flattenLabelRules(labelRuleSets...)
+	mcOpts := c.modelCheckOpts()
+	if err := checkExplicitHarnessModelValues(modelMap, labelRules, c.headless(), mcOpts); err != nil {
+		return SegmentModels{}, err
+	}
+	sm := SegmentModels{ModelMap: maps.Clone(modelMap), LabelRules: slices.Clone(labelRules), From: from, Harness: h}
 	var resolved map[string]TierModel
 	var err error
 	if all := headlessAll(c.headless()); all != "" {
 		if err = checkEfforts(modelMap); err != nil {
 			return SegmentModels{}, err
 		}
-		if err = checkModelValues(all, ownKeys(modelMap), true); err != nil {
+		if err = checkModelValuesWith(all, ownKeys(modelMap), true, mcOpts); err != nil {
 			return SegmentModels{}, err
 		}
 	} else {
-		resolved, _, err = resolveTiers(h, coordinatorTiers(c.st.def, h, c.headless()), modelMap)
+		resolved, _, err = resolveTiersWith(h, coordinatorTiers(c.st.def, h, c.headless(), labelRules), modelMap, false, mcOpts)
 		if err != nil {
 			return SegmentModels{}, err
 		}
 	}
-	if sm.Children, err = childTables(c.st.def, h, modelMap, c.headless()); err != nil {
+	if err = checkLabelTargetValuesWith(c.st.def, h, c.headless(), labelRules, mcOpts); err != nil {
+		return SegmentModels{}, err
+	}
+	if sm.Children, err = childTablesWith(c.st.def, h, modelMap, c.headless(), mcOpts, labelRules); err != nil {
 		return SegmentModels{}, err
 	}
 	for t, tm := range resolved {
@@ -230,7 +240,7 @@ func recordedEventModels(recs []JournalRecord) *recordedModels {
 			var d RunStartedData
 			if json.Unmarshal(r.Data, &d) == nil {
 				rec, _ := recordedHarness(d)
-				rm.segs = append(rm.segs, &SegmentModels{ModelMap: d.ModelMap, Models: d.Models, Efforts: d.Efforts, Children: d.ChildModels, From: ModelsFromStart, Harness: rec})
+				rm.segs = append(rm.segs, &SegmentModels{ModelMap: d.ModelMap, LabelRules: slices.Clone(d.LabelRules), Models: d.Models, Efforts: d.Efforts, Children: d.ChildModels, From: ModelsFromStart, Harness: rec})
 				bound = append(bound, false)
 			}
 		case JournalResumed, JournalRewound:
@@ -399,10 +409,10 @@ func spawnDispatch(own DispatchHints, h string, sm SegmentModels) DispatchHints 
 // "models: strong=gpt-6.2-astra top=gpt-6.2-astra (codex defaults)", tiers in
 // dispatch order; "" when the definition uses no tier and no map is in force.
 func modelsLine(sm *SegmentModels, h string) string {
-	if sm == nil || len(sm.Models) == 0 && len(sm.ModelMap) == 0 && len(sm.Children) == 0 {
+	if sm == nil || (len(sm.Models) == 0 && len(sm.ModelMap) == 0 && len(sm.LabelRules) == 0 && len(sm.Children) == 0) {
 		return ""
 	}
-	if why, ok := noModelHarness(h); ok {
+	if why, ok := noModelHarness(h); ok && len(sm.Children) == 0 {
 		// No map value reaches a child: never show one as in force.
 		return "models: " + why
 	}
@@ -444,11 +454,15 @@ func (e *Engine) ModelsFor(run RunID, h string) (*SegmentModels, error) {
 	return &sm, nil
 }
 
-// tiersOf renders a tier -> model map in dispatch order: "light=a strong=b".
+// tiersOf renders a tier -> model map in dispatch order: "light=a strong=b",
+// quoting model values that contain spaces.
 func tiersOf(m map[string]string) string {
 	var parts []string
 	for _, t := range dispatchTiers {
 		if v, ok := m[string(t)]; ok {
+			if strings.Contains(v, " ") {
+				v = strconv.Quote(v)
+			}
 			parts = append(parts, string(t)+"="+v)
 		}
 	}
@@ -457,8 +471,8 @@ func tiersOf(m map[string]string) string {
 
 // modelsSource says where a segment's models came from, for a person.
 func modelsSource(sm *SegmentModels, h string) string {
-	if len(sm.ModelMap) > 0 {
-		s := "--model-map " + mapText(sm.ModelMap)
+	if spec := modelMapSpecText(sm.ModelMap, sm.LabelRules); spec != "" {
+		s := "--model-map " + spec
 		if sm.From == ModelsFromCarried {
 			s += ", carried"
 		}
@@ -470,11 +484,19 @@ func modelsSource(sm *SegmentModels, h string) string {
 	return fmt.Sprintf("%s defaults", h)
 }
 
-// mapText renders a --model-map as it is typed, keys sorted.
-func mapText(m map[string]string) string {
-	parts := make([]string, 0, len(m))
-	for _, k := range slices.Sorted(maps.Keys(m)) {
-		parts = append(parts, k+"="+m[k])
+// labelRoutesLine renders the ordered @<label> routing line shown beneath
+// modelsLine in status and bootstrap, or "" when no label routes are in force.
+func labelRoutesLine(sm *SegmentModels, h string) string {
+	if sm == nil || len(sm.LabelRules) == 0 {
+		return ""
 	}
-	return strings.Join(parts, ",")
+	if _, ok := noModelHarness(h); ok && len(sm.Children) == 0 {
+		return ""
+	}
+	return "label routes (priority order): " + labelRoutesText(sm.LabelRules)
+}
+
+// mapText renders an unordered --model-map as it is typed, keys sorted.
+func mapText(m map[string]string) string {
+	return form.FormatModelMapSpec(m, nil)
 }

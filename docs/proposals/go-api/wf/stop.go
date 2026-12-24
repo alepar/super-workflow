@@ -3,6 +3,7 @@ package wf
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -152,7 +153,8 @@ func (e *Engine) resume(run RunID, op *Operator) error {
 		if ended && e.opts.Adopt {
 			return fmt.Errorf("%w: resume: run %s has ended: an ended run is never resumed; rewind it (wf dev rewind --to died) and adopt the fork", ErrRejected, run)
 		}
-		if len(e.opts.BoundaryModelMap) > 0 && !paused && !unbound {
+		hasBoundaryMap := len(e.opts.BoundaryModelMap) > 0 || len(e.opts.BoundaryLabelRules) > 0
+		if hasBoundaryMap && !paused && !unbound {
 			// an earlier revision: no change mid-segment, and nothing adopted first. A
 			// segment a boundary opened and no coordinator has bound yet is
 			// still at its boundary: see below.
@@ -170,8 +172,27 @@ func (e *Engine) resume(run RunID, op *Operator) error {
 			return fmt.Errorf("%w: resume: run %s has ended: an ended run is never resumed", ErrRejected, run)
 		}
 		modelMap := e.opts.BoundaryModelMap
-		if err := checkModelMap(c.st.def, modelMap); err != nil {
+		labelRules := e.opts.BoundaryLabelRules
+		hasBoundaryMap := len(modelMap) > 0 || len(labelRules) > 0
+		if err := checkModelMap(c.st.def, modelMap, labelRules); err != nil {
 			return fmt.Errorf("resume: %w", err)
+		}
+		if hasBoundaryMap {
+			mcOpts := c.modelCheckOpts()
+			if err := checkExplicitHarnessModelValues(modelMap, labelRules, c.headless(), mcOpts); err != nil {
+				return fmt.Errorf("resume: %w", err)
+			}
+			if all := headlessAll(c.headless()); all != "" {
+				if err := checkModelValuesWith(all, ownKeys(modelMap), true, mcOpts); err != nil {
+					return fmt.Errorf("resume: %w", err)
+				}
+				if err := checkLabelTargetValuesWith(c.st.def, "", c.headless(), labelRules, mcOpts); err != nil {
+					return fmt.Errorf("resume: %w", err)
+				}
+				if _, err := childTablesWith(c.st.def, "", modelMap, c.headless(), mcOpts, labelRules); err != nil {
+					return fmt.Errorf("resume: %w", err)
+				}
+			}
 		}
 		// At a boundary: the current segment was opened by a resume, rewind or
 		// fork and no coordinator has bound it (its first next was refused at
@@ -179,14 +200,14 @@ func (e *Engine) resume(run RunID, op *Operator) error {
 		// segment whose map is the corrected one; the abandoned segment holds
 		// no units, and nothing was journaled by the refused bind.
 		cur := c.st.segment()
-		atBoundary := !c.st.paused && len(modelMap) > 0 && cur != nil && cur.Harness == "" && cur.Cause != SegmentStart && len(cur.units) == 0
+		atBoundary := !c.st.paused && hasBoundaryMap && cur != nil && cur.Harness == "" && cur.Cause != SegmentStart && len(cur.units) == 0
 		if !c.st.paused && !atBoundary && e.opts.Adopt {
 			return c.drive()
 		}
 		if !c.st.paused && !atBoundary {
 			return fmt.Errorf("%w: resume: run %s is not stopped", ErrRejected, run)
 		}
-		rd := ResumedData{ModelMap: modelMap}
+		rd := ResumedData{ModelMap: modelMap, LabelRules: slices.Clone(labelRules)}
 		if err := c.resumeBudget(&rd); err != nil {
 			return err
 		}

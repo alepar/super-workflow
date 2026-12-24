@@ -174,6 +174,11 @@ func RenderUsage(rep UsageReport) string {
 		fmt.Fprintf(&b, "Fork cache parity: %d/%d hit on turn 1\n", forkHit, forkEval)
 	}
 	writeForkCacheMissWarnings(&b, rep.ForkCacheWarnings)
+	if len(rep.LabelRules) > 0 {
+		b.WriteString("Label routing (priority order): ")
+		b.WriteString(labelRoutesText(rep.LabelRules))
+		b.WriteByte('\n')
+	}
 	return b.String()
 }
 

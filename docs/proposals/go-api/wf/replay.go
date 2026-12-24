@@ -757,7 +757,7 @@ func (r *replay) drive() (rep ReplayReport, err error) {
 	nonce := 0
 	r.engine = NewEngine(r.j, reg, EngineOptions{
 		Defs: []*Def{r.def}, RunID: r.run, Harness: r.started.Harness, Workspace: r.started.Workspace,
-		ModelMap: r.started.ModelMap, NoEscalateRetries: r.started.NoEscalateRetries, NoForkRetries: r.started.NoForkRetries,
+		ModelMap: r.started.ModelMap, LabelRules: slices.Clone(r.started.LabelRules), NoEscalateRetries: r.started.NoEscalateRetries, NoForkRetries: r.started.NoForkRetries,
 		Clock:  func() time.Time { return r.now },
 		RunDir: func(RunID) string { return r.newDir },
 		Nonce:  func() string { nonce++; return fmt.Sprintf("%016x", nonce) },
