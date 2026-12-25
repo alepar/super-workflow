@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.36.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.36.0`. GitHub installs use `plugin-v0.36.0`.
+
+### What changed
+
+- TOML run profiles configure model routing, parameters, typed options and headless settings. User profiles take precedence over workspace profiles, workflow sections override profile defaults, and explicit CLI values take precedence. `workflow profiles [--json]` shows the profile catalog.
+- Headless children default to running with sandbox restrictions off on supported harnesses. Use `--headless-sandbox` and `--headless-role-sandbox` to set confinement. Bridge seeds retain their restricted launch policy.
+- Sessionless headless drive checks the target harnesses at segment binding. Integration coverage exercises Antigravity, Claude and Codex in the same profile-driven run.
+- The authoring skill documents labels and settings that workflow authors can expose to profiles.
+
 ## v0.35.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
