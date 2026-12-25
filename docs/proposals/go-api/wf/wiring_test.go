@@ -330,6 +330,16 @@ var wiScenarios = map[string]func(w *wiEnv){
 		w.legacyAppend(wf.JournalRecoveryOffered, "clAsk", 1, 0, wf.RecoveryOfferedData{Unit: in.Name, Cause: "ended", Resume: "resume-call"})
 		w.vars["{name}"] = in.Name
 	},
+	"repo-profile": func(w *wiEnv) {
+		profDir := filepath.Join(w.ws, ".super-workflow")
+		if err := os.MkdirAll(profDir, 0o755); err != nil {
+			w.t.Fatal(err)
+		}
+		content := "default = \"p1\"\n[profiles.p1]\nmodel_map = [\"opus=sonnet\"]\n[profiles.p2]\nmodel_map = [\"opus=haiku\"]\n"
+		if err := os.WriteFile(filepath.Join(profDir, "profiles.toml"), []byte(content), 0o644); err != nil {
+			w.t.Fatal(err)
+		}
+	},
 }
 
 var (
@@ -356,6 +366,9 @@ func probeRun(t *testing.T, scenario, line string) string {
 		w.vars["{out}"] = w.file(`{"OK":true}`)
 	}
 	w.vars["{optsA}"], w.vars["{optsB}"] = w.file(`{"Fast":true}`), w.file(`{"Fast":false}`)
+	w.vars["{profFile}"] = w.file("default = \"p1\"\n[profiles.p1]\nmodel_map = [\"opus=sonnet\"]\n")
+	w.vars["{profFileAlt}"] = w.file("default = \"p1\"\n[profiles.p1]\nmodel_map = [\"opus=haiku\"]\n")
+	w.vars["{ws}"] = w.ws
 	w.vars["{esc}"] = "go test ./...: no network: ran"
 	args := strings.Fields(line)
 	for i, a := range args {
@@ -396,6 +409,9 @@ var wiProbes = map[string]wiProbe{
 	"run --snapshots":                   {"none", "run agent-cli --run-id w1 --snapshots", "run agent-cli --run-id w1"},
 	"run --param":                       {"none", "run gatedchain --param topic=a", "run gatedchain --param topic=b"},
 	"run --options":                     {"none", "run opts-cli --run-id w1 --options {optsA}", "run opts-cli --run-id w1 --options {optsB}"},
+	"run --profile":                     {"repo-profile", "run agent-cli --run-id w1 --workspace {ws} --profile p2", "run agent-cli --run-id w1 --workspace {ws}"},
+	"run --profile-file":                {"none", "run agent-cli --run-id w1 --profile-file {profFile}", "run agent-cli --run-id w1"},
+	"run --no-profile":                  {"repo-profile", "run agent-cli --run-id w1 --workspace {ws} --no-profile", "run agent-cli --run-id w1 --workspace {ws}"},
 	"run --workspace":                   {"none", "run agent-cli --run-id w1 --workspace /ws-a", "run agent-cli --run-id w1 --workspace /ws-b"},
 	"run --run-id":                      {"none", "run agent-cli --run-id w1", "run agent-cli --run-id w2"},
 	"run --continue":                    {"none", "run agent-cli --continue w0", "run agent-cli --run-id w1"},
@@ -422,6 +438,7 @@ var wiProbes = map[string]wiProbe{
 	"run --headless-role-min-mcp-tools": {"none", "run family-claude --run-id w1 --headless-role-min-mcp-tools ui=herdr=1", "run family-claude --run-id w1"},
 	"run --headless-skip-mcp-check":     {"none", "run family-claude --run-id w1 --headless-skip-mcp-check", "run family-claude --run-id w1"},
 	"run --headless-sandbox":            {"none", "run family-codex --run-id w1 --headless-sandbox inherit", "run family-codex --run-id w1"},
+	"run --headless-role-sandbox":       {"none", "run family-codex --run-id w1 --headless-role-sandbox judge=read-only", "run family-codex --run-id w1"},
 	"run --headless-profile":            {"none", "run family-codex --run-id w1 --headless-profile dev", "run family-codex --run-id w1"},
 	"run --headless-persist-leaf-forks": {"none", "run family-codex --run-id w1 --headless-persist-leaf-forks", "run family-codex --run-id w1"},
 	"run --headless-cmd":                {"none", `run family-codex --run-id w1 --headless-cmd codex=["x","{model}"]`, "run family-codex --run-id w1"},
@@ -447,6 +464,8 @@ var wiProbes = map[string]wiProbe{
 	"next --adopt":                      {"rehashed", "next w1 1 --adopt", "next w1 1"},
 	"resume --adopt":                    {"rehashed", "resume w1 --adopt", "resume w1"},
 	"resume --model-map":                {"stopped", "resume w1 --operator op --reason r --model-map opus=sonnet", "resume w1 --operator op --reason r"},
+	"resume --profile":                  {"stopped", "resume w1 --operator op --reason r --profile-file {profFile} --profile p1", "resume w1 --operator op --reason r"},
+	"resume --profile-file":             {"stopped", "resume w1 --operator op --reason r --profile-file {profFile} --profile p1", "resume w1 --operator op --reason r --profile-file {profFileAlt} --profile p1"},
 	"resume --budget":                   {"stopped", "resume w1 --operator op --reason r --budget turns=5", "resume w1 --operator op --reason r"},
 	"resume --operator":                 {"stopped", "resume w1 --operator op --reason r", "resume w1 --reason r"},
 	"resume --reason":                   {"stopped", "resume w1 --operator op --reason r", "resume w1 --operator op"},
@@ -541,8 +560,8 @@ func TestEveryFlagReachesTheEngine(t *testing.T) {
 		// The parser defines exactly the flags the row documents.
 		localHook := row.Name == "coordinator-stop" || row.Name == "install-coordinator-stop"
 		// version takes no run: its --json is exercised by TestVersionVerb.
-		// setup-codex-rules: TestSetupCodexRules; dead-ends & models read no run.
-		selfOnly := row.Name == "version" || row.Name == "setup-codex-rules" || row.Name == "dead-ends" || row.Name == "models"
+		// setup-codex-rules: TestSetupCodexRules; dead-ends, models & profiles read no run.
+		selfOnly := row.Name == "version" || row.Name == "setup-codex-rules" || row.Name == "dead-ends" || row.Name == "models" || row.Name == "profiles"
 		args := []string{row.Name, "x"}
 		if localHook || selfOnly {
 			args = args[:1]
@@ -1058,6 +1077,7 @@ func TestStatusSchemaRoundTrips(t *testing.T) {
 			StateRoot:       fkState,
 			Workspace:       fkWS,
 			Harness:         "codex",
+			Profile:         "tri-harness",
 			HeadlessProcess: fkProc,
 			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
 				return wf.HarnessCheckedData{Available: true}

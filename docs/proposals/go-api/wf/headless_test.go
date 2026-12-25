@@ -541,7 +541,7 @@ func TestHeadlessPrimitiveClaudeToCodex(t *testing.T) {
 	}
 	argv, env := e.fake("codex")
 	got := strings.Join(argv, " ")
-	for _, want := range []string{"exec", "-s workspace-write", `approval_policy="never"`, "-C " + e.state, "-m gpt-6.2-astra", "model_reasoning_effort=xhigh", "--json -"} {
+	for _, want := range []string{"exec", "-s danger-full-access", `approval_policy="never"`, "-C " + e.state, "-m gpt-6.2-astra", "model_reasoning_effort=xhigh", "--json -"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("codex argv lacks %q: %s", want, got)
 		}
@@ -581,8 +581,8 @@ func TestHeadlessWritableStateStartsAWritableChild(t *testing.T) {
 			t.Fatalf("the run did not end in success:\n%s", j)
 		}
 		argv, _ := e.fake("codex")
-		if got := strings.Join(argv, " "); !strings.Contains(got, "-s workspace-write") || !strings.Contains(got, "-C "+e.ws+" --add-dir "+e.state) {
-			t.Errorf("the codex child's sandbox is not rooted at the workspace with the state dir added: %s", got)
+		if got := strings.Join(argv, " "); !strings.Contains(got, "-s danger-full-access") || !strings.Contains(got, "-C "+e.ws+" --add-dir "+e.state) {
+			t.Errorf("the codex child's launch is not rooted at the workspace with the state dir added: %s", got)
 		}
 	})
 	t.Run("claude", func(t *testing.T) {
@@ -596,8 +596,8 @@ func TestHeadlessWritableStateStartsAWritableChild(t *testing.T) {
 		}
 		argv, _ := e.fake("claude")
 		got := strings.Join(argv, " ")
-		if !strings.Contains(got, "--permission-mode auto") || strings.Contains(got, "dontAsk") {
-			t.Errorf("the claude child is not in the auto permission mode: %s", got)
+		if !strings.Contains(got, "--dangerously-skip-permissions") || strings.Contains(got, "dontAsk") {
+			t.Errorf("the claude child is not in the default unsandboxed permission mode: %s", got)
 		}
 		for _, want := range []string{"Write(/" + e.ws + "/**)", "Edit(/" + e.ws + "/**)"} {
 			if !strings.Contains(got, want) {
@@ -808,7 +808,7 @@ func TestHeadlessPrimitiveCodexToClaude(t *testing.T) {
 	if self, err := os.Executable(); err != nil || !slices.Contains(argv, "Bash("+self+" *)") {
 		t.Errorf("claude argv does not allow the workflow binary %s (%v): %s", self, err, got)
 	}
-	for _, want := range []string{"-p", "--model fable", "--effort high", "--session-id ", "--permission-mode dontAsk", "--add-dir " + e.state, "Write(/" + e.state + "/**)"} {
+	for _, want := range []string{"-p", "--model fable", "--effort high", "--session-id ", "--dangerously-skip-permissions", "--add-dir " + e.state, "Write(/" + e.state + "/**)"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("claude argv lacks %q: %s", want, got)
 		}
@@ -1372,10 +1372,13 @@ func TestHeadlessAgyEndToEndAndControls(t *testing.T) {
 		}
 		argv, env := e2.fake("agy")
 		gotArgv := strings.Join(argv, " ")
-		for _, want := range []string{"--no-server --new-project", "--model gemini-4-carbon-high --effort high", "--sandbox", `"agentMode":""`, "--output-format stream-json"} {
+		for _, want := range []string{"--no-server --new-project", "--model gemini-4-carbon-high --effort high", "--mode auto --dangerously-skip-permissions", "--output-format stream-json"} {
 			if !strings.Contains(gotArgv, want) {
 				t.Errorf("agy argv lacks %q:\n%s", want, gotArgv)
 			}
+		}
+		if strings.Contains(gotArgv, "--sandbox") {
+			t.Errorf("agy default argv unexpectedly includes --sandbox:\n%s", gotArgv)
 		}
 		for _, scrubbed := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID"} {
 			if envNamed(env, scrubbed) {

@@ -55,9 +55,14 @@ type HeadlessConfig struct {
 	// server must expose in the headless child's initialization event.
 	MinMCPTools map[string]int `json:",omitempty"`
 	// Sandbox overrides the headless child's sandbox policy where the
-	// harness supports it (e.g. read-only, workspace-write,
-	// danger-full-access, inherit).
+	// harness supports it (off, read-only, workspace-write,
+	// danger-full-access, inherit; default: off).
 	Sandbox harness.HeadlessSandbox `json:",omitempty"`
+	// RoleSandbox maps a role/state selector to a per-role headless sandbox
+	// policy override (off, read-only, workspace-write, danger-full-access,
+	// inherit). Keys match state labels or qualified state names, with exact
+	// qualified state names taking precedence over labels.
+	RoleSandbox map[string]harness.HeadlessSandbox `json:",omitempty"`
 	// Profile selects a named CLI configuration profile for headless
 	// children where the harness supports it.
 	Profile string `json:",omitempty"`
@@ -152,13 +157,21 @@ func (cfg *HeadlessConfig) problem() error {
 			return fmt.Errorf("%w: headless role %q: %s", ErrRejected, role, why)
 		}
 	}
+	for _, role := range slices.Sorted(maps.Keys(cfg.RoleSandbox)) {
+		if !validRoleSelector(role) {
+			return fmt.Errorf("%w: invalid headless role selector %q", ErrRejected, role)
+		}
+		if _, err := harness.ParseHeadlessSandbox(string(cfg.RoleSandbox[role])); err != nil {
+			return fmt.Errorf("%w: headless role %q: %v", ErrRejected, role, err)
+		}
+	}
 	for _, h := range slices.Sorted(maps.Keys(cfg.Homes)) {
 		if cfg.Homes[h] == "" {
 			continue
 		}
 		norm := normalizeHarness(h)
 		if hl := harness.HeadlessFor(norm); hl != nil && hl.EnvSpec().LoginHomeVar == "" {
-			return fmt.Errorf("%w: harness %s has no login home environment variable (--family-home is not supported)", ErrRejected, norm)
+			return fmt.Errorf("%w: %s", ErrRejected, noLoginHomeMessage(norm))
 		}
 	}
 	if cfg.HandleEnv == "" {

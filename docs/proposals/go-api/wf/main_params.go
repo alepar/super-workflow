@@ -3,6 +3,7 @@ package wf
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +27,11 @@ func (r *Registration) ResolveRunParams(params map[string]string, rc RunContext)
 // checked, and every param still absent takes its default, in spec order. A
 // param given under an old alias counts as given.
 func (r *Registration) resolveParams(params map[string]string, rc RunContext) error {
+	if r.Def != nil && len(r.Def.aliases) > 0 && len(params) > 0 {
+		norm := r.Def.normalizeAliases(params)
+		clear(params)
+		maps.Copy(params, norm)
+	}
 	given := func(name string) bool { return r.given(params, name) }
 	for _, p := range r.Params {
 		v, ok := params[p.Name]

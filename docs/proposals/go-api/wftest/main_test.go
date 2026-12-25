@@ -44,7 +44,7 @@ func TestMain(m *testing.M) {
 		os.Unsetenv(k)
 	}
 	var tempDirs []string
-	for _, k := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME", "PI_CODING_AGENT_DIR"} {
+	for _, k := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME", "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME"} {
 		dir, err := os.MkdirTemp("", "wftest-"+strings.ToLower(k))
 		if err != nil {
 			panic(err)

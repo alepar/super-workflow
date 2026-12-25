@@ -280,7 +280,13 @@ func (c *cycle) liveCoordinator(co Coordinator, admission int64) (session, pid s
 // up.
 func (c *cycle) bindSegment(co Coordinator) error {
 	cur := c.st.segment()
-	if co.Session == "" || cur == nil || c.st.ended {
+	if cur == nil || c.st.ended {
+		return nil
+	}
+	if co.Session == "" {
+		if co.Program && !c.st.paused && headlessAll(c.headless()) != "" && c.st.checkedSegment != cur.Start {
+			return c.checkChildHarnesses(normalizeHarness(co.Harness))
+		}
 		return nil
 	}
 	bound, root := c.segmentDriver()

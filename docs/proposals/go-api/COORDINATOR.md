@@ -134,8 +134,33 @@ refused map opened is still unbound, though the run is not stopped), or
 6); `--options file` carries the definition's options. The file is decoded
 over the options the run would otherwise use (the registration's defaults for
 a fresh run, the predecessor's for a successor, the journaled ones for a
-resume), so it need name only the fields it changes. `run` prints the
-effective options on stderr as `run <id> options: <json>`. By default, a run
+resume, layered under any active profile's `options`), so it need name only the fields it changes. `run` prints the
+effective options on stderr as `run <id> options: <json>`.
+
+Reusable TOML run profiles (`profiles.toml`) bundle `model_map`, `params`,
+typed `options`, `[profiles.<name>.headless]` settings, and per-definition
+`[profiles.<name>.workflows.<def>]` overrides so multi-harness setups need not
+repeat long flag lists. On `workflow run <def>`, profile discovery searches in
+user-first order:
+1. `--profile-file <file>` (loads only that file; requires `--profile <name>` unless the file sets `default`),
+2. `${XDG_CONFIG_HOME:-$HOME/.config}/super-workflow/profiles.toml` (`user`),
+3. `<workspace>/.super-workflow/profiles.toml` (`repo`, or `MainConfig.RepoProfilePath` on a named binary).
+
+A user profile shadows a repo profile of the same name (`user` `default` also
+takes precedence over `repo` `default`; `default = "none"` disables any
+repo-level default). Select a profile explicitly with
+`workflow run <def> --profile <name>` (or `--profile-file <file> --profile <name>`),
+or opt out for a run with `workflow run <def> --no-profile` (or `--profile none`).
+Every TOML key is strictly validated (unknown keys, typos, or invalid typed
+`options` fields fail fast with exit 2 naming the file). Within a resolved
+profile, `[profiles.<name>.workflows.<def>]` layers over `[profiles.<name>]`,
+and explicit CLI flags (`--param`, `--options`, `--model-map`, and any
+headless flag) always override the profile; when a profile is active, `run`
+prints `note: using profile "<name>" (<source>: <path>)` on stderr and records
+`profile` on `run_started` and `status --json`. Inspect searched files,
+shadowed names, and the active default with
+`workflow profiles --workspace <dir> --profile-file <file> --json` (all three
+flags optional). By default, a run
 escalates reasoning effort along the target harness's effort ladder and forks
 the prior settled single-shot headless session on submitted validation refusals
 and `SendBack`/`Reject` returns (never on transient aborts, lost leases, or
@@ -596,44 +621,62 @@ other arguments. A harness rule that lets it run outside your sandbox
 matches that one command. Spawn needs no `cd`: it starts the child in the
 run's recorded workspace from any directory.
 
-`workflow spawn` starts the child harness's CLI (`codex exec`, `claude -p`, `agy`)
+`workflow spawn` starts the child harness's CLI (`codex exec` or `codex app-server`, `claude -p`, `agy`)
 with the unit's brief on stdin, in its own process session, and prints
-`started <name> on <harness>: pid <n> ...`. The child is confined by its own
-CLI's protections only: a codex child runs in Codex's workspace-write sandbox
-rooted at the state dir, with approvals never; a claude child runs with
-`--permission-mode dontAsk` and an allow list of the engine's own binary, reads,
-and writes under the state dir (your own settings still apply); an agy child
+`started <name> on <harness>: pid <n> ...`. By default (`--headless-sandbox off`
+or unset, or `--headless-sandbox danger-full-access`), built-in non-seed
+headless children run unsandboxed for autonomous coding and cross-harness
+verification: a codex child launches with `-s danger-full-access` and
+`approval_policy="never"` (`dangerFullAccess` on `app-server`), a claude child
+launches with `--dangerously-skip-permissions` (still honoring any explicit
+`--headless-disallow-tool` / `DisallowedTools` rules), and an agy child
 (requiring `agy` 1.6.0 or newer, checked via `agy --version` before login or
-launch) runs with `--no-server --new-project --sandbox --output-format stream-json`
-and `--settings` setting `"agentMode":""` so it runs in Default
-(`request-review`) mode rather than agy 1.5.7+'s Auto startup default
-(unallowed tool actions and commands are auto-denied without prompting, and any
-`denied_actions` turn is recorded as an error so `drive` does not restart it),
-allowing the engine's binary, reads, and `write_file`/`edit_file` under the
-state dir while denying workspace writes when the state dir is outside the
-workspace (`permissions.deny` overrides `permissions.allow` in agy, so when
-`--state-dir` sits inside `--workspace` those workspace-wide deny rules are
-omitted and `"agentMode":""` plus the state-dir allow rules confine writes to
-the state dir). A unit of a
-state its definition declares writable (`wf.Writable()`) changes the workspace:
-its codex child's sandbox is rooted at the workspace with the state dir as a
-second writable root, its claude child runs with `--permission-mode auto`,
-where Claude's own classifier decides each tool call, and its agy child runs
-with `--mode auto` (omitting `"agentMode"` unless `--headless-sandbox read-only`
-forces read-mostly confinement, while still passing any `--headless-allow-tool`
-and `--headless-disallow-tool` rules via `--settings`). Headless agy children
+launch) launches with `--no-server --new-project --mode auto --dangerously-skip-permissions --output-format stream-json`
+(omitting `--sandbox` and `"agentMode":""`, while still passing any explicit
+allow/deny tool rules via `--settings`; 1-turn `Seed` bridge launches always
+stay strictly `read-only` / `dontAsk`). Pass `run --headless-sandbox <mode>`
+(`off`, `workspace-write`, `read-only`, `danger-full-access`, `inherit`) for a
+run-wide sandbox policy, or repeatable `run --headless-role-sandbox <role=mode>`
+(`role_sandbox` in `profiles.toml`) to confine or open specific roles matching a
+state/inherited label or qualified state name (`child/State` or `State`, with
+qualified state names taking precedence over label matches):
+- under `workspace-write`, a state declared writable (`wf.Writable()`) roots
+  Codex's workspace-write sandbox at the workspace with the state dir as a
+  second writable root, runs Claude with `--permission-mode auto`, and runs agy
+  with `--sandbox --mode auto`, whereas a non-writable state confines Codex to
+  the state dir, runs Claude with `--permission-mode dontAsk` and an allow list
+  of the engine's own binary, reads, and writes under the state dir, and runs
+  agy with `--sandbox` and `--settings` `"agentMode":""` (Default
+  `request-review` mode, where unallowed actions are auto-denied without
+  prompting and any `denied_actions` turn is recorded as an error so `drive`
+  does not restart it, allowing the engine's binary, reads, and
+  `write_file`/`edit_file` under the state dir while denying workspace writes
+  when the state dir is outside the workspace; when `--state-dir` sits inside
+  `--workspace`, workspace-wide deny rules are omitted because
+  `permissions.deny` overrides `permissions.allow` in agy);
+- under `read-only`, every matching unit uses that read-mostly confinement even
+  when its state declares `wf.Writable()`;
+- under `inherit`, the adapter omits explicit sandbox/permission flags where
+  supported so the child CLI uses its ambient configuration.
+
+Headless agy children
 take canonical model ids from `agy models` (e.g. `gemini-4-hydrogen-low`,
 `gemini-4-neon-medium`, `gemini-4-carbon-high`) or `inherit` (which omits
-`--model`) via `--model-map agy.<tier>=<model>`, pass `--effort <effort>` when
+`--model`) via `--model-map agy.<tier>=<model>` or `@<label>=<model>`, pass `--effort <effort>` when
 an effort is set (e.g. `--model-map agy.<tier>.effort=high`), and refuse
 interactive-only subagent aliases (`flash_lite`, `flash`, `pro`). The engine adds
-no containment. `run --headless-cmd harness=JSON-argv` replaces a harness's
+no containment beyond the flags above. `run --headless-cmd harness=JSON-argv` replaces a harness's
 launch (placeholders `{workspace} {state} {run} {unit} {model} {effort}
 {session} {wf} {system}`; a launch that names `{system}` gets there the file
 of a prompt's shared part, and one that does not gets the whole prompt on
 stdin); `run --family-home harness=dir` gives a harness with a login-home
-variable (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`) another login home (agy has none,
-so `--family-home agy=...` is refused);
+variable (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`) another login home (agy has no
+login-home environment variable, so `--family-home agy=...` and
+`family_homes.agy` are refused with a hint to isolate agy accounts via a wrapper
+script on `run --family-bin agy=<wrapper>` or `family_bins.agy` in
+`profiles.toml`); `run --family-bin harness=path` pins a bare executable name on
+`PATH` or an absolute wrapper/binary path for a child harness while keeping
+built-in stream reading, seed/fork and subscription proof;
 `run --child-env-drop NAME` (a trailing `*` matches a prefix) scrubs more of
 the environment; `run --child-handle-env NAME` starts each child with that
 variable set to a handle of its own, new at every start and shown as
@@ -692,10 +735,17 @@ temp files stay inside every headless sandbox without depending on `/tmp`).
 Children never start children: `spawn` from a
 child is refused, and so is a second `spawn` of a child still running.
 
-`run --headless <harness>` makes every agent unit of the run a headless child,
+`run --headless <harness>` (or `headless.harness = "<harness>"` in
+`profiles.toml`) makes every agent unit of the run a headless child,
 for a coordinator that is a program and has no subagents of its own. A state
-that names no family runs on `<harness>`; a named family runs headless even
+that names no family runs on `<harness>`; a named family (or
+`@<label>.harness=<h>`) runs headless even
 when it is your own harness; "other" means the other family of `<harness>`.
+For example, a single `profiles.toml` entry can drive all three headless
+harnesses (`agy`, `claude` and `codex`) in one `workflow drive <run>` run —
+routing `@design` and `@code` to `agy`, `@roast-design` to `claude`, and
+`@roast-code` and `@critique` to `codex`, with `role_sandbox = { critique = "read-only" }`
+and per-role `role_no_mcp` / `role_mcp_config`.
 `workflow drive <run>` is that program: it starts each ready unit's child with
 `spawn --single-shot`, gives the answers the run's starter delegated, and
 prints one line per started child and a short status block when something
@@ -1527,7 +1577,14 @@ coordinator to
 report and run nothing further. A coordinator does not clear its own stop: the
 run's operator, another session in any harness or a person's shell, runs
 `workflow resume <run> --operator <name> --reason <why>`, and the next
-coordinator continues from the bootstrap. The resumed record keeps the
+coordinator continues from the bootstrap. Pass
+`workflow resume <run> --operator <name> --reason <why> --profile <name>` (with
+optional `--profile-file <file>`, and `--model-map` overriding matching keys or
+`@<label>` rules) to switch the new segment's model map and label routing to a
+named profile from `profiles.toml` (`resume` without `--profile` never loads
+`profiles.toml`'s `default`, so a resume without flags preserves the run's
+existing model map; `params`, `options`, and `headless` remain immutable after
+`run_started`). The resumed record keeps the
 operator's name, its session and the reason. `resume` on a stopped run is
 refused (exit 4) without `--operator` and `--reason`, and from a session that
 has coordinated the run. Nothing asks whether a person is at the terminal. The
@@ -1957,6 +2014,11 @@ known definition; it is a report for the author, not a gate.
 labels across child definitions, static per-state efforts, and `--model-map`
 routing keys `<definition>` uses (`--json` prints `DefModels`). Like
 `dead-ends`, it reads no run and exits 0 on a known definition.
+
+`workflow profiles [--profile-file <file>] [--workspace <dir>] [--json]` lists
+searched user and workspace `profiles.toml` files, the active default profile,
+each profile's source, headless summary, model/param counts, per-definition overrides,
+and any shadowed lower-priority file (`--json` prints `ProfileCatalog`).
 
 `workflow dev harvest <run> --into <corpus dir>` extracts accepted agent
 results from a kept run for use as calibration and simulation corpus entries.

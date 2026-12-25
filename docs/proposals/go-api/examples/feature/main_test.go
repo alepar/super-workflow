@@ -11,5 +11,12 @@ import (
 // was started in (sw-j721).
 func TestMain(m *testing.M) {
 	testgit.Isolate()
-	os.Exit(m.Run())
+	xdgDir, err := os.MkdirTemp("", "feature-test-xdg")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("XDG_CONFIG_HOME", xdgDir)
+	code := m.Run()
+	os.RemoveAll(xdgDir)
+	os.Exit(code)
 }

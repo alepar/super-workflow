@@ -194,6 +194,7 @@ type HeadlessSandbox string
 
 const (
 	SandboxDefault          HeadlessSandbox = ""
+	SandboxOff              HeadlessSandbox = "off"
 	SandboxReadOnly         HeadlessSandbox = "read-only"
 	SandboxWorkspaceWrite   HeadlessSandbox = "workspace-write"
 	SandboxDangerFullAccess HeadlessSandbox = "danger-full-access"
@@ -203,10 +204,10 @@ const (
 // ParseHeadlessSandbox parses a sandbox mode value.
 func ParseHeadlessSandbox(s string) (HeadlessSandbox, error) {
 	switch HeadlessSandbox(s) {
-	case SandboxReadOnly, SandboxWorkspaceWrite, SandboxDangerFullAccess, SandboxInherit:
+	case SandboxOff, SandboxReadOnly, SandboxWorkspaceWrite, SandboxDangerFullAccess, SandboxInherit:
 		return HeadlessSandbox(s), nil
 	default:
-		return "", fmt.Errorf("unknown headless sandbox %q (want: read-only, workspace-write, danger-full-access, inherit)", s)
+		return "", fmt.Errorf("unknown headless sandbox %q (want: off, read-only, workspace-write, danger-full-access, inherit)", s)
 	}
 }
 
@@ -603,7 +604,7 @@ func (codexHeadless) Capabilities() HeadlessCapabilities {
 		DisallowedTools:    Partial("supports MCP rules (mcp__<server>__<tool> / mcp__<server>__*) via -c mcp_servers.<server>.disabled_tools/enabled=false; built-in tool rules are unsupported"),
 		RequiredMCP:        Native("passes -c mcp_servers.<name>.required=true and verifies per-server tool counts via app-server byte-0 init (codex exec fallback enforces startup only)"),
 		SkillIsolation:     Partial("disables named SKILL.md paths via -c skills.config=[{path=...,enabled=false}]; no blanket disable flag"),
-		Sandbox:            Native("passes -s or -c sandbox_mode=... (and SandboxPolicy on app-server)"),
+		Sandbox:            Native("passes -s or -c sandbox_mode=... (and SandboxPolicy on app-server); defaults to danger-full-access"),
 		Profile:            Native("passes -p <profile> via codex exec --json fallback (codex app-server rejects --profile)"),
 		CapabilityHints:    Unsupported("codex headless does not map wf.Network, wf.Shell, or wf.Browser hints to CLI flags"),
 		InitMCPStatus:      Native("codex app-server --stdio emits normalized byte-0 init from mcpServerStatus/list (older binaries or --headless-profile fall back to codex exec --json without init visibility)"),
@@ -680,10 +681,10 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 		argv = append(argv, "resume", "--skip-git-repo-check")
 		switch req.Sandbox {
 		case SandboxInherit:
-		case SandboxReadOnly, SandboxWorkspaceWrite, SandboxDangerFullAccess:
+		case SandboxReadOnly, SandboxWorkspaceWrite:
 			argv = append(argv, "-c", fmt.Sprintf("sandbox_mode=%q", string(req.Sandbox)))
 		default:
-			argv = append(argv, "-c", fmt.Sprintf("sandbox_mode=%q", string(SandboxWorkspaceWrite)))
+			argv = append(argv, "-c", fmt.Sprintf("sandbox_mode=%q", string(SandboxDangerFullAccess)))
 		}
 		argv = append(argv, "-c", `approval_policy="never"`)
 		argv = append(argv, mcpArgs...)
@@ -711,10 +712,10 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 		} else {
 			switch req.Sandbox {
 			case SandboxInherit:
-			case SandboxReadOnly, SandboxWorkspaceWrite, SandboxDangerFullAccess:
+			case SandboxReadOnly, SandboxWorkspaceWrite:
 				argv = append(argv, "-c", fmt.Sprintf("sandbox_mode=%q", string(req.Sandbox)))
 			default:
-				argv = append(argv, "-c", fmt.Sprintf("sandbox_mode=%q", string(SandboxWorkspaceWrite)))
+				argv = append(argv, "-c", fmt.Sprintf("sandbox_mode=%q", string(SandboxDangerFullAccess)))
 			}
 		}
 		argv = append(argv, "-c", `approval_policy="never"`)
@@ -749,10 +750,10 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 	argv := []string{bin, "exec", "--skip-git-repo-check"}
 	switch req.Sandbox {
 	case SandboxInherit:
-	case SandboxReadOnly, SandboxWorkspaceWrite, SandboxDangerFullAccess:
+	case SandboxReadOnly, SandboxWorkspaceWrite:
 		argv = append(argv, "-s", string(req.Sandbox))
 	default:
-		argv = append(argv, "-s", string(SandboxWorkspaceWrite))
+		argv = append(argv, "-s", string(SandboxDangerFullAccess))
 	}
 	if req.Profile != "" {
 		argv = append(argv, "-p", req.Profile)
@@ -847,7 +848,7 @@ func (claudeHeadless) Capabilities() HeadlessCapabilities {
 		DisallowedTools:    Native("passes --disallowedTools"),
 		RequiredMCP:        Native("verifies connected MCP servers and per-server minimum tool counts from system/init"),
 		SkillIsolation:     Partial("passes --disable-slash-commands (disables all slash commands/skills rather than per-path)"),
-		Sandbox:            Unsupported("claude -p has no --sandbox mode flag; confinement uses --permission-mode and tool rules"),
+		Sandbox:            Partial("maps off/danger-full-access (default) to --dangerously-skip-permissions, workspace-write to --permission-mode auto/dontAsk with scoped --allowedTools, and read-only to --permission-mode dontAsk without workspace writes; claude -p has no OS sandbox flag"),
 		Profile:            Unsupported("claude -p has no configuration profile flag"),
 		CapabilityHints:    Unsupported("claude -p does not map wf.Network, wf.Shell, or wf.Browser hints to CLI flags"),
 		InitMCPStatus:      Native("byte-0 system/init reports per-server mcp_servers connection status"),
@@ -960,9 +961,6 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 	bin := cmp.Or(req.Bin, "claude")
 	caps := h.Capabilities()
 	var unsup []UnsupportedOption
-	if req.Sandbox != SandboxDefault {
-		unsup = append(unsup, UnsupportedOption{Feature: "sandbox", Reason: caps.Sandbox.Reason})
-	}
 	if req.Profile != "" {
 		unsup = append(unsup, UnsupportedOption{Feature: "profile", Reason: caps.Profile.Reason})
 	}
@@ -1009,10 +1007,6 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 		argv = append(argv, "--disallowedTools")
 		argv = append(argv, req.DisallowedTools...)
 	}
-	mode := "dontAsk"
-	if req.Writable {
-		mode = "auto"
-	}
 	if req.Seed {
 		return LaunchPlan{
 			Argv: append(argv, "--settings", claudeSeedSettings, "--include-hook-events", "--input-format", "stream-json",
@@ -1021,7 +1015,20 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 			Unsupported: unsup,
 		}, nil
 	}
-	argv = append(argv, "--permission-mode", mode, "--add-dir", req.StateDir, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--allowedTools")
+	allowWorkspaceWrites := req.Writable && req.Sandbox != SandboxReadOnly
+	switch req.Sandbox {
+	case SandboxWorkspaceWrite, SandboxInherit:
+		mode := "dontAsk"
+		if req.Writable {
+			mode = "auto"
+		}
+		argv = append(argv, "--permission-mode", mode)
+	case SandboxReadOnly:
+		argv = append(argv, "--permission-mode", "dontAsk")
+	default:
+		argv = append(argv, "--dangerously-skip-permissions")
+	}
+	argv = append(argv, "--add-dir", req.StateDir, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--allowedTools")
 	if req.WF != "" {
 		argv = append(argv, "Bash("+req.WF+" *)")
 	}
@@ -1030,7 +1037,7 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 	}
 	abs := "/" + req.StateDir
 	argv = append(argv, "Read", "Grep", "Glob", "Write("+abs+"/**)", "Edit("+abs+"/**)")
-	if req.Writable && req.Workspace != "" {
+	if allowWorkspaceWrites && req.Workspace != "" {
 		wsAbs := "/" + req.Workspace
 		argv = append(argv, "Write("+wsAbs+"/**)", "Edit("+wsAbs+"/**)")
 	}

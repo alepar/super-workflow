@@ -45,7 +45,7 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 			return fmt.Errorf("want harness=absolute-dir for a harness with a headless launch, got %q", v)
 		}
 		if hl.EnvSpec().LoginHomeVar == "" {
-			return fmt.Errorf("harness %s has no login home environment variable (--family-home is not supported)", h)
+			return errors.New(noLoginHomeMessage(h))
 		}
 		if f.headless.Homes == nil {
 			f.headless.Homes = map[string]string{}
@@ -214,12 +214,30 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		return nil
 	})
 	fs.BoolVar(&f.headless.SkipMCPCheck, "headless-skip-mcp-check", false, "disable the automatic init-event MCP server connection health check for headless children")
-	fs.Func("headless-sandbox", "mode: sandbox policy for headless children where the harness supports it (read-only, workspace-write, danger-full-access, inherit)", func(v string) error {
+	fs.Func("headless-sandbox", "mode: sandbox policy for headless children where the harness supports it (off, read-only, workspace-write, danger-full-access, inherit; default: off)", func(v string) error {
 		sb, err := harness.ParseHeadlessSandbox(v)
 		if err != nil {
 			return err
 		}
 		f.headless.Sandbox = sb
+		return nil
+	})
+	fs.Func("headless-role-sandbox", "role=mode: sandbox policy override for states matching label or qualified state name role (off, read-only, workspace-write, danger-full-access, inherit); repeatable", func(v string) error {
+		role, mode, err := form.ParseRoleSandboxFlag(v)
+		if err != nil {
+			return err
+		}
+		if !validRoleSelector(role) {
+			return fmt.Errorf("invalid role selector %q", role)
+		}
+		sb, err := harness.ParseHeadlessSandbox(mode)
+		if err != nil {
+			return err
+		}
+		if f.headless.RoleSandbox == nil {
+			f.headless.RoleSandbox = map[string]harness.HeadlessSandbox{}
+		}
+		f.headless.RoleSandbox[role] = sb
 		return nil
 	})
 	fs.Func("headless-profile", "name: configuration profile passed to headless children where the harness supports it", func(v string) error {
@@ -248,7 +266,7 @@ func (cfg HeadlessConfig) orNil() *HeadlessConfig {
 	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.Bins) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 &&
 		!cfg.SubscriptionOnly && cfg.All == "" && cfg.HandleEnv == "" &&
 		!cfg.NoMCP && cfg.MCPConfig == "" && len(cfg.ExtraAllowedTools) == 0 && len(cfg.DisallowedTools) == 0 &&
-		len(cfg.MinMCPTools) == 0 && len(cfg.RoleTools) == 0 && !cfg.SkipMCPCheck && !cfg.PersistLeafForks &&
+		len(cfg.MinMCPTools) == 0 && len(cfg.RoleTools) == 0 && len(cfg.RoleSandbox) == 0 && !cfg.SkipMCPCheck && !cfg.PersistLeafForks &&
 		cfg.Sandbox == "" && cfg.Profile == "" {
 		return nil
 	}

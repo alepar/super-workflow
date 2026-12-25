@@ -35,7 +35,14 @@ func TestMain(m *testing.M) {
 	for _, k := range harnessEnvVars() {
 		os.Unsetenv(k)
 	}
-	os.Exit(m.Run())
+	xdgDir, err := os.MkdirTemp("", "examples-test-xdg")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("XDG_CONFIG_HOME", xdgDir)
+	code := m.Run()
+	os.RemoveAll(xdgDir)
+	os.Exit(code)
 }
 
 // TestAmbientHarnessEnvIsCleared: re-executed under an agy shell's variables,

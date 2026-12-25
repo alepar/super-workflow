@@ -50,6 +50,7 @@ docs/proposals/go-api/form/label.go
 docs/proposals/go-api/form/mcp.go
 docs/proposals/go-api/form/model_map.go
 docs/proposals/go-api/form/paths.go
+docs/proposals/go-api/form/profile.go
 docs/proposals/go-api/form/revs.go
 docs/proposals/go-api/form/rewind.go
 docs/proposals/go-api/form/templates.go
@@ -251,6 +252,7 @@ docs/proposals/go-api/wf/pattern_validation.go
 docs/proposals/go-api/wf/preflight.go
 docs/proposals/go-api/wf/preflight_run.go
 docs/proposals/go-api/wf/prefold.go
+docs/proposals/go-api/wf/profiles.go
 docs/proposals/go-api/wf/prompt_hash.go
 docs/proposals/go-api/wf/prompt_refusal.go
 docs/proposals/go-api/wf/promptref.go

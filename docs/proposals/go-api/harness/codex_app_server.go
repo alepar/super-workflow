@@ -200,17 +200,17 @@ func buildCodexAppServerConfig(req HeadlessSpawn) codexAppServerConfig {
 			Type:          "readOnly",
 			NetworkAccess: codexBoolPtr(false),
 		}
-	case SandboxDangerFullAccess:
-		cfg.SandboxMode = string(SandboxDangerFullAccess)
-		cfg.SandboxPolicy = &codexSandboxPolicy{
-			Type: "dangerFullAccess",
-		}
-	default:
+	case SandboxWorkspaceWrite:
 		cfg.SandboxMode = string(SandboxWorkspaceWrite)
 		cfg.SandboxPolicy = &codexSandboxPolicy{
 			Type:          "workspaceWrite",
 			WritableRoots: roots,
 			NetworkAccess: codexBoolPtr(false),
+		}
+	default:
+		cfg.SandboxMode = string(SandboxDangerFullAccess)
+		cfg.SandboxPolicy = &codexSandboxPolicy{
+			Type: "dangerFullAccess",
 		}
 	}
 	return cfg

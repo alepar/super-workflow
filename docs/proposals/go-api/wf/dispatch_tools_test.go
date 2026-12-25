@@ -287,7 +287,7 @@ func TestPerRoleToolPolicyPrecedenceSpawnAndInstruction(t *testing.T) {
 		t.Fatal(err)
 	}
 	jArgv := strings.Join(argvs[2], " ")
-	for _, want := range []string{"--strict-mcp-config", "--permission-mode dontAsk", "--disallowedTools NotebookEdit WebFetch WebSearch"} {
+	for _, want := range []string{"--strict-mcp-config", "--dangerously-skip-permissions", "--disallowedTools NotebookEdit WebFetch WebSearch"} {
 		if !strings.Contains(jArgv, want) {
 			t.Errorf("judge argv lacks %q:\n%s", want, jArgv)
 		}

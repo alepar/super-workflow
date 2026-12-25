@@ -139,6 +139,12 @@ type MainConfig struct {
 	// .superpowers/install-manifest.json), which only the checkpoint can
 	// supply, unlike InstalledBinary, which the running build can.
 	SnapshotFiles []string
+	// RepoProfilePath is the workspace-relative fallback path for profiles.toml
+	// when a profile is not found in the user config file
+	// (${XDG_CONFIG_HOME:-$HOME/.config}/super-workflow/profiles.toml).
+	// Empty defaults to ".super-workflow/profiles.toml".
+	// For example, a named binary may set ".superpowers/profiles.toml".
+	RepoProfilePath string
 }
 
 // endedNote prints the client's EndedNote after a text next that handed out
@@ -326,7 +332,7 @@ var Subcommands = []Subcommand{
 	{Name: "version", Flags: []string{"--json"}, Summary: "print this binary's build stamp: engine and workflow source, Go toolchain, journal format (--json: the BuildStamp)", handle: version},
 	{
 		Name:    "run",
-		Flags:   []string{"--param k=v", "--options file", "--workspace dir", "--state-dir dir", "--assets dir", "--run-id id", "--snapshots", "--paged-prompts", "--escalate-retries", "--fork-retries", "--halt-before STATE[,STATE]", "--halt-before-launch", "--model-map key=model[,key=model]", "--budget turns=N,tokens=N,wall=D", "--delegate gate=value", "--harness h", "--continue run", "--family coord=harness", "--family-home harness=dir", "--family-bin harness=path", "--child-env-drop NAME[*]", "--child-handle-env NAME", "--headless harness", "--subscription-only", "--headless-no-mcp", "--headless-mcp-config file", "--headless-allow-tool rule", "--headless-disallow-tool rule", "--headless-min-mcp-tools server=N", "--headless-role-no-mcp role", "--headless-role-mcp-config role=file", "--headless-role-allow-tool role=rule", "--headless-role-disallow-tool role=rule", "--headless-role-min-mcp-tools role=server=N", "--headless-skip-mcp-check", "--headless-sandbox mode", "--headless-profile name", "--headless-persist-leaf-forks", "--headless-cmd harness=JSON-argv"},
+		Flags:   []string{"--param k=v", "--options file", "--profile name", "--profile-file file", "--no-profile", "--workspace dir", "--state-dir dir", "--assets dir", "--run-id id", "--snapshots", "--paged-prompts", "--escalate-retries", "--fork-retries", "--halt-before STATE[,STATE]", "--halt-before-launch", "--model-map key=model[,key=model]", "--budget turns=N,tokens=N,wall=D", "--delegate gate=value", "--harness h", "--continue run", "--family coord=harness", "--family-home harness=dir", "--family-bin harness=path", "--child-env-drop NAME[*]", "--child-handle-env NAME", "--headless harness", "--subscription-only", "--headless-no-mcp", "--headless-mcp-config file", "--headless-allow-tool rule", "--headless-disallow-tool rule", "--headless-min-mcp-tools server=N", "--headless-role-no-mcp role", "--headless-role-mcp-config role=file", "--headless-role-allow-tool role=rule", "--headless-role-disallow-tool role=rule", "--headless-role-min-mcp-tools role=server=N", "--headless-skip-mcp-check", "--headless-sandbox mode", "--headless-role-sandbox role=mode", "--headless-profile name", "--headless-persist-leaf-forks", "--headless-cmd harness=JSON-argv"},
 		Summary: "start or resume a run of <def>; prints the RunID on stdout and the coordinator bootstrap on stderr",
 		handle:  (*cli).drive,
 		subject: "definition name",
@@ -349,6 +355,9 @@ var Subcommands = []Subcommand{
 			fs.BoolVar(&f.snapshots, "snapshots", false, "record portable world checkpoints for rewind and fanout")
 			fs.Var(&f.params, "param", "run parameter k=v (repeatable)")
 			fs.StringVar(&f.options, "options", "", "JSON file holding the definition's options")
+			fs.StringVar(&f.profile, "profile", "", "named run profile from profiles.toml (or \"none\" to disable)")
+			fs.StringVar(&f.profileFile, "profile-file", "", "load run profiles exclusively from this profiles.toml file")
+			fs.BoolVar(&f.noProfile, "no-profile", false, "disable loading profiles.toml defaults for this run")
 			fs.StringVar(&f.workspace, "workspace", "", "workspace directory (default: the current directory)")
 			fs.Func("run-id", "run id (resumes when its journal exists)", runIDFlag(&f.runID))
 			fs.Var(&f.modelMap, "model-map", "tier, all, model or @label[.effort|.harness] = value[,...] (repeatable): the models, efforts and target harnesses the run spawns with")
@@ -498,20 +507,22 @@ var Subcommands = []Subcommand{
 	},
 	{
 		Name:    "resume",
-		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--operator name", "--reason r", "--adopt", "--model-map key=model[,key=model]", "--budget turns=N,tokens=N,wall=D"},
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--operator name", "--reason r", "--adopt", "--model-map key=model[,key=model]", "--profile name", "--profile-file file", "--budget turns=N,tokens=N,wall=D"},
 		Summary: "clear a stop of <run> as its operator (--operator, --reason: journaled; the run's own coordinator session is refused); --adopt carries it onto a changed definition whose live states are unchanged; --model-map sets the models from this resume on; --budget raises the run budget (a budget stop needs it)",
 		handle:  (*cli).drive,
 		subject: "run id",
 		define: func(fs *flag.FlagSet, f *flags) {
 			fs.BoolVar(&f.adopt, "adopt", false, "adopt a changed definition with no declared Migration when every live state still exists with the same kind and result type (journaled as migrated)")
 			fs.Var(&f.modelMap, "model-map", "tier, all, model or @label[.effort|.harness] = value[,...] (repeatable): the models, efforts and target harnesses the run spawns from this resume on")
+			fs.StringVar(&f.profile, "profile", "", "named run profile from profiles.toml to apply from this resume on")
+			fs.StringVar(&f.profileFile, "profile-file", "", "load run profiles exclusively from this profiles.toml file (requires --profile)")
 			fs.StringVar(&f.budget, "budget", "", "turns=N,tokens=N,wall=D: the run budget from this resume on, each named limit replaced (0: no limit); journaled")
 			fs.StringVar(&f.operator, "operator", "", "who clears the stop: your name as the run's operator (journaled)")
 			fs.StringVar(&f.reason, "reason", "", "why the stop is cleared (journaled)")
 		},
 		act: func(c *cli, row Subcommand, stateDir string, run RunID, f *flags) int {
 			c.adopt = f.adopt
-			if code := c.takeBoundaryModelMap(row.Name, f); code != exitOK {
+			if code := c.takeResumeBoundaryModelMap(row.Name, stateDir, run, f); code != exitOK {
 				return code
 			}
 			budget, err := ParseBudget(f.budget)
@@ -1555,6 +1566,9 @@ type flags struct {
 	harness, session, agent, transcript, claim, note, resumeText      string
 	context                                                           ContextMode
 	workspace, options, budget                                        string
+	profile, profileFile                                              string
+	noProfile                                                         bool
+	set                                                               map[string]bool
 	modelMap                                                          multiFlag
 	// runID (--run-id) and cont (--continue) are run ids, parsed when the
 	// flag is read (ParseRunID).
@@ -1632,7 +1646,13 @@ func (c *cli) drive(row Subcommand, args []string) int {
 	if fs.NArg() > 0 {
 		return c.failf(exitUsage, "%s: unexpected argument %q", cmd, fs.Arg(0))
 	}
-	fs.Visit(func(fl *flag.Flag) { f.pagedPromptsSet = f.pagedPromptsSet || fl.Name == "paged-prompts" })
+	fs.Visit(func(fl *flag.Flag) {
+		if f.set == nil {
+			f.set = map[string]bool{}
+		}
+		f.set[fl.Name] = true
+		f.pagedPromptsSet = f.pagedPromptsSet || fl.Name == "paged-prompts"
+	})
 	if !childUnitVerbs[cmd] && !childReadVerbs[cmd] && childCaller(c.env) { // run too: a child never starts or drives a run
 		return c.failf(exitRejected, "%s: %s", cmd, childRefusal())
 	}
@@ -2570,14 +2590,17 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 	if reg == nil {
 		return c.failf(exitUsage, "unknown definition %s", name)
 	}
+	if err := validateRunProfileFlags(f); err != nil {
+		return c.failf(exitUsage, "run: %v", err)
+	}
 	d := reg.Def
-	params := map[string]string{}
+	cliParams := map[string]string{}
 	for _, kv := range f.params {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok || k == "" {
 			return c.failf(exitUsage, "run: --param %q is not k=v", kv)
 		}
-		params[k] = v
+		cliParams[k] = v
 	}
 	implicitWorkspace := f.workspace == ""
 	workspace := f.workspace
@@ -2591,6 +2614,27 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 	if implicitWorkspace {
 		fmt.Fprintf(c.stderr, "note: --workspace omitted; using current directory %s\n", workspace)
 	}
+	explicitProfile := f.profile != "" && f.profile != form.ProfileNone
+	var resolvedProf *ResolvedProfile
+	if !f.noProfile && f.profile != form.ProfileNone {
+		resolvedProf, err = ResolveProfile(f.profile, d.name, ProfileLookupOptions{
+			ProfileFile:     f.profileFile,
+			Workspace:       workspace,
+			RepoProfilePath: c.cfg.RepoProfilePath,
+			Env:             c.env,
+		})
+		if err != nil {
+			return c.failf(exitUsage, "run: %v", err)
+		}
+	}
+	if err := validateResolvedProfileOptions(d, resolvedProf); err != nil {
+		return c.failf(exitUsage, "run: %v", err)
+	}
+	profParams := resolvedProf.paramsFor(d)
+	cliNorm := d.normalizeAliases(cliParams)
+	params := map[string]string{}
+	maps.Copy(params, profParams)
+	maps.Copy(params, cliNorm)
 	// --continue binds the call to an ended run's chain (the resume command
 	// status prints names it): its recorded asset selection is resolved
 	// before anything is derived, so nothing depends on this call's default
@@ -2643,9 +2687,20 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 			}
 		}
 	}
-	modelMap, labelRules, err := ParseModelMapSpec(f.modelMap...)
+	cliModelMap, cliLabelRules, err := ParseModelMapSpec(f.modelMap...)
 	if err != nil {
 		return c.failf(exitUsage, "run: %v", err)
+	}
+	modelMap, labelRules := cliModelMap, cliLabelRules
+	if resolvedProf != nil {
+		modelMap, labelRules = mergeModelMapLayers(cliModelMap, cliLabelRules, resolvedProf.ModelMap, resolvedProf.LabelRules)
+	}
+	effHeadless := f.headless.orNil()
+	if resolvedProf != nil {
+		effHeadless, err = overlayCLIHeadless(resolvedProf.Headless, f.headless, f.set)
+		if err != nil {
+			return c.failf(exitUsage, "run: %v", err)
+		}
 	}
 	budgetFlag, err := ParseBudget(f.budget)
 	if err != nil {
@@ -2738,7 +2793,7 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		if st.started.Workspace != "" && !sameRealPath(st.started.Workspace, workspace) {
 			return c.failf(exitUsage, "run: run %s uses workspace %s; use next or resume with --workspace to relocate it", live, st.started.Workspace)
 		}
-		if len(f.modelMap) > 0 {
+		if len(f.modelMap) > 0 || explicitProfile {
 			// an earlier revision: an attach never changes the map, and never ignores one.
 			if err := checkModelMap(d, modelMap, labelRules); err != nil {
 				return c.failf(exitUsage, "run: %s", strings.TrimPrefix(err.Error(), errBadModelMap.Error()+": "))
@@ -2778,26 +2833,57 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 			return c.failf(exitUsage, "run: definition %s %v", d.name, err)
 		}
 	}
+	activeProfile := ""
+	profileApplied := false
+	if resolvedProf != nil && live == "" && (pred == nil || explicitProfile || f.profileFile != "") {
+		activeProfile = resolvedProf.Name
+		profileApplied = true
+	}
 	if pred != nil && live == "" {
 		if pred.Workspace != "" && pred.Workspace != workspace {
 			return c.failf(exitUsage, "run: run %s ended in workspace %s; its successor runs there: run from it or pass --workspace %s", pred.self, pred.Workspace, pred.Workspace)
 		}
-		if len(f.modelMap) == 0 {
-			modelMap = pred.ModelMap
-			labelRules = slices.Clone(pred.LabelRules)
+		if !explicitProfile && f.profileFile == "" {
+			if len(f.modelMap) == 0 {
+				modelMap = pred.ModelMap
+				labelRules = slices.Clone(pred.LabelRules)
+			}
+			if !anyHeadlessFlagSet(f.set) {
+				effHeadless = pred.Headless
+			}
+			if !f.noProfile && f.profile != form.ProfileNone {
+				activeProfile = pred.Profile
+			}
 		}
 	}
+	applyProfOpts := resolvedProf != nil && (len(resolvedProf.BaseOptions) > 0 || len(resolvedProf.WorkflowOptions) > 0) &&
+		((live == "" && pred == nil) || explicitProfile || f.profileFile != "")
 	switch {
-	case rawOptions != nil:
-		var base any = reg.DefaultOptions
+	case applyProfOpts || rawOptions != nil:
+		var cur any = reg.DefaultOptions
 		if live != "" {
-			base = liveOptions
+			cur = liveOptions
 		} else if pred != nil {
-			base = pred.Options
+			cur = pred.Options
 		}
-		if options, err = decodeOptions(d, base, rawOptions); err != nil {
-			return c.failf(exitUsage, "run: options: %v", err)
+		if applyProfOpts {
+			if len(resolvedProf.BaseOptions) > 0 {
+				if cur, err = decodeOptions(d, cur, resolvedProf.BaseOptions); err != nil {
+					return c.failf(exitUsage, "run: profile %q options: %v", resolvedProf.Name, err)
+				}
+			}
+			if len(resolvedProf.WorkflowOptions) > 0 {
+				if cur, err = decodeOptions(d, cur, resolvedProf.WorkflowOptions); err != nil {
+					return c.failf(exitUsage, "run: profile %q workflow %s options: %v", resolvedProf.Name, d.name, err)
+				}
+			}
 		}
+		if rawOptions != nil {
+			if cur, err = decodeOptions(d, cur, rawOptions); err != nil {
+				return c.failf(exitUsage, "run: options: %v", err)
+			}
+		}
+		options = cur
 	case live == "" && pred == nil:
 		options = reg.DefaultOptions
 	}
@@ -2832,17 +2918,27 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		if runHarness == "" {
 			runHarness = envHarness(c.env)
 		}
-		if code := runPreflight(reg, PreflightContext{Workspace: workspace, WorkspaceImplicit: implicitWorkspace, Harness: runHarness, ModelMap: modelMap, LabelRules: labelRules, Headless: f.headless.orNil(), Params: maps.Clone(params), Env: c.env}, c.stderr); code != exitOK {
+		if code := runPreflight(reg, PreflightContext{Workspace: workspace, WorkspaceImplicit: implicitWorkspace, Harness: runHarness, ModelMap: modelMap, LabelRules: labelRules, Headless: effHeadless, Params: maps.Clone(params), Env: c.env}, c.stderr); code != exitOK {
 			return code
+		}
+		if profileApplied && resolvedProf != nil {
+			fmt.Fprintf(c.stderr, "note: using profile %q (%s: %s)\n", resolvedProf.Name, resolvedProf.Source, resolvedProf.File)
 		}
 	}
 	var givenNames []string
+	if profileApplied {
+		for _, k := range slices.Sorted(maps.Keys(profParams)) {
+			givenNames = append(givenNames, k)
+		}
+	}
 	for _, kv := range f.params {
 		k, _, _ := strings.Cut(kv, "=")
 		if to, ok := d.aliases[k]; ok {
 			k = to // an old name binds its param
 		}
-		givenNames = append(givenNames, k)
+		if !slices.Contains(givenNames, k) {
+			givenNames = append(givenNames, k)
+		}
 	}
 	fromEnv := live == "" && f.harness == "" && runHarness != "generic"
 	var hints []string
@@ -2856,8 +2952,8 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 	if !f.pagedPromptsSet {
 		paged = reg.PagedPrompts
 	}
-	x, err := c.engine(stateDir, EngineOptions{PagedPrompts: paged, HaltBefore: f.haltBefore, HaltBeforeLaunch: f.haltBeforeLaunch, Snapshots: f.snapshots, NoEscalateRetries: !f.escalateRetries, NoForkRetries: !f.forkRetries, Workspace: workspace, ModelMap: modelMap, LabelRules: labelRules, RunID: f.runID, RunBudget: budget, Delegations: delegations, Harness: runHarness, HarnessFromEnv: fromEnv, GivenParams: givenNames, HarnessHints: hints,
-		Headless: f.headless.orNil()})
+	x, err := c.engine(stateDir, EngineOptions{PagedPrompts: paged, HaltBefore: f.haltBefore, HaltBeforeLaunch: f.haltBeforeLaunch, Snapshots: f.snapshots, NoEscalateRetries: !f.escalateRetries, NoForkRetries: !f.forkRetries, Workspace: workspace, Profile: activeProfile, ModelMap: modelMap, LabelRules: labelRules, RunID: f.runID, RunBudget: budget, Delegations: delegations, Harness: runHarness, HarnessFromEnv: fromEnv, GivenParams: givenNames, HarnessHints: hints,
+		Headless: effHeadless})
 	if err != nil {
 		return c.failf(exitInfra, "run: %v", err)
 	}
@@ -3535,7 +3631,7 @@ func (c *cli) wfVerb(args []string) int {
 		return exitUsage
 	}
 	if row.act == nil {
-		if row.Name == "coordinator-stop" || row.Name == "install-coordinator-stop" || row.Name == "models" {
+		if row.Name == "coordinator-stop" || row.Name == "install-coordinator-stop" || row.Name == "models" || row.Name == "profiles" {
 			return row.handle(c, row, args[1:])
 		}
 		if args0 == "dev" {

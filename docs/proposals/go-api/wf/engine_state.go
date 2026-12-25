@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
 // Instance phases.
@@ -1715,6 +1717,33 @@ func (c *cycle) instructionTools(in *instance) *ToolPolicy {
 		return nil
 	}
 	return &eff
+}
+
+// effectiveSandbox resolves in's effective per-unit HeadlessSandbox across
+// run-wide HeadlessConfig.Sandbox and HeadlessConfig.RoleSandbox (sorted label
+// matches followed by exact qualified state name).
+func (c *cycle) effectiveSandbox(in *instance) harness.HeadlessSandbox {
+	cfg := c.headless()
+	if cfg == nil {
+		return harness.SandboxDefault
+	}
+	sb := cfg.Sandbox
+	if len(cfg.RoleSandbox) == 0 || in == nil {
+		return sb
+	}
+	qual := c.st.qualified(in)
+	for _, lbl := range c.st.effectiveLabels(in, in.Cur) {
+		if lbl == qual {
+			continue
+		}
+		if override, ok := cfg.RoleSandbox[lbl]; ok {
+			sb = override
+		}
+	}
+	if override, ok := cfg.RoleSandbox[qual]; ok {
+		sb = override
+	}
+	return sb
 }
 
 // settledRunResult is the RunResult a command settled as applied completed with.

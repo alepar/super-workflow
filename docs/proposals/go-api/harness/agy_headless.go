@@ -67,7 +67,7 @@ func (agyHeadless) Capabilities() HeadlessCapabilities {
 		DisallowedTools:    Native("passes permissions.deny in --settings JSON"),
 		RequiredMCP:        Unsupported("agy CLI has no required-MCP startup gate or init tool inventory"),
 		SkillIsolation:     Partial("passes --disable-slash-commands (disables all slash commands/skills rather than per-path)"),
-		Sandbox:            Partial("toggles --sandbox on/off; SandboxWorkspaceWrite and SandboxReadOnly share --sandbox with agentMode confinement"),
+		Sandbox:            Partial("omits --sandbox with --mode auto --dangerously-skip-permissions for off/danger-full-access (default); enables --sandbox with agentMode confinement for workspace-write and read-only"),
 		Profile:            Unsupported("agy CLI has no configuration profile flag"),
 		CapabilityHints:    Unsupported("agy CLI does not map wf.Network, wf.Shell, or wf.Browser hints to CLI flags"),
 		InitMCPStatus:      Unsupported("agy stream-json init omits MCP server connection status"),
@@ -122,13 +122,13 @@ func (agyHeadless) ToolPrefixKey(p HeadlessToolPolicy) string { return agyToolPr
 
 // agy: `agy --no-server --new-project` in print mode (stdin piped without -p)
 // streaming NDJSON events (`--output-format stream-json`), requiring agy 1.6.0
-// or newer. A read-mostly child omits `--mode` and sets `"agentMode":""` in
-// `--settings` so it always runs in Default (`request-review`) mode rather than
-// agy 1.5.7+'s Auto startup default (unallowed tool actions and commands are
-// auto-denied without prompting), allowing the workflow binary, workspace/state
-// reads, and state writes while denying workspace writes when StateDir is
-// outside Workspace. A writable child runs in `--mode auto` (unless
-// SandboxReadOnly forces read-mostly confinement).
+// or newer. By default (SandboxDefault / SandboxOff / SandboxDangerFullAccess),
+// launches run unsandboxed (`--mode auto --dangerously-skip-permissions`
+// without `--sandbox`). Under confined sandbox modes (`SandboxWorkspaceWrite`,
+// `SandboxReadOnly`, `SandboxInherit`), a read-mostly child omits `--mode` and
+// sets `"agentMode":""` in `--settings` so it runs in Default (`request-review`)
+// mode, allowing the workflow binary, workspace/state reads, and state writes
+// while denying workspace writes when StateDir is outside Workspace.
 func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan, error) {
 	if s.ForkOf != "" || s.Seed {
 		return LaunchPlan{}, errors.New("agy headless does not support session forking or seed launches")
@@ -179,13 +179,15 @@ func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan
 	if s.Effort != "" {
 		argv = append(argv, "--effort", s.Effort)
 	}
-	writable := s.Writable && s.Sandbox != SandboxReadOnly
-	if writable {
+	unsandboxed := s.Sandbox == SandboxDefault || s.Sandbox == SandboxOff || s.Sandbox == SandboxDangerFullAccess
+	confinedReadOnly := !unsandboxed && (s.Sandbox == SandboxReadOnly || !s.Writable)
+	addSandboxFlag := s.Sandbox == SandboxWorkspaceWrite || s.Sandbox == SandboxReadOnly
+	if unsandboxed {
+		argv = append(argv, "--mode", "auto", "--dangerously-skip-permissions")
+	} else if !confinedReadOnly {
 		argv = append(argv, "--mode", "auto")
 	}
-	switch s.Sandbox {
-	case SandboxInherit, SandboxDangerFullAccess:
-	default:
+	if addSandboxFlag {
 		argv = append(argv, "--sandbox")
 	}
 	if len(s.DisabledSkillPaths) > 0 {
@@ -196,7 +198,7 @@ func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan
 	}
 	var settings agySettings
 	var perms agyPermissions
-	if writable {
+	if !confinedReadOnly {
 		perms.Allow = s.ExtraAllowedTools
 		perms.Deny = s.DisallowedTools
 	} else {

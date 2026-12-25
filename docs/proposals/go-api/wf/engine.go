@@ -96,6 +96,7 @@ type EngineOptions struct {
 
 	Defs       []*Def            // name to Def lookup for a fresh process
 	Workspace  string            // journaled in run_started
+	Profile    string            // named run profile from profiles.toml applied at creation (journaled in run_started)
 	ModelMap   map[string]string // journaled in run_started; the CLI's PreflightContext map
 	LabelRules []LabelRule       // ordered @<label> rules from --model-map, journaled in run_started
 	// ModelClass, when non-empty, pins the resolved wf.ModelClass() value
@@ -1273,6 +1274,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 	// caller says otherwise: its options, delegations, model map and
 	// workspace. The harness is the current coordinator's.
 	modelMap, delegations, workspace := e.opts.ModelMap, e.opts.Delegations, e.opts.Workspace
+	profile := e.opts.Profile
 	labelRules := slices.Clone(e.opts.LabelRules)
 	snapshots := e.opts.Snapshots
 	pagedPrompts := e.opts.PagedPrompts
@@ -1285,6 +1287,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		haltBeforeLaunch = e.replayStarted.HaltBeforeLaunch
 		noEscalateRetries = e.replayStarted.NoEscalateRetries
 		noForkRetries = e.replayStarted.NoForkRetries
+		profile = e.replayStarted.Profile
 	} else {
 		haltBefore, err = resolveBreakpoints(d, e.opts.HaltBefore)
 		if err != nil {
@@ -1427,7 +1430,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 	}
 	build := currentBuild()
 	err = c.emitAs("", "", 0, JournalRunStarted, 0, RunStartedData{
-		PagedPrompts: pagedPrompts, HaltBefore: haltBefore, HaltBeforeLaunch: haltBeforeLaunch, Snapshots: snapshots, NoEscalateRetries: noEscalateRetries, NoForkRetries: noForkRetries, Def: d.name, Version: d.version, Params: nilIfEmpty(normalizedParams), ParamPaths: paramPaths, Options: opts,
+		PagedPrompts: pagedPrompts, HaltBefore: haltBefore, HaltBeforeLaunch: haltBeforeLaunch, Snapshots: snapshots, NoEscalateRetries: noEscalateRetries, NoForkRetries: noForkRetries, Def: d.name, Version: d.version, Profile: profile, Params: nilIfEmpty(normalizedParams), ParamPaths: paramPaths, Options: opts,
 		Assets: assets, AssetRoots: roots, Worktrees: successorWorktrees(pred),
 		Harness: harness, HarnessFromEnv: e.opts.HarnessFromEnv && harness == e.opts.Harness,
 		Workspace: workspace, ModelMap: modelMap, LabelRules: slices.Clone(labelRules), Models: nilIfEmpty(models), Efforts: nilIfEmpty(efforts), ChildModels: childModels, Headless: headlessCfg, Budget: e.opts.RunBudget,
@@ -1525,14 +1528,15 @@ func (c *cycle) resumeLine() string {
 // the old name's value binds the new name unless the new name was given too.
 // Input normalization only, so the run key and run_started never see old names.
 func (d *Def) normalizeAliases(params map[string]string) map[string]string {
-	if len(d.aliases) == 0 {
+	if d == nil || len(d.aliases) == 0 || len(params) == 0 {
 		return params
 	}
 	out := make(map[string]string, len(params))
 	for k, v := range params {
 		out[k] = v
 	}
-	for old, name := range d.aliases {
+	for _, old := range slices.Sorted(maps.Keys(d.aliases)) {
+		name := d.aliases[old]
 		v, ok := out[old]
 		if !ok {
 			continue
@@ -1839,7 +1843,7 @@ func (e *Engine) Status(run RunID) (RunStatus, error) { return e.status(run, fal
 func (e *Engine) status(run RunID, strict bool) (RunStatus, error) {
 	var rs RunStatus
 	err := e.readOnly(run, strict, func(c *cycle) error {
-		rs = RunStatus{PendingCleanups: c.pendingCleanups(), Workspace: c.workspace(), Work: c.st.work(), Run: run, Def: c.st.started.Def, Phase: RunRunning, Outcome: c.st.outcome, Terminal: c.st.term,
+		rs = RunStatus{PendingCleanups: c.pendingCleanups(), Workspace: c.workspace(), Work: c.st.work(), Run: run, Def: c.st.started.Def, Profile: c.st.started.Profile, Phase: RunRunning, Outcome: c.st.outcome, Terminal: c.st.term,
 			Options: c.st.started.Options, Delegations: c.st.started.Delegations}
 		rs.Harness, rs.LegacyHarness = recordedHarness(*c.st.started)
 		rs.Predecessor = c.st.started.Predecessor

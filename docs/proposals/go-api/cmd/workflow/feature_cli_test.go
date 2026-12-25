@@ -17,7 +17,14 @@ func TestMain(m *testing.M) {
 		main()
 		return
 	}
-	os.Exit(m.Run())
+	xdgDir, err := os.MkdirTemp("", "workflow-cli-test-xdg")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("XDG_CONFIG_HOME", xdgDir)
+	code := m.Run()
+	os.RemoveAll(xdgDir)
+	os.Exit(code)
 }
 
 // Exercise the shipped registration, not a separate test-only registration:

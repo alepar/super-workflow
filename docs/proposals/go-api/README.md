@@ -96,6 +96,36 @@ Register each adapter your definition uses; `wf.Main(def)` alone does not
 register shell or Git runtimes. The tour uses inline commands. For detached
 commands, see the effect runner registration in [cmd/workflow](cmd/workflow/main.go).
 
+### Run profiles (`profiles.toml`)
+
+Workflow definitions receive reusable user and repository TOML profile defaults
+automatically through `wf.Main` / `wf.MainWith` (`wf.LoadProfileCatalog`,
+`wf.ResolveProfile`, `wf.RenderProfilesCatalog`) without custom config parsers:
+
+- **Lookup order (user-first):** `--profile-file <path>` (exclusive when passed)
+  > `${XDG_CONFIG_HOME:-$HOME/.config}/super-workflow/profiles.toml` (`user`)
+  > `<workspace>/<MainConfig.RepoProfilePath>` (`repo`, defaulting to
+  `wf.DefaultRepoProfilePath` = `.super-workflow/profiles.toml`). Branded
+  single-workflow binaries can customize `MainConfig.RepoProfilePath` (for
+  example `".super/profiles.toml"`).
+- **Automatic parameter, options, model, and headless feeding:** Standard
+  `d.Param(...)` declarations and typed `wf.Options[T]` (`Registration.DefaultOptions`)
+  participate automatically in `[profiles.<name>.params]`,
+  `[profiles.<name>.options]`, and definition-scoped
+  `[profiles.<name>.workflows.<def>]` overrides, alongside `model_map`
+  (`@<label>.harness`, `@<label>=<model>`, `@<label>.effort`, tier keys) and
+  `[profiles.<name>.headless]` (including unsandboxed headless default
+  `sandbox = "off"` and per-role `role_sandbox`). Explicit CLI flags (`--param`,
+  `--options`, `--model-map`, and `--headless-*` / `--subscription-only`) always
+  win over profile defaults; `--no-profile` or `--profile none` disables
+  profiles for a run, `resume --profile <name>` opts into a profile's
+  `model_map` at a segment boundary, and `workflow profiles [--json]` inspects
+  the resolved catalog.
+- **Test isolation:** Downstream CLI test suites should isolate
+  `XDG_CONFIG_HOME` to a temporary directory in `TestMain` (or pass
+  `--no-profile` in `wf.CLI` / `wf.CLIWithEnv` invocations) so a developer's
+  personal `~/.config/super-workflow/profiles.toml` never alters test runs.
+
 ### Run budget
 
 A run budget caps a whole run in agent turns, reported tokens and wall-clock
@@ -851,7 +881,7 @@ it. Combinations you do not list, and options read in closures through
 `wf.OptionsOf`, are not covered.
 
 
-Go module `github.com/alepar/super-workflow/docs/proposals/go-api` (standard library only). It is the
+Go module `github.com/alepar/super-workflow/docs/proposals/go-api` (`modernc.org/sqlite`, `github.com/BurntSushi/toml`, and `golang.org/x/sys`). It is the
 generic workflow engine: packages `wf`, `wftest`, `bd`, `fsx`, `gh`, `git`, `shell`, `examples` and the root
 package `goapi`. From the engine module, build the engine and exercise the
 bundled tour and feature checkers:

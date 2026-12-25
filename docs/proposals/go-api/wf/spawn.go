@@ -805,6 +805,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			hsSpawn.Ephemeral = false
 		}
 		hs := c.headless().applySpawnWithPolicy(target, eff, hsSpawn)
+		hs.Sandbox = c.effectiveSandbox(in)
 		launchCtx := makeLaunchContext(c.headless(), target, hl, cmp.Or(verified, program), env, dir, c.e.opts.HeadlessProcess != nil)
 		plan, err := headlessLaunch(c.headless(), target, hl, launchCtx, hs, c.run, u.Name)
 		if err != nil {

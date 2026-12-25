@@ -301,7 +301,7 @@ func TestCodexAppServerModesSandboxAndProtocolNormalization(t *testing.T) {
 			wantRoots   []string
 		}{
 			{
-				name: "fresh read-mostly default workspace-write",
+				name: "fresh read-mostly default danger-full-access",
 				req: harness.HeadlessSpawn{
 					Workspace: "/w",
 					StateDir:  "/s",
@@ -309,16 +309,29 @@ func TestCodexAppServerModesSandboxAndProtocolNormalization(t *testing.T) {
 					Effort:    "medium",
 				},
 				wantMethod:  "thread/start",
-				wantSandbox: "workspace-write",
-				wantPolType: "workspaceWrite",
-				wantRoots:   []string{"/s"},
+				wantSandbox: "danger-full-access",
+				wantPolType: "dangerFullAccess",
 			},
 			{
-				name: "ephemeral leaf fork writable",
+				name: "fresh explicit off maps to danger-full-access",
+				req: harness.HeadlessSpawn{
+					Workspace: "/w",
+					StateDir:  "/s",
+					Sandbox:   harness.SandboxOff,
+					Model:     "gpt-6.3-astra",
+					Effort:    "medium",
+				},
+				wantMethod:  "thread/start",
+				wantSandbox: "danger-full-access",
+				wantPolType: "dangerFullAccess",
+			},
+			{
+				name: "ephemeral leaf fork writable explicit workspace-write",
 				req: harness.HeadlessSpawn{
 					Workspace: "/w",
 					StateDir:  "/s",
 					Writable:  true,
+					Sandbox:   harness.SandboxWorkspaceWrite,
 					ForkOf:    "parent-thread-1",
 					Ephemeral: true,
 					Model:     "gpt-6.3-astra",

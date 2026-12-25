@@ -98,6 +98,9 @@ func RenderStatus(rs RunStatus) string {
 	if rs.Workspace != "" {
 		fmt.Fprintf(&b, "workspace: %s\n", rs.Workspace)
 	}
+	if rs.Profile != "" {
+		fmt.Fprintf(&b, "profile: %s\n", rs.Profile)
+	}
 	b.WriteString(buildLine(rs))
 	segH := segmentHarnessOf(rs)
 	if line := modelsLine(rs.Models, segH); line != "" {

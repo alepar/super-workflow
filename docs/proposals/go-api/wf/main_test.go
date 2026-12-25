@@ -137,6 +137,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv("WF_TEST_FAKE_HEADLESS") == "1" { // a fake codex or claude CLI (headless_test.go)
 		os.Exit(fakeHeadlessMain())
 	}
+	if os.Getenv("WF_TEST_TRI_HARNESS") != "" { // 3-harness profile e2e stub & CLI (profiles_test.go)
+		os.Exit(triHarnessTestMain())
+	}
 	if os.Getenv("WF_LIVE_HELPER") == "1" { // re-entered wf-live helper binary (live_fork_cache_test.go)
 		os.Exit(m.Run())
 	}
@@ -180,7 +183,7 @@ func TestMain(m *testing.M) {
 		os.Unsetenv(k)
 	}
 	var tempDirs []string
-	for _, k := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME", "PI_CODING_AGENT_DIR"} {
+	for _, k := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME", "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME"} {
 		dir, err := os.MkdirTemp("", "wf-test-"+strings.ToLower(k))
 		if err != nil {
 			panic(err)
@@ -995,10 +998,10 @@ usage: workflow <subcommand> [args]
   mermaid   render the definitions as Mermaid
   hash      print the definition hashes
   version  --json print this binary's build stamp: engine and workflow source, Go toolchain, journal format (--json: the BuildStamp)
-  run      --param k=v --options file --workspace dir --state-dir dir --assets dir --run-id id --snapshots --paged-prompts --escalate-retries --fork-retries --halt-before STATE[,STATE] --halt-before-launch --model-map key=model[,key=model] --budget turns=N,tokens=N,wall=D --delegate gate=value --harness h --continue run --family coord=harness --family-home harness=dir --family-bin harness=path --child-env-drop NAME[*] --child-handle-env NAME --headless harness --subscription-only --headless-no-mcp --headless-mcp-config file --headless-allow-tool rule --headless-disallow-tool rule --headless-min-mcp-tools server=N --headless-role-no-mcp role --headless-role-mcp-config role=file --headless-role-allow-tool role=rule --headless-role-disallow-tool role=rule --headless-role-min-mcp-tools role=server=N --headless-skip-mcp-check --headless-sandbox mode --headless-profile name --headless-persist-leaf-forks --headless-cmd harness=JSON-argv start or resume a run of <def>; prints the RunID on stdout and the coordinator bootstrap on stderr
+  run      --param k=v --options file --profile name --profile-file file --no-profile --workspace dir --state-dir dir --assets dir --run-id id --snapshots --paged-prompts --escalate-retries --fork-retries --halt-before STATE[,STATE] --halt-before-launch --model-map key=model[,key=model] --budget turns=N,tokens=N,wall=D --delegate gate=value --harness h --continue run --family coord=harness --family-home harness=dir --family-bin harness=path --child-env-drop NAME[*] --child-handle-env NAME --headless harness --subscription-only --headless-no-mcp --headless-mcp-config file --headless-allow-tool rule --headless-disallow-tool rule --headless-min-mcp-tools server=N --headless-role-no-mcp role --headless-role-mcp-config role=file --headless-role-allow-tool role=rule --headless-role-disallow-tool role=rule --headless-role-min-mcp-tools role=server=N --headless-skip-mcp-check --headless-sandbox mode --headless-role-sandbox role=mode --headless-profile name --headless-persist-leaf-forks --headless-cmd harness=JSON-argv start or resume a run of <def>; prints the RunID on stdout and the coordinator bootstrap on stderr
   next     --expected-admission seq --until-unit name --state-dir dir --assets dir --workspace dir --timeout d --children k --adopt --json block until <run> has something for the coordinator, hand out up to n ready units (left out: up to your child cap, --children or the harness's own limit where its adapter reads one, less your children running or starting, else every ready unit) and print one line per item; --json: hand out at once, without blocking, as JSON, for a program
   stop     --state-dir dir --assets dir --workspace dir --reason r stop <run>: next offers nothing from now on, live headless children are stopped, and native children finish; a person's resume continues it
-  resume   --state-dir dir --assets dir --workspace dir --operator name --reason r --adopt --model-map key=model[,key=model] --budget turns=N,tokens=N,wall=D clear a stop of <run> as its operator (--operator, --reason: journaled; the run's own coordinator session is refused); --adopt carries it onto a changed definition whose live states are unchanged; --model-map sets the models from this resume on; --budget raises the run budget (a budget stop needs it)
+  resume   --state-dir dir --assets dir --workspace dir --operator name --reason r --adopt --model-map key=model[,key=model] --profile name --profile-file file --budget turns=N,tokens=N,wall=D clear a stop of <run> as its operator (--operator, --reason: journaled; the run's own coordinator session is refused); --adopt carries it onto a changed definition whose live states are unchanged; --model-map sets the models from this resume on; --budget raises the run budget (a budget stop needs it)
   prompt   --state-dir dir --assets dir --workspace dir --claim token --page N --json claim a handed unit by --claim token and print its prompt; in a paged run, each call prints the next page (--json: full prompt and inputs)
   done     --state-dir dir --claim token --assets dir --workspace dir --stdin --output allocated-file --usage tokens=N --escalated 'command: reason: outcome' submit a claimed unit's result (use --stdin to write, validate, and settle in one command)
   validate --state-dir dir --claim token --assets dir --workspace dir --output allocated-file check a claimed unit's allocated result as done would, recording nothing
@@ -1020,6 +1023,7 @@ usage: workflow <subcommand> [args]
   dead-ends --variant name=JSON --json list every route of <definition> into a stopped or stalled terminal: its trigger and whether one answer takes it (--variant: per options value)
   check     check <definition> without a model: lint, calibration and simulation
   models   --json list the model tiers, agent labels, and --model-map routing keys <definition> uses (--json: DefModels)
+  profiles --profile-file file --workspace dir --json list available run profiles from user and workspace profiles.toml files (--json: ProfileCatalog)
 Read this command's --help and correct its arguments, then run it again.
 `
 	var er bytes.Buffer

@@ -31,7 +31,7 @@ func TestDriveRunsAHeadlessRunToItsEnd(t *testing.T) {
 		}
 	}
 	argv, _ := e.fake("claude")
-	if got := strings.Join(argv, " "); !strings.Contains(got, "-p") || !strings.Contains(got, "--permission-mode dontAsk") {
+	if got := strings.Join(argv, " "); !strings.Contains(got, "-p") || !strings.Contains(got, "--dangerously-skip-permissions") {
 		t.Errorf("the child was not the claude headless launch: %s", got)
 	}
 	if j := e.journal(); !strings.Contains(j, `"SingleShot":true`) || !strings.Contains(j, `"Outcome":"success"`) {

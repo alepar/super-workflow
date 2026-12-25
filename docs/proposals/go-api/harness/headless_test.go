@@ -84,52 +84,68 @@ func buildArgv(t *testing.T, hl harness.Headless, s harness.HeadlessSpawn) []str
 	return plan.Argv
 }
 
-func TestHeadlessArgvAsksForNativeProtections(t *testing.T) {
+func TestHeadlessArgvDefaultUnsandboxedAndConfinedModes(t *testing.T) {
 	s := harness.HeadlessSpawn{Model: "gpt-6.2-astra", Effort: "high", Workspace: "/w", StateDir: "/s", WF: "/bin/workflow"}
 	got := strings.Join(buildArgv(t, harness.HeadlessFor("codex"), s), " ")
-	want := `codex exec --skip-git-repo-check -s workspace-write -c approval_policy="never" -C /s -m gpt-6.2-astra -c model_reasoning_effort=high --json -`
+	want := `codex exec --skip-git-repo-check -s danger-full-access -c approval_policy="never" -C /s -m gpt-6.2-astra -c model_reasoning_effort=high --json -`
 	if got != want {
-		t.Errorf("codex argv\n got %s\nwant %s", got, want)
+		t.Errorf("codex default argv\n got %s\nwant %s", got, want)
 	}
 	s.Model, s.Effort, s.Session = "fable", "high", "u-1"
 	got = strings.Join(buildArgv(t, harness.HeadlessFor("claude"), s), " ")
-	want = `claude -p --model fable --effort high --session-id u-1 --permission-mode dontAsk --add-dir /s --output-format stream-json --verbose --include-partial-messages --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**)`
+	want = `claude -p --model fable --effort high --session-id u-1 --dangerously-skip-permissions --add-dir /s --output-format stream-json --verbose --include-partial-messages --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**)`
 	if got != want {
-		t.Errorf("claude argv\n got %s\nwant %s", got, want)
+		t.Errorf("claude default argv\n got %s\nwant %s", got, want)
 	}
 	agyRead := s
 	agyRead.Model = "gemini-4-neon-medium"
 	got = strings.Join(buildArgv(t, harness.HeadlessFor("agy"), agyRead), " ")
-	want = `agy --no-server --new-project --model gemini-4-neon-medium --effort high --sandbox --add-dir /s --settings {"agentMode":"","permissions":{"allow":["command(/bin/workflow)","read_file(/w/**)","read_file(/s/**)","write_file(/s/**)","edit_file(/s/**)"],"deny":["write_file(/w/**)","write_file(/w)","edit_file(/w/**)","edit_file(/w)"]}} --output-format stream-json`
+	want = `agy --no-server --new-project --model gemini-4-neon-medium --effort high --mode auto --dangerously-skip-permissions --add-dir /s --output-format stream-json`
 	if got != want {
-		t.Errorf("agy argv\n got %s\nwant %s", got, want)
+		t.Errorf("agy default argv\n got %s\nwant %s", got, want)
 	}
-	// A writable child: the workspace is writable too, still with no prompt
-	// and none of the switches that turn the CLI's own protections off.
 	w := s
 	w.Writable = true
 	got = strings.Join(buildArgv(t, harness.HeadlessFor("codex"), w), " ")
-	want = `codex exec --skip-git-repo-check -s workspace-write -c approval_policy="never" -C /w --add-dir /s -m fable -c model_reasoning_effort=high --json -`
+	want = `codex exec --skip-git-repo-check -s danger-full-access -c approval_policy="never" -C /w --add-dir /s -m fable -c model_reasoning_effort=high --json -`
 	if got != want {
-		t.Errorf("writable codex argv\n got %s\nwant %s", got, want)
+		t.Errorf("writable codex default argv\n got %s\nwant %s", got, want)
 	}
 	got = strings.Join(buildArgv(t, harness.HeadlessFor("claude"), w), " ")
-	want = `claude -p --model fable --effort high --session-id u-1 --permission-mode auto --add-dir /s --output-format stream-json --verbose --include-partial-messages --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**) Write(//w/**) Edit(//w/**)`
+	want = `claude -p --model fable --effort high --session-id u-1 --dangerously-skip-permissions --add-dir /s --output-format stream-json --verbose --include-partial-messages --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**) Write(//w/**) Edit(//w/**)`
 	if got != want {
-		t.Errorf("writable claude argv\n got %s\nwant %s", got, want)
+		t.Errorf("writable claude default argv\n got %s\nwant %s", got, want)
 	}
 	agyWrite := agyRead
 	agyWrite.Writable = true
 	got = strings.Join(buildArgv(t, harness.HeadlessFor("agy"), agyWrite), " ")
-	want = `agy --no-server --new-project --model gemini-4-neon-medium --effort high --mode auto --sandbox --add-dir /s --output-format stream-json`
+	want = `agy --no-server --new-project --model gemini-4-neon-medium --effort high --mode auto --dangerously-skip-permissions --add-dir /s --output-format stream-json`
 	if got != want {
-		t.Errorf("writable agy argv\n got %s\nwant %s", got, want)
+		t.Errorf("writable agy default argv\n got %s\nwant %s", got, want)
+	}
+
+	// Explicit SandboxWorkspaceWrite preserves confined native protections.
+	sConf := s
+	sConf.Sandbox = harness.SandboxWorkspaceWrite
+	wConf := w
+	wConf.Sandbox = harness.SandboxWorkspaceWrite
+	agyReadConf := agyRead
+	agyReadConf.Sandbox = harness.SandboxWorkspaceWrite
+	agyWriteConf := agyWrite
+	agyWriteConf.Sandbox = harness.SandboxWorkspaceWrite
+	if got, want := strings.Join(buildArgv(t, harness.HeadlessFor("claude"), sConf), " "),
+		`claude -p --model fable --effort high --session-id u-1 --permission-mode dontAsk --add-dir /s --output-format stream-json --verbose --include-partial-messages --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**)`; got != want {
+		t.Errorf("claude workspace-write argv\n got %s\nwant %s", got, want)
+	}
+	if got, want := strings.Join(buildArgv(t, harness.HeadlessFor("claude"), wConf), " "),
+		`claude -p --model fable --effort high --session-id u-1 --permission-mode auto --add-dir /s --output-format stream-json --verbose --include-partial-messages --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**) Write(//w/**) Edit(//w/**)`; got != want {
+		t.Errorf("writable claude workspace-write argv\n got %s\nwant %s", got, want)
 	}
 	for _, bad := range []string{"bypass", "dangerously", "--full-auto", "--bare", "danger-full-access"} {
 		for _, h := range []string{"claude", "codex", "agy"} {
-			for _, spawn := range []harness.HeadlessSpawn{s, w, agyRead, agyWrite} {
+			for _, spawn := range []harness.HeadlessSpawn{sConf, wConf, agyReadConf, agyWriteConf} {
 				if a := strings.Join(buildArgv(t, harness.HeadlessFor(h), spawn), " "); strings.Contains(a, bad) {
-					t.Errorf("%s argv holds %q: %s", h, bad, a)
+					t.Errorf("confined %s argv holds %q: %s", h, bad, a)
 				}
 			}
 		}
@@ -373,10 +389,10 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 		if slices.Contains(got, "--strict-mcp-config") || !strings.Contains(strings.Join(got, " "), "--mcp-config /etc/mcp.json") {
 			t.Errorf("claude MCPConfig argv = %v", got)
 		}
-		// Claude: both NoMCP and MCPConfig pass both flags before --permission-mode.
+		// Claude: both NoMCP and MCPConfig pass both flags before --dangerously-skip-permissions.
 		got = buildArgv(t, cl, harness.HeadlessSpawn{StateDir: "/s", NoMCP: true, MCPConfig: "/etc/mcp.json"})
 		joined := strings.Join(got, " ")
-		if !strings.Contains(joined, "--strict-mcp-config --mcp-config /etc/mcp.json --permission-mode") {
+		if !strings.Contains(joined, "--strict-mcp-config --mcp-config /etc/mcp.json --dangerously-skip-permissions") {
 			t.Errorf("claude NoMCP+MCPConfig argv = %s", joined)
 		}
 		// Codex offline fallback (RunCheck == nil): NoMCP passes -c mcp_servers={}.
@@ -402,7 +418,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 		for _, want := range []string{
 			"/opt/bin/claude -p",
 			"--strict-mcp-config --mcp-config /etc/mcp.json",
-			"--disallowedTools WebFetch NotebookEdit --permission-mode dontAsk",
+			"--disallowedTools WebFetch NotebookEdit --dangerously-skip-permissions",
 			"--output-format stream-json --verbose --include-partial-messages --allowedTools",
 			"Edit(//s/**) Bash(git *) WebSearch",
 		} {
@@ -424,9 +440,9 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 				t.Errorf("claude seed argv lacks %q:\n%s", want, gotSeed)
 			}
 		}
-		for _, forbid := range []string{"Bash(git *)", "WebSearch", "--include-partial-messages"} {
+		for _, forbid := range []string{"Bash(git *)", "WebSearch", "--include-partial-messages", "--dangerously-skip-permissions"} {
 			if strings.Contains(gotSeed, forbid) {
-				t.Errorf("claude seed argv must not include ExtraAllowedTools %q:\n%s", forbid, gotSeed)
+				t.Errorf("claude seed argv must not include %q:\n%s", forbid, gotSeed)
 			}
 		}
 	})
@@ -436,6 +452,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 
 		// ParseHeadlessSandbox accepts valid modes and rejects unknown ones.
 		for _, valid := range []harness.HeadlessSandbox{
+			harness.SandboxOff,
 			harness.SandboxReadOnly,
 			harness.SandboxWorkspaceWrite,
 			harness.SandboxDangerFullAccess,
@@ -458,8 +475,18 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 			want string
 		}{
 			{
-				name: "default sandbox",
+				name: "default sandbox is danger-full-access",
 				in:   harness.HeadlessSpawn{StateDir: "/s"},
+				want: `codex exec --skip-git-repo-check -s danger-full-access -c approval_policy="never" -C /s --json -`,
+			},
+			{
+				name: "off sandbox maps to danger-full-access",
+				in:   harness.HeadlessSpawn{StateDir: "/s", Sandbox: harness.SandboxOff},
+				want: `codex exec --skip-git-repo-check -s danger-full-access -c approval_policy="never" -C /s --json -`,
+			},
+			{
+				name: "workspace-write sandbox",
+				in:   harness.HeadlessSpawn{StateDir: "/s", Sandbox: harness.SandboxWorkspaceWrite},
 				want: `codex exec --skip-git-repo-check -s workspace-write -c approval_policy="never" -C /s --json -`,
 			},
 			{
@@ -480,7 +507,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 			{
 				name: "profile with default sandbox",
 				in:   harness.HeadlessSpawn{StateDir: "/s", Profile: "review"},
-				want: `codex exec --skip-git-repo-check -s workspace-write -p review -c approval_policy="never" -C /s --json -`,
+				want: `codex exec --skip-git-repo-check -s danger-full-access -p review -c approval_policy="never" -C /s --json -`,
 			},
 			{
 				name: "profile with inherit omits -s",
@@ -534,6 +561,34 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 			}
 		}
 
+		// SandboxReadOnly omits workspace writes and uses --permission-mode dontAsk even if Writable is true.
+		roSandbox := w
+		roSandbox.Sandbox = harness.SandboxReadOnly
+		planRO, err := cl.BuildLaunch(harness.LaunchContext{}, roSandbox)
+		if err != nil {
+			t.Fatalf("claude SandboxReadOnly BuildLaunch: %v", err)
+		}
+		if len(planRO.Unsupported) != 0 {
+			t.Errorf("claude SandboxReadOnly reported Unsupported = %+v", planRO.Unsupported)
+		}
+		gotROSandbox := strings.Join(planRO.Argv, " ")
+		if !strings.Contains(gotROSandbox, "--permission-mode dontAsk") {
+			t.Errorf("claude SandboxReadOnly lacks --permission-mode dontAsk:\n%s", gotROSandbox)
+		}
+		for _, forbid := range []string{"Write(//w/**)", "Edit(//w/**)", "--dangerously-skip-permissions"} {
+			if strings.Contains(gotROSandbox, forbid) {
+				t.Errorf("claude SandboxReadOnly must not include %q:\n%s", forbid, gotROSandbox)
+			}
+		}
+
+		// SandboxInherit uses --permission-mode without --dangerously-skip-permissions.
+		inhSandbox := w
+		inhSandbox.Sandbox = harness.SandboxInherit
+		gotInh := strings.Join(buildArgv(t, cl, inhSandbox), " ")
+		if !strings.Contains(gotInh, "--permission-mode auto") || strings.Contains(gotInh, "--dangerously-skip-permissions") {
+			t.Errorf("claude SandboxInherit argv = %s", gotInh)
+		}
+
 		// Writable without workspace does not emit malformed empty-path rules.
 		noWS := w
 		noWS.Workspace = ""
@@ -561,7 +616,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 					Model:     "gpt-6.2-astra",
 					Effort:    "high",
 				},
-				want: `codex exec --skip-git-repo-check -s workspace-write -c approval_policy="never" -C /s -m gpt-6.2-astra -c model_reasoning_effort=high --json -`,
+				want: `codex exec --skip-git-repo-check -s danger-full-access -c approval_policy="never" -C /s -m gpt-6.2-astra -c model_reasoning_effort=high --json -`,
 			},
 			{
 				name: "fresh shared seed forces read-only and never passes ephemeral",
@@ -605,7 +660,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 					Model:     "gpt-6.2-astra",
 					Effort:    "high",
 				},
-				want: `codex exec -C /s fork --skip-git-repo-check -c sandbox_mode="workspace-write" -c approval_policy="never" -m gpt-6.2-astra -c model_reasoning_effort=high --ephemeral --json thread-parent -`,
+				want: `codex exec -C /s fork --skip-git-repo-check -c sandbox_mode="danger-full-access" -c approval_policy="never" -m gpt-6.2-astra -c model_reasoning_effort=high --ephemeral --json thread-parent -`,
 			},
 			{
 				name: "forked non-leaf child omits ephemeral and honors explicit sandbox",
@@ -867,7 +922,7 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 			DisallowedTools:   []string{"WebFetch"},
 			ExtraAllowedTools: []string{"WebSearch"},
 		}), " ")
-		want := `claude -p --model claude-opus-4-6 --effort high --resume sess-claude-1 --strict-mcp-config --mcp-config /etc/mcp.json --disallowedTools WebFetch --permission-mode auto --add-dir /s --output-format stream-json --verbose --include-partial-messages --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**) Write(//w/**) Edit(//w/**) WebSearch`
+		want := `claude -p --model claude-opus-4-6 --effort high --resume sess-claude-1 --strict-mcp-config --mcp-config /etc/mcp.json --disallowedTools WebFetch --dangerously-skip-permissions --add-dir /s --output-format stream-json --verbose --include-partial-messages --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**) Write(//w/**) Edit(//w/**) WebSearch`
 		if got != want {
 			t.Errorf("claude resume argv\n got %s\nwant %s", got, want)
 		}
@@ -905,7 +960,7 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 			Workspace: "/w",
 			StateDir:  "/s",
 		}), " ")
-		wantWR := `codex exec -C /w --add-dir /s resume --skip-git-repo-check -c sandbox_mode="workspace-write" -c approval_policy="never" --json thread-cx-2 -`
+		wantWR := `codex exec -C /w --add-dir /s resume --skip-git-repo-check -c sandbox_mode="danger-full-access" -c approval_policy="never" --json thread-cx-2 -`
 		if writable != wantWR {
 			t.Errorf("codex writable resume argv\n got %s\nwant %s", writable, wantWR)
 		}
@@ -916,6 +971,7 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 			ResumeOf:  "conv-agy-1",
 			Model:     "gemini-4-neon-medium",
 			Effort:    "high",
+			Sandbox:   harness.SandboxReadOnly,
 			Workspace: "/w",
 			StateDir:  "/s",
 			WF:        "/bin/workflow",
@@ -936,7 +992,7 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 			Workspace: "/w",
 			StateDir:  "/s",
 		}), " ")
-		wantWR := `agy --no-server --resume conv-agy-2 --model gemini-4-neon-medium --effort medium --mode auto --sandbox --add-dir /s --output-format stream-json`
+		wantWR := `agy --no-server --resume conv-agy-2 --model gemini-4-neon-medium --effort medium --mode auto --dangerously-skip-permissions --add-dir /s --output-format stream-json`
 		if writable != wantWR {
 			t.Errorf("agy writable resume argv\n got %s\nwant %s", writable, wantWR)
 		}

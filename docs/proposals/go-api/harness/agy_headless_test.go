@@ -53,15 +53,14 @@ func TestAgyHeadlessArgv(t *testing.T) {
 		t.Errorf("agy.EnvSpec().LoginHomeVar = %q, want empty", got)
 	}
 
-	t.Run("empty HeadlessSpawn sets agentMode empty and emits no malformed rules or -p", func(t *testing.T) {
+	t.Run("empty HeadlessSpawn defaults to unsandboxed auto mode and emits no malformed rules or -p", func(t *testing.T) {
 		argv := agyBuildArgv(t, ag, harness.HeadlessSpawn{})
-		want := []string{"agy", "--no-server", "--new-project", "--sandbox", "--settings", `{"agentMode":""}`, "--output-format", "stream-json"}
+		want := []string{"agy", "--no-server", "--new-project", "--mode", "auto", "--dangerously-skip-permissions", "--output-format", "stream-json"}
 		if !slices.Equal(argv, want) {
 			t.Fatalf("got  %v\nwant %v", argv, want)
 		}
-		ds, ok := decodeSettingsArg(t, argv)
-		if !ok || ds.AgentMode == nil || *ds.AgentMode != "" || ds.Permissions != nil {
-			t.Fatalf("empty HeadlessSpawn decoded settings = %+v (ok=%v)", ds, ok)
+		if _, ok := decodeSettingsArg(t, argv); ok {
+			t.Fatalf("empty HeadlessSpawn unexpectedly emitted --settings: %v", argv)
 		}
 	})
 
@@ -105,12 +104,13 @@ func TestAgyHeadlessArgv(t *testing.T) {
 		}
 	})
 
-	t.Run("read-mostly disjoint vs nested StateDir permissions and explicit agentMode", func(t *testing.T) {
-		// Disjoint Workspace and StateDir: sets "agentMode":"" and denies workspace write_file/edit_file explicitly.
+	t.Run("read-mostly disjoint vs nested StateDir permissions and explicit agentMode under confined sandbox", func(t *testing.T) {
+		// Disjoint Workspace and StateDir under SandboxWorkspaceWrite: sets "agentMode":"" and denies workspace write_file/edit_file explicitly.
 		disjoint := agyBuildArgv(t, ag, harness.HeadlessSpawn{
 			Workspace:         "/repo",
 			StateDir:          "/state",
 			WF:                "/bin/wf",
+			Sandbox:           harness.SandboxWorkspaceWrite,
 			ExtraAllowedTools: []string{"command(git status)"},
 			DisallowedTools:   []string{"mcp(ext/*)"},
 		})
@@ -155,6 +155,7 @@ func TestAgyHeadlessArgv(t *testing.T) {
 				Workspace:       "/repo",
 				StateDir:        nestedState,
 				WF:              "/bin/wf",
+				Sandbox:         harness.SandboxWorkspaceWrite,
 				DisallowedTools: []string{"mcp(ext/*)"},
 			})
 			ns, ok := decodeSettingsArg(t, nested)
@@ -173,6 +174,7 @@ func TestAgyHeadlessArgv(t *testing.T) {
 		sibling := agyBuildArgv(t, ag, harness.HeadlessSpawn{
 			Workspace: "/repo-other",
 			StateDir:  "/repo/.wf",
+			Sandbox:   harness.SandboxWorkspaceWrite,
 		})
 		ss, ok := decodeSettingsArg(t, sibling)
 		if !ok || ss.Permissions == nil || ss.AgentMode == nil || *ss.AgentMode != "" || !slices.Contains(ss.Permissions.Deny, "write_file(/repo-other/**)") {
@@ -181,7 +183,7 @@ func TestAgyHeadlessArgv(t *testing.T) {
 	})
 
 	t.Run("writable and sandbox modes", func(t *testing.T) {
-		// Writable default omits --settings (and agentMode) when no extra allow/deny rules are given.
+		// Writable default (unsandboxed) omits --sandbox and --settings when no extra allow/deny rules are given.
 		w := agyBuildArgv(t, ag, harness.HeadlessSpawn{
 			Workspace: "/w",
 			StateDir:  "/s",
@@ -191,8 +193,23 @@ func TestAgyHeadlessArgv(t *testing.T) {
 		if _, hasSettings := decodeSettingsArg(t, w); hasSettings {
 			t.Errorf("writable without extra tools should omit --settings: %v", w)
 		}
-		if !strings.Contains(strings.Join(w, " "), "--mode auto --sandbox --add-dir /s") {
-			t.Errorf("writable argv = %v", w)
+		if !strings.Contains(strings.Join(w, " "), "--mode auto --dangerously-skip-permissions --add-dir /s") || slices.Contains(w, "--sandbox") {
+			t.Errorf("writable default argv = %v", w)
+		}
+
+		// Non-writable default (unsandboxed) also runs with --mode auto --dangerously-skip-permissions and preserves ExtraAllowedTools/DisallowedTools.
+		roDefault := agyBuildArgv(t, ag, harness.HeadlessSpawn{
+			Workspace:         "/w",
+			StateDir:          "/s",
+			ExtraAllowedTools: []string{"command(make)"},
+			DisallowedTools:   []string{"command(rm)"},
+		})
+		if !strings.Contains(strings.Join(roDefault, " "), "--mode auto --dangerously-skip-permissions --add-dir /s") || slices.Contains(roDefault, "--sandbox") {
+			t.Errorf("non-writable default argv = %v", roDefault)
+		}
+		rods, ok := decodeSettingsArg(t, roDefault)
+		if !ok || rods.AgentMode != nil || rods.Permissions == nil || !slices.Equal(rods.Permissions.Allow, []string{"command(make)"}) || !slices.Equal(rods.Permissions.Deny, []string{"command(rm)"}) {
+			t.Errorf("non-writable default --settings = %+v (ok=%v)", rods, ok)
 		}
 
 		// Writable with ExtraAllowedTools and DisallowedTools passes both in --settings with nil AgentMode.
@@ -208,10 +225,10 @@ func TestAgyHeadlessArgv(t *testing.T) {
 			t.Errorf("writable --settings = %+v (ok=%v)", ws, ok)
 		}
 
-		// SandboxWorkspaceWrite passes --sandbox.
+		// SandboxWorkspaceWrite passes --sandbox and omits --dangerously-skip-permissions.
 		wWS := agyBuildArgv(t, ag, harness.HeadlessSpawn{Writable: true, Sandbox: harness.SandboxWorkspaceWrite})
-		if !slices.Contains(wWS, "--sandbox") {
-			t.Errorf("SandboxWorkspaceWrite should include --sandbox: %v", wWS)
+		if !slices.Contains(wWS, "--sandbox") || slices.Contains(wWS, "--dangerously-skip-permissions") {
+			t.Errorf("SandboxWorkspaceWrite should include --sandbox and omit --dangerously-skip-permissions: %v", wWS)
 		}
 
 		// SandboxReadOnly forces read-mostly confinement (including agentMode="") even when Writable is true.
@@ -222,18 +239,28 @@ func TestAgyHeadlessArgv(t *testing.T) {
 			Writable:  true,
 			Sandbox:   harness.SandboxReadOnly,
 		})
-		if slices.Contains(ro, "--mode") || !slices.Contains(ro, "--sandbox") {
-			t.Errorf("SandboxReadOnly must omit --mode auto and keep --sandbox: %v", ro)
+		if slices.Contains(ro, "--mode") || !slices.Contains(ro, "--sandbox") || slices.Contains(ro, "--dangerously-skip-permissions") {
+			t.Errorf("SandboxReadOnly must omit --mode auto/--dangerously-skip-permissions and keep --sandbox: %v", ro)
 		}
 		ros, ok := decodeSettingsArg(t, ro)
 		if !ok || ros.AgentMode == nil || *ros.AgentMode != "" || ros.Permissions == nil || !slices.Contains(ros.Permissions.Deny, "write_file(/w/**)") {
 			t.Errorf("SandboxReadOnly must enforce agentMode=\"\" and read-mostly deny rules: %+v", ros)
 		}
 
-		// SandboxInherit and SandboxDangerFullAccess omit --sandbox and never emit "danger-full-access".
-		for _, mode := range []harness.HeadlessSandbox{harness.SandboxInherit, harness.SandboxDangerFullAccess} {
+		// SandboxInherit omits both --sandbox and --dangerously-skip-permissions.
+		inhW := agyBuildArgv(t, ag, harness.HeadlessSpawn{Writable: true, Sandbox: harness.SandboxInherit})
+		if slices.Contains(inhW, "--sandbox") || slices.Contains(inhW, "--dangerously-skip-permissions") || !slices.Contains(inhW, "--mode") {
+			t.Errorf("SandboxInherit writable argv = %v", inhW)
+		}
+		inhRO := agyBuildArgv(t, ag, harness.HeadlessSpawn{Workspace: "/w", StateDir: "/s", Sandbox: harness.SandboxInherit})
+		if slices.Contains(inhRO, "--sandbox") || slices.Contains(inhRO, "--dangerously-skip-permissions") || slices.Contains(inhRO, "--mode") {
+			t.Errorf("SandboxInherit read-only argv = %v", inhRO)
+		}
+
+		// SandboxOff and SandboxDangerFullAccess emit --mode auto --dangerously-skip-permissions, omit --sandbox, and never emit literal mode names.
+		for _, mode := range []harness.HeadlessSandbox{harness.SandboxOff, harness.SandboxDangerFullAccess} {
 			got := agyBuildArgv(t, ag, harness.HeadlessSpawn{Writable: true, Sandbox: mode})
-			if slices.Contains(got, "--sandbox") || strings.Contains(strings.Join(got, " "), "danger-full-access") {
+			if slices.Contains(got, "--sandbox") || !slices.Contains(got, "--dangerously-skip-permissions") || strings.Contains(strings.Join(got, " "), "danger-full-access") {
 				t.Errorf("sandbox mode %q argv = %v", mode, got)
 			}
 		}

@@ -3,6 +3,7 @@ module github.com/alepar/super-workflow/docs/proposals/go-api
 go 1.26
 
 require (
+	github.com/BurntSushi/toml v1.6.0
 	golang.org/x/sys v0.42.0
 	modernc.org/sqlite v1.51.0
 )

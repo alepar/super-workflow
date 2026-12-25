@@ -70,12 +70,38 @@ including retries, re-entry, and failed producers.
 | Zero-copy trajectory forking from an upstream agent | `wf.ForkFrom(upstream)` on `Agent.Dispatch(...)`, `Map.Dispatch(...)`, or `SpawnGraph.Dispatch(...)` so single-shot headless children fork `upstream`'s session trajectory (falling back to a fresh session when unavailable or mismatched; on verifier-driven retries and `SendBack`/`wf.Reject` returns, retry-forking the state's own prior settled session takes precedence); pair with `wf.Forked()` (`FORKED` flag in `PromptTemplate` for `{{#if FORKED}}...{{else}}...{{/if}}`) to omit redundant context when forked while keeping a complete fallback prompt. |
 | Per-model-class prompt guidance | Pass `wf.ModelClass()` to `PromptTemplate` / `PromptTemplateFor` (binds `MODEL_CLASS` as an Enum: `compact`, `standard`, `frontier`, `unknown`) and branch with `{{#if MODEL_CLASS is compact}}...{{/if}}`. Both `wf.ModelClass()` and `wf.Forked()` are control inputs that never leak into `## Inputs` or fail `UnusedInput` in sections of `PromptTemplateFor` that do not reference them; test deterministically in `wftest` with `wftest.WithModelClass(...)`, `wftest.WithHarness(...)`, `wftest.WithModelMap(...)`, `wftest.WithLabelRules(...)`, or `wftest.WithModelMapSpec(...)`. |
 | Delivered result with work outstanding | `PartialWhen` on a success terminal; a child ending `Partial` settles `Accepted`. Read readiness at parent via `wf.ChildOutcome` or yielded fields. |
-| Usage attribution & label routing by phase or role | Call `.Labels(labels ...string)` on `Agent`, `Sub`, `Map`, `SpawnGraph`, or `Def` (`[a-z0-9][a-z0-9_-]*`; multiple calls accumulate). Units inherit the sorted deduplicated union of their own, their `Def`'s, and every ancestor spawner/definition's labels; the driving coordinator session is labeled `"coordinator"`. Labels drive both grouped usage totals (at run end and via `wf usage`) and ordered operator `--model-map @<label>=<model>`, `@<label>.effort=<effort>`, and `@<label>.harness=<harness>` routing (inspected via `workflow models <def> [--json]`). |
+| Usage attribution & label routing by phase or role | Call `.Labels(labels ...string)` on `Agent`, `Sub`, `Map`, `SpawnGraph`, or `Def` (`[a-z0-9][a-z0-9_-]*`; multiple calls accumulate). Tag every logical phase or step group (`design`, `roast-design`, `code`, `roast-code`, `critique`, `polish`, `verify`) and keep distinct responsibilities that operators may route to different model families, harnesses, MCP configs, or sandboxes (such as critic vs fixer) under distinct labels. Units inherit the sorted deduplicated union of their own, their `Def`'s, and every ancestor spawner/definition's labels; the driving coordinator session is labeled `"coordinator"`. Labels drive grouped usage totals (`wf usage`) and per-role operator overrides in `profiles.toml` / CLI flags (`@<label>=<model>`, `@<label>.effort=<effort>`, `@<label>.harness=<harness>`, `role_no_mcp`, `role_mcp_config`, `role_sandbox`, `role_allow_tool`, `role_disallow_tool`, `role_min_mcp_tools`; inspected via `workflow models <def> [--json]`). |
+| Workflow settings & TOML run profiles (`profiles.toml`) | Expose user-tunable workflow settings (depth modes, round limits, feature toggles, structured knobs) via standard `d.Param(...)` and `wf.Options[T]` (`Registration.DefaultOptions`) rather than ad-hoc config files or custom env vars. Both participate automatically in `profiles.toml` (`[profiles.<name>.params]`, `[profiles.<name>.options]`, and `[profiles.<name>.workflows.<def>]`, with CLI `--param` and `--options` overriding profile defaults; user-first lookup `--profile-file` > `${XDG_CONFIG_HOME:-~/.config}/super-workflow/profiles.toml` > `<workspace>/.super-workflow/profiles.toml` or `wf.MainConfig.RepoProfilePath`; inspected via `workflow profiles [--json]`). |
 | Discovering & validating supported harness models | `--model-map` validates mapped tier, `all`, `<harness>.<tier>`, and `@<label>` models immediately at `run` and `resume` (failing fast with exit 2 `refused:` and a `fix:` hint when a model is unsupported by the target harness's live catalog or validator). Run `workflow models <def> [--json]` to inspect a definition's tiers, `@<label>` targets, and per-harness model discovery commands: **Antigravity (`agy`)** `agy models` (column 2 display names such as `Gemini Neon (High)` plus `inherit, flash_lite, flash, pro` for interactive `invoke_subagent`; column 1 canonical slugs plus `inherit` for `--headless agy`), **Codex (`codex`)** `jq -r '.models[].slug' "${CODEX_HOME:-$HOME/.codex}/models_cache.json"`, **Claude (`claude`)** aliases (`opus`, `sonnet`, `haiku`, `opusplan`, `default`) or full `claude-*` model IDs, **pi (`pi`)** `pi --list-models`. |
 
 Read [Workflow recovery, contracts, and verification](workflow-checks.md) for `SpawnGraph`
 composition, typed contracts, single immutable assessment design, write coordination, and
 verification checks.
+
+### Tag logical step groups and expose settings for profiles
+
+Design definitions so operators can route model families, harnesses, MCP policies, sandboxes,
+and workflow knobs declaratively in `profiles.toml` without editing Go source:
+
+- **Tag every logical group of agent steps with `.Labels(...)`:** Attach meaningful,
+  composable labels to every phase, subgraph, or role (`design`, `roast-design`, `code`,
+  `roast-code`, `critique`, `polish`, `verify`). Keep distinct responsibilities that users
+  may route to different model families, efforts, harnesses, MCP servers, or sandboxes—such
+  as a read-only critic (`roast-code`, `critique`) versus a workspace-mutating fixer
+  (`code`, `polish`)—under distinct labels rather than collapsing an entire loop under one
+  shared tag. That lets one `profiles.toml` map `@design.harness=agy`,
+  `@roast-design.harness=claude`, `@roast-code.harness=codex`, `role_no_mcp`,
+  `role_mcp_config`, and `role_sandbox` (`--headless-role-sandbox <role>=<mode>`) cleanly per
+  role, and makes `workflow models <def>` and `workflow usage <run>` self-explanatory.
+- **Put workflow settings in `d.Param(...)` and `wf.Options[T]`:** Expose user-tunable
+  workflow settings (depth presets, review/repair round caps, feature flags, structured
+  thresholds) through `d.Param(...)` and typed `wf.Options[T]` (`Registration.DefaultOptions`)
+  instead of custom config files or environment variables. Engine `profiles.toml` resolution
+  automatically feeds `[profiles.<name>.params]`, `[profiles.<name>.options]`, and
+  per-definition `[profiles.<name>.workflows.<def>]` overrides into `d.Param` and
+  `wf.Options[T]` with strict field validation and CLI `--param` / `--options` precedence.
+  Named binaries can customize the repository fallback path via
+  `wf.MainConfig.RepoProfilePath` (default `.super-workflow/profiles.toml`).
 
 ## Design for token and KV-cache efficiency
 
@@ -165,7 +191,7 @@ GOFLAGS=-mod=readonly GOPROXY=off go build -o ../workflow .
 ```
 
 Use a Go toolchain that satisfies the bundled `go.mod` (Go 1.26+).
-`go mod tidy` records the engine's dependencies, including SQLite, in the new
+`go mod tidy` records the engine's dependencies, including SQLite and `BurntSushi/toml`, in the new
 module. It may download modules when the cache is cold. The build then uses
 the cached modules offline.
 
@@ -173,8 +199,14 @@ the cached modules offline.
 
 Hand the binary, release version and payload digest, and absolute workspace and state paths
 to a separate orchestrating session (a graph with an agent step needs native subagents and
-delegation authorization). Start with `workflow run <definition> --run-id <id> --workspace
-<abs> --state-dir <abs>` for an unkeyed definition, adding any declared parameters. Keep
+delegation authorization), or run unattended headless children via `workflow drive <run>` when
+`--headless <harness>` (or `[profiles.<name>.headless] harness = "<harness>"` in
+`profiles.toml`) is configured (built-in non-seed headless children run unsandboxed by
+default; pass `--headless-sandbox <mode>` or `--headless-role-sandbox <role>=<mode>` to
+confine specific roles such as `critique=read-only`). Inspect active user/repo profiles with
+`workflow profiles [--json]`, and start with `workflow run <definition> --run-id <id> --workspace
+<abs> --state-dir <abs>` (adding `--profile <name>` or `--no-profile` when overriding the
+default profile) for an unkeyed definition, adding any declared parameters. Keep
 stdout's run ID and stderr's bootstrap, including the exact re-entry command.
 
 - Call the printed `next` command unchanged; wait on the same tool invocation if it blocks.

@@ -406,6 +406,7 @@ type RunStatus struct {
 
 	Run        RunID
 	Def        string
+	Profile    string            `json:",omitempty"` // named run profile from profiles.toml applied at creation
 	Phase      string            // RunRunning, RunBlocked or RunEnded
 	Breakpoint *BreakpointStatus `json:",omitempty"` // active breakpoint, if stopped on arrival
 	// Stopped: wf stop or a breakpoint stopped the run; its running children may still
@@ -887,6 +888,7 @@ type RunStartedData struct {
 
 	Def        string
 	Version    int
+	Profile    string              `json:",omitempty"` // named run profile from profiles.toml applied at creation
 	Params     map[string]string   `json:",omitempty"`
 	ParamPaths map[string]PathBase `json:",omitempty"`
 	Options    json.RawMessage     `json:",omitempty"`
