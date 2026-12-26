@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.38.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.38.0`. GitHub installs use `plugin-v0.38.0`.
+
+### What changed
+
+- Missing or unreadable workflow assets report the failing path and how to restore access. SQLite fold caches use the run's recorded asset roots, including roots changed by adoption.
+- Native child transcript lookup uses claim tokens and recorded hand-out context. Antigravity lookup handles leading hook steps, and usage reports can recover transcript metadata and token counts for settled runs. SQLite fold caches upgrade automatically to version 13.
+- Coordinator instructions call for draining truncated offers immediately and polling as soon as any child finishes.
+
 ## v0.37.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
