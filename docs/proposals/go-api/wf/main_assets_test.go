@@ -3,6 +3,8 @@ package wf_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -699,5 +701,176 @@ func TestRelocatedRunChildCommandsKeepWorkspace(t *testing.T) {
 	}
 	if _, err := os.Stat(oldRoot); !os.IsNotExist(err) {
 		t.Fatalf("original root recreated: %v", err)
+	}
+}
+
+func TestAssetReadErrorOnENOENT(t *testing.T) {
+	root := t.TempDir()
+	promptPath := filepath.Join(root, "prompt.md")
+	writeFile(t, root, "prompt.md", "live prompt")
+
+	makeDef := func(dir string) *wf.Def {
+		d := wf.New("enoent-assets").Assets(dir)
+		a := wf.NewAgent[pfA, string](d)
+		end := wf.NewTerminal[pfEnd](d, wf.Success)
+		edge := a.To(end, "done")
+		d.OnFailure(wf.Blocked, end)
+		a.Spec(wf.PromptFile("{assets}/prompt.md"), wf.Retry(wf.Const(1), edge))
+		a.Then(edge)
+		return d
+	}
+
+	assertAssetENOENT := func(err error, label string) {
+		t.Helper()
+		var are *wf.AssetReadError
+		if !errors.As(err, &are) {
+			t.Fatalf("%s: err = %T (%v), want *wf.AssetReadError", label, err, err)
+		}
+		if !errors.Is(err, fs.ErrNotExist) || errors.Is(err, wf.ErrDefChanged) {
+			t.Fatalf("%s: err = %v; want ErrNotExist=true, ErrDefChanged=false", label, err)
+		}
+		for _, want := range []string{"asset read failed:", "fix:", "--assets"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("%s: message missing %q:\n%s", label, want, err.Error())
+			}
+		}
+	}
+
+	// 1. Engine.Run fails loudly on ENOENT without memoizing.
+	missingDir := filepath.Join(t.TempDir(), "missing-root")
+	dMissing := makeDef(missingDir)
+	state0 := t.TempDir()
+	e0 := wf.NewEngine(wf.FileJournal(state0), wf.NewAdapters(), wf.EngineOptions{
+		Defs: []*wf.Def{dMissing}, Workspace: t.TempDir(), StateRoot: state0,
+	}).(*wf.Engine)
+	_, err := e0.Run(dMissing, nil, nil)
+	assertAssetENOENT(err, "Engine.Run missing dir")
+	// Restore missingDir and verify non-memoization in the same process.
+	if err := os.MkdirAll(missingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, missingDir, "prompt.md", "restored")
+	if _, err := e0.Run(dMissing, nil, nil); err != nil {
+		t.Fatalf("Engine.Run after restoring missing dir failed: %v", err)
+	}
+
+	// 2. Start a valid run, then remove its pinned asset file -> Next, AdoptOnly,
+	// Assets.Read, and CLI fail with *AssetReadError (never exit-6 ErrDefChanged).
+	d := makeDef(root)
+	state := t.TempDir()
+	ws := t.TempDir()
+	e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+		Defs: []*wf.Def{d}, Workspace: ws, StateRoot: state,
+		RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+	}).(*wf.Engine)
+	run, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := wf.MainConfig{Binary: "super", Defs: []wf.Registration{{Def: d}}}
+	resolved, _, err := wf.ResolveAssets(cfg, []string{"--state-dir", state, "--run-id", string(run)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(promptPath); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = e.Next(run, "1")
+	assertAssetENOENT(err, "Engine.Next after asset removed")
+
+	eAdopt := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+		Defs: []*wf.Def{d}, Workspace: ws, StateRoot: state, Adopt: true,
+	}).(*wf.Engine)
+	_, _, err = eAdopt.AdoptOnly(run)
+	assertAssetENOENT(err, "Engine.AdoptOnly missing asset")
+
+	_, err = resolved.Read("prompt.md")
+	assertAssetENOENT(err, "Assets.Read missing asset")
+
+	var out, er bytes.Buffer
+	code := wf.CLI(cfg, []string{"wf", "next", "1", "--json", "--state-dir", state, "--run-id", string(run)}, &out, &er)
+	if code == 0 || code == 6 || !strings.Contains(er.String(), "fix:") {
+		t.Fatalf("CLI next on missing asset exited %d (must not be 0 or 6):\n%s", code, &er)
+	}
+
+	// Restore prompt.md and confirm recovery in the same process.
+	writeFile(t, root, "prompt.md", "live prompt")
+	if ins, err := e.HandOut(run, 1); err != nil || len(ins) != 1 {
+		t.Fatalf("HandOut after restoring asset failed: %v, %v", ins, err)
+	}
+}
+
+func TestAssetReadErrorOnEPERM(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not trigger EPERM as root")
+	}
+	root := t.TempDir()
+	t.Cleanup(func() { _ = os.Chmod(root, 0o755) })
+	writeFile(t, root, "prompt.tmpl.md", "Hello.\n")
+
+	d := wf.New("eperm-cli").Assets(root)
+	a := wf.NewAgent[pfA, string](d)
+	end := wf.NewTerminal[pfEnd](d, wf.Success)
+	edge := a.To(end, "done")
+	d.OnFailure(wf.Blocked, end)
+	a.Spec(wf.PromptTemplate("{assets}/prompt.tmpl.md"), wf.Retry(wf.Const(1), edge))
+	a.Then(edge)
+
+	state := t.TempDir()
+	ws := t.TempDir()
+	e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+		Defs: []*wf.Def{d}, Workspace: ws, StateRoot: state,
+		RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+	}).(*wf.Engine)
+	run, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := wf.MainConfig{Binary: "super", Defs: []wf.Registration{{Def: d}}}
+	resolved, _, err := wf.ResolveAssets(cfg, []string{"--state-dir", state, "--run-id", string(run)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(root, 0o000); err != nil {
+		t.Fatal(err)
+	}
+
+	assertPerm := func(err error, label string) {
+		t.Helper()
+		var are *wf.AssetReadError
+		if !errors.As(err, &are) {
+			t.Fatalf("%s: err = %T (%v), want *wf.AssetReadError", label, err, err)
+		}
+		if !errors.Is(err, fs.ErrPermission) || errors.Is(err, wf.ErrDefChanged) {
+			t.Fatalf("%s: err = %v; want ErrPermission=true, ErrDefChanged=false", label, err)
+		}
+		for _, want := range []string{"asset read failed:", "fix:", "--assets"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("%s: message missing %q:\n%s", label, want, err.Error())
+			}
+		}
+	}
+
+	_, err = e.Next(run, "1")
+	assertPerm(err, "Engine.Next EPERM")
+
+	_, err = resolved.Read("prompt.tmpl.md")
+	assertPerm(err, "Assets.Read EPERM")
+
+	var out, er bytes.Buffer
+	code := wf.CLI(cfg, []string{"wf", "status", "--state-dir", state, "--run-id", string(run)}, &out, &er)
+	if code == 0 || code == 6 || !strings.Contains(er.String(), "fix:") {
+		t.Fatalf("CLI status on EPERM asset exited %d (must not be 0 or 6):\n%s", code, &er)
+	}
+
+	// Restore permissions and confirm non-memoization in the same process.
+	if err := os.Chmod(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if ins, err := e.HandOut(run, 1); err != nil || len(ins) != 1 {
+		t.Fatalf("HandOut after chmod 0755 failed: %v, %v", ins, err)
 	}
 }

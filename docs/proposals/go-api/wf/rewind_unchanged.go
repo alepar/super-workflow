@@ -442,7 +442,7 @@ func (e *Engine) dryAdopt(run RunID, kept []JournalRecord, def *Def) error {
 		firstRec = kept[0]
 		lastSeq = kept[len(kept)-1].Seq
 	}
-	c := &cycle{e: e, run: run, loadedRecs: kept, firstRec: firstRec, lastSeq: lastSeq, defHash: def.Hash(), st: st, dry: true}
+	c := &cycle{e: e, run: run, loadedRecs: kept, firstRec: firstRec, lastSeq: lastSeq, defHash: foldedDefHash(def, st), st: st, dry: true}
 	return c.migrateAdopting(def)
 }
 

@@ -1,7 +1,9 @@
 package wf
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -163,10 +165,66 @@ func assetRefs(states []StateView) []stateAssetRefs {
 	return out
 }
 
+// AssetReadFailure records one declared workflow asset or asset root that
+// could not be opened or read from the filesystem.
+type AssetReadFailure struct {
+	Root string
+	Rel  string // empty if the root directory itself failed to open
+	Err  error
+}
+
+// AssetReadError reports that one or more declared workflow assets could not
+// be opened or read (for example EPERM in a sandbox or ENOENT after moving
+// an asset directory). It intentionally does NOT wrap ErrDefChanged.
+type AssetReadError struct {
+	Failures []AssetReadFailure
+}
+
+func (e *AssetReadError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	errs := make([]error, 0, len(e.Failures))
+	for _, f := range e.Failures {
+		if f.Err != nil {
+			errs = append(errs, f.Err)
+		}
+	}
+	return errs
+}
+
+func (e *AssetReadError) Error() string {
+	if e == nil || len(e.Failures) == 0 {
+		return "asset read failed"
+	}
+	f := e.Failures[0]
+	target := f.Root
+	if f.Rel != "" {
+		if target != "" {
+			target = filepath.Join(target, f.Rel)
+		} else {
+			target = f.Rel
+		}
+	}
+	more := ""
+	if len(e.Failures) > 1 {
+		more = fmt.Sprintf(" (+%d more asset read errors)", len(e.Failures)-1)
+	}
+	fix := "fix: verify the asset path is readable, or pass --assets <dir>"
+	switch {
+	case errors.Is(f.Err, fs.ErrPermission):
+		fix = "fix: grant read access to this asset directory, or pass --assets <readable-dir> (or resume --adopt --assets <readable-dir> for an existing run)"
+	case errors.Is(f.Err, fs.ErrNotExist):
+		fix = "fix: restore the missing asset path, or pass --assets <dir> (or resume --adopt --assets <dir> for an existing run)"
+	}
+	return fmt.Sprintf("asset read failed: %s: %v%s\n%s", target, f.Err, more, fix)
+}
+
 type assetReads struct {
 	contents      map[string]string
 	templateFiles map[*node][]string
 	problems      []Problem
+	readErrs      []AssetReadFailure
 }
 
 // readAssetRefs reads each reference under root through fsys: a file's
@@ -176,6 +234,7 @@ func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS, check bool)
 	var reads assetReads
 	var templates assetFS
 	var rawTemplates assetFS
+	var recordedTemplateErr map[string]bool
 	diskBacked := isDiskBackedAssetFS(fsys)
 	for _, sr := range refs {
 		reads.problems = append(reads.problems, sr.problems...)
@@ -246,6 +305,30 @@ func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS, check bool)
 			if !check && err == nil && diskBacked {
 				storeCaptureTemplateCache(sr.node, root, rawTemplates, t, stateDigests)
 			}
+			if root != "" {
+				if cta, ok := templates.(*cachedTemplateAssets); ok {
+					for _, name := range slices.Sorted(maps.Keys(cta.reads)) {
+						r := cta.reads[name]
+						if r.err == nil || recordedTemplateErr[name] {
+							continue
+						}
+						if recordedTemplateErr == nil {
+							recordedTemplateErr = map[string]bool{}
+						}
+						recordedTemplateErr[name] = true
+						reads.readErrs = append(reads.readErrs, AssetReadFailure{Root: root, Rel: name, Err: r.err})
+					}
+					if len(cta.reads) == 0 {
+						if fa, ok := cta.assetFS.(failedAssets); ok && !recordedTemplateErr[""] {
+							if recordedTemplateErr == nil {
+								recordedTemplateErr = map[string]bool{}
+							}
+							recordedTemplateErr[""] = true
+							reads.readErrs = append(reads.readErrs, AssetReadFailure{Root: root, Err: fa.err})
+						}
+					}
+				}
+			}
 		}
 	readRels:
 		for _, rel := range sr.rels {
@@ -257,12 +340,14 @@ func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS, check bool)
 			}
 			reads.contents[rel] = "unavailable"
 			var err error
+			var fsReadAttempted bool
 			switch {
 			case root == "":
 				err = fmt.Errorf("declare Assets(root)")
 			case !filepath.IsLocal(rel):
 				err = fmt.Errorf("path must stay within the asset root")
 			default:
+				fsReadAttempted = true
 				var info os.FileInfo
 				info, err = fsys.Stat(rel)
 				if err == nil {
@@ -295,6 +380,9 @@ func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS, check bool)
 			}
 			if err != nil {
 				reads.problems = append(reads.problems, sr.node.problem(RuleBuild, "asset %q: %v", rel, err))
+				if fsReadAttempted {
+					reads.readErrs = append(reads.readErrs, AssetReadFailure{Root: root, Rel: rel, Err: err})
+				}
 			}
 		}
 	}
@@ -442,22 +530,29 @@ func assetRoots(d *Def, override string) map[string]string {
 	return nilIfEmpty(roots)
 }
 
-func (c *cycle) selectedAssetRoots(d *Def) map[string]string {
-	roots := assetRoots(d, c.e.opts.Assets)
-	if c.e.opts.Assets != "" || c.st.started == nil {
+func pinnedAssetRoots(d *Def, started *RunStartedData) map[string]string {
+	roots := assetRoots(d, "")
+	if started == nil {
 		return roots
 	}
 	if roots == nil {
 		roots = map[string]string{}
 	}
-	for name, root := range c.st.started.AssetRoots {
+	for name, root := range started.AssetRoots {
 		roots[name] = root
 	}
 	// Legacy migrated records carry only the explicitly selected root.
-	if len(c.st.started.AssetRoots) == 0 && c.st.started.Assets != "" {
-		return assetRoots(d, c.st.started.Assets)
+	if len(started.AssetRoots) == 0 && started.Assets != "" {
+		return assetRoots(d, started.Assets)
 	}
 	return nilIfEmpty(roots)
+}
+
+func (c *cycle) selectedAssetRoots(d *Def) map[string]string {
+	if c.e.opts.Assets != "" || c.st.started == nil {
+		return assetRoots(d, c.e.opts.Assets)
+	}
+	return pinnedAssetRoots(d, c.st.started)
 }
 
 // assetProblems is every asset d's states read that roots do not hold, as

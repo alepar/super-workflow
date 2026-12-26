@@ -44,8 +44,10 @@ import (
 // repeats: call `next <run>`; spawn one subagent per instruction, in parallel,
 // each with the instruction's dispatch hints (model, effort, agentType) and its
 // prompt; each subagent does the work, writes its result JSON to a file and
-// runs the instruction's submit command line; when every subagent has returned,
-// call `next` again. Stop at a terminal status (`status <run>` shows phase
+// runs the instruction's submit command line; if `next` reports more ready
+// offers, call `next` again immediately after launching the batch, and as soon
+// as any running subagent returns, call `next` again without waiting for
+// siblings. Stop at a terminal status (`status <run>` shows phase
 // ended) or at a human gate (a human-gate instruction, answered with `answer`
 // or the instruction's own answer command). A manual-verification instruction
 // carries an effect id: a human checks the world and runs `settle`. A wait

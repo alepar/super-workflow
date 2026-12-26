@@ -239,7 +239,11 @@ func (c *cycle) appendMigration(def *Def, data MigratedData) error {
 		}
 		data.StateIDs = stateIDs(def, roots)
 	}
-	return c.emitAs("", "", 0, JournalMigrated, 0, data)
+	if err := c.emitAs("", "", 0, JournalMigrated, 0, data); err != nil {
+		return err
+	}
+	c.defHash = c.st.hash
+	return nil
 }
 
 // admitBreakpointCoordinator is the bare next path. A running workflow is

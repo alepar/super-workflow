@@ -1636,6 +1636,10 @@ func (j *fileJournal) saveUsageTables(run RunID, rep UsageReport, lastSeq int64,
 // per-call bounded run lock via lockUntil to materialize usage_units and
 // usage_by_label without modifying events or mutating fileJournal.until.
 func (e *Engine) ensureSQLiteUsageMaterialized(run RunID, rep UsageReport, lastSeq int64, ended, complete, resolvedAnyLive bool) {
+	e.ensureSQLiteUsageMaterializedWith(run, rep, lastSeq, ended, complete, resolvedAnyLive, false)
+}
+
+func (e *Engine) ensureSQLiteUsageMaterializedWith(run RunID, rep UsageReport, lastSeq int64, ended, complete, resolvedAnyLive, resolvedNewNative bool) {
 	if e == nil || e.recordedReplay || lastSeq <= 0 {
 		return
 	}
@@ -1645,10 +1649,10 @@ func (e *Engine) ensureSQLiteUsageMaterialized(run RunID, rep UsageReport, lastS
 	}
 	gotSeq, gotComplete, hasTables, err := s.usageMaterializedState(run, false)
 	if err == nil && hasTables && gotSeq == lastSeq {
-		if gotComplete || !resolvedAnyLive {
+		if (gotComplete && !resolvedNewNative) || !resolvedAnyLive {
 			return
 		}
-		if !complete {
+		if !complete || (gotComplete && resolvedNewNative) {
 			if match, merr := s.usageUnitsMatch(run, rep.Units, false); merr == nil && match {
 				return
 			}
@@ -1669,10 +1673,10 @@ func (e *Engine) ensureSQLiteUsageMaterialized(run RunID, rep UsageReport, lastS
 	}
 	curSeq, curComplete, curHasTables, err := s.usageMaterializedState(run, true)
 	if err == nil && curHasTables && curSeq == lastSeq {
-		if curComplete || !resolvedAnyLive {
+		if (curComplete && !resolvedNewNative) || !resolvedAnyLive {
 			return
 		}
-		if !complete {
+		if !complete || (curComplete && resolvedNewNative) {
 			if match, merr := s.usageUnitsMatch(run, rep.Units, true); merr == nil && match {
 				return
 			}

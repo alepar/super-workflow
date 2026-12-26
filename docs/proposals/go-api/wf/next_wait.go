@@ -451,14 +451,14 @@ func RenderNext(r NextResult, harnessName string, l func(verb string, args ...st
 			}
 		}
 	}
-	if r.More > 0 && hasAgent(r.Instructions) {
-		fmt.Fprintf(&b, "%d more are ready: %s\n", r.More, NextMore)
-	}
 	for _, in := range r.Instructions {
 		if in.Advice != "" {
 			b.WriteString(in.Advice + "\n")
 			break
 		}
+	}
+	if r.More > 0 && hasAgent(r.Instructions) {
+		fmt.Fprintf(&b, "%d more are ready: %s\n", r.More, NextMore)
 	}
 	if bl := r.Blocked; bl != nil {
 		child := []string{}

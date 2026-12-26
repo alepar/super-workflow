@@ -1,8 +1,12 @@
 package wf
 
 import (
+	"bytes"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -96,4 +100,190 @@ func TestSavedAssetRootsDistinguishSharedChildScopes(t *testing.T) {
 	if roots["root/left/leaf"] != leftRoot || roots["root/right/leaf"] != rightRoot {
 		t.Fatalf("collapsed scopes: %v", roots)
 	}
+}
+
+func TestAssetReadErrorInjectedEPERMAndNonMemoization(t *testing.T) {
+	for _, useTemplate := range []bool{false, true} {
+		name := "file-ref"
+		if useTemplate {
+			name = "typed-template"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			rel := "prompt.md"
+			if useTemplate {
+				rel = "prompt.tmpl.md"
+			}
+			if err := os.WriteFile(filepath.Join(root, rel), []byte("readable body\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			d := New("eperm-" + name).Assets(root)
+			a := NewAgent[pfAssetAgent, string](d)
+			end := NewTerminal[riDone](d, Success)
+			edge := a.To(end, "done")
+			if useTemplate {
+				a.Spec(PromptTemplate("{assets}/"+rel), Retry(Const(1), edge))
+			} else {
+				a.Spec(PromptFile("{assets}/"+rel), Retry(Const(1), edge))
+			}
+			a.Then(edge)
+			d.freeze()
+
+			permErr := &os.PathError{Op: "open", Path: filepath.Join(root, rel), Err: fs.ErrPermission}
+			_, err := definitionHashAssetsInChecked(d, nil, func(string) assetFS {
+				return failedAssets{err: permErr}
+			})
+			var are *AssetReadError
+			if !errors.As(err, &are) {
+				t.Fatalf("err = %T (%v), want *AssetReadError", err, err)
+			}
+			if !errors.Is(err, fs.ErrPermission) || errors.Is(err, ErrDefChanged) {
+				t.Fatalf("err = %v: want ErrPermission=true, ErrDefChanged=false", err)
+			}
+			for _, want := range []string{"asset read failed:", "fix:", "--assets"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error message missing %q:\n%s", want, err.Error())
+				}
+			}
+
+			// Verify failed read did NOT poison hashPlans memo table.
+			if p, ok := hashPlans.Load(d); ok && len(p.(*hashPlan).hashes) != 0 {
+				t.Fatalf("failed read poisoned hashPlan memo table: %v", p.(*hashPlan).hashes)
+			}
+			got, err := definitionHashAssetsChecked(d, nil)
+			if err != nil || got == "" {
+				t.Fatalf("subsequent readable hash failed: %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestStoreMetaDefHashMatchesEventsWithAssetsFlag(t *testing.T) {
+	compileDir, override1, override2 := t.TempDir(), t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(compileDir, "prompt.md"), []byte("compile-time"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(override1, "prompt.md"), []byte("override-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(override2, "prompt.md"), []byte("override-v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	makeDef := func(declared string) *Def {
+		d := New("store-meta-assets").Assets(declared)
+		a := NewAgent[pfAssetAgent, string](d)
+		end := NewTerminal[riDone](d, Success)
+		edge := a.To(end, "done")
+		d.OnFailure(Blocked, end)
+		a.Spec(PromptFile("{assets}/prompt.md"), Retry(Const(1), edge))
+		a.Then(edge)
+		return d
+	}
+
+	d := makeDef(compileDir)
+	compileHash := d.Hash()
+	wantHash1 := definitionHashAssets(d, assetRoots(d, override1))
+	wantHash2 := definitionHashAssets(d, assetRoots(d, override2))
+	if compileHash == wantHash1 || wantHash1 == wantHash2 {
+		t.Fatalf("expected distinct hashes: compile=%s v1=%s v2=%s", compileHash, wantHash1, wantHash2)
+	}
+
+	state := filepath.Join(t.TempDir(), "state")
+	ws := t.TempDir()
+	cfg := MainConfig{Binary: "super", Defs: []Registration{{Def: d}}}
+	var out, er bytes.Buffer
+	if code := CLI(cfg, []string{"run", d.Name(), "--run-id", "sm1", "--workspace", ws, "--state-dir", state, "--assets", override1}, &out, &er); code != 0 {
+		t.Fatalf("run exited %d: %s", code, &er)
+	}
+
+	dbPath := filepath.Join(state, "runs", "sm1", sqliteFile)
+	checkSQLiteHashes := func(want string) {
+		t.Helper()
+		var metaHash string
+		var eventHashes []string
+		db, err := openSQLiteRun(dbPath, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if err := db.QueryRow(`SELECT def_hash FROM store_meta WHERE id = 1`).Scan(&metaHash); err != nil {
+			t.Fatalf("query store_meta.def_hash: %v", err)
+		}
+		rows, err := db.Query(`SELECT DISTINCT def_hash FROM events ORDER BY seq ASC`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var h string
+			if err := rows.Scan(&h); err != nil {
+				t.Fatal(err)
+			}
+			eventHashes = append(eventHashes, h)
+		}
+		if metaHash != want {
+			t.Fatalf("store_meta.def_hash = %s, want %s (compileHash=%s)", metaHash, want, compileHash)
+		}
+		if len(eventHashes) == 0 || eventHashes[len(eventHashes)-1] != want {
+			t.Fatalf("events def_hash = %v, want latest %s", eventHashes, want)
+		}
+	}
+	checkSQLiteHashes(wantHash1)
+
+	// Delete compileDir completely to prove fresh Engine loads use pinned AssetRoots,
+	// never bare d.Hash(), and hit the SQLite cache without refolding events.
+	if err := os.RemoveAll(compileDir); err != nil {
+		t.Fatal(err)
+	}
+
+	folded := 0
+	prevHook := foldHistoryHook
+	foldHistoryHook = func(n int) { folded += n }
+	t.Cleanup(func() { foldHistoryHook = prevHook })
+
+	freshEngine := func() *Engine {
+		dFresh := makeDef(compileDir)
+		return NewEngine(rootedFileJournal(state, ws), NewAdapters(), EngineOptions{
+			Defs:      []*Def{dFresh},
+			Workspace: ws,
+			StateRoot: state,
+			RunDir:    func(r RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*Engine)
+	}
+	e1 := freshEngine()
+	if _, err := e1.Status("sm1"); err != nil {
+		t.Fatalf("Status on fresh engine failed: %v", err)
+	}
+	if folded != 0 {
+		t.Fatalf("Status refolded %d events instead of hitting SQLite cache", folded)
+	}
+	if ins, err := e1.HandOut("sm1", 1); err != nil || len(ins) != 1 {
+		t.Fatalf("HandOut on fresh engine: %v, %v", ins, err)
+	}
+	if folded != 0 {
+		t.Fatalf("HandOut refolded %d events instead of hitting SQLite cache", folded)
+	}
+
+	// Adopt onto override2 and verify store_meta.def_hash updates to wantHash2.
+	out.Reset()
+	er.Reset()
+	cfg2 := MainConfig{Binary: "super", Defs: []Registration{{Def: makeDef(compileDir)}}}
+	if code := CLI(cfg2, []string{"wf", "resume", "--adopt", "--assets", override2, "--workspace", ws, "--state-dir", state}, &out, &er); code != 0 {
+		t.Fatalf("resume --adopt exited %d: %s", code, &er)
+	}
+
+	folded = 0
+	e2 := freshEngine()
+	if _, err := e2.Status("sm1"); err != nil {
+		t.Fatalf("Status after adopt failed: %v", err)
+	}
+	if folded != 0 {
+		t.Fatalf("Status after adopt refolded %d events instead of hitting SQLite cache", folded)
+	}
+	// Trigger a post-adopt event and verify both store_meta.def_hash and events.def_hash match wantHash2.
+	if err := e2.Stop("sm1", "post-adopt"); err != nil {
+		t.Fatalf("Stop after adopt: %v", err)
+	}
+	checkSQLiteHashes(wantHash2)
 }

@@ -1986,21 +1986,22 @@ func (e *Engine) UsageSince(run RunID, sinceSeq int64) (UsageReport, error) {
 		return e.usageSinceSlice(run, sinceSeq)
 	}
 	var (
-		rep             UsageReport
-		lastSeq         int64
-		ended           bool
-		complete        bool
-		resolvedAnyLive bool
-		committedRep    UsageReport
+		rep               UsageReport
+		lastSeq           int64
+		ended             bool
+		complete          bool
+		resolvedAnyLive   bool
+		resolvedNewNative bool
+		committedRep      UsageReport
 	)
 	err := e.withReadOnly(run, func(c *cycle) error {
-		rep, committedRep, ended, lastSeq, complete, resolvedAnyLive = c.sampleAndReportUsage(run)
+		rep, committedRep, ended, lastSeq, complete, resolvedAnyLive, resolvedNewNative = c.sampleAndReportUsage(run)
 		return nil
 	})
 	if err != nil {
 		return UsageReport{}, err
 	}
-	e.ensureSQLiteUsageMaterialized(run, committedRep, lastSeq, ended, complete, resolvedAnyLive)
+	e.ensureSQLiteUsageMaterializedWith(run, committedRep, lastSeq, ended, complete, resolvedAnyLive, resolvedNewNative)
 	return rep, nil
 }
 
@@ -2062,16 +2063,140 @@ func (e *Engine) usageSinceSlice(run RunID, sinceSeq int64) (UsageReport, error)
 		loadedRecs: recs,
 		firstRec:   recs[0],
 		lastSeq:    recs[len(recs)-1].Seq,
-		defHash:    def.Hash(),
+		defHash:    foldedDefHash(def, st),
 		st:         st,
 		dry:        true,
 		lockFree:   true,
 	}
-	rep, _, _, _, _, _ := c.sampleAndReportUsage(run)
+	rep, _, _, _, _, _, _ := c.sampleAndReportUsage(run)
 	return rep, nil
 }
 
-func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, ended bool, lastSeq int64, complete, resolvedAnyLive bool) {
+func (c *cycle) sampleUnresolvedNativeUnits(liveSamples *map[string]liveHeadlessSample) bool {
+	if c == nil || c.st == nil || len(c.st.endedUnits) == 0 {
+		return false
+	}
+	type key struct{ harness, root, session string }
+	type candidate struct {
+		name         string
+		end          endedUnit
+		want         harness.Want
+		needIdentity bool
+		needUsage    bool
+	}
+	groups := map[key][]candidate{}
+	var order []key
+	for _, name := range c.st.usageOrder {
+		end, ok := c.st.endedUnits[name]
+		if !ok || end.Headless != nil || end.ChildHarness != "" || end.Bound == "" {
+			continue
+		}
+		if end.Claim == (unitClaim{Harness: waveSession, Session: waveSession, Agent: waveSession}) {
+			continue
+		}
+		prev, hasPrev := c.st.usageUnits[name]
+		needIdentity := end.Claim.Agent == "" || end.Claim.Transcript == ""
+		needUsage := !hasPrev || !prev.HasUsage
+		needSession := !hasPrev || prev.SessionID == ""
+		if !needUsage && !needSession {
+			continue
+		}
+		resolveHarness := normalizeHarness(cmp.Or(end.Claim.Harness, end.HandHarness))
+		resolveRoot := cmp.Or(end.Claim.Root, end.HandRoot)
+		resolveSession := cmp.Or(end.Claim.Session, end.HandSession)
+		if resolveHarness == "" || (needIdentity && (resolveRoot == "" || resolveSession == "")) {
+			continue
+		}
+		var after time.Time
+		if !end.HandedAt.IsZero() {
+			after = end.HandedAt.Add(-mtimeSlack)
+		}
+		w := harness.Want{Token: end.Bound, Agent: end.Claim.Agent, After: after, ErrLog: end.ErrLog}
+		k := key{resolveHarness, resolveRoot, resolveSession}
+		if groups[k] == nil {
+			order = append(order, k)
+		}
+		groups[k] = append(groups[k], candidate{
+			name:         name,
+			end:          end,
+			want:         w,
+			needIdentity: needIdentity,
+			needUsage:    needUsage,
+		})
+	}
+	if len(order) == 0 {
+		return false
+	}
+	resolvedAny := false
+	for _, k := range order {
+		cands := groups[k]
+		var wants []harness.Want
+		for _, cand := range cands {
+			if cand.needIdentity {
+				wants = append(wants, cand.want)
+			}
+		}
+		var found map[harness.Want]harness.Child
+		if len(wants) > 0 && k.root != "" && k.session != "" {
+			if tr := harness.For(k.harness).Transcripts(); tr != nil {
+				found = tr.Resolve(k.root, k.session, wants)
+			}
+		}
+		for _, cand := range cands {
+			agentID := cand.end.Claim.Agent
+			transcript := cand.end.Claim.Transcript
+			if cand.needIdentity {
+				if ch, ok := found[cand.want]; ok {
+					if agentID != "" && ch.Agent != "" && agentID != ch.Agent {
+						continue
+					}
+					if agentID == "" {
+						agentID = ch.Agent
+					}
+					if transcript == "" {
+						transcript = ch.Transcript
+					}
+				}
+			}
+			var uRead harness.Usage
+			var readOK bool
+			if cand.needUsage && transcript != "" {
+				uRead, readOK = harness.ReadUsage(harness.For(k.harness), transcript)
+				if readOK {
+					uRead.Harness = cmp.Or(uRead.Harness, k.harness)
+				}
+			}
+			prev, hasPrev := c.st.usageUnits[cand.name]
+			if readOK {
+				if hasPrev {
+					uRead.Model = cmp.Or(uRead.Model, prev.Usage.Model)
+				}
+				if !hasPrev || !prev.HasUsage || uRead != prev.Usage || (agentID != "" && prev.SessionID == "") {
+					resolvedAny = true
+				}
+				if *liveSamples == nil {
+					*liveSamples = map[string]liveHeadlessSample{}
+				}
+				(*liveSamples)[cand.name] = liveHeadlessSample{
+					usage:     uRead,
+					hasUsage:  true,
+					sessionID: agentID,
+				}
+			} else if agentID != "" && (!hasPrev || prev.SessionID == "") {
+				resolvedAny = true
+				if *liveSamples == nil {
+					*liveSamples = map[string]liveHeadlessSample{}
+				}
+				(*liveSamples)[cand.name] = liveHeadlessSample{
+					sessionID: agentID,
+				}
+			}
+		}
+	}
+	return resolvedAny
+}
+
+func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, ended bool, lastSeq int64, complete, resolvedAnyLive, resolvedNewNative bool) {
 	var liveCoord map[int]harness.Usage
 	var liveHeadless map[string]liveHeadlessSample
 	var exitedHeadless map[string]bool
@@ -2134,6 +2259,7 @@ func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, 
 			}
 			return true
 		})
+		resolvedNewNative = c.sampleUnresolvedNativeUnits(&liveHeadless)
 	}
 
 	phase := c.runPhase()
@@ -2152,10 +2278,11 @@ func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, 
 		committedRep.LabelRules = slices.Clone(activeLabelRules)
 		complete = true
 		resolvedAnyLive = false
+		resolvedNewNative = false
 	} else {
 		committedRep = rep
 		complete = c.st.endedUsageComplete(liveCoord, exitedHeadless)
-		resolvedAnyLive = complete || len(liveCoord) > 0 || resolvedNewHeadless || len(exitedHeadless) > 0
+		resolvedAnyLive = complete || len(liveCoord) > 0 || resolvedNewHeadless || resolvedNewNative || len(exitedHeadless) > 0
 	}
-	return rep, committedRep, ended, lastSeq, complete, resolvedAnyLive
+	return rep, committedRep, ended, lastSeq, complete, resolvedAnyLive, resolvedNewNative
 }

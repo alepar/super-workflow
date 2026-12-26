@@ -235,13 +235,14 @@ type Engine struct {
 
 	mu               sync.Mutex
 	defs             map[string]*Def
-	depthCache       map[*Def]*defDepths       // handOutOrder's critical depths, computed once per Def
-	searchedAt       map[string]time.Time      // resolveChildren: when each transcript root and session was last searched
-	stores           map[string]*snapshotStore // checkStoreSnapshot: each store's validated checkpoints
-	verbChecked      map[string]bool           // ChildVerbCheck: the checks that passed in this process
-	endChecked       map[string]time.Time      // loseEndedChildren: each transcript's mtime when last read for its end marker
-	endPending       map[string]endPend        // loseEndedChildren: the transcripts that read EndIfSettled, by path
-	originWorkspaces map[RunID]string          // on-disk origin workspace per loaded run
+	depthCache       map[*Def]*defDepths         // handOutOrder's critical depths, computed once per Def
+	searchedAt       map[string]time.Time        // resolveChildren: when each transcript root and session was last searched
+	searchedEndedAt  map[string]endedSearchStamp // harvestEndedNativeUsage: last seq and time each root/session was searched
+	stores           map[string]*snapshotStore   // checkStoreSnapshot: each store's validated checkpoints
+	verbChecked      map[string]bool             // ChildVerbCheck: the checks that passed in this process
+	endChecked       map[string]time.Time        // loseEndedChildren: each transcript's mtime when last read for its end marker
+	endPending       map[string]endPend          // loseEndedChildren: the transcripts that read EndIfSettled, by path
+	originWorkspaces map[RunID]string            // on-disk origin workspace per loaded run
 
 	// afterAppend, when set by a test, sees every record the cycle appends.
 	afterAppend func(c *cycle, rec JournalRecord)
@@ -580,6 +581,45 @@ func (c *cycle) markDirtyFor(r JournalRecord) {
 	}
 }
 
+func foldedDefHash(def *Def, st *runState) string {
+	var started *RunStartedData
+	if st != nil {
+		started = st.started
+	}
+	roots := pinnedAssetRoots(def, started)
+	if h, err := definitionHashAssetsChecked(def, roots); err == nil {
+		return h
+	}
+	return definitionHashAssets(def, roots)
+}
+
+func (e *Engine) storePinnedAssetRoots(s stateStore, run RunID, first JournalRecord, locked bool, def *Def) (map[string]string, error) {
+	if first.Kind != JournalRunStarted {
+		return assetRoots(def, ""), nil
+	}
+	var started RunStartedData
+	if err := json.Unmarshal(first.Data, &started); err != nil {
+		return nil, err
+	}
+	migs, err := s.eventsByKinds(run, first, locked, JournalMigrated)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range migs {
+		var m MigratedData
+		if err := json.Unmarshal(r.Data, &m); err != nil {
+			return nil, err
+		}
+		if m.AssetRoots != nil {
+			started.AssetRoots = m.AssetRoots
+		}
+		if m.Assets != "" {
+			started.Assets = m.Assets
+		}
+	}
+	return pinnedAssetRoots(def, &started), nil
+}
+
 func (c *cycle) flushCache(verbErr error) error {
 	if c.dry || c.st == nil || c.lastSeq <= 0 {
 		return nil
@@ -596,7 +636,7 @@ func (c *cycle) flushCache(verbErr error) error {
 	}
 	defHash := c.defHash
 	if defHash == "" && c.st.def != nil {
-		defHash = c.st.def.Hash()
+		defHash = foldedDefHash(c.st.def, c.st)
 	}
 	usage := usageCacheDelta{
 		cleanFrom: c.usageCleanFrom,
@@ -661,7 +701,7 @@ func (e *Engine) loadLockedCycle(run RunID, dry bool, check func([]JournalRecord
 		loadedRecs: recs,
 		firstRec:   recs[0],
 		lastSeq:    recs[len(recs)-1].Seq,
-		defHash:    def.Hash(),
+		defHash:    foldedDefHash(def, st),
 		st:         st,
 		dry:        dry,
 		allDirty:   hasStore && s.isSQLiteRun(run),
@@ -683,7 +723,12 @@ func (e *Engine) loadLockedFromCache(s stateStore, run RunID, dry bool, storeChe
 	if err != nil {
 		return nil, nil, false, err
 	}
-	if def != pre.def || def.Hash() != pre.defHash {
+	roots, err := e.storePinnedAssetRoots(s, run, first, true, def)
+	if err != nil {
+		return nil, nil, false, nil
+	}
+	curHash, err := definitionHashAssetsChecked(def, roots)
+	if err != nil || def != pre.def || curHash != pre.defHash {
 		return nil, nil, false, nil
 	}
 	maxSeq, err := s.maxEventSeq(run, true)
@@ -750,7 +795,7 @@ func (e *Engine) loadLockedFromCache(s stateStore, run RunID, dry bool, storeChe
 		run:             run,
 		firstRec:        first,
 		lastSeq:         lastSeq,
-		defHash:         def.Hash(),
+		defHash:         foldedDefHash(def, st),
 		dirtyInsts:      dirtyIDs,
 		allDirty:        allDirty,
 		usageDirty:      usageDirty,
@@ -790,10 +835,20 @@ func (e *Engine) loadReadOnlyCycle(run RunID) (*cycle, *Def, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		defHash := def.Hash()
-		st, cachedFirst, cachedSeq, tail, hit, err := s.loadCachedState(run, def, defHash, first, PathRoots{}, false)
-		if err != nil {
-			return nil, nil, err
+		var (
+			st          *runState
+			cachedFirst JournalRecord
+			cachedSeq   int64
+			tail        []JournalRecord
+			hit         bool
+		)
+		if roots, rerr := e.storePinnedAssetRoots(s, run, first, false, def); rerr == nil {
+			if defHash, herr := definitionHashAssetsChecked(def, roots); herr == nil {
+				st, cachedFirst, cachedSeq, tail, hit, err = s.loadCachedState(run, def, defHash, first, PathRoots{}, false)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
 		}
 		if hit {
 			if h := foldHistoryHook; h != nil && len(tail) > 0 {
@@ -820,7 +875,7 @@ func (e *Engine) loadReadOnlyCycle(run RunID) (*cycle, *Def, error) {
 				run:      run,
 				firstRec: cachedFirst,
 				lastSeq:  lastSeq,
-				defHash:  defHash,
+				defHash:  foldedDefHash(def, st),
 				st:       st,
 				dry:      true,
 				lockFree: true,
@@ -850,7 +905,7 @@ func (e *Engine) loadReadOnlyCycle(run RunID) (*cycle, *Def, error) {
 		loadedRecs: recs,
 		firstRec:   recs[0],
 		lastSeq:    recs[len(recs)-1].Seq,
-		defHash:    def.Hash(),
+		defHash:    foldedDefHash(def, st),
 		st:         st,
 		dry:        true,
 		lockFree:   true,
@@ -1261,7 +1316,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		if err := resumeMatches(id, *st.started, opts, e.opts.Delegations); err != nil {
 			return "", nil, err
 		}
-		c := &cycle{e: e, run: id, loadedRecs: recs, firstRec: recs[0], lastSeq: recs[len(recs)-1].Seq, defHash: def.Hash(), st: st, allDirty: e.isSQLiteRun(id)}
+		c := &cycle{e: e, run: id, loadedRecs: recs, firstRec: recs[0], lastSeq: recs[len(recs)-1].Seq, defHash: foldedDefHash(def, st), st: st, allDirty: e.isSQLiteRun(id)}
 		if err := c.migrate(d); err != nil {
 			_ = c.flushCache(err)
 			return "", nil, err
@@ -1413,16 +1468,14 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 			}
 		}
 	}
-	c := &cycle{e: e, run: id, defHash: d.Hash(), st: &runState{def: d, insts: map[string]*instance{}}}
-	c.st.hash = e.definitionHash(d)
 	assets, roots := effectiveAssets(d, e.opts.Assets), assetRoots(d, e.opts.Assets)
 	if pred != nil && e.opts.Assets == "" && (pred.Assets != "" || len(pred.AssetRoots) > 0) {
 		// A successor started with no --assets keeps its predecessor's
 		// selection: its selected root and per-definition roots.
 		assets = pred.Assets
 		roots = (&cycle{e: e, st: &runState{started: pred}}).selectedAssetRoots(d)
-		c.st.hash = definitionHashAssets(d, roots)
 	}
+	var startHash string
 	if rs := e.replayStarted; e.recordedReplay && rs != nil && (rs.Assets != "" || len(rs.AssetRoots) > 0) {
 		// The run's pinned roots bind {assets} and hash the definition, as
 		// its own resumes did, not the replaying binary's. A
@@ -1431,8 +1484,16 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		if len(roots) == 0 {
 			roots = assetRoots(d, assets)
 		}
-		c.st.hash = definitionHashAssets(d, roots)
+		startHash = definitionHashAssets(d, roots)
+	} else if e.recordedReplay {
+		startHash = definitionHashAssets(d, roots)
+	} else {
+		startHash, err = definitionHashAssetsChecked(d, roots)
+		if err != nil {
+			return "", nil, err
+		}
 	}
+	c := &cycle{e: e, run: id, defHash: startHash, st: &runState{def: d, hash: startHash, insts: map[string]*instance{}}}
 	build := currentBuild()
 	err = c.emitAs("", "", 0, JournalRunStarted, 0, RunStartedData{
 		PagedPrompts: pagedPrompts, HaltBefore: haltBefore, HaltBeforeLaunch: haltBeforeLaunch, Snapshots: snapshots, NoEscalateRetries: noEscalateRetries, NoForkRetries: noForkRetries, Def: d.name, Version: d.version, Profile: profile, Params: nilIfEmpty(normalizedParams), ParamPaths: paramPaths, Options: opts,
@@ -1814,7 +1875,7 @@ func (e *Engine) AdoptOnly(run RunID) (adopted bool, next string, err error) {
 	if err != nil {
 		return false, "", err
 	}
-	c := &cycle{e: e, run: run, loadedRecs: recs, firstRec: recs[0], lastSeq: recs[len(recs)-1].Seq, defHash: def.Hash(), st: st, allDirty: e.isSQLiteRun(run)}
+	c := &cycle{e: e, run: run, loadedRecs: recs, firstRec: recs[0], lastSeq: recs[len(recs)-1].Seq, defHash: foldedDefHash(def, st), st: st, allDirty: e.isSQLiteRun(run)}
 	if st.ended {
 		return false, "", fmt.Errorf("%w: adopt: run %s has ended, and an ended run is never adopted: rewind it (wf dev rewind --to died) and adopt the fork", ErrRejected, run)
 	}
@@ -2432,6 +2493,9 @@ func (c *cycle) driveOnce() error {
 	if err := c.harvestHeadlessUsage(nil); err != nil {
 		return err
 	}
+	if err := c.harvestEndedNativeUsage(); err != nil {
+		return err
+	}
 	if err := c.expireTimers(); err != nil {
 		return err
 	}
@@ -2603,7 +2667,7 @@ func (c *cycle) reloadWith(pre *prefolded, recs []JournalRecord) error {
 	if err != nil {
 		return err
 	}
-	c.loadedRecs, c.firstRec, c.lastSeq, c.defHash, c.st = recs, recs[0], recs[len(recs)-1].Seq, def.Hash(), st
+	c.loadedRecs, c.firstRec, c.lastSeq, c.defHash, c.st = recs, recs[0], recs[len(recs)-1].Seq, foldedDefHash(def, st), st
 	c.dryRecs, c.dirtyInsts = nil, nil
 	c.allDirty = c.e.isSQLiteRun(c.run)
 	c.usageDirty, c.usageFullDirty, c.dirtyUsageUnits, c.usageCleanFrom = false, false, nil, 0

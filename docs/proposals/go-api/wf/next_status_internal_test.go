@@ -165,6 +165,26 @@ func TestEveryNextResultHasOneStatus(t *testing.T) {
 	}
 }
 
+func TestNextMoreFooterOmitsDriveReminder(t *testing.T) {
+	l := func(verb string, args ...string) string { return "wf " + verb }
+	agent := Instruction{Kind: InstructionAgent, Name: "a#1", Brief: "b", Advice: "detach: none"}
+	truncated := NextResult{Instructions: []Instruction{agent}, More: 5}
+	out := RenderNext(truncated, "claude", l)
+	wantTail := "5 more are ready: " + NextMore + "\n"
+	if !strings.HasSuffix(out, wantTail) {
+		t.Errorf("truncated output does not end with %q:\n%s", wantTail, out)
+	}
+	if strings.Contains(out, NextDriveReminder) {
+		t.Errorf("truncated output with More > 0 still contains NextDriveReminder:\n%s", out)
+	}
+
+	untruncated := NextResult{Instructions: []Instruction{agent}, More: 0}
+	out0 := RenderNext(untruncated, "claude", l)
+	if !strings.HasSuffix(out0, NextDriveReminder+"\n") {
+		t.Errorf("untruncated output with More == 0 lacks NextDriveReminder:\n%s", out0)
+	}
+}
+
 // The query allows a turn end on the run's own state only where the status
 // that state shows the coordinator ends the turn.
 func TestTurnQueryDecidesFromTheStatusTable(t *testing.T) {

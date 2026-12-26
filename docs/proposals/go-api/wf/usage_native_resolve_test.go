@@ -1,9 +1,11 @@
 package wf
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness/agytest"
 )
 
 func writeNativeClaudeSubagentTranscript(t *testing.T, root, session, agentID, claimToken string, inTok, cwTok, crTok, outTok int, costUSD float64) string {
@@ -464,4 +467,339 @@ func TestNativeChildTranscriptUsageResolvedOnSecondMissingOutputRefusal(t *testi
 		t.Fatal(err)
 	}
 	assertUnitTokensAndCost(t, rep, ins[0].Name, 150, 0.15)
+}
+
+func prependLeadingSystemSDKInTest(t *testing.T, transcriptPath string, at time.Time) {
+	t.Helper()
+	orig, err := os.ReadFile(transcriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	s0, err := json.Marshal(map[string]any{
+		"step_index": 0,
+		"source":     "SYSTEM_SDK",
+		"type":       "SYSTEM_MESSAGE",
+		"status":     "DONE",
+		"created_at": at.UTC().Format(time.RFC3339),
+		"content":    "SessionStart hook output",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Write(s0)
+	out.WriteByte('\n')
+	for _, line := range bytes.Split(orig, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal(line, &m); err != nil {
+			t.Fatal(err)
+		}
+		if rawIdx, ok := m["step_index"].(float64); ok {
+			m["step_index"] = int(rawIdx) + 1
+		}
+		rewritten, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(rewritten)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(transcriptPath, out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSandboxedNativeChildResolvedViaHandOutFallback(t *testing.T) {
+	type (
+		item        struct{ Key string }
+		ans         struct{ OK bool }
+		seatStep    struct{}
+		seatOK      struct{}
+		seatStopped struct{}
+		mapStep     struct{}
+		rootOK      struct{}
+		rootStopped struct{}
+	)
+	mkDef := func(name string, keys ...string) *Def {
+		child := New(name + "-seat")
+		a := NewAgent[seatStep, ans](child).Labels("worker")
+		okTerm := NewTerminal[seatOK](child, Success)
+		Yield(okTerm, func(Ctx) ans { return ans{OK: true} })
+		stopTerm := NewTerminal[seatStopped](child, Stopped)
+		a.Spec(PromptText("do work"), Retry[seatStep](Const(1), a.To(stopTerm, "exhausted")).NoRecovery())
+		toOK := a.To(okTerm, "ok")
+		a.Route(func(ans, Ctx) Edge[seatStep] { return toOK }, toOK)
+
+		var items []item
+		for _, k := range keys {
+			items = append(items, item{Key: k})
+		}
+		root := New(name).Labels("suite")
+		m := NewMap[mapStep, item, string, ans](root, FromValues(items...), func(i item) string { return i.Key }, Typed[item, ans](child)).Labels("batch")
+		done := NewTerminal[rootOK](root, Success)
+		stopped := NewTerminal[rootStopped](root, Stopped)
+		root.OnFailure(Blocked, stopped)
+		m.Join(AllSettled(), m.To(done, "done"), m.To(stopped, "partial"))
+		return root
+	}
+
+	const coordID = "11111111-2222-4333-8444-555555555555"
+	// Sandboxed agy child: cannot read <root>/brain/<parent>, so agyCaller returns IsUnknown
+	// with empty Session, Agent, and Root.
+	sandboxCaller := harness.Caller{Harness: "agy", FromEnv: true}
+
+	t.Run("case_a_live_resolve_before_done", func(t *testing.T) {
+		d := mkDef("sandbox-live-agy", "k1")
+		stateDir := t.TempDir()
+		tr := agytest.New(t)
+		tStart := time.Now().UTC().Truncate(time.Second)
+		tr.Coordinator(coordID, tStart.Add(-10*time.Second))
+
+		e := NewEngine(FileJournal(stateDir), nil, EngineOptions{
+			Defs:      []*Def{d},
+			StateRoot: stateDir,
+			Workspace: t.TempDir(),
+			Harness:   "agy",
+			RunID:     "sb-case-a",
+		}).(*Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := Coordinator{Harness: "agy", Session: coordID, Root: tr.Root}
+		ins, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins) != 1 {
+			t.Fatalf("HandOutAs = %v, %v", ins, err)
+		}
+		childID := "aaaaaaaa-0000-4000-8000-000000000001"
+		tr.Start(agytest.Launch{Coordinator: coordID, Child: childID, Brief: ins[0].Brief, At: time.Now().UTC()})
+		prependLeadingSystemSDKInTest(t, tr.Transcript(childID), time.Now().UTC())
+
+		if _, err := e.PromptFetchAs(run, "", ins[0].Claim, sandboxCaller); err != nil {
+			t.Fatal(err)
+		}
+		// Coordinator calls next while child is still live -> resolveChildren backfills identity.
+		if _, err := e.HandOutAs(run, 0, co); err != nil {
+			t.Fatal(err)
+		}
+		tr.Respond(childID, time.Now().UTC(), "gemini-3.1-pro", 1000, 150, "done")
+
+		e.opts.childClaim = ins[0].Claim
+		e.opts.caller = sandboxCaller
+		if _, err := e.Done(run, ins[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatal(err)
+		}
+		e.opts.childClaim = ""
+		e.opts.caller = harness.Caller{}
+
+		rep, err := e.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row, ok := findUnitRow(rep, ins[0].Name)
+		if !ok || row.SessionID != childID || row.TotalTokens != 1150 || row.UsageUnavailable {
+			t.Fatalf("Case A row = %+v (ok=%v), want SessionID=%s TotalTokens=1150 UsageUnavailable=false", row, ok, childID)
+		}
+	})
+
+	t.Run("case_b_fast_child_done_before_next_harvested_in_drive", func(t *testing.T) {
+		d := mkDef("sandbox-fast-agy", "k1", "k2")
+		stateDir := t.TempDir()
+		tr := agytest.New(t)
+		tStart := time.Now().UTC().Truncate(time.Second)
+		tr.Coordinator(coordID, tStart.Add(-10*time.Second))
+
+		e := NewEngine(FileJournal(stateDir), nil, EngineOptions{
+			Defs:      []*Def{d},
+			StateRoot: stateDir,
+			Workspace: t.TempDir(),
+			Harness:   "agy",
+			RunID:     "sb-case-b",
+		}).(*Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := Coordinator{Harness: "agy", Session: coordID, Root: tr.Root}
+		ins, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins) != 1 {
+			t.Fatalf("HandOutAs 1 = %v, %v", ins, err)
+		}
+		child1 := "aaaaaaaa-0000-4000-8000-000000000011"
+		tr.Start(agytest.Launch{Coordinator: coordID, Child: child1, Brief: ins[0].Brief, At: time.Now().UTC()})
+		prependLeadingSystemSDKInTest(t, tr.Transcript(child1), time.Now().UTC())
+		tr.Respond(child1, time.Now().UTC(), "gemini-3.1-pro", 2000, 250, "done")
+
+		// Fast child claims AND calls Done inside sandbox before coordinator runs HandOutAs again.
+		// Simulate sandbox hiding <root>/brain/<coordID> during child's PromptFetch and Done!
+		hiddenCoordDir := filepath.Join(tr.Root, "brain", coordID+"-hidden")
+		realCoordDir := filepath.Join(tr.Root, "brain", coordID)
+		if err := os.Rename(realCoordDir, hiddenCoordDir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.PromptFetchAs(run, "", ins[0].Claim, sandboxCaller); err != nil {
+			t.Fatal(err)
+		}
+		e.opts.childClaim = ins[0].Claim
+		e.opts.caller = sandboxCaller
+		if _, err := e.Done(run, ins[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatal(err)
+		}
+		e.opts.childClaim = ""
+		e.opts.caller = harness.Caller{}
+		if err := os.Rename(hiddenCoordDir, realCoordDir); err != nil {
+			t.Fatal(err)
+		}
+
+		// Coordinator runs next -> driveOnce() runs harvestEndedNativeUsage() and emits late MetadataAttached.
+		ins2, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins2) != 1 {
+			t.Fatalf("HandOutAs #2 = %v, %v", ins2, err)
+		}
+
+		// Verify SQLite usage_units already reflects resolved session_id and tokens for ins[0].
+		dbPath := filepath.Join(stateDir, "runs", string(run), "run.db")
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var sessID string
+		var totTok int64
+		var unavail int
+		if err := db.QueryRow(`SELECT session_id, total_tokens, usage_unavailable FROM usage_units WHERE run_id = ? AND unit_name = ?`, string(run), ins[0].Name).Scan(&sessID, &totTok, &unavail); err != nil {
+			t.Fatalf("query usage_units: %v", err)
+		}
+		if sessID != child1 || totTok != 2250 || unavail != 0 {
+			t.Fatalf("Case B SQLite usage_units = (session=%q, tokens=%d, unavail=%d), want (%q, 2250, 0)", sessID, totTok, unavail, child1)
+		}
+	})
+
+	t.Run("case_c_retroactive_ended_run_usage_and_missing_transcript_graceful", func(t *testing.T) {
+		d := mkDef("sandbox-retro-agy", "k1", "k2")
+		stateDir := t.TempDir()
+		ws := t.TempDir()
+		tr := agytest.New(t)
+		tStart := time.Now().UTC().Truncate(time.Second)
+		tr.Coordinator(coordID, tStart.Add(-10*time.Second))
+
+		e := NewEngine(FileJournal(stateDir), nil, EngineOptions{
+			Defs:      []*Def{d},
+			StateRoot: stateDir,
+			Workspace: ws,
+			Harness:   "agy",
+			RunID:     "sb-case-c",
+		}).(*Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := Coordinator{Harness: "agy", Session: coordID, Root: tr.Root}
+		ins, err := e.HandOutAs(run, 2, co)
+		if err != nil || len(ins) != 2 {
+			t.Fatalf("HandOutAs 2 = %v, %v", ins, err)
+		}
+		c1 := "aaaaaaaa-0000-4000-8000-000000000021"
+		c2 := "aaaaaaaa-0000-4000-8000-000000000022"
+		tr.StartAll(coordID, time.Now().UTC(),
+			agytest.Launch{Coordinator: coordID, Child: c1, Brief: ins[0].Brief, At: time.Now().UTC()},
+			agytest.Launch{Coordinator: coordID, Child: c2, Brief: ins[1].Brief, At: time.Now().UTC()},
+		)
+		for i, cid := range []string{c1, c2} {
+			prependLeadingSystemSDKInTest(t, tr.Transcript(cid), time.Now().UTC())
+			tr.Respond(cid, time.Now().UTC(), "gemini-3.1-pro", 1500+i*100, 120, "done")
+		}
+
+		// Both children finish inside sandbox while <root>/brain/<coordID> is hidden ->
+		// run ends with ZERO MetadataAttached records and usage_complete=1 in store_meta!
+		hiddenCoordDir := filepath.Join(tr.Root, "brain", coordID+"-hidden")
+		realCoordDir := filepath.Join(tr.Root, "brain", coordID)
+		if err := os.Rename(realCoordDir, hiddenCoordDir); err != nil {
+			t.Fatal(err)
+		}
+		for _, in := range ins {
+			if _, err := e.PromptFetchAs(run, "", in.Claim, sandboxCaller); err != nil {
+				t.Fatal(err)
+			}
+			e.opts.childClaim = in.Claim
+			e.opts.caller = sandboxCaller
+			if _, err := e.Done(run, in.Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.opts.childClaim = ""
+		e.opts.caller = harness.Caller{}
+		if err := os.Rename(hiddenCoordDir, realCoordDir); err != nil {
+			t.Fatal(err)
+		}
+
+		// Delete c2's transcript after launch to verify graceful fallback (usage_unavailable=1)
+		// when a child transcript is missing, while c1 resolves completely!
+		if err := os.Remove(tr.Transcript(c2)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate a pre-v13 cache entry in store_meta (cache_schema_version = 12) so we also
+		// prove bumping sqliteCacheVersion to 13 triggers a clean refold of endedUnits!
+		dbPath := filepath.Join(stateDir, "runs", string(run), "run.db")
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.Exec(`UPDATE store_meta SET cache_schema_version = 12 WHERE id = 1`); err != nil {
+			t.Fatal(err)
+		}
+		var beforeEventCount int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&beforeEventCount); err != nil {
+			t.Fatal(err)
+		}
+
+		eFresh := NewEngine(FileJournal(stateDir), nil, EngineOptions{
+			Defs:      []*Def{d},
+			StateRoot: stateDir,
+			Workspace: ws,
+		}).(*Engine)
+		rep, err := eFresh.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r1, ok1 := findUnitRow(rep, ins[0].Name)
+		if !ok1 || r1.SessionID != c1 || r1.TotalTokens != 1620 || r1.UsageUnavailable {
+			t.Fatalf("Case C unit 1 = %+v (ok=%v), want SessionID=%s TotalTokens=1620 UsageUnavailable=false", r1, ok1, c1)
+		}
+		r2, ok2 := findUnitRow(rep, ins[1].Name)
+		if !ok2 || !r2.UsageUnavailable || r2.TotalTokens != 0 {
+			t.Fatalf("Case C missing-transcript unit 2 = %+v (ok=%v), want UsageUnavailable=true TotalTokens=0", r2, ok2)
+		}
+
+		// Verify SQLite usage_units materialized c1's resolved session_id & tokens without mutating events!
+		var afterEventCount int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&afterEventCount); err != nil {
+			t.Fatal(err)
+		}
+		if afterEventCount != beforeEventCount {
+			t.Fatalf("read-only Usage mutated events count: %d -> %d", beforeEventCount, afterEventCount)
+		}
+		var sess1 string
+		var tok1 int64
+		var unavail1 int
+		if err := db.QueryRow(`SELECT session_id, total_tokens, usage_unavailable FROM usage_units WHERE run_id = ? AND unit_name = ?`, string(run), ins[0].Name).Scan(&sess1, &tok1, &unavail1); err != nil {
+			t.Fatal(err)
+		}
+		if sess1 != c1 || tok1 != 1620 || unavail1 != 0 {
+			t.Fatalf("Case C SQLite usage_units[0] = (%q, %d, %d), want (%q, 1620, 0)", sess1, tok1, unavail1, c1)
+		}
+		var unavail2 int
+		if err := db.QueryRow(`SELECT usage_unavailable FROM usage_units WHERE run_id = ? AND unit_name = ?`, string(run), ins[1].Name).Scan(&unavail2); err != nil {
+			t.Fatal(err)
+		}
+		if unavail2 != 1 {
+			t.Fatalf("Case C SQLite usage_units[1] usage_unavailable = %d, want 1", unavail2)
+		}
+		_ = fmt.Sprint(rep.Total.TotalTokens)
+	})
 }

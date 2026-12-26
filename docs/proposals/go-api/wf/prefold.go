@@ -76,17 +76,28 @@ func (e *Engine) preFoldSQLite(s stateStore, run RunID) *prefolded {
 	if err != nil {
 		return nil
 	}
-	defHash := def.Hash()
+	roots, err := e.storePinnedAssetRoots(s, run, first, false, def)
+	if err != nil {
+		return nil
+	}
+	defHash, err := definitionHashAssetsChecked(def, roots)
+	if err != nil {
+		return nil
+	}
 	st, cachedFirst, cachedSeq, tail, hit, err := s.loadCachedState(run, def, defHash, first, PathRoots{}, false)
 	if err != nil || !hit {
 		return nil
 	}
 	var dirtyIDs map[string]bool
 	allDirty := false
+	hasMigrated := false
 	if h := foldHistoryHook; h != nil && len(tail) > 0 {
 		h(len(tail))
 	}
 	for _, r := range tail {
+		if r.Kind == JournalMigrated {
+			hasMigrated = true
+		}
 		if err := st.apply(r); err != nil {
 			return nil
 		}
@@ -101,6 +112,9 @@ func (e *Engine) preFoldSQLite(s stateStore, run RunID) *prefolded {
 				dirtyIDs[id] = true
 			}
 		}
+	}
+	if hasMigrated {
+		defHash = foldedDefHash(def, st)
 	}
 	lastSeq := cachedSeq
 	if len(tail) > 0 {
@@ -124,7 +138,7 @@ func verifyCachedFold(recs []JournalRecord, def *Def, st *runState, label string
 	if !foldcheck.On() {
 		return
 	}
-	full, err := foldRun(recs, def)
+	full, err := foldRunRaw(recs, def)
 	if err != nil {
 		panic(fmt.Sprintf("wf: fold check: %s cache fold succeeded on %d records, full fold failed: %v", label, len(recs), err))
 	}

@@ -260,7 +260,10 @@ func (c *cycle) checkedTemplate(in *instance, n *node) (*checkedTemplate, error)
 		}
 		if c.st.hash != "" {
 			roots := c.selectedAssetRoots(c.st.def)
-			sum := definitionHashAssets(c.st.def, roots)
+			sum, herr := definitionHashAssetsChecked(c.st.def, roots)
+			if herr != nil {
+				return nil, herr
+			}
 			if sum != c.st.hash {
 				return nil, fmt.Errorf("%w: run %s pinned other template bytes (or another definition)", ErrDefChanged, c.run)
 			}
@@ -283,13 +286,16 @@ func (c *cycle) checkedTemplate(in *instance, n *node) (*checkedTemplate, error)
 	}
 	if c.st.hash != "" {
 		roots := c.selectedAssetRoots(c.st.def)
-		sum := definitionHashAssetsIn(c.st.def, roots, func(dir string) assetFS {
+		sum, herr := definitionHashAssetsInChecked(c.st.def, roots, func(dir string) assetFS {
 			regular := hostAssets(dir)
 			if dir != root {
 				return regular
 			}
 			return templateAssetView{assetFS: regular, templates: assets}
 		})
+		if herr != nil {
+			return nil, herr
+		}
 		if sum != c.st.hash {
 			return nil, fmt.Errorf("%w: run %s pinned other template bytes (or another definition)", ErrDefChanged, c.run)
 		}

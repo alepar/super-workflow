@@ -36,7 +36,11 @@ func (c *cycle) migrate(def *Def) error {
 		}
 		return &assetRootMismatchError{recorded: recorded, requested: c.e.opts.Assets}
 	}
-	have, want := c.st.hash, definitionHashAssets(def, c.selectedAssetRoots(def))
+	want, err := definitionHashAssetsChecked(def, c.selectedAssetRoots(def))
+	if err != nil {
+		return err
+	}
+	have := c.st.hash
 	if have == want {
 		return nil
 	}
@@ -68,7 +72,11 @@ func (c *cycle) migrateAdopting(def *Def) error {
 	if roots == nil && c.e.opts.Assets == "" && (len(c.st.started.AssetRoots) > 0 || c.st.started.Assets != "") {
 		return fmt.Errorf("%w: definition %s pins no assets, and run %s recorded its own; adopt with --assets <root> to choose them", ErrDefChanged, def.name, c.run)
 	}
-	have, want := c.st.hash, definitionHashAssets(def, roots)
+	want, err := definitionHashAssetsChecked(def, roots)
+	if err != nil {
+		return err
+	}
+	have := c.st.hash
 	if have == want && reflect.DeepEqual(roots, nilIfEmpty(c.st.started.AssetRoots)) && (c.e.opts.Assets == "" || c.e.opts.Assets == c.st.started.Assets) {
 		return nil
 	}

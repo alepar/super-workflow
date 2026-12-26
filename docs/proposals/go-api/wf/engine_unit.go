@@ -462,17 +462,25 @@ func (st *runState) tokenForName(name string) (string, bool) {
 	return tok, ok
 }
 
-// endedUnit is what a retired name keeps: its final state and claim, so a late
-// wf started can still attach metadata to it.
+// endedUnit is what a retired name keeps: its final state, claim, and hand-out
+// context so a late wf started or post-settlement TranscriptResolver harvest
+// can still attach metadata and usage to it.
 type endedUnit struct {
-	State    string
-	Claim    unitClaim
-	Headless *HeadlessStartedData `json:",omitempty"`
-	Backoff  bool                 // old engines could journal liveness after this retirement
+	State        string
+	Claim        unitClaim
+	Headless     *HeadlessStartedData `json:",omitempty"`
+	Backoff      bool                 // old engines could journal liveness after this retirement
+	Bound        string               `json:",omitempty"`
+	HandedAt     time.Time            `json:",omitzero"`
+	HandHarness  string               `json:",omitempty"`
+	HandSession  string               `json:",omitempty"`
+	HandRoot     string               `json:",omitempty"`
+	ErrLog       string               `json:",omitempty"`
+	ChildHarness string               `json:",omitempty"`
 }
 
 // retire takes a unit's name out of use for good. A unit that was claimed and
-// ended (state non-empty) keeps its claim for a late started.
+// ended (state non-empty) keeps its claim and hand-out context.
 func (st *runState) retire(u *unit, state string) {
 	if u.Name == "" {
 		return
@@ -480,7 +488,26 @@ func (st *runState) retire(u *unit, state string) {
 	st.initIndex()
 	st.retired[u.Name] = true
 	if state != "" && u.Claim != nil {
-		st.endedUnits[u.Name] = endedUnit{State: state, Claim: *u.Claim, Headless: effectiveHeadlessOf(u)}
+		bound := u.Bound
+		if bound == "" && len(u.Offered) > 0 {
+			bound = u.Offered[len(u.Offered)-1]
+		}
+		handedAt := u.HandedAt
+		if !u.FirstHandedAt.IsZero() && len(u.Offered) > 1 {
+			handedAt = u.FirstHandedAt
+		}
+		st.endedUnits[u.Name] = endedUnit{
+			State:        state,
+			Claim:        *u.Claim,
+			Headless:     effectiveHeadlessOf(u),
+			Bound:        bound,
+			HandedAt:     handedAt,
+			HandHarness:  u.HandHarness,
+			HandSession:  handParent(u, bound),
+			HandRoot:     u.HandRoot,
+			ErrLog:       u.errLogOf(bound),
+			ChildHarness: u.ChildHarness,
+		}
 	}
 }
 

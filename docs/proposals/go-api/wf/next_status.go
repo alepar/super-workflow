@@ -65,7 +65,7 @@ const (
 
 	// NextMore follows the count of ready units a next left out because its
 	// output would not fit the harness's limit.
-	NextMore = "run next again once these are started"
+	NextMore = "call next again immediately after launching these — do not wait for them to finish"
 
 	// NextDriveReminder ends a result whose rule has Remind, unless a child
 	// the coordinator started is running (NextResult.driveReminder).
@@ -76,7 +76,7 @@ const (
 	NextWaitAgain = "call next again after the retry-after."
 
 	// NextTurnRule is the bootstrap's one sentence on ending a turn.
-	NextTurnRule = "End your turn only if your child is running, the run ends, or next says to wait or stop."
+	NextTurnRule = "End your turn only when children are running and no more ready offers remain, the run ends, or next says to wait or stop."
 
 	// NextStopContinue heads the next command a Stop hook answers with while
 	// may-end-turn says continue.
@@ -210,10 +210,14 @@ func (r NextResult) Status() NextStatus {
 	return s
 }
 
-// driveReminder is NextDriveReminder's line when r's status has it and no
-// child the coordinator started is running, else "".
+// driveReminder is NextDriveReminder's line when r's status has it, no
+// child the coordinator started is running, and no ready agent offers were
+// left out under More (whose own footer demands an immediate next), else "".
 func (r NextResult) driveReminder() string {
 	if r.childRunning || !nextRules[r.Status()].Remind {
+		return ""
+	}
+	if r.More > 0 && hasAgent(r.Instructions) {
 		return ""
 	}
 	return NextDriveReminder + "\n"

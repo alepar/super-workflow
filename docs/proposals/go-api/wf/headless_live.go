@@ -587,7 +587,7 @@ func (c *cycle) canHarvestHeadlessState() bool {
 	}
 	curHash := c.defHash
 	if curHash == "" && c.st.def != nil {
-		curHash = c.st.def.Hash()
+		curHash = foldedDefHash(c.st.def, c.st)
 	}
 	if c.st.ended && curHash != "" && c.st.hash != "" && curHash != c.st.hash {
 		return false

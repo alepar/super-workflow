@@ -271,7 +271,7 @@ func (e *Engine) turnCycle(run RunID, recs []JournalRecord) (*cycle, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &cycle{e: e, run: run, loadedRecs: recs, firstRec: recs[0], lastSeq: recs[len(recs)-1].Seq, defHash: def.Hash(), st: st}
+	c := &cycle{e: e, run: run, loadedRecs: recs, firstRec: recs[0], lastSeq: recs[len(recs)-1].Seq, defHash: foldedDefHash(def, st), st: st}
 	if err := c.checkTurnDefinition(); err != nil {
 		return nil, err
 	}
@@ -279,7 +279,11 @@ func (e *Engine) turnCycle(run RunID, recs []JournalRecord) (*cycle, error) {
 }
 
 func (c *cycle) checkTurnDefinition() error {
-	if have, want := c.st.hash, definitionHashAssets(c.st.def, c.selectedAssetRoots(c.st.def)); have != want {
+	want, err := definitionHashAssetsChecked(c.st.def, c.selectedAssetRoots(c.st.def))
+	if err != nil {
+		return err
+	}
+	if c.st.hash != want {
 		return fmt.Errorf("%w: turn query requires the run's pinned definition", ErrDefChanged)
 	}
 	return nil

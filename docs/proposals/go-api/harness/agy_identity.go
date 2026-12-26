@@ -15,12 +15,20 @@ import (
 // content alone: every candidate comes from a launch in the coordinator's own
 // log and the result that launch produced.
 
-const agyUser = "USER_INPUT"
+const (
+	agyUser            = "USER_INPUT"
+	agySourceSystem    = "SYSTEM"
+	agySourceSystemSDK = "SYSTEM_SDK"
 
-// agyFirstStep is the first line of the transcript at path decoded as a step;
-// false for no file, an empty file or a first line that is not a step (half
-// written).
-func agyFirstStep(path string) (agyStep, bool) {
+	maxAgyLeadingSDKSteps = 16
+)
+
+// agyOpeningStep returns the first non-SYSTEM_SDK step of the transcript at
+// path, allowing up to maxAgyLeadingSDKSteps contiguous leading
+// SYSTEM_SDK/SYSTEM_MESSAGE hook injections with consecutive step_index
+// starting at 0; false for no file, an empty file, a broken prefix, or more
+// than maxAgyLeadingSDKSteps leading SDK steps.
+func agyOpeningStep(path string) (agyStep, bool) {
 	if path == "" {
 		return agyStep{}, false
 	}
@@ -29,16 +37,39 @@ func agyFirstStep(path string) (agyStep, bool) {
 		return agyStep{}, false
 	}
 	defer f.Close()
-	line, _ := bufio.NewReader(f).ReadBytes('\n')
-	if len(strings.TrimSpace(string(line))) == 0 {
-		return agyStep{}, false
+	r := bufio.NewReader(f)
+	for expected := 0; expected <= maxAgyLeadingSDKSteps; expected++ {
+		line, readErr := r.ReadBytes('\n')
+		if len(strings.TrimSpace(string(line))) == 0 {
+			return agyStep{}, false
+		}
+		s, ok := agyDecode(line)
+		if !ok {
+			return agyStep{}, false
+		}
+		if expected == 0 && !s.HasIndex {
+			if s.Source == agySourceSystemSDK && s.Type == agySystem {
+				return agyStep{}, false
+			}
+			return s, true
+		}
+		if !s.HasIndex || s.Index != expected {
+			return agyStep{}, false
+		}
+		if s.Source == agySourceSystemSDK && s.Type == agySystem {
+			if readErr != nil {
+				return agyStep{}, false
+			}
+			continue
+		}
+		return s, true
 	}
-	return agyDecode(line)
+	return agyStep{}, false
 }
 
-// agyFirstFrom is a conversation's step 0 read as a delivery from parent: its
-// step 0 (step_index present and 0; a record without one is not step 0) is
-// source SYSTEM, type SYSTEM_MESSAGE, the recognised wrapper
+// agyFirstFrom is a conversation's opening step (after any contiguous leading
+// SYSTEM_SDK hook steps) read as a delivery from parent: step_index present and
+// contiguous from 0, source SYSTEM, type SYSTEM_MESSAGE, the recognised wrapper
 // (agyWrapper) with sender exactly parent (a "<parent>/task-<n>" sender is a
 // task message and never matches). It returns the delivery and the step's
 // created_at. The one first-record check agyChild and agyCaller share.
@@ -46,8 +77,8 @@ func agyFirstFrom(root, parent, child string) (agyDelivery, time.Time, bool) {
 	if !agyValidID(parent) {
 		return agyDelivery{}, time.Time{}, false
 	}
-	s, ok := agyFirstStep(agyTranscript(root, child))
-	if !ok || !s.HasIndex || s.Index != 0 || s.Source != agySourceSystem || s.Type != agySystem {
+	s, ok := agyOpeningStep(agyTranscript(root, child))
+	if !ok || !s.HasIndex || s.Index < 0 || s.Index > maxAgyLeadingSDKSteps || s.Source != agySourceSystem || s.Type != agySystem {
 		return agyDelivery{}, time.Time{}, false
 	}
 	d, ok := agyWrapper(s.Content)
@@ -85,17 +116,14 @@ type agyLaunch struct {
 	at            time.Time
 }
 
-// agySourceSystem is the source of unsolicited steps (ERROR_MESSAGE,
-// SYSTEM_MESSAGE, a task message, a delivery): they answer no call.
-const agySourceSystem = "SYSTEM"
-
 // agyLaunches are session's launches since after (truncated to the second:
 // created_at has one-second resolution): each invoke_subagent call of a
 // PLANNER_RESPONSE created at or after it, paired per launch over the result
 // steps written so far (spec section 4.5, amended). A response's result steps
-// are the steps after it, up to the next response, whose source is not SYSTEM:
-// ERROR_MESSAGE and SYSTEM_MESSAGE steps, task messages included, answer no
-// call and are skipped. Command and launch results are both GENERIC.
+// are the steps after it, up to the next response or USER_INPUT, whose source
+// is neither SYSTEM nor SYSTEM_SDK: ERROR_MESSAGE, SYSTEM_MESSAGE, hook, and
+// task steps answer no call and are skipped. Command and launch results are
+// both GENERIC.
 // Call k pairs with result k in call order. A launch is written one result
 // at a time. The written prefix stands while later calls are pending, so a
 // first child verifies
@@ -124,8 +152,8 @@ func agyLaunches(root, session string, after time.Time) []agyLaunch {
 			continue
 		}
 		var results []agyStep
-		for j := i + 1; j < len(steps) && !bad[j] && steps[j].Type != agyResponse; j++ {
-			if steps[j].Source != agySourceSystem {
+		for j := i + 1; j < len(steps) && !bad[j] && steps[j].Type != agyResponse && steps[j].Type != agyUser; j++ {
+			if steps[j].Source != agySourceSystem && steps[j].Source != agySourceSystemSDK {
 				results = append(results, steps[j])
 			}
 		}
@@ -161,25 +189,52 @@ func agyPaired(calls []agyCall, results []agyStep, at time.Time) []agyLaunch {
 	return out
 }
 
-// agyChild is the child session started for token since after: conditions
-// 1-5 and 7 of spec §4.5. (1) a launch in session's own log, at or after the
-// hand-out, whose Prompt names token as its first claim (firstClaimIs); (7) its
-// result names C; (2) session's listing names C; (3) C's step 0 is the
-// delivery from session with body byte-equal to the Prompt; (4) that step is
-// not older than the launch, at one-second resolution; (5) exactly one such
-// C. Nothing here matches on content alone: every candidate comes from a
-// launch and its result. Identity is cooperative: the same OS user can edit
-// these files, so this catches a wrong or accidental child, not a forger.
-func agyChild(root, session, token string, after time.Time) (Child, bool) {
-	if !agyValidID(session) || token == "" {
+type agyChildCache struct {
+	listed    map[string]bool
+	firstFrom map[string]agyCachedFirstFrom
+}
+
+type agyCachedFirstFrom struct {
+	delivery agyDelivery
+	at       time.Time
+	ok       bool
+}
+
+func (c *agyChildCache) isListed(root, session, child string) bool {
+	if got, ok := c.listed[child]; ok {
+		return got
+	}
+	got := agyListed(root, session, child)
+	if c.listed == nil {
+		c.listed = map[string]bool{}
+	}
+	c.listed[child] = got
+	return got
+}
+
+func (c *agyChildCache) getFirstFrom(root, session, child string) (agyDelivery, time.Time, bool) {
+	if got, ok := c.firstFrom[child]; ok {
+		return got.delivery, got.at, got.ok
+	}
+	d, at, ok := agyFirstFrom(root, session, child)
+	if c.firstFrom == nil {
+		c.firstFrom = map[string]agyCachedFirstFrom{}
+	}
+	c.firstFrom[child] = agyCachedFirstFrom{delivery: d, at: at, ok: ok}
+	return d, at, ok
+}
+
+func agyMatchChild(root, session, token string, after time.Time, launches []agyLaunch, cache *agyChildCache) (Child, bool) {
+	if token == "" {
 		return Child{}, false
 	}
+	floor := after.Truncate(time.Second)
 	matched := map[string]bool{}
-	for _, l := range agyLaunches(root, session, after) {
-		if l.child == session || !firstClaimIs([]byte(l.prompt), token) || !agyListed(root, session, l.child) {
+	for _, l := range launches {
+		if l.at.Before(floor) || l.child == session || !firstClaimIs([]byte(l.prompt), token) || !cache.isListed(root, session, l.child) {
 			continue
 		}
-		d, at, ok := agyFirstFrom(root, session, l.child)
+		d, at, ok := cache.getFirstFrom(root, session, l.child)
 		if !ok || d.Body != l.prompt || at.Before(l.at) {
 			continue
 		}
@@ -194,9 +249,26 @@ func agyChild(root, session, token string, after time.Time) (Child, bool) {
 	return Child{}, false
 }
 
+// agyChild is the child session started for token since after: conditions
+// 1-5 and 7 of spec §4.5. (1) a launch in session's own log, at or after the
+// hand-out, whose Prompt names token as its first claim (firstClaimIs); (7) its
+// result names C; (2) session's listing names C; (3) C's opening step is the
+// delivery from session with body byte-equal to the Prompt; (4) that step is
+// not older than the launch, at one-second resolution; (5) exactly one such
+// C. Nothing here matches on content alone: every candidate comes from a
+// launch and its result. Identity is cooperative: the same OS user can edit
+// these files, so this catches a wrong or accidental child, not a forger.
+func agyChild(root, session, token string, after time.Time) (Child, bool) {
+	if !agyValidID(session) || token == "" {
+		return Child{}, false
+	}
+	var cache agyChildCache
+	return agyMatchChild(root, session, token, after, agyLaunches(root, session, after), &cache)
+}
+
 // agyCaller classifies the caller from positive evidence (spec §4.5): a
-// child is a conversation exactly one parent's listing names and whose step 0
-// is that parent's delivery (Session = parent, Agent = own id, IsChild); a
+// child is a conversation exactly one parent's listing names and whose opening
+// step is that parent's delivery (Session = parent, Agent = own id, IsChild); a
 // coordinator is one whose own log exists, begins with USER_INPUT and is
 // named by no listing (Session = own id, IsSelf); anything else is
 // unverifiable (IsUnknown, refused). It reads nothing without
@@ -217,7 +289,7 @@ func agyCaller(env Env) Caller {
 	if root == "" {
 		return c
 	}
-	first, ok := agyFirstStep(agyTranscript(root, own))
+	first, ok := agyOpeningStep(agyTranscript(root, own))
 	if !ok {
 		return c
 	}
@@ -242,11 +314,33 @@ func agyCaller(env Env) Caller {
 func (agy) Caller(env Env) Caller { return agyCaller(env) }
 
 // Resolve: the child agyChild finds for each wanted token since its
-// hand-out; its agent id is its conversation id.
+// hand-out, reading the parent transcript once across the batch.
 func (agy) Resolve(root, session string, wants []Want) map[Want]Child {
 	out := map[Want]Child{}
+	if !agyValidID(session) || len(wants) == 0 {
+		return out
+	}
+	var minAfter time.Time
+	haveToken := false
 	for _, w := range wants {
-		if c, ok := agyChild(root, session, w.Token, w.After); ok && (w.Agent == "" || w.Agent == c.Agent) {
+		if w.Token == "" {
+			continue
+		}
+		if !haveToken || w.After.Before(minAfter) {
+			minAfter = w.After
+			haveToken = true
+		}
+	}
+	if !haveToken {
+		return out
+	}
+	launches := agyLaunches(root, session, minAfter)
+	if len(launches) == 0 {
+		return out
+	}
+	var cache agyChildCache
+	for _, w := range wants {
+		if c, ok := agyMatchChild(root, session, w.Token, w.After, launches, &cache); ok && (w.Agent == "" || w.Agent == c.Agent) {
 			out[w] = c
 		}
 	}

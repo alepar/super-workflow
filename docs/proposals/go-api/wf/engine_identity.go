@@ -1,12 +1,18 @@
 package wf
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
+
+type endedSearchStamp struct {
+	seq int64
+	at  time.Time
+}
 
 // resolveSearchEvery is how often one drive loop searches the same transcript
 // root and session again for children it has not found. A done, a failed or a
@@ -31,17 +37,33 @@ func (c *cycle) resolveChildren() error {
 	for _, id := range c.st.order {
 		in := c.st.insts[id]
 		u := in.Unit
-		if !c.untilUnitAllows(in) || u == nil || (in.Settled && c.st.ended && !c.searchNow) || !u.State.claimed() || u.Claim == nil || u.waveClaim() || u.Claim.Root == "" {
+		if !c.untilUnitAllows(in) || u == nil || (in.Settled && c.st.ended && !c.searchNow) || !u.State.claimed() || u.Claim == nil || u.waveClaim() {
 			continue
 		}
 		if u.Claim.Agent != "" && u.Claim.Transcript != "" {
 			continue
 		}
-		w := harness.Want{Token: u.Bound, Agent: u.Claim.Agent, After: u.HandedAt.Add(-mtimeSlack), ErrLog: u.errLogOf(u.Bound)}
+		resolveHarness := u.Claim.Harness
+		resolveRoot := u.Claim.Root
+		resolveSession := u.Claim.Session
+		if u.ChildHarness == "" && u.Headless == nil {
+			resolveHarness = cmp.Or(resolveHarness, u.HandHarness)
+			resolveRoot = cmp.Or(resolveRoot, u.HandRoot)
+			resolveSession = cmp.Or(resolveSession, handParent(u, u.Bound))
+		}
+		resolveHarness = normalizeHarness(resolveHarness)
+		if resolveHarness == "" || resolveRoot == "" || resolveSession == "" {
+			continue
+		}
+		var after time.Time
+		if !u.HandedAt.IsZero() {
+			after = u.HandedAt.Add(-mtimeSlack)
+		}
+		w := harness.Want{Token: u.Bound, Agent: u.Claim.Agent, After: after, ErrLog: u.errLogOf(u.Bound)}
 		if w.Token == "" && w.Agent == "" {
 			continue
 		}
-		k := key{u.Claim.Harness, u.Claim.Root, u.Claim.Session}
+		k := key{resolveHarness, resolveRoot, resolveSession}
 		if groups[k] == nil {
 			order = append(order, k)
 		}
@@ -85,10 +107,168 @@ func (c *cycle) resolveChildren() error {
 			if u.Claim.Transcript == "" {
 				add.Transcript = ch.Transcript
 			}
+			if u.Claim.Harness == "" {
+				add.Harness = k.harness
+			}
+			if u.Claim.Root == "" {
+				add.Root = k.root
+			}
+			if u.Claim.Session == "" {
+				add.Session = k.session
+			}
 			if add.Agent == "" && add.Transcript == "" {
 				continue
 			}
 			if err := c.emit(p.in, JournalMetadataAttached, 0, add); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// harvestEndedNativeUsage resolves transcripts and token usage for settled
+// native units whose child ran inside a sandbox that could not read the
+// coordinator's transcript directory at wf prompt / wf done time.
+func (c *cycle) harvestEndedNativeUsage() error {
+	if c.e.recordedReplay || !c.canHarvestHeadlessState() || len(c.st.endedUnits) == 0 {
+		return nil
+	}
+	type key struct{ harness, root, session string }
+	type candidate struct {
+		name               string
+		in                 *instance
+		end                endedUnit
+		want               harness.Want
+		needIdentity       bool
+		needUsage          bool
+		needSessionInUsage bool
+	}
+	groups := map[key][]candidate{}
+	var order []key
+	for _, name := range c.st.usageOrder {
+		end, ok := c.st.endedUnits[name]
+		if !ok || end.Headless != nil || end.ChildHarness != "" || end.Bound == "" {
+			continue
+		}
+		if end.Claim == (unitClaim{Harness: waveSession, Session: waveSession, Agent: waveSession}) {
+			continue
+		}
+		in, ok := c.harvestableHeadlessInst(name)
+		if !ok {
+			continue
+		}
+		existing, hasExisting := c.st.usageUnits[name]
+		needIdentity := end.Claim.Agent == "" || end.Claim.Transcript == ""
+		needUsage := !hasExisting || !existing.HasUsage
+		needSessionInUsage := !hasExisting || existing.SessionID == ""
+		if !needIdentity && !needUsage && !needSessionInUsage {
+			continue
+		}
+		resolveHarness := normalizeHarness(cmp.Or(end.Claim.Harness, end.HandHarness))
+		resolveRoot := cmp.Or(end.Claim.Root, end.HandRoot)
+		resolveSession := cmp.Or(end.Claim.Session, end.HandSession)
+		if resolveHarness == "" || (needIdentity && (resolveRoot == "" || resolveSession == "")) {
+			continue
+		}
+		var after time.Time
+		if !end.HandedAt.IsZero() {
+			after = end.HandedAt.Add(-mtimeSlack)
+		}
+		w := harness.Want{Token: end.Bound, Agent: end.Claim.Agent, After: after, ErrLog: end.ErrLog}
+		k := key{resolveHarness, resolveRoot, resolveSession}
+		if groups[k] == nil {
+			order = append(order, k)
+		}
+		groups[k] = append(groups[k], candidate{
+			name:               name,
+			in:                 in,
+			end:                end,
+			want:               w,
+			needIdentity:       needIdentity,
+			needUsage:          needUsage,
+			needSessionInUsage: needSessionInUsage,
+		})
+	}
+	if len(order) == 0 {
+		return nil
+	}
+	now := c.now()
+	curSeq := c.lastSeq
+	for _, k := range order {
+		sk := string(c.run) + "\x00" + k.harness + "\x00" + k.root + "\x00" + k.session
+		c.e.mu.Lock()
+		prev, searched := c.e.searchedEndedAt[sk]
+		if searched && !c.searchNow && prev.seq == curSeq && now.Sub(prev.at) < resolveSearchEvery {
+			c.e.mu.Unlock()
+			continue
+		}
+		if c.e.searchedEndedAt == nil {
+			c.e.searchedEndedAt = map[string]endedSearchStamp{}
+		}
+		c.e.searchedEndedAt[sk] = endedSearchStamp{seq: curSeq, at: now}
+		c.e.mu.Unlock()
+
+		cands := groups[k]
+		var wants []harness.Want
+		for _, cand := range cands {
+			if cand.needIdentity {
+				wants = append(wants, cand.want)
+			}
+		}
+		var found map[harness.Want]harness.Child
+		if len(wants) > 0 && k.root != "" && k.session != "" {
+			if tr := harness.For(k.harness).Transcripts(); tr != nil {
+				found = tr.Resolve(k.root, k.session, wants)
+			}
+		}
+		for _, cand := range cands {
+			var addClaim unitClaim
+			merged := cand.end.Claim
+			gainedIdentity := false
+			if cand.needIdentity {
+				ch, ok := found[cand.want]
+				if ok {
+					if merged.Agent != "" && ch.Agent != "" && merged.Agent != ch.Agent {
+						continue
+					}
+					if merged.Harness == "" && k.harness != "" {
+						addClaim.Harness = k.harness
+					}
+					if merged.Root == "" && k.root != "" {
+						addClaim.Root = k.root
+					}
+					if merged.Session == "" && k.session != "" {
+						addClaim.Session = k.session
+					}
+					if merged.Agent == "" && ch.Agent != "" {
+						addClaim.Agent = ch.Agent
+						gainedIdentity = true
+					}
+					if merged.Transcript == "" && ch.Transcript != "" {
+						addClaim.Transcript = ch.Transcript
+						gainedIdentity = true
+					}
+					var mergeOK bool
+					merged, mergeOK = merged.merge(addClaim)
+					if !mergeOK {
+						continue
+					}
+				}
+			}
+			var snap *UnitUsageSnapshot
+			if cand.needUsage && merged.Transcript != "" {
+				snap = c.captureEndedTranscriptUsage(cand.name, cand.end, merged)
+			}
+			gainedUsage := snap != nil
+			gainedSession := cand.needSessionInUsage && merged.Agent != ""
+			if !gainedIdentity && !gainedUsage && !gainedSession {
+				continue
+			}
+			d := lateAttach(cand.name, cand.end.State, addClaim)
+			d.Resolved = true
+			d.UnitUsage = snap
+			if err := c.emit(cand.in, JournalMetadataAttached, 0, d); err != nil {
 				return err
 			}
 		}

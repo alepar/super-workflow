@@ -65,7 +65,9 @@ func bootstrap(rs RunStatus, stateDir, nextLine string) string {
 	b.WriteString("\n" + RulesForThisRun + "\n")
 	b.WriteString("\nloop:\n")
 	fmt.Fprintf(&b, "  %s\n", workspaceCommand(rs.Harness, rs.Workspace, nextLine))
-	b.WriteString("    -> Start one fresh child agent per offer, as many as your harness allows. Use its call and brief. Repeat.\n")
+	b.WriteString("  -> Start one fresh child agent per offer, as many as your harness allows. Use its call and brief.\n")
+	b.WriteString("  - More offers ready: launch this batch and call next right away without waiting.\n")
+	b.WriteString("  - Any child finishes: call next right away; do not wait for wave siblings.\n")
 	b.WriteString("Report when next prints the ended instruction or asks for a person, and quote it. For questions, use only the person's reply.\n")
 	return b.String()
 }
@@ -91,7 +93,7 @@ func whatThisRunDoes(workspace, work string) string {
 	if work != "" {
 		s += "; its units " + work
 	}
-	return s + ". You run next, which blocks for minutes while units work (normal), status and any recovery command it prints."
+	return s + ". You run next (blocks minutes while units work), status and printed recovery commands."
 }
 
 // whatThisUnitRuns is a spawn brief's second line, after the prompt command
@@ -134,4 +136,4 @@ const ProtocolVersion = "coordinator protocol 4 (next blocks)"
 
 // detachNoneAdvice is the bootstrap's line for a run at detach none; an
 // instruction of a run that stepped down to none mid-run carries it too.
-const detachNoneAdvice = "detach: none on this host (a command's child processes die with it): a long command step runs inside next itself, past its usual wait, printing progress there. Run next with your longest tool timeout or your harness's background-task tool, never a wait loop. If a timeout kills next, your following next recovers the step."
+const detachNoneAdvice = "detach: none on this host (child processes die with it): long commands run inside next; use your longest tool timeout or background-task tool, never a wait loop."

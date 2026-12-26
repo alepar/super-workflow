@@ -1,6 +1,9 @@
 package harness_test
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -194,6 +197,239 @@ func TestAgyResolveHonoursWantAgent(t *testing.T) {
 		w := harness.Want{Token: token, Agent: tc.agent, After: at}
 		if got := a.Transcripts().Resolve(tr.Root, coord, []harness.Want{w}); (len(got) == 1) != tc.want {
 			t.Errorf("Resolve with agent %q = %v, want found %v", tc.agent, got, tc.want)
+		}
+	}
+}
+
+func prependSystemSDKSteps(t *testing.T, transcriptPath string, count int, gapAtZero bool) {
+	t.Helper()
+	orig, err := os.ReadFile(transcriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	for i := 0; i < count; i++ {
+		idx := i
+		if gapAtZero && i == count-1 {
+			idx = i + 1
+		}
+		step, err := json.Marshal(map[string]any{
+			"step_index": idx,
+			"source":     "SYSTEM_SDK",
+			"type":       "SYSTEM_MESSAGE",
+			"status":     "DONE",
+			"created_at": t0.UTC().Format(time.RFC3339),
+			"content":    "SessionStart hook output",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(step)
+		out.WriteByte('\n')
+	}
+	offset := count
+	if gapAtZero {
+		offset++
+	}
+	for _, line := range bytes.Split(orig, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal(line, &m); err != nil {
+			t.Fatal(err)
+		}
+		if rawIdx, ok := m["step_index"].(float64); ok {
+			m["step_index"] = int(rawIdx) + offset
+		}
+		rewritten, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(rewritten)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(transcriptPath, out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAgyOpeningStepSkipsLeadingSystemSDK(t *testing.T) {
+	a := agyAdapter()
+
+	for _, sdkCount := range []int{1, 3, 16} {
+		t.Run(fmt.Sprintf("leading_sdk_%d", sdkCount), func(t *testing.T) {
+			tr := started(t)
+			tr.Respond(child, t0.Add(5*time.Second), "gemini-3.1-pro", 1400, 120, "finished")
+			prependSystemSDKSteps(t, tr.Transcript(coord), sdkCount, false)
+			prependSystemSDKSteps(t, tr.Transcript(child), sdkCount, false)
+
+			self := a.Caller(tr.Env(coord))
+			if self.Is != harness.IsSelf || self.Session != coord || self.Root != tr.Root {
+				t.Fatalf("coordinator Caller with %d SDK steps = %+v, want IsSelf", sdkCount, self)
+			}
+			who := a.Caller(tr.Env(child))
+			if who.Is != harness.IsChild || who.Session != coord || who.Agent != child || who.Root != tr.Root {
+				t.Fatalf("child Caller with %d SDK steps = %+v, want IsChild of %s", sdkCount, who, coord)
+			}
+			w := harness.Want{Token: token, After: t0.Add(2 * time.Second)}
+			got := a.Transcripts().Resolve(tr.Root, coord, []harness.Want{w})
+			if len(got) != 1 || got[w].Agent != child || got[w].Transcript != tr.Transcript(child) {
+				t.Fatalf("Resolve with %d SDK steps = %v, want child %s", sdkCount, got, child)
+			}
+			u, ok := harness.ReadUsage(a, tr.Transcript(child))
+			if !ok || u.InputTokens != 1400 || u.OutputTokens != 120 || u.TotalTokens != 1520 {
+				t.Fatalf("ReadUsage with %d SDK steps = (%+v, %v), want 1520 total tokens", sdkCount, u, ok)
+			}
+		})
+	}
+
+	t.Run("exceeds_max_leading_sdk", func(t *testing.T) {
+		tr := started(t)
+		prependSystemSDKSteps(t, tr.Transcript(child), 17, false)
+		if who := a.Caller(tr.Env(child)); who.Is != harness.IsUnknown {
+			t.Fatalf("Caller with 17 SDK steps = %+v, want IsUnknown", who)
+		}
+		w := harness.Want{Token: token, After: t0.Add(2 * time.Second)}
+		if got := a.Transcripts().Resolve(tr.Root, coord, []harness.Want{w}); len(got) != 0 {
+			t.Fatalf("Resolve with 17 SDK steps = %v, want empty", got)
+		}
+	})
+
+	t.Run("non_contiguous_step_index_rejected", func(t *testing.T) {
+		tr := started(t)
+		prependSystemSDKSteps(t, tr.Transcript(child), 2, true)
+		if who := a.Caller(tr.Env(child)); who.Is != harness.IsUnknown {
+			t.Fatalf("Caller with non-contiguous step_index = %+v, want IsUnknown", who)
+		}
+		w := harness.Want{Token: token, After: t0.Add(2 * time.Second)}
+		if got := a.Transcripts().Resolve(tr.Root, coord, []harness.Want{w}); len(got) != 0 {
+			t.Fatalf("Resolve with non-contiguous step_index = %v, want empty", got)
+		}
+	})
+
+	t.Run("spoof_sdk_then_user_input_then_delivery_rejected", func(t *testing.T) {
+		tr := started(t)
+		orig, err := os.ReadFile(tr.Transcript(child))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var spoofed bytes.Buffer
+		s0, _ := json.Marshal(map[string]any{
+			"step_index": 0, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE",
+			"status": "DONE", "created_at": t0.UTC().Format(time.RFC3339), "content": "hook",
+		})
+		s1, _ := json.Marshal(map[string]any{
+			"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+			"status": "DONE", "created_at": t0.UTC().Format(time.RFC3339), "content": "hi",
+		})
+		spoofed.Write(s0)
+		spoofed.WriteByte('\n')
+		spoofed.Write(s1)
+		spoofed.WriteByte('\n')
+		var origMap map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(orig), &origMap); err != nil {
+			t.Fatal(err)
+		}
+		origMap["step_index"] = 2
+		s2, _ := json.Marshal(origMap)
+		spoofed.Write(s2)
+		spoofed.WriteByte('\n')
+		if err := os.WriteFile(tr.Transcript(child), spoofed.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if who := a.Caller(tr.Env(child)); who.Is != harness.IsUnknown {
+			t.Fatalf("spoofed SDK+USER_INPUT+delivery = %+v, want IsUnknown", who)
+		}
+		w := harness.Want{Token: token, After: t0.Add(2 * time.Second)}
+		if got := a.Transcripts().Resolve(tr.Root, coord, []harness.Want{w}); len(got) != 0 {
+			t.Fatalf("Resolve accepted spoofed SDK+USER_INPUT+delivery: %v", got)
+		}
+	})
+
+	t.Run("launches_skip_system_sdk_and_stop_at_user_input", func(t *testing.T) {
+		tr := agytest.New(t)
+		tr.Coordinator(coord, t0)
+		at := t0.Add(2 * time.Second)
+		// Launch 2 subagents, inject a SYSTEM_SDK step before results and a
+		// USER_INPUT + unrelated GENERIC after the first result (simulating a
+		// cancelled 2nd tool call followed by a new user prompt).
+		lA := agytest.Launch{Coordinator: coord, Child: childA, Brief: "wf prompt run-1 --claim tokA0001\ngo", At: at}
+		lB := agytest.Launch{Coordinator: coord, Child: childB, Brief: "wf prompt run-1 --claim tokB0002\ngo", At: at}
+		tr.Response(coord, at, agytest.Item{Launch: &lA}, agytest.Item{Launch: &lB})
+
+		// Inject SYSTEM_SDK step into coordinator transcript before LaunchResult(childA),
+		// then USER_INPUT + GENERIC so USER_INPUT cleanly bounds the turn.
+		appendRaw := func(fields map[string]any) {
+			raw, err := os.ReadFile(tr.Transcript(coord))
+			if err != nil {
+				t.Fatal(err)
+			}
+			idx := len(bytes.Split(bytes.TrimSpace(raw), []byte("\n")))
+			fields["step_index"] = idx
+			b, _ := json.Marshal(fields)
+			f, err := os.OpenFile(tr.Transcript(coord), os.O_APPEND|os.O_WRONLY, 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			_, _ = f.Write(append(b, '\n'))
+		}
+		appendRaw(map[string]any{
+			"source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "status": "DONE",
+			"created_at": at.UTC().Format(time.RFC3339), "content": "hook",
+		})
+		tr.LaunchResult(coord, at, childA)
+		appendRaw(map[string]any{
+			"source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+			"created_at": at.Add(time.Second).UTC().Format(time.RFC3339), "content": "interrupt",
+		})
+		// Unrelated GENERIC steps after USER_INPUT must not inflate results > len(Calls).
+		tr.CommandResult(coord, at.Add(2*time.Second), "after1")
+		tr.CommandResult(coord, at.Add(2*time.Second), "after2")
+
+		wA := harness.Want{Token: "tokA0001", After: at}
+		got := a.Transcripts().Resolve(tr.Root, coord, []harness.Want{wA})
+		if len(got) != 1 || got[wA].Agent != childA {
+			t.Fatalf("Resolve with mid-turn SYSTEM_SDK and trailing USER_INPUT = %v, want %s", got, childA)
+		}
+	})
+}
+
+func TestAgyResolveBatchesParentTranscript(t *testing.T) {
+	a := agyAdapter()
+	tr := agytest.New(t)
+	tr.Coordinator(coord, t0)
+	at := t0.Add(2 * time.Second)
+
+	const n = 10
+	launches := make([]agytest.Launch, n)
+	wants := make([]harness.Want, n)
+	for i := 0; i < n; i++ {
+		cid := fmt.Sprintf("22222222-bbbb-4bbb-8bbb-%012d", i+1)
+		tok := fmt.Sprintf("batchtok%08d", i+1)
+		launches[i] = agytest.Launch{
+			Coordinator: coord,
+			Child:       cid,
+			Brief:       "wf prompt run-batch --claim " + tok + "\ndo work",
+			At:          at,
+		}
+		wants[i] = harness.Want{Token: tok, After: at}
+	}
+	tr.StartAll(coord, at, launches...)
+	prependSystemSDKSteps(t, tr.Transcript(coord), 1, false)
+	for i := 0; i < n; i++ {
+		prependSystemSDKSteps(t, tr.Transcript(launches[i].Child), 1, false)
+	}
+
+	got := a.Transcripts().Resolve(tr.Root, coord, wants)
+	if len(got) != n {
+		t.Fatalf("batched Resolve returned %d matches, want %d: %v", len(got), n, got)
+	}
+	for i, w := range wants {
+		wantID := launches[i].Child
+		if got[w].Agent != wantID || got[w].Transcript != tr.Transcript(wantID) {
+			t.Fatalf("want[%d] (%s) = %+v, want %s", i, w.Token, got[w], wantID)
 		}
 	}
 }

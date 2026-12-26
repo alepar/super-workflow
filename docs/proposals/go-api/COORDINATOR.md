@@ -60,7 +60,7 @@ by default as printed, one per line, and that work.
 
 The rules for the run, as the bootstrap prints them:
 
-> Rules for this run. Move this run only with the workflow engine's verbs, the commands it prints; ordinary shell work (mkdir, reading files) is your own. By default run a printed command as printed, one per line, with no wait loop around it: the engine's commands wait by themselves. If a command refuses, say what blocked you and what you need: a child with its failed command; a coordinator goes on with next, and reports to the person who started the run when a command asks for a person. Never edit or delete lock, journal or state files (see the lock verb), use flags that bypass a sandbox or approvals, reach a refused permission or approval another way, or address another run's state — except GitAuthority git add/commit/rebase (no $(...)) using sandbox escalation on read-only .git. When you hand out this run's units, start each sub-agent with your own harness's sub-agent tool. Do not start another agent CLI (codex, claude, hermes) to do a unit, except through the engine's child dispatch (the call or the spawn command next prints), unless the workflow or the person who started the run explicitly asks you to. The workflow, not your judgment, decides when a phase or the run is over: keep following next. End your turn only if your child is running, the run ends, or next says to wait or stop.
+> Rules for this run. Move this run only with the workflow engine's verbs, the commands it prints; ordinary shell work (mkdir, reading files) is your own. By default run a printed command as printed, one per line, with no wait loop around it: the engine's commands wait by themselves. If a command refuses, say what blocked you and what you need: a child with its failed command; a coordinator goes on with next, and reports to the person who started the run when a command asks for a person. Never edit or delete lock, journal or state files (see the lock verb), use flags that bypass a sandbox or approvals, reach a refused permission or approval another way, or address another run's state — except GitAuthority git add/commit/rebase (no $(...)) using sandbox escalation on read-only .git. When you hand out this run's units, start each sub-agent with your own harness's sub-agent tool. Do not start another agent CLI (codex, claude, hermes) to do a unit, except through the engine's child dispatch (the call or the spawn command next prints), unless the workflow or the person who started the run explicitly asks you to. The workflow, not your judgment, decides when a phase or the run is over: keep following next. End your turn only when children are running and no more ready offers remain, the run ends, or next says to wait or stop.
 
 Every agent prompt the engine issues opens with them, ahead of the
 definition's own text, which stays as written. Every spawn brief ends with a
@@ -212,7 +212,11 @@ active`, or, only once you confirmed it exited, `heartbeat died`, which frees
 its place; when you cannot tell, answer neither.
 
 Of the offered units, spawn as many as your harness allows (count the
-subagents and other native work already running in this session). You keep
+subagents and other native work already running in this session). If `next`
+prints `<n> more are ready`, call `next` again immediately after launching the
+batch without ending your turn or waiting for those children to finish; when any
+running child finishes, call `next` right away so newly unblocked downstream
+work starts without waiting for sibling children in the same wave. You keep
 no list. Nothing you were offered is lost, however slow your spawn (J4); it
 counts as one of your children starting. A unit you were offered and could
 not start (the harness refused the spawn) comes back when your blocking `next`
@@ -292,7 +296,7 @@ What it prints, one entry per line, each with the rule that applies to it:
 | line | do |
 |---|---|
 | `start a child agent for <name>` | the offer of one unit: start a fresh child agent with the harness call it names, its prompt the text between the two `-----` lines (the brief), one child per offer, all of them in parallel in one step (section 4). The brief is the child's: never run it yourself |
-| `<n> more are ready` | ready units this call left out so its output fits your harness's tool-output limit: start the offers above, then run next again |
+| `<n> more are ready` | ready units this call left out so its output fits your harness's tool-output limit: launch the offers above and call `next` again immediately without ending your turn or waiting for them to finish |
 | `This run is waiting for a person at <gate>: ...` | a reserved question: ask the person, wait, then relay only their reply using the printed scoped command (section 6) |
 | `human-gate <state>: this needs a person` | a non-reserved question with its `answer` line (section 6) |
 | `manual-verification <state>: yours to settle` | an effect to check in the world yourself and settle with your evidence, with the `settle` line under it (section 7) |

@@ -216,10 +216,13 @@ func (a Assets) Read(rel string) ([]byte, error) {
 	}
 	root, err := openRoot(a.Root)
 	if err != nil {
-		return nil, fmt.Errorf("asset root %s: %w", a.Root, err)
+		return nil, &AssetReadError{Failures: []AssetReadFailure{{Root: a.Root, Rel: rel, Err: err}}}
 	}
 	data, err := readConfined(root, rel)
 	if err != nil {
+		if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
+			return nil, &AssetReadError{Failures: []AssetReadFailure{{Root: a.Root, Rel: rel, Err: err}}}
+		}
 		return nil, fmt.Errorf("asset %q: %w", rel, err)
 	}
 	if !a.Pinned {
@@ -236,10 +239,14 @@ func (a Assets) Read(rel string) ([]byte, error) {
 		}
 		return fsys
 	}
+	got, herr := definitionHashAssetsInChecked(a.def, a.Roots, open)
+	if herr != nil {
+		return nil, herr
+	}
 	if !a.references(rel, open) {
 		return nil, fmt.Errorf("asset %q is not pinned by run %s: its definition never references it", rel, a.Run)
 	}
-	if got := definitionHashAssetsIn(a.def, a.Roots, open); got != a.hash {
+	if got != a.hash {
 		return nil, fmt.Errorf("asset %q: run %s pinned other bytes (or another definition) than this binary sees under %s; adopt the run first (resume --adopt)", rel, a.Run, a.Root)
 	}
 	return data, nil

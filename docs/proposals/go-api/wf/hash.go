@@ -43,6 +43,10 @@ func definitionHashAssets(d *Def, roots map[string]string) string {
 	return definitionHashAssetsIn(d, roots, func(root string) assetFS { return hostAssets(root) })
 }
 
+func definitionHashAssetsChecked(d *Def, roots map[string]string) (string, error) {
+	return definitionHashAssetsInChecked(d, roots, func(root string) assetFS { return hostAssets(root) })
+}
+
 // definitionHashAssetsIn is definitionHashAssets reading each root's assets
 // through open(root).
 //
@@ -50,14 +54,31 @@ func definitionHashAssets(d *Def, roots map[string]string) string {
 // is computed once per *Def per process (inspectStructure and hashPlanOf).
 // Every call still reads the assets it references, so a changed asset
 // changes the hash within one process, and the view is marshalled again only
-// for asset contents not seen before.
+// for asset contents not seen before. Failed asset reads are never memoized.
 func definitionHashAssetsIn(d *Def, roots map[string]string, open func(root string) assetFS) string {
+	h, _ := hashDefinitionAssets(d, roots, open, false)
+	return h
+}
+
+// definitionHashAssetsInChecked is definitionHashAssetsIn returning an
+// *AssetReadError (and skipping hash memoization) whenever any declared asset
+// or asset root fails to open or read.
+func definitionHashAssetsInChecked(d *Def, roots map[string]string, open func(root string) assetFS) (string, error) {
+	h, failures := hashDefinitionAssets(d, roots, open, true)
+	if len(failures) > 0 {
+		return "", &AssetReadError{Failures: failures}
+	}
+	return h, nil
+}
+
+func hashDefinitionAssets(d *Def, roots map[string]string, open func(root string) assetFS, stopOnErr bool) (string, []AssetReadFailure) {
 	// Structural inspection reads no asset: every read below goes through
 	// open. A definition without a selected root reads its declared (or
 	// inherited) one, as Inspect would.
 	v := inspectStructure(d)
 	p := hashPlanOf(d, v)
 	var assets []map[string]string
+	var failures []AssetReadFailure
 	var walk func(*DefView, string)
 	walk = func(v *DefView, prefix string) {
 		key := prefix + v.Name
@@ -65,15 +86,23 @@ func definitionHashAssetsIn(d *Def, roots map[string]string, open func(root stri
 		if !ok {
 			root = v.assetRoot
 		}
-		v.Assets = readAssetRefs(root, p.refs[len(assets)], open(root), false).contents
+		reads := readAssetRefs(root, p.refs[len(assets)], open(root), false)
+		v.Assets = reads.contents
 		assets = append(assets, v.Assets)
+		failures = append(failures, reads.readErrs...)
 		for i := range v.Children {
 			walk(&v.Children[i], key+"/")
 		}
 	}
 	walk(&v, "")
+	if len(failures) > 0 {
+		if stopOnErr {
+			return "", failures
+		}
+		return hashView(v), failures
+	}
 	if p.hashes == nil {
-		return hashView(v) // not frozen: nothing is kept
+		return hashView(v), nil // not frozen: nothing is kept
 	}
 	b, err := json.Marshal(assets)
 	if err != nil {
@@ -84,7 +113,7 @@ func definitionHashAssetsIn(d *Def, roots map[string]string, open func(root stri
 	h, ok := p.hashes[key]
 	p.mu.Unlock()
 	if ok {
-		return h
+		return h, nil
 	}
 	if onHashCompute != nil {
 		onHashCompute(d)
@@ -93,7 +122,7 @@ func definitionHashAssetsIn(d *Def, roots map[string]string, open func(root stri
 	p.mu.Lock()
 	p.hashes[key] = h
 	p.mu.Unlock()
-	return h
+	return h, nil
 }
 
 // hashPlan is what a definition's hash reuses across calls: each view's

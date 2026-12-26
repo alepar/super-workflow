@@ -104,7 +104,13 @@ func TestChangedTemplateLoadErrorReturnsDefinitionChange(t *testing.T) {
 			} else if err := os.WriteFile(entry, []byte("{{unclosed"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := c.checkedTemplate(in, n); !errors.Is(err, ErrDefChanged) {
+			_, err := c.checkedTemplate(in, n)
+			if change == "missing include" {
+				var are *AssetReadError
+				if !errors.As(err, &are) || !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrDefChanged) {
+					t.Fatalf("missing include error = %v, want *AssetReadError wrapping ErrNotExist (not ErrDefChanged)", err)
+				}
+			} else if !errors.Is(err, ErrDefChanged) {
 				t.Fatalf("load error = %v, want ErrDefChanged", err)
 			}
 		})

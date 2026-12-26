@@ -9,10 +9,27 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
+func harnessEnvVars() []string {
+	vars := []string{"CODEX_SESSION_ID", "BASH_DEFAULT_TIMEOUT_MS", "TERMINAL_TIMEOUT", "HERMES_DELEGATED_CHILD_CONTEXT", "HERMES_KANBAN_TASK", "OPENCODE_PARENT_SESSION_ID", "OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS"}
+	for _, n := range harness.Names() {
+		vars = append(vars, harness.For(n).Identity().Markers...)
+	}
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "ANTIGRAVITY_") {
+			vars = append(vars, k)
+		}
+	}
+	return vars
+}
+
 func TestMain(m *testing.M) {
+	for _, k := range harnessEnvVars() {
+		os.Unsetenv(k)
+	}
 	if os.Getenv("WORKFLOW_TEST_CLI") == "1" {
 		main()
 		return

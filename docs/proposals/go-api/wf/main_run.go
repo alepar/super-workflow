@@ -2182,7 +2182,10 @@ func (c *cli) fromError(cmd string, err error) int {
 	var failed *alreadyFailed
 	var unbuilt *PromptRefusedError
 	var assetMismatch *assetRootMismatchError
+	var assetRead *AssetReadError
 	switch {
+	case errors.As(err, &assetRead):
+		return c.failf(exitUsage, "%s: %v", cmd, assetRead)
 	case errors.As(err, &unbuilt):
 		fmt.Fprintf(c.stderr, "%s: refused: %v\n", cmd, unbuilt)
 		fmt.Fprintf(c.stderr, "%s: this attempt is spent\n", cmd)
@@ -2819,6 +2822,12 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		roots = (&cycle{e: &Engine{opts: EngineOptions{Assets: c.assets}}, st: st}).selectedAssetRoots(d)
 		if f.budget != "" && budgetFlag.Over(st.budget) != st.budget {
 			return c.failf(exitUsage, "run: run %s is already running with budget %s; its budget changes only when a resume clears a stop: stop it (wf stop), then resume it with --budget", live, st.budget)
+		}
+	}
+	if _, err := definitionHashAssetsChecked(d, roots); err != nil {
+		var assetRead *AssetReadError
+		if errors.As(err, &assetRead) {
+			return c.failf(exitUsage, "run: %v", assetRead)
 		}
 	}
 	if ps := d.lintServedAssetRoots(roots); len(ps) > 0 {
