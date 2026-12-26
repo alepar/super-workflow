@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.37.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.37.0`. GitHub installs use `plugin-v0.37.0`.
+
+### What changed
+
+- Added per-node, per-role, CLI, and `profiles.toml` controls for built-in tools (`wf.BuiltinTools`, `--headless-builtin-tools`, `builtin_tools`) and skills (`wf.NoSkills`, `wf.DisableSkills`, `--headless-no-skills`, `--headless-disable-skill`, `no_skills`, `disable_skills`), with unified prompt-prefix bridge seed identity (`ToolSig`) and Codex bridge `enabled_tools` parity.
+- Retries of `wf.ForkFrom` states after kills, crashes, timeouts, transient aborts, or `Unavailable` backoffs now re-fork the upstream session (and reuse verified journaled bridge seeds across restarted `drive` processes unless `--seed-fork=false` opts out), reserving fresh fallback for `LostCauseForkMCPMismatch` and missing/incompatible sessions.
+- Added opt-in visit-scoped scratch notes (`wf.NotesFile`) under `StateDir` (persisting across retries and surfaced in prompts and lost-attempt preambles alongside allocated artifacts), and allowed Codex bridge seeds to honor explicit `--headless-sandbox inherit` / `--headless-role-sandbox <role>=inherit` while keeping all other modes clamped to `read-only`.
+- Added clean post-accept and terminal-failed early settlement (`<status>.settled`, `HeadlessCapabilities.EarlySettle`) for non-fork-target, non-return-target headless children on Claude (`PostToolUse` hook via `SUPER_WF_SETTLE_FILE`) and Codex `app-server` (intentional `turn/interrupt` -> clean `turn.completed`), eliminating closing-turn context re-reads while preserving final usage.
+- Added pure journal-folded attempt disposition and launch provenance (`outcome`, `submissionRefusals`, `launchCause`) on `wf.UnitUsageRow` and SQLite `usage_units`, backfilled retroactively when opening existing `run.db` caches (`sqliteCacheVersion` upgraded to 12).
+
 ## v0.36.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
