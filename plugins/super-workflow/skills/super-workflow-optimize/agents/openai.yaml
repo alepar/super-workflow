@@ -1,0 +1,4 @@
+interface:
+  display_name: "Super-workflow Optimize"
+  short_description: "Audit run transcripts and usage to cut workflow spend"
+  default_prompt: "Use $super-workflow-optimize to audit this run's usage and transcripts, rank concrete token and reliability optimizations, and hand off candidates for A/B verification."
