@@ -318,6 +318,10 @@ func headlessAlivePath(status string) string { return status + ".alive" }
 // headlessStopPath is the stop request the supervisor watches.
 func headlessStopPath(status string) string { return status + ".stop" }
 
+// headlessSettledPath is the clean early-settle marker written after wf done
+// or terminal wf failed commits, watched by early-settle hooks/drivers.
+func headlessSettledPath(status string) string { return status + ".settled" }
+
 // startSupervised starts this binary as the supervisor of argv in its own
 // session, its diagnostics appended to the child's stderr file, and waits
 // for it to record the child's start.
@@ -338,7 +342,7 @@ func startSupervisedWithLaunch(argv, env []string, dir, stdin, stdout, stderr, s
 	if err != nil {
 		return 0, 0, err
 	}
-	for _, p := range []string{status, headlessAlivePath(status), headlessStopPath(status)} {
+	for _, p := range []string{status, headlessAlivePath(status), headlessStopPath(status), headlessSettledPath(status)} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return 0, 0, err
 		}
@@ -749,6 +753,7 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 				ChildStdout: outR,
 				StreamOut:   out,
 				Log:         errf,
+				SettledPath: headlessSettledPath(status),
 				OnInit:      syncOnInit,
 			})
 		}()

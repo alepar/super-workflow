@@ -685,3 +685,43 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 		}
 	})
 }
+
+func TestAgyNoSkillsBuiltinToolsAndSkillIsolation(t *testing.T) {
+	ag := harness.HeadlessFor("agy")
+
+	// NoSkills emits --disable-slash-commands cleanly.
+	plan, err := ag.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{NoSkills: true})
+	if err != nil {
+		t.Fatalf("BuildLaunch(NoSkills): %v", err)
+	}
+	if !slices.Contains(plan.Argv, "--disable-slash-commands") || len(plan.Unsupported) != 0 {
+		t.Fatalf("NoSkills launch = %+v", plan)
+	}
+
+	// DisabledSkillPaths and BuiltinTools emit UnsupportedOption and do NOT emit --disable-slash-commands.
+	plan2, err := ag.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
+		BuiltinTools:       []string{"Read"},
+		DisabledSkillPaths: []string{"/skills/a/SKILL.md"},
+	})
+	if err != nil {
+		t.Fatalf("BuildLaunch(BuiltinTools+DisabledSkillPaths): %v", err)
+	}
+	if slices.Contains(plan2.Argv, "--disable-slash-commands") {
+		t.Fatalf("DisabledSkillPaths must not pass --disable-slash-commands on agy: %v", plan2.Argv)
+	}
+	feats := map[string]bool{}
+	for _, u := range plan2.Unsupported {
+		feats[u.Feature] = true
+	}
+	if !feats["builtin-tools"] || !feats["skill-isolation"] {
+		t.Fatalf("expected builtin-tools and skill-isolation UnsupportedOption, got %+v", plan2.Unsupported)
+	}
+
+	// agyToolPrefixKey includes NoSkills and ignores BuiltinTools / DisabledSkillPaths.
+	if got := ag.ToolPrefixKey(harness.HeadlessToolPolicy{BuiltinTools: []string{"Read"}, DisabledSkillPaths: []string{"/a/SKILL.md"}}); got != "" {
+		t.Errorf("agy ToolPrefixKey(BuiltinTools+DisabledSkillPaths) = %q, want empty", got)
+	}
+	if got := ag.ToolPrefixKey(harness.HeadlessToolPolicy{NoSkills: true}); got != "no-skills" {
+		t.Errorf("agy ToolPrefixKey(NoSkills) = %q, want %q", got, "no-skills")
+	}
+}

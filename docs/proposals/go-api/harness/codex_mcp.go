@@ -757,7 +757,20 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 		}
 	}
 
-	// 6. Per-path skill exclusion.
+	// 6. Built-in tool allowlist, blanket skill disable, and per-path skill exclusion.
+	codexCaps := codexHeadless{}.Capabilities()
+	if builtin := canonicalSortedNonEmpty(req.BuiltinTools); len(builtin) > 0 && !(len(builtin) == 1 && builtin[0] == form.BuiltinToolsDefault) {
+		unsupported = append(unsupported, UnsupportedOption{
+			Feature: "builtin-tools",
+			Reason:  codexCaps.BuiltinTools.Reason,
+		})
+	}
+	if req.NoSkills {
+		unsupported = append(unsupported, UnsupportedOption{
+			Feature: "no-skills",
+			Reason:  codexCaps.NoSkills.Reason,
+		})
+	}
 	if len(req.DisabledSkillPaths) > 0 {
 		if ov, err := formatCodexDisabledSkillsOverride(req.DisabledSkillPaths); err == nil {
 			args = append(args, "-c", ov)
@@ -787,7 +800,8 @@ func codexToolPrefixKey(p HeadlessToolPolicy) string {
 	}
 	mcpAllowed = canonicalSortedNonEmpty(mcpAllowed)
 	mcpDisallowed = canonicalSortedNonEmpty(mcpDisallowed)
-	if !p.NoMCP && p.MCPConfig == "" && len(mcpAllowed) == 0 && len(mcpDisallowed) == 0 {
+	disabledSkills := canonicalSortedNonEmpty(p.DisabledSkillPaths)
+	if !p.NoMCP && p.MCPConfig == "" && len(mcpAllowed) == 0 && len(mcpDisallowed) == 0 && len(disabledSkills) == 0 {
 		return ""
 	}
 	var b strings.Builder
@@ -820,5 +834,6 @@ func codexToolPrefixKey(p HeadlessToolPolicy) string {
 	}
 	writeList("allowed-tools", mcpAllowed)
 	writeList("disallowed-tools", mcpDisallowed)
+	writeList("disable-skills", disabledSkills)
 	return b.String()
 }

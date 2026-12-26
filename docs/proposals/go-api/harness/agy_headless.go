@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 )
 
 type agySettings struct {
@@ -65,8 +67,10 @@ func (agyHeadless) Capabilities() HeadlessCapabilities {
 		MCPConfig:          Unsupported("agy CLI has no --mcp-config flag"),
 		AllowedTools:       Native("passes permissions.allow in --settings JSON"),
 		DisallowedTools:    Native("passes permissions.deny in --settings JSON"),
+		BuiltinTools:       Unsupported("agy CLI has no built-in tool allowlist flag"),
 		RequiredMCP:        Unsupported("agy CLI has no required-MCP startup gate or init tool inventory"),
-		SkillIsolation:     Partial("passes --disable-slash-commands (disables all slash commands/skills rather than per-path)"),
+		NoSkills:           Native("passes --disable-slash-commands"),
+		SkillIsolation:     Unsupported("agy CLI has no per-path skill disable flag; use NoSkills for --disable-slash-commands"),
 		Sandbox:            Partial("omits --sandbox with --mode auto --dangerously-skip-permissions for off/danger-full-access (default); enables --sandbox with agentMode confinement for workspace-write and read-only"),
 		Profile:            Unsupported("agy CLI has no configuration profile flag"),
 		CapabilityHints:    Unsupported("agy CLI does not map wf.Network, wf.Shell, or wf.Browser hints to CLI flags"),
@@ -76,6 +80,7 @@ func (agyHeadless) Capabilities() HeadlessCapabilities {
 		CrossModelFork:     Unsupported("agy CLI does not support session forking"),
 		EphemeralLeafForks: Unsupported("agy CLI does not support session forking"),
 		SessionResume:      Native("passes --resume <conversation_id>"),
+		EarlySettle:        Unsupported("agy CLI has no protocol driver or pre-next-turn stop hook"),
 		LoginHomeEnv:       Unsupported("ANTIGRAVITY_APP_DATA_DIR is output-only; only HOME isolates login state"),
 		SubscriptionProof:  Native("verifies Google OAuth login via agy login --status"),
 	}
@@ -103,18 +108,26 @@ func (agyHeadless) SessionID(string) string { return "" }
 
 func agyToolPrefixKey(p HeadlessToolPolicy) string {
 	disallowed := canonicalSortedNonEmpty(p.DisallowedTools)
-	if len(disallowed) == 0 {
+	if len(disallowed) == 0 && !p.NoSkills {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("disallowed-tools=[")
-	for i, r := range disallowed {
-		if i > 0 {
-			b.WriteByte(',')
+	if len(disallowed) > 0 {
+		b.WriteString("disallowed-tools=[")
+		for i, r := range disallowed {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.Quote(r))
 		}
-		b.WriteString(strconv.Quote(r))
+		b.WriteByte(']')
 	}
-	b.WriteByte(']')
+	if p.NoSkills {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString("no-skills")
+	}
 	return b.String()
 }
 
@@ -165,6 +178,12 @@ func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan
 	if s.Ephemeral {
 		unsup = append(unsup, UnsupportedOption{Feature: "ephemeral", Reason: caps.EphemeralLeafForks.Reason})
 	}
+	if builtin := canonicalSortedNonEmpty(s.BuiltinTools); len(builtin) > 0 && !(len(builtin) == 1 && builtin[0] == form.BuiltinToolsDefault) {
+		unsup = append(unsup, UnsupportedOption{Feature: "builtin-tools", Reason: caps.BuiltinTools.Reason})
+	}
+	if len(s.DisabledSkillPaths) > 0 {
+		unsup = append(unsup, UnsupportedOption{Feature: "skill-isolation", Reason: caps.SkillIsolation.Reason})
+	}
 
 	bin := cmp.Or(s.Bin, "agy")
 	argv := []string{bin, "--no-server"}
@@ -190,7 +209,7 @@ func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan
 	if addSandboxFlag {
 		argv = append(argv, "--sandbox")
 	}
-	if len(s.DisabledSkillPaths) > 0 {
+	if s.NoSkills {
 		argv = append(argv, "--disable-slash-commands")
 	}
 	if s.StateDir != "" {

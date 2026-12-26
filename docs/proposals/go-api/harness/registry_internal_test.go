@@ -184,7 +184,9 @@ func (fakeHeadlessImpl) Capabilities() HeadlessCapabilities {
 		MCPConfig:          Unsupported("fake CLI has no MCP support"),
 		AllowedTools:       Unsupported("fake CLI has no tool allowlist"),
 		DisallowedTools:    Unsupported("fake CLI has no tool denylist"),
+		BuiltinTools:       Unsupported("fake CLI has no built-in tool allowlist"),
 		RequiredMCP:        Unsupported("fake CLI has no MCP support"),
+		NoSkills:           Unsupported("fake CLI has no blanket skill disable"),
 		SkillIsolation:     Unsupported("fake CLI has no skill isolation"),
 		Sandbox:            Unsupported("fake CLI has no sandbox flag"),
 		Profile:            Unsupported("fake CLI has no profile flag"),
@@ -195,6 +197,7 @@ func (fakeHeadlessImpl) Capabilities() HeadlessCapabilities {
 		CrossModelFork:     Unsupported("fake CLI has no cross-model fork"),
 		EphemeralLeafForks: Unsupported("fake CLI has no ephemeral fork"),
 		SessionResume:      Unsupported("fake CLI has no session resume"),
+		EarlySettle:        Unsupported("fake CLI has no early settle support"),
 		LoginHomeEnv:       Native("FAKE_HOME"),
 		SubscriptionProof:  Unsupported("fake login does not distinguish subscription vs API key"),
 	}

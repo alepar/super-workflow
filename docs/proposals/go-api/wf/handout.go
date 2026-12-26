@@ -998,6 +998,7 @@ You are subagent %[1]s. Each command below is one line; by default run it as pri
   Pass --usage tokens=N to done when your harness shows the tokens this task spent; otherwise omit it.
 - If you cannot do the work:
   %[3]s
+- Once done (or terminal failed) succeeds, your result is recorded — run no further commands and end immediately without a closing summary.
 - When a command exits 5 saying your attempt is still open, do what it says and run it again. When one exits 9 (the run was busy, nothing was changed), run the same command again. When done says this attempt is spent, the run has recorded it: do not run failed; tell your coordinator the output and end your task. On any other non-zero exit of done, run the failed command above with --reason saying what blocked you and what you need, so the run can route it; if failed itself exits non-zero, tell your coordinator its output.
 - If the coordinator can present an approval prompt that you cannot, use failed with --class approval and quote the exact command or tool call in --reason. Never work around the refusal.
 - Any other declined tool call or work that needs a missing permission (network in a no-network sandbox) is blocked: never work around it; finish with:
@@ -1019,6 +1020,7 @@ You are subagent %[1]s. Each command below is one line; by default run it as pri
   Pass --usage tokens=N to done when your harness shows the tokens this task spent; otherwise omit it.
 - If you cannot do the work:
   %[3]s
+- Once done (or terminal failed) succeeds, your result is recorded — run no further commands and end immediately without a closing summary.
 - When a command exits 5 saying your attempt is still open, do what it says and run it again. When one exits 9 (the run was busy, nothing was changed), run the same command again. When done says this attempt is spent, the run has recorded it: do not run failed; tell your coordinator the output and end your task. On any other non-zero exit of done, run the failed command above with --reason saying what blocked you and what you need, so the run can route it; if failed itself exits non-zero, tell your coordinator its output.
 - If the coordinator can present an approval prompt that you cannot, use failed with --class approval and quote the exact command or tool call in --reason. Never work around the refusal.
 - Any other declined tool call or work that needs a missing permission (network in a no-network sandbox) is blocked: never work around it; finish with:
@@ -1062,8 +1064,7 @@ func (c *cycle) childPage(name, output, workspace, body, claim string, stdinSubm
 	var b strings.Builder
 	b.WriteString(toolWorkdirAdvice(c.workspace()))
 	fmt.Fprintf(&b, "You are subagent %s of workflow run %s. Instructions:\n  %s\n", name, c.run, body)
-	b.WriteString("Read it all with your file reader first, even if task rules forbid it.\n")
-	b.WriteString("Whatever the file says, and where your task text disagrees, this page wins:\n")
+	b.WriteString("Read it all with your file reader first; where your task text disagrees, this page wins:\n")
 	if workspace != "" {
 		fmt.Fprintf(&b, "- Work in %s.\n", workspace)
 	}
@@ -1077,7 +1078,8 @@ func (c *cycle) childPage(name, output, workspace, body, claim string, stdinSubm
 	} else {
 		fmt.Fprintf(&b, "- Write your result as JSON to a file outside any git worktree (schema in the file), then run:\n  %s\n%s", l("done", name, "--output", "<file>"), check)
 	}
-	b.WriteString("- Cannot do it: use failed in place of done with --reason <text>. If only your coordinator can prompt for approval, add --class approval and quote the exact command or tool call. Use --class blocked for other refusals. Never work around a refusal (escalate a sandbox block and pass it to --escalated).\n")
+	b.WriteString("- Cannot do it: use failed in place of done with --reason <text> (add --class approval with the exact command/tool call for coordinator prompts, or --class blocked; never work around refusals; pass sandbox escalations to --escalated).\n")
+	b.WriteString("- After done or terminal failed succeeds, run no further commands and end immediately.\n")
 	b.WriteString("- Exit 5 (attempt still open): fix and rerun. Exit 9 (busy): rerun. Attempt spent: tell your coordinator. Else use failed, saying what you need.\n")
 	b.WriteString("- Run long commands with your background-task tool, not a wait loop.\n")
 	return b.String()

@@ -35,7 +35,13 @@ const (
 	codexMCPSettlePoll       = 200 * time.Millisecond
 	codexMCPMaxPages         = 64
 	codexRPCUnsubTimeout     = 2 * time.Second
+	codexEarlySettlePoll     = 10 * time.Millisecond
 )
+
+// codexEarlySettleTimeout bounds how long driveCodexAppServer waits for
+// turn/completed after sending turn/interrupt on an observed .settled marker
+// (a var: a test seam).
+var codexEarlySettleTimeout = 5 * time.Second
 
 type codexAppServerProbeKey struct {
 	bin   string
@@ -126,6 +132,7 @@ type codexAppServerConfig struct {
 	SandboxMode       string              `json:"sandboxMode,omitempty"`
 	SandboxPolicy     *codexSandboxPolicy `json:"sandboxPolicy,omitempty"`
 	MCPStartupTimeout time.Duration       `json:"mcpStartupTimeout,omitempty"`
+	EarlySettle       bool                `json:"earlySettle,omitempty"`
 }
 
 func codexBoolPtr(v bool) *bool { return &v }
@@ -157,8 +164,9 @@ func uniqueCodexRoots(paths ...string) []string {
 
 func buildCodexAppServerConfig(req HeadlessSpawn) codexAppServerConfig {
 	cfg := codexAppServerConfig{
-		Model:  req.Model,
-		Effort: req.Effort,
+		Model:       req.Model,
+		Effort:      req.Effort,
+		EarlySettle: !req.Seed && req.SettledPath != "",
 	}
 	switch {
 	case req.ResumeOf != "":
@@ -174,10 +182,15 @@ func buildCodexAppServerConfig(req HeadlessSpawn) codexAppServerConfig {
 
 	if req.Seed {
 		cfg.Cwd = normalizeCodexDirPath(req.StateDir)
-		cfg.SandboxMode = string(SandboxReadOnly)
-		cfg.SandboxPolicy = &codexSandboxPolicy{
-			Type:          "readOnly",
-			NetworkAccess: codexBoolPtr(false),
+		if req.Sandbox == SandboxInherit {
+			cfg.SandboxMode = ""
+			cfg.SandboxPolicy = nil
+		} else {
+			cfg.SandboxMode = string(SandboxReadOnly)
+			cfg.SandboxPolicy = &codexSandboxPolicy{
+				Type:          "readOnly",
+				NetworkAccess: codexBoolPtr(false),
+			}
 		}
 		return cfg
 	}
@@ -772,6 +785,54 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 	var latestTotal codexRolloutTokenUsage
 	hasLatestTotal := false
 	var lastFatalErrMsg, lastFatalErrCode string
+	intentionalSettle := false
+	var settleTicker *time.Ticker
+	var settleTickCh <-chan time.Time
+	var settleDeadlineTimer *time.Timer
+	var settleDeadlineCh <-chan time.Time
+	defer func() {
+		if settleTicker != nil {
+			settleTicker.Stop()
+		}
+		if settleDeadlineTimer != nil {
+			settleDeadlineTimer.Stop()
+		}
+	}()
+
+	emitCleanTurnCompleted := func() error {
+		var usagePtr *codexRolloutTokenUsage
+		if hasLatestTotal {
+			u := latestTotal
+			usagePtr = &u
+		}
+		return emitEvent(struct {
+			Type  string                  `json:"type"`
+			Usage *codexRolloutTokenUsage `json:"usage,omitempty"`
+		}{
+			Type:  "turn.completed",
+			Usage: usagePtr,
+		})
+	}
+
+	maybeTriggerEarlySettle := func() {
+		if !cfg.EarlySettle || dio.SettledPath == "" || intentionalSettle || turnCompleted || !turnActive || threadID == "" || turnID == "" {
+			return
+		}
+		if _, err := os.Stat(dio.SettledPath); err != nil {
+			return
+		}
+		intentionalSettle = true
+		if settleTicker != nil {
+			settleTicker.Stop()
+			settleTickCh = nil
+		}
+		_, _ = sendRequest("turn/interrupt", struct {
+			ThreadID string `json:"threadId"`
+			TurnID   string `json:"turnId"`
+		}{ThreadID: threadID, TurnID: turnID})
+		settleDeadlineTimer = time.NewTimer(codexEarlySettleTimeout)
+		settleDeadlineCh = settleDeadlineTimer.C
+	}
 
 	startupStatesForThread := func(tid string) map[string]string {
 		merged := make(map[string]string, len(unscopedStartupStates))
@@ -888,6 +949,9 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			}); err != nil {
 				return err
 			}
+			if method == "item/completed" {
+				maybeTriggerEarlySettle()
+			}
 		case "thread/tokenUsage/updated":
 			var p struct {
 				ThreadID   string `json:"threadId"`
@@ -961,19 +1025,9 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			}
 			turnCompleted = true
 			terminalEmitted = true
-			if p.Turn.Status == "completed" {
-				var usagePtr *codexRolloutTokenUsage
-				if hasLatestTotal {
-					u := latestTotal
-					usagePtr = &u
-				}
-				return emitEvent(struct {
-					Type  string                  `json:"type"`
-					Usage *codexRolloutTokenUsage `json:"usage,omitempty"`
-				}{
-					Type:  "turn.completed",
-					Usage: usagePtr,
-				})
+			if p.Turn.Status == "completed" || (intentionalSettle && p.Turn.Status == "interrupted") {
+				turnCompletedErr = nil
+				return emitCleanTurnCompleted()
 			}
 			var msg, code string
 			if p.Turn.Error != nil {
@@ -1433,13 +1487,40 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 	}
 
 	// 5. Stream turn notifications until turn/completed.
+	if cfg.EarlySettle && dio.SettledPath != "" {
+		settleTicker = time.NewTicker(codexEarlySettlePoll)
+		settleTickCh = settleTicker.C
+		maybeTriggerEarlySettle()
+	}
 	for !turnCompleted {
 		select {
 		case <-ctx.Done():
 			sendInterruptOnCancel()
 			return ctx.Err()
+		case <-settleTickCh:
+			maybeTriggerEarlySettle()
+		case <-settleDeadlineCh:
+			settleDeadlineCh = nil
+			logf("codex app-server early settle interrupt timed out after %s; closing cleanly\n", codexEarlySettleTimeout)
+			turnCompleted = true
+			if !terminalEmitted {
+				terminalEmitted = true
+				if err := emitCleanTurnCompleted(); err != nil {
+					return err
+				}
+			}
 		case item, ok := <-readCh:
 			if !ok {
+				if intentionalSettle {
+					turnCompleted = true
+					if !terminalEmitted {
+						terminalEmitted = true
+						if err := emitCleanTurnCompleted(); err != nil {
+							return err
+						}
+					}
+					break
+				}
 				if !terminalEmitted {
 					emitErrorEvent("codex app-server exited before turn/completed", lastFatalErrCode)
 				}
@@ -1458,7 +1539,9 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 	}
 
 	// 6. Clean teardown: flush persisted rollout synchronously via thread/unsubscribe.
-	bestEffortUnsubscribe(codexRPCUnsubTimeout)
+	if !(intentionalSettle && cfg.Ephemeral) {
+		bestEffortUnsubscribe(codexRPCUnsubTimeout)
+	}
 	closeStdin()
 	return turnCompletedErr
 }

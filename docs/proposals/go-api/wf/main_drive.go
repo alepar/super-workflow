@@ -148,8 +148,6 @@ type RunDriver struct {
 	// prompt instead of receiving it on stdin.
 	NoUserTurn bool
 
-	seeds []string // the seed sessions this driver started
-
 	warm map[warmKey]warmEntry // warm-up state by cacheable prefix / fork group
 
 	shown   string        // the status view last printed
@@ -212,9 +210,9 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 	proc := e.headlessProcess()
 	spawnOpts := func() SpawnOptions {
 		return SpawnOptions{
-			SingleShot: d.SingleShot,
-			Seeds:      d.seeds,
-			NoUserTurn: d.NoUserTurn,
+			SingleShot:    d.SingleShot,
+			NoBridgeSeeds: d.ForkMin <= 0,
+			NoUserTurn:    d.NoUserTurn,
 		}
 	}
 	warmKeysFor := func(list []Instruction) map[string]warmKey {
@@ -292,7 +290,6 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 		// A seed that cannot be started or recorded costs its units nothing:
 		// each still gets its whole prompt.
 		seeds, err := e.SeedShared(d.Run, claims, d.ForkMin, co, d.Environ)
-		d.seeds = append(d.seeds, seeds...)
 		switch {
 		case errors.Is(err, ErrRunLocked):
 			locked = true

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 )
 
 // scratchName is the builtin placeholder for the scratch directory of the
@@ -55,4 +56,58 @@ func scratchLeaf(qualified, instance string) string {
 	}
 	sum := sha256.Sum256([]byte(qualified + "\x00" + instance))
 	return string(b) + "-" + hex.EncodeToString(sum[:16])
+}
+
+// notesFilePath allocates the visit-scoped scratch notes file declared via
+// wf.NotesFile on state n, creating its parent directory under
+// <RunDir(run)>/scratch/notes/<leaf>/<name>. Returns "" when n declares no
+// NotesFile. The path stays identical across retries of the same visit, stays
+// distinct across states, instances, and revisits/SendBack rounds, lives under
+// StateDir (writable in read-only sandboxes), and is never copied by a fork.
+func (c *cycle) notesFilePath(in *instance, n *node) (string, error) {
+	name := notesFileOf(n)
+	if name == "" {
+		return "", nil
+	}
+	dir := c.resultDir()
+	if dir == "" {
+		return "", errors.New("NotesFile needs the engine's RunDir option, which is unset")
+	}
+	visit := in.Visits[n.name]
+	if visit < 1 {
+		visit = 1
+	}
+	leaf := notesLeaf(in.ID, n.name, visit)
+	abs, err := filepath.Abs(filepath.Join(dir, "scratch", "notes", leaf, filepath.FromSlash(name)))
+	if err != nil {
+		return "", err
+	}
+	if err := c.checkForkFile(abs, "notes file"); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		return "", err
+	}
+	return abs, nil
+}
+
+func notesLeaf(instID, state string, visit int) string {
+	slugSrc := state
+	if instID != "" {
+		slugSrc = instID + "-" + state
+	}
+	if visit > 1 {
+		slugSrc += "-v" + strconv.Itoa(visit)
+	}
+	b := []byte(slugSrc)
+	for i, ch := range b {
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '.' || ch == '_' || ch == '-') {
+			b[i] = '-'
+		}
+	}
+	if len(b) > slugMax {
+		b = b[:slugMax]
+	}
+	sum := sha256.Sum256([]byte(instID + "\x00" + state + "\x00" + strconv.Itoa(visit)))
+	return string(b) + "-" + hex.EncodeToString(sum[:8])
 }

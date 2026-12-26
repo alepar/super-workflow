@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"cmp"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -178,6 +179,9 @@ type unit struct {
 	// ResumeClaim is the latest hand-out claim token minted to spawn the
 	// PendingResume launch; "" while queued and not yet handed out.
 	ResumeClaim string `json:",omitempty"`
+	// launchCause records why this unit attempt was launched, pinned at creation
+	// (unexported so it stays out of runState.digest(), mirrored in cachedInstance).
+	launchCause LaunchCause
 }
 
 type headlessResumePending struct {
@@ -598,7 +602,8 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		}
 		in.Unit = &unit{Name: d.Name, State: UnitHanded, Attempt: in.Attempt, Token: d.Token,
 			HandedAt: r.At, HandExpires: d.Expires, Predecessor: pred, Output: d.Output, HandSession: d.Session,
-			HandHarness: d.Harness, HandRoot: d.Root, ChildHarness: d.childHarness(), FirstHandedAt: r.At, SessionSince: r.At, HandCall: d.call(r), HandSegment: st.countHandOut(d)}
+			HandHarness: d.Harness, HandRoot: d.Root, ChildHarness: d.childHarness(), FirstHandedAt: r.At, SessionSince: r.At, HandCall: d.call(r), HandSegment: st.countHandOut(d),
+			launchCause: cmp.Or(in.nextLaunchCause, LaunchCauseInitial)}
 		in.Unit.offer(d.Claim, d.Session, d.Call, in.Unit.HandSegment, d.Spawn)
 		st.names[d.Name] = unitRef{Instance: in.ID, State: in.Cur, Attempt: in.Attempt}
 		st.nameToken[d.Name] = d.Token
@@ -765,10 +770,12 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		if !ok || !u.State.live() {
 			return true, corrupt(r, "attempt_lost: no live unit %q", d.Name)
 		}
+		openRefusals := in.Refusals
+		wasClaimed := u.State.claimed()
 		if d.Cause != LostCauseFork { // a fork's orphan is not this run's loss
 			st.recordRetiredHeadless(u)
-			if d.UnitUsage != nil && u.State.claimed() && u.Claim != nil && !u.waveClaim() {
-				st.recordUnitUsageWith(in, u, *d.UnitUsage, r.At, false)
+			if d.UnitUsage != nil && wasClaimed && u.Claim != nil && !u.waveClaim() {
+				st.recordUnitUsageWith(in, u, *d.UnitUsage, UnitOutcomeLost, openRefusals, r.At, false)
 			}
 			if d.Cause != LostCauseStopped {
 				if in.Lost == nil {
@@ -780,6 +787,9 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		u.Recovery, u.RecoveryAnswer, u.RecoveryRecorded = nil, "", false
 		u.PendingResume, u.ResumeClaim = nil, ""
 		in.LastRefusedUnit = ""
+		if d.Cause == LostCauseForkMCPMismatch {
+			in.ForkParityFailed = true
+		}
 		if d.Cause == LostCauseCap {
 			in.CapPending = d.Reason
 			if in.CapPending == "" {
@@ -788,6 +798,9 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		}
 		if u.State == UnitHanded {
 			st.turns-- // a unit lost before its start costs no turn
+		}
+		if wasClaimed {
+			in.nextLaunchCause = LaunchCauseLost
 		}
 		st.retire(u, "")
 		if d.Cause == LostCauseCap {
@@ -817,12 +830,13 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		if !ok || (u.State != UnitPending && u.State != UnitHanded && !(in.Settled && u.State.claimed())) {
 			return true, corrupt(r, "withdrawn: no pending or handed unit %q", d.Name)
 		}
+		openRefusals := in.Refusals
 		if !u.State.claimed() {
 			st.turns-- // a unit withdrawn before its start costs no turn
 		} else if !st.forkOrphans[d.Name] {
 			st.recordRetiredHeadless(u)
 			if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
-				st.recordUnitUsageWith(in, u, *d.UnitUsage, r.At, false)
+				st.recordUnitUsageWith(in, u, *d.UnitUsage, UnitOutcomeWithdrawn, openRefusals, r.At, false)
 			}
 		}
 		u.State = UnitWithdrawn
@@ -831,12 +845,13 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 	case *UnitHeldData:
 		u := in.Unit
 		if u == nil {
-			u = &unit{Name: d.Name, Attempt: in.Attempt, Token: in.Token}
+			u = &unit{Name: d.Name, Attempt: in.Attempt, Token: in.Token, launchCause: cmp.Or(in.nextLaunchCause, LaunchCauseInitial)}
 			in.Unit = u
 		}
 		if u.State.terminal() {
 			return true, corrupt(r, "unit_held: unit %q is %s", u.Name, u.State)
 		}
+		openRefusals := in.Refusals
 		if d.ApprovalAction != "" {
 			d.approvalHold = r.Seq
 			if u.Bound != "" {
@@ -847,7 +862,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		if u.Claim != nil && !u.waveClaim() {
 			st.recordRetiredHeadless(u)
 			if d.UnitUsage != nil {
-				st.recordUnitUsageWith(in, u, *d.UnitUsage, r.At, false)
+				st.recordUnitUsageWith(in, u, *d.UnitUsage, UnitOutcomeHeld, openRefusals, r.At, false)
 			}
 		}
 		u.State, u.Held = UnitHeld, d
@@ -857,15 +872,16 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		if !ok || !u.State.claimed() {
 			return true, corrupt(r, "late_vote: no started unit %q", d.Name)
 		}
+		openRefusals := in.Refusals
 		st.recordRetiredHeadless(u)
 		if d.Tokens > 0 {
 			st.tokens += d.Tokens
 			st.addUnitTokens(d.Name, d.Tokens)
 		}
 		if d.UnitUsage != nil {
-			st.recordUnitUsageWith(in, u, *d.UnitUsage, r.At, false)
+			st.recordUnitUsageWith(in, u, *d.UnitUsage, UnitOutcomeLateVote, openRefusals, r.At, false)
 		} else {
-			st.recordLegacyUnitUsage(in, u, r.State, r.At)
+			st.recordLegacyUnitUsage(in, u, r.State, UnitOutcomeLateVote, openRefusals, r.At)
 		}
 		u.State = UnitDone
 		st.retire(u, UnitDone.String())
@@ -888,7 +904,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 					u.Claim = &merged
 				}
 				st.recordRetiredHeadless(u)
-				st.recordUnitUsageWith(in, u, *d.UnitUsage, r.At, true)
+				st.recordUnitUsageWith(in, u, *d.UnitUsage, "", 0, r.At, true)
 				return true, nil
 			}
 			if !u.State.claimed() || u.Claim == nil {

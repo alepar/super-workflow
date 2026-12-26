@@ -1816,6 +1816,9 @@ type HeadlessStartedData struct {
 	// LeaseExpires, when non-zero on a resumed launch, refreshes the unit's
 	// explicit Map lease from this launch's start time.
 	LeaseExpires time.Time `json:",omitzero"`
+	// EarlySettle records whether the engine armed clean early-settle
+	// (<status>.settled) for this headless launch.
+	EarlySettle bool `json:",omitempty"`
 }
 
 // HeadlessSeedData is one 1-turn cross-model/cross-effort bridge seed session
@@ -1855,14 +1858,18 @@ type HeadlessSeedData struct {
 	CumulativeUsage *harness.Usage `json:",omitempty"`
 	// Argv is the bounded command-line argument vector passed to the seed CLI.
 	Argv []string `json:"argv,omitempty"`
-	// NoMCP, MCPConfig, and DisallowedTools pin the prompt-prefix MCP and
-	// denied-tool configuration of the bridge seed so siblings with distinct
-	// tool prefixes never share a mismatched bridge.
-	NoMCP           bool                  `json:",omitempty"`
-	MCPConfig       string                `json:",omitempty"`
-	DisallowedTools []string              `json:",omitempty"`
-	MinMCPTools     map[string]int        `json:",omitempty"`
-	Init            *harness.InitSnapshot `json:"init,omitempty"`
+	// NoMCP, MCPConfig, and DisallowedTools are legacy prompt-prefix fields;
+	// ToolSig is the canonical harness-aware prompt-prefix signature, Tools
+	// captures the full resolved ToolPolicy passed to the seed, and Sandbox
+	// records the seed's sandbox policy override (e.g. SandboxInherit).
+	NoMCP           bool                    `json:",omitempty"`
+	MCPConfig       string                  `json:",omitempty"`
+	DisallowedTools []string                `json:",omitempty"`
+	MinMCPTools     map[string]int          `json:",omitempty"`
+	ToolSig         string                  `json:",omitempty"`
+	Tools           *ToolPolicy             `json:",omitempty"`
+	Sandbox         harness.HeadlessSandbox `json:",omitempty"`
+	Init            *harness.InitSnapshot   `json:"init,omitempty"`
 }
 
 // HandOutSpawn is the model and effort a hand-out spawned its child with.

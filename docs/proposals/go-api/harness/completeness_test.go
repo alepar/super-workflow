@@ -368,7 +368,47 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 				}
 			}
 
-			// 6. DisabledSkillPaths
+			// 6. BuiltinTools
+			{
+				req := base
+				req.BuiltinTools = []string{"Read", "Grep"}
+				plan, err := hl.BuildLaunch(ctx, req)
+				if err != nil {
+					t.Fatalf("BuiltinTools BuildLaunch: %v", err)
+				}
+				if caps.BuiltinTools.Supported() {
+					if sameLaunchBehavior(plan, basePlan) {
+						t.Errorf("BuiltinTools supported on %s, but BuiltinTools did not change LaunchPlan", name)
+					}
+					if hasUnsupportedFeature(plan.Unsupported, "builtin-tools") {
+						t.Errorf("BuiltinTools supported on %s, but unexpectedly reported unsupported: %+v", name, plan.Unsupported)
+					}
+				} else if !hasUnsupportedFeature(plan.Unsupported, "builtin-tools") {
+					t.Errorf("BuiltinTools unsupported on %s, but LaunchPlan.Unsupported = %+v", name, plan.Unsupported)
+				}
+			}
+
+			// 6b. NoSkills
+			{
+				req := base
+				req.NoSkills = true
+				plan, err := hl.BuildLaunch(ctx, req)
+				if err != nil {
+					t.Fatalf("NoSkills BuildLaunch: %v", err)
+				}
+				if caps.NoSkills.Supported() {
+					if sameLaunchBehavior(plan, basePlan) {
+						t.Errorf("NoSkills supported on %s, but NoSkills did not change LaunchPlan", name)
+					}
+					if hasUnsupportedFeature(plan.Unsupported, "no-skills") {
+						t.Errorf("NoSkills supported on %s, but unexpectedly reported unsupported: %+v", name, plan.Unsupported)
+					}
+				} else if !hasUnsupportedFeature(plan.Unsupported, "no-skills") {
+					t.Errorf("NoSkills unsupported on %s, but LaunchPlan.Unsupported = %+v", name, plan.Unsupported)
+				}
+			}
+
+			// 6c. DisabledSkillPaths
 			{
 				req := base
 				req.DisabledSkillPaths = []string{"/skills/demo/SKILL.md"}
@@ -379,6 +419,9 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 				if caps.SkillIsolation.Supported() {
 					if sameLaunchBehavior(plan, basePlan) {
 						t.Errorf("SkillIsolation supported on %s, but DisabledSkillPaths did not change LaunchPlan", name)
+					}
+					if hasUnsupportedFeature(plan.Unsupported, "skill-isolation") {
+						t.Errorf("SkillIsolation supported on %s, but unexpectedly reported unsupported: %+v", name, plan.Unsupported)
 					}
 				} else if !hasUnsupportedFeature(plan.Unsupported, "skill-isolation") {
 					t.Errorf("SkillIsolation unsupported on %s, but LaunchPlan.Unsupported = %+v", name, plan.Unsupported)
@@ -497,6 +540,23 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 					}
 				} else if err == nil {
 					t.Errorf("SessionResume unsupported on %s, but BuildLaunch(ResumeOf) succeeded: %v", name, resPlan.Argv)
+				}
+			}
+
+			// 12. EarlySettle
+			{
+				settleReq := base
+				settleReq.SettledPath = "/s/unit.status.settled"
+				settlePlan, err := hl.BuildLaunch(ctx, settleReq)
+				if err != nil {
+					t.Fatalf("EarlySettle BuildLaunch on %s: %v", name, err)
+				}
+				if caps.EarlySettle.Supported() {
+					if sameLaunchBehavior(settlePlan, basePlan) {
+						t.Errorf("EarlySettle supported on %s, but SettledPath did not change LaunchPlan", name)
+					}
+				} else if !sameLaunchBehavior(settlePlan, basePlan) {
+					t.Errorf("EarlySettle unsupported on %s, but SettledPath changed LaunchPlan: %+v", name, settlePlan)
 				}
 			}
 		})

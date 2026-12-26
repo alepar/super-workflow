@@ -31,13 +31,28 @@ var seedWait = 40 * time.Second
 // and fails the cycle with what it returns (a test seam).
 var seedAfterStart func() error
 
+// effectiveToolSig returns s's harness-aware prompt-prefix signature: ToolSig
+// when recorded, or the prefix key computed from legacy NoMCP/MCPConfig/
+// DisallowedTools fields for historical journals.
+func (s HeadlessSeedData) effectiveToolSig() string {
+	if s.ToolSig != "" {
+		return s.ToolSig
+	}
+	legacy := ToolPolicy{
+		NoMCP:           s.NoMCP,
+		MCPConfig:       s.MCPConfig,
+		DisallowedTools: s.DisallowedTools,
+	}
+	return legacy.prefixKeyFor(harness.HeadlessFor(s.Harness))
+}
+
 // sameLaunch reports whether a child launched as d describes can be a copy
-// of seed s: every field that shapes the prefix the two send, and where
-// the CLI keeps the session.
+// of seed s: every field that shapes the prefix the two send, the sandbox
+// mode of the bridge seed, and where the CLI keeps the session.
 func (s HeadlessSeedData) sameLaunch(d HeadlessSeedData) bool {
 	return s.Shared == d.Shared && s.ForkOf == d.ForkOf && s.Harness == d.Harness && s.Model == d.Model && s.Effort == d.Effort &&
 		s.Workspace == d.Workspace && s.Program == d.Program && s.Home == d.Home &&
-		s.NoMCP == d.NoMCP && s.MCPConfig == d.MCPConfig && slices.Equal(s.DisallowedTools, d.DisallowedTools)
+		s.effectiveToolSig() == d.effectiveToolSig() && s.Sandbox == d.Sandbox
 }
 
 // seedOf is the run's seed for a launch like want, and whether one was
@@ -49,19 +64,6 @@ func (st *runState) seedOf(want HeadlessSeedData) (HeadlessSeedData, bool) {
 		}
 	}
 	return HeadlessSeedData{}, false
-}
-
-// firstOfferOfAttempt reports whether claim is the unit's sole offer of this
-// attempt, with no retired predecessor unit on this attempt (AttemptLost).
-func (u *unit) firstOfferOfAttempt(claim string) bool {
-	return u.Predecessor == "" && len(u.Offered) == 1 && u.Offered[0] == claim
-}
-
-// firstChild reports whether claim is the unit's one offer of its first
-// attempt, with no retired unit before it: the child started for it is the
-// first anything started for this piece of work.
-func (u *unit) firstChild(claim string) bool {
-	return u.Attempt <= 1 && u.firstOfferOfAttempt(claim)
 }
 
 var testForkOverrides map[string]harness.Forker
@@ -109,8 +111,8 @@ func (e *Engine) withRunBy(run RunID, by time.Time, f func(c *cycle) error) erro
 // and records each. It returns the sessions of those that ended ready to be
 // copied: SpawnOptions.Seeds.
 //
-// A unit counts once, by its current claim, and only when its first child
-// is still to be started; it counts with the units whose children would be
+// A unit counts once, by its current claim, when its fork plan targets an
+// upstream ForkFrom session; it counts with the units whose children would be
 // launched alike (HeadlessSeedData). Units whose harness cannot fork, that
 // have no compatible ForkFrom upstream session, or whose model and effort
 // already match the upstream session count for nothing.
@@ -149,7 +151,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			}
 			for _, claim := range claims {
 				in, u, ok := c.st.unitByName(c.unitByClaim(claim))
-				if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstChild(claim) || c.retryForkCandidateUnit(in) != "" {
+				if !ok || u.ChildHarness == "" || c.resolveForkPlan(in, u, claim).kind != forkPlanUpstream {
 					continue
 				}
 				if upUnit := c.pendingForkUpstreamUnit(in); upUnit != "" {
@@ -206,7 +208,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				return nil // each unit's login check and render take time
 			}
 			in, u, ok := c.st.unitByName(c.unitByClaim(claim))
-			if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstChild(claim) || seen[u.Name] || c.retryForkCandidateUnit(in) != "" {
+			if !ok || u.ChildHarness == "" || seen[u.Name] || c.resolveForkPlan(in, u, claim).kind != forkPlanUpstream {
 				continue
 			}
 			seen[u.Name] = true
@@ -268,6 +270,10 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 						snap := up.Init
 						expInit = &snap
 					}
+					seedSandbox := harness.SandboxDefault
+					if c.effectiveSandbox(in) == harness.SandboxInherit {
+						seedSandbox = harness.SandboxInherit
+					}
 					data := HeadlessSeedData{
 						ForkOf:          up.Session,
 						ForkBaseline:    up.CumulativeUsage,
@@ -281,6 +287,9 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 						MCPConfig:       eff.MCPConfig,
 						DisallowedTools: canonicalToolList(eff.DisallowedTools),
 						MinMCPTools:     canonicalMinMCPTools(eff.MinMCPTools),
+						ToolSig:         toolSig,
+						Tools:           cloneToolPolicyPtr(&eff),
+						Sandbox:         seedSandbox,
 					}
 					groups = addGroup(groups, data, fork, env, dir, expInit, d.Model != up.Model || d.Effort != up.Effort, unitLabels)
 				}
@@ -301,16 +310,21 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			if stem == "" {
 				stem = newHandle()
 			}
-			seedPolicy := ToolPolicy{
-				NoMCP:           l.data.NoMCP,
-				MCPConfig:       l.data.MCPConfig,
-				DisallowedTools: l.data.DisallowedTools,
-				MinMCPTools:     l.data.MinMCPTools,
+			var seedPolicy ToolPolicy
+			if l.data.Tools != nil {
+				seedPolicy = l.data.Tools.clone()
+			} else {
+				seedPolicy = ToolPolicy{
+					NoMCP:           l.data.NoMCP,
+					MCPConfig:       l.data.MCPConfig,
+					DisallowedTools: l.data.DisallowedTools,
+					MinMCPTools:     l.data.MinMCPTools,
+				}
 			}
 			initPol := buildInitPolicy(c.headless(), l.data.Harness, hl, seedPolicy, l.expectedInit, "fork", l.crossModel)
 			l.mcpCheck = initPol.active()
 			launchCtx := makeLaunchContext(c.headless(), l.data.Harness, hl, l.data.Program, l.env, l.dir, c.e.opts.HeadlessProcess != nil)
-			plan, err := headlessLaunch(c.headless(), l.data.Harness, hl, launchCtx, c.headless().applySpawnWithPolicy(l.data.Harness, seedPolicy, harness.HeadlessSpawn{
+			spawnReq := c.headless().applySpawnWithPolicy(l.data.Harness, seedPolicy, harness.HeadlessSpawn{
 				Model:     l.data.Model,
 				Effort:    l.data.Effort,
 				Session:   l.data.Session,
@@ -319,7 +333,9 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				WF:        c.e.opts.Binary,
 				Seed:      true,
 				ForkOf:    l.data.ForkOf,
-			}), c.run, "")
+			})
+			spawnReq.Sandbox = l.data.Sandbox
+			plan, err := headlessLaunch(c.headless(), l.data.Harness, hl, launchCtx, spawnReq, c.run, "")
 			if err != nil {
 				continue
 			}

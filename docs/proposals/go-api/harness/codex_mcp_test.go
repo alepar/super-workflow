@@ -450,5 +450,32 @@ func TestCodexMCPDiscoveryCachingAndLaunchTranslation(t *testing.T) {
 		if got := ag.ToolPrefixKey(harness.HeadlessToolPolicy{NoMCP: true, MCPConfig: "/etc/mcp.json"}); got != "" {
 			t.Errorf("agy ToolPrefixKey(NoMCP+MCPConfig) = %q, want empty", got)
 		}
+
+		// Codex includes DisabledSkillPaths in ToolPrefixKey and ignores BuiltinTools / NoSkills.
+		if got := cx.ToolPrefixKey(harness.HeadlessToolPolicy{BuiltinTools: []string{"Read"}, NoSkills: true}); got != "" {
+			t.Errorf("Codex ToolPrefixKey(BuiltinTools+NoSkills) = %q, want empty", got)
+		}
+		cxSkillKey := cx.ToolPrefixKey(harness.HeadlessToolPolicy{DisabledSkillPaths: []string{"/ws/b/SKILL.md", "/ws/a/SKILL.md"}})
+		if !strings.Contains(cxSkillKey, `disable-skills=["/ws/a/SKILL.md","/ws/b/SKILL.md"]`) {
+			t.Errorf("Codex ToolPrefixKey(DisabledSkillPaths) = %q", cxSkillKey)
+		}
+	})
+
+	t.Run("Codex BuiltinTools and NoSkills report UnsupportedOption", func(t *testing.T) {
+		plan, err := cx.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
+			StateDir:     "/s",
+			BuiltinTools: []string{"Read", "Grep"},
+			NoSkills:     true,
+		})
+		if err != nil {
+			t.Fatalf("BuildLaunch: %v", err)
+		}
+		seen := map[string]bool{}
+		for _, u := range plan.Unsupported {
+			seen[u.Feature] = true
+		}
+		if !seen["builtin-tools"] || !seen["no-skills"] {
+			t.Fatalf("expected builtin-tools and no-skills UnsupportedOption, got %+v", plan.Unsupported)
+		}
 	})
 }

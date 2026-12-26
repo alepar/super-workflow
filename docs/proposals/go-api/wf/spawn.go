@@ -334,15 +334,26 @@ type SpawnOptions struct {
 	// spends no turn reading its prompt. The child finishes with the same
 	// done and failed commands, which the prompt prints.
 	SingleShot bool
-	// Seeds are the bridge seed sessions (HeadlessSeedData.Session) the caller
-	// started itself and so knows to exist still: a single-shot child whose
-	// upstream ForkFrom target and launch context match one is started as its
-	// copy. A seed the run journaled but the caller does not name is never copied.
+	// Seeds, when non-empty, restricts bridge seed reuse to the named
+	// HeadlessSeedData.Session ids. When empty (and NoBridgeSeeds is false),
+	// any matching OK bridge seed in the run's journal whose session still
+	// exists on disk may be copied (allowing a restarted driver to reuse
+	// bridges created by an earlier drive).
 	Seeds []string
+	// NoBridgeSeeds disables copying bridge seed sessions from the run's
+	// journal (for example when drive is invoked with --seed-fork=false).
+	NoBridgeSeeds bool
 	// NoUserTurn starts a single-shot child only when it forks an upstream or
 	// bridge session. Any other child gets the brief that tells it to fetch
 	// its prompt, as without SingleShot.
 	NoUserTurn bool
+}
+
+func bridgeSeedAllowed(o SpawnOptions, session string) bool {
+	if o.NoBridgeSeeds || session == "" {
+		return false
+	}
+	return len(o.Seeds) == 0 || slices.Contains(o.Seeds, session)
 }
 
 // SpawnWith is Spawn with options.
@@ -354,7 +365,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				return nil
 			}
 			in, u, ok := c.st.unitByName(c.unitByClaim(claim))
-			if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstOfferOfAttempt(claim) {
+			if !ok || u.ChildHarness == "" {
 				return nil
 			}
 			c.collectPendingForkSourceUnits(in, u, claim, &pendingSrc)
@@ -481,32 +492,34 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		}
 		env = append(harness.ScrubbedEnv(env, []string{"TMPDIR"}), "TMPDIR="+tmpDir)
 		program := c.resolveHeadlessProgram(target, hl, env, verified)
-		retryCand := ""
+		var fplan forkPlan
 		if !resuming {
-			retryCand = c.retryForkCandidateUnit(in)
+			fplan = c.resolveForkPlan(in, u, claim)
 		}
 		var fork harness.Forker
-		if !resuming && o.SingleShot {
-			if fk := c.forks(target); fk != nil && (retryCand != "" || effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0) && c.forkSupportedForProgram(target, fk, program, env, dir) {
+		if !resuming && o.SingleShot && fplan.kind != forkPlanNone {
+			if fk := c.forks(target); fk != nil && c.forkSupportedForProgram(target, fk, program, env, dir) {
 				fork = fk
 			}
 		}
 		home := envValue(env, hl.EnvSpec().LoginHomeVar)
+		earlySettle := c.allowEarlySettle(in, target)
 		started := HeadlessStartedData{
-			Handle:    handle,
-			Name:      u.Name,
-			Claim:     claim,
-			Harness:   target,
-			Session:   session,
-			ErrLog:    errLog,
-			Out:       outFile,
-			Status:    statusFile,
-			Model:     d.Model,
-			Effort:    d.Effort,
-			Workspace: c.workspace(),
-			Program:   program,
-			Home:      home,
-			ToolSig:   toolSig,
+			Handle:      handle,
+			Name:        u.Name,
+			Claim:       claim,
+			Harness:     target,
+			Session:     session,
+			ErrLog:      errLog,
+			Out:         outFile,
+			Status:      statusFile,
+			Model:       d.Model,
+			Effort:      d.Effort,
+			Workspace:   c.workspace(),
+			Program:     program,
+			Home:        home,
+			ToolSig:     toolSig,
+			EarlySettle: earlySettle,
 		}
 		c.commandHarness = target
 		defer func() { c.commandHarness = "" }()
@@ -576,12 +589,11 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			if o.SingleShot {
 				normTarget := normalizeHarness(target)
 				canForkTarget := fork != nil && (!d.Writable || forkMeta.WritableFork)
-				checkRetry := retryCand != "" && u.firstOfferOfAttempt(claim) && !c.st.isUnpersistedEphemeralUnit(retryCand)
-				checkUpstream := (retryCand == "" && u.firstChild(claim)) ||
-					(retryCand != "" && u.firstOfferOfAttempt(claim) && c.st.isUnpersistedEphemeralUnit(retryCand))
+				checkRetry := fplan.kind == forkPlanPriorAttempt
+				checkUpstream := fplan.kind == forkPlanUpstream
 
 				if checkRetry {
-					if prev, ok := c.resolveForkUnit(retryCand); ok {
+					if prev, ok := c.resolveForkUnit(fplan.priorUnit); ok {
 						switch {
 						case prev.Harness != normTarget:
 							if err := c.emit(in, JournalDegraded, 0, DegradedData{
@@ -657,6 +669,10 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 									return err
 								}
 							case forkMeta.CrossModel:
+								seedSandbox := harness.SandboxDefault
+								if c.effectiveSandbox(in) == harness.SandboxInherit {
+									seedSandbox = harness.SandboxInherit
+								}
 								wantBridge := HeadlessSeedData{
 									ForkOf:          up.Session,
 									Harness:         target,
@@ -668,8 +684,10 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 									NoMCP:           eff.NoMCP,
 									MCPConfig:       eff.MCPConfig,
 									DisallowedTools: canonicalToolList(eff.DisallowedTools),
+									ToolSig:         toolSig,
+									Sandbox:         seedSandbox,
 								}
-								if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridge.Session != "" && slices.Contains(o.Seeds, bridge.Session) {
+								if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridgeSeedAllowed(o, bridge.Session) {
 									if c.forkSessionExists(fork, env, c.workspace(), bridge.Session) {
 										forkOf = bridge.Session
 										started.Seed = bridge.Session
@@ -798,6 +816,11 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			ForkOf:    forkOf,
 			Ephemeral: ephemeral,
 		}
+		if earlySettle {
+			settledFile := headlessSettledPath(statusFile)
+			_ = os.Remove(settledFile)
+			hsSpawn.SettledPath = settledFile
+		}
 		if resuming {
 			hsSpawn.ResumeOf = session
 			hsSpawn.Session = ""
@@ -903,7 +926,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 				continue
 			}
 			in, u, ok := c.st.unitByName(c.unitByClaim(claim))
-			if !ok || in.Settled || u.ChildHarness == "" || u.State != UnitHanded || !u.firstOfferOfAttempt(claim) {
+			if !ok || u.ChildHarness == "" {
 				continue
 			}
 			c.collectPendingForkSourceUnits(in, u, claim, &pendingSrc)
@@ -986,12 +1009,11 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 			if parent == "" {
 				parent = "wf-" + claim
 			}
-			retryCand := c.retryForkCandidateUnit(in)
-			needForkCtx := retryCand != "" || effectiveForkFromNode(c.st, in) != nil || len(o.Seeds) > 0
+			plan := c.resolveForkPlan(in, u, claim)
 			var fork harness.Forker
 			var program, home string
 			var env []string
-			if needForkCtx {
+			if plan.kind != forkPlanNone {
 				tc := resolveTarget(target, hl, parent, claim)
 				if !tc.ok {
 					continue
@@ -1006,23 +1028,15 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 				forkMeta = fork.Meta()
 			}
 			if fork != nil && (!d.Writable || forkMeta.WritableFork) {
-				tryUpstreamFork := false
-				switch {
-				case retryCand != "":
-					if u.firstOfferOfAttempt(claim) {
-						if c.st.isUnpersistedEphemeralUnit(retryCand) {
-							tryUpstreamFork = true
-						} else if prev, ok := c.resolveForkUnitPreview(retryCand); ok &&
-							prev.matchesContext(target, c.workspace(), program, home) &&
-							((d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || forkMeta.CrossModel) &&
-							c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
-							forkOf = prev.Session
-						}
+				switch plan.kind {
+				case forkPlanPriorAttempt:
+					if prev, ok := c.resolveForkUnitPreview(plan.priorUnit); ok &&
+						prev.matchesContext(target, c.workspace(), program, home) &&
+						((d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || forkMeta.CrossModel) &&
+						c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
+						forkOf = prev.Session
 					}
-				case u.firstChild(claim):
-					tryUpstreamFork = true
-				}
-				if tryUpstreamFork {
+				case forkPlanUpstream:
 					if up, ok := c.resolveForkUpstreamPreview(in); ok && up.matchesContext(target, c.workspace(), program, home) {
 						switch {
 						case d.Model == up.Model && d.Effort == up.Effort && toolSig == up.ToolSig:
@@ -1030,6 +1044,10 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 								forkOf = up.Session
 							}
 						case forkMeta.CrossModel:
+							seedSandbox := harness.SandboxDefault
+							if c.effectiveSandbox(in) == harness.SandboxInherit {
+								seedSandbox = harness.SandboxInherit
+							}
 							wantBridge := HeadlessSeedData{
 								ForkOf:          up.Session,
 								Harness:         target,
@@ -1041,8 +1059,10 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 								NoMCP:           eff.NoMCP,
 								MCPConfig:       eff.MCPConfig,
 								DisallowedTools: canonicalToolList(eff.DisallowedTools),
+								ToolSig:         toolSig,
+								Sandbox:         seedSandbox,
 							}
-							if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridge.Session != "" && slices.Contains(o.Seeds, bridge.Session) && c.forkSessionExists(fork, env, c.workspace(), bridge.Session) {
+							if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridgeSeedAllowed(o, bridge.Session) && c.forkSessionExists(fork, env, c.workspace(), bridge.Session) {
 								forkOf = bridge.Session
 								seeded = true
 							} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {

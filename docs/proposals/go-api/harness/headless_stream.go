@@ -1398,6 +1398,10 @@ const claudeSeedGuard = "wf-seed-guard"
 const claudeSeedSettings = `{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"exit 2"}]}],` +
 	`"SessionStart":[{"hooks":[{"type":"command","command":"echo ` + claudeSeedGuard + ` >&2"}]}]}}`
 
+// claudeSettleSettings installs a PostToolUse Bash hook that stops the claude -p
+// session synchronously before the next model turn once SUPER_WF_SETTLE_FILE exists.
+const claudeSettleSettings = `{"hooks":{"PostToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"if [ -n \"$SUPER_WF_SETTLE_FILE\" ] && [ -f \"$SUPER_WF_SETTLE_FILE\" ]; then printf '{\"continue\":false,\"stopReason\":\"wf submission accepted\"}'; fi"}]}]}}`
+
 // claudeBridgeOK verifies a 1-turn cross-model bridge launch under dontAsk
 // and PreToolUse/SessionStart hook guards.
 func claudeBridgeOK(stdout string) bool {

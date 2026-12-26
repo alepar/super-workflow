@@ -15,22 +15,25 @@ import (
 // foldedUnitUsage is the pure journal-folded usage state of one retired/held
 // agent attempt or completed prompt-cache seed session.
 type foldedUnitUsage struct {
-	Unit              string
-	Instance          string
-	State             string
-	Effort            string `json:",omitempty"`
-	Attempt           int    `json:",omitempty"`
-	SessionID         string `json:",omitempty"`
-	Labels            []string
-	Usage             harness.Usage
-	CumulativeUsage   *harness.Usage `json:",omitempty"`
-	HasUsage          bool
-	HeadlessFinal     bool
-	Partial           bool                  `json:",omitempty"`
-	ForkCacheStatus   ForkCacheStatus       `json:",omitempty"`
-	ForkParentContext int64                 `json:",omitempty"`
-	Init              *harness.InitSnapshot `json:",omitempty"`
-	EndedAt           time.Time
+	Unit               string
+	Instance           string
+	State              string
+	Effort             string      `json:",omitempty"`
+	Attempt            int         `json:",omitempty"`
+	SessionID          string      `json:",omitempty"`
+	Outcome            UnitOutcome `json:",omitempty"`
+	SubmissionRefusals int         `json:",omitempty"`
+	LaunchCause        LaunchCause `json:",omitempty"`
+	Labels             []string
+	Usage              harness.Usage
+	CumulativeUsage    *harness.Usage `json:",omitempty"`
+	HasUsage           bool
+	HeadlessFinal      bool
+	Partial            bool                  `json:",omitempty"`
+	ForkCacheStatus    ForkCacheStatus       `json:",omitempty"`
+	ForkParentContext  int64                 `json:",omitempty"`
+	Init               *harness.InitSnapshot `json:",omitempty"`
+	EndedAt            time.Time
 }
 
 // coordUsageSpan is the pure journal-folded baseline/final state of one
@@ -1143,30 +1146,51 @@ func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preser
 	if initSnap == nil && exists {
 		initSnap = prev.Init
 	}
+	outcome := snap.Outcome
+	if exists && outcome == "" {
+		outcome = prev.Outcome
+	}
+	subRefusals := snap.SubmissionRefusals
+	if exists && prev.SubmissionRefusals > subRefusals {
+		subRefusals = prev.SubmissionRefusals
+	}
+	launchCause := snap.LaunchCause
+	if exists && launchCause == "" {
+		launchCause = prev.LaunchCause
+	}
 	st.usageUnits[snap.Unit] = foldedUnitUsage{
-		Unit:              snap.Unit,
-		Instance:          instID,
-		State:             stateName,
-		Effort:            effort,
-		Attempt:           attempt,
-		SessionID:         sessionID,
-		Labels:            labels,
-		Usage:             usage,
-		CumulativeUsage:   cum,
-		HasUsage:          snap.HasUsage || (exists && prev.HasUsage && usage.HasTokens()),
-		HeadlessFinal:     headlessFinal,
-		Partial:           partial,
-		ForkCacheStatus:   forkStatus,
-		ForkParentContext: forkParentCtx,
-		Init:              initSnap,
-		EndedAt:           endedAt,
+		Unit:               snap.Unit,
+		Instance:           instID,
+		State:              stateName,
+		Effort:             effort,
+		Attempt:            attempt,
+		SessionID:          sessionID,
+		Outcome:            outcome,
+		SubmissionRefusals: subRefusals,
+		LaunchCause:        launchCause,
+		Labels:             labels,
+		Usage:              usage,
+		CumulativeUsage:    cum,
+		HasUsage:           snap.HasUsage || (exists && prev.HasUsage && usage.HasTokens()),
+		HeadlessFinal:      headlessFinal,
+		Partial:            partial,
+		ForkCacheStatus:    forkStatus,
+		ForkParentContext:  forkParentCtx,
+		Init:               initSnap,
+		EndedAt:            endedAt,
 	}
 }
 
-// recordUnitUsageWith enriches snap with live unit Effort, Attempt, and
-// SessionID when replaying pre-PR-B1 journals whose UnitUsageSnapshot omitted
-// those fields, then delegates to recordUnitUsage.
-func (st *runState) recordUnitUsageWith(in *instance, u *unit, snap UnitUsageSnapshot, at time.Time, preserveEndedAt bool) {
+// recordUnitUsageWith enriches snap with live unit Effort, Attempt, SessionID,
+// Outcome, SubmissionRefusals, and LaunchCause, then delegates to
+// recordUnitUsage.
+func (st *runState) recordUnitUsageWith(in *instance, u *unit, snap UnitUsageSnapshot, outcome UnitOutcome, openRefusals int, at time.Time, preserveEndedAt bool) {
+	if outcome != "" {
+		snap.Outcome = outcome
+	}
+	if openRefusals > snap.SubmissionRefusals {
+		snap.SubmissionRefusals = openRefusals
+	}
 	if u != nil {
 		if snap.Effort == "" {
 			snap.Effort = st.unitSpawnEffort(in, u)
@@ -1184,13 +1208,16 @@ func (st *runState) recordUnitUsageWith(in *instance, u *unit, snap UnitUsageSna
 				snap.SessionID = u.Claim.Agent
 			}
 		}
+		if snap.LaunchCause == "" {
+			snap.LaunchCause = cmp.Or(u.launchCause, LaunchCauseInitial)
+		}
 	}
 	st.recordUnitUsage(snap, at, preserveEndedAt)
 }
 
 // recordLegacyUnitUsage synthesizes foldedUnitUsage for pre-feature journal
 // records that carry no UnitUsage snapshot.
-func (st *runState) recordLegacyUnitUsage(in *instance, u *unit, fallbackState string, at time.Time) {
+func (st *runState) recordLegacyUnitUsage(in *instance, u *unit, fallbackState string, outcome UnitOutcome, openRefusals int, at time.Time) {
 	if u == nil || u.Name == "" || u.Claim == nil || u.waveClaim() || (!u.State.claimed() && u.State != UnitHeld) {
 		return
 	}
@@ -1207,13 +1234,16 @@ func (st *runState) recordLegacyUnitUsage(in *instance, u *unit, fallbackState s
 		sessionID = cmp.Or(hs.Session, sessionID)
 	}
 	st.recordUnitUsage(UnitUsageSnapshot{
-		Unit:      u.Name,
-		Instance:  instID,
-		State:     stateName,
-		Effort:    effort,
-		Attempt:   st.unitAttempt(u, u.Name),
-		SessionID: sessionID,
-		Labels:    labels,
+		Unit:               u.Name,
+		Instance:           instID,
+		State:              stateName,
+		Effort:             effort,
+		Attempt:            st.unitAttempt(u, u.Name),
+		SessionID:          sessionID,
+		Outcome:            outcome,
+		SubmissionRefusals: openRefusals,
+		LaunchCause:        cmp.Or(u.launchCause, LaunchCauseInitial),
+		Labels:             labels,
 		Usage: harness.Usage{
 			TotalTokens:   int64(tokens),
 			UnpricedTurns: unpriced,
@@ -1280,6 +1310,7 @@ func (st *runState) foldHeadlessSeedUsage(d HeadlessSeedData, at time.Time) {
 		State:           "seed",
 		Effort:          d.Effort,
 		SessionID:       d.Session,
+		Outcome:         UnitOutcomeSeed,
 		Labels:          canonicalLabels(d.Labels),
 		Usage:           u,
 		CumulativeUsage: cum,
@@ -1736,6 +1767,9 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 			Effort:                    u.Effort,
 			Attempt:                   u.Attempt,
 			SessionID:                 sessionID,
+			Outcome:                   u.Outcome,
+			SubmissionRefusals:        u.SubmissionRefusals,
+			LaunchCause:               u.LaunchCause,
 			Labels:                    labels,
 			InputTokens:               usage.InputTokens,
 			OutputTokens:              usage.OutputTokens,
@@ -1863,6 +1897,7 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 			Harness:             coordAgg.Harness,
 			Model:               coordAgg.Model,
 			SessionID:           coordSessionID,
+			Outcome:             UnitOutcomeCoordinator,
 			Labels:              []string{"coordinator"},
 			InputTokens:         coordAgg.InputTokens,
 			OutputTokens:        coordAgg.OutputTokens,

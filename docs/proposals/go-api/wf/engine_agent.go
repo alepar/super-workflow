@@ -210,8 +210,12 @@ func (o agentOps[S, O]) renderBodyWithForked(c *cycle, in *instance, n *node, mo
 		}
 		reads = append(reads, od)
 	}
+	notesPath, err := c.notesFilePath(in, n)
+	if err != nil {
+		return "", "", nil, nil, false, c.failErr(in, n, err)
+	}
 	var b strings.Builder
-	b.WriteString(c.promptPreambleWithForked(in, n, fork.priorTurn()))
+	b.WriteString(c.promptPreambleWithForked(in, n, fork.priorTurn(), notesPath))
 	b.WriteString(strings.TrimRight(text, "\n"))
 	if blk := inputsBlock(ins, used); blk != "" {
 		b.WriteString("\n\n" + blk)
@@ -230,6 +234,9 @@ func (o agentOps[S, O]) renderBodyWithForked(c *cycle, in *instance, n *node, mo
 	} else if blk != "" {
 		b.WriteString("\n\n" + blk)
 	}
+	if blk := templateNotesBlock(notesPath); blk != "" {
+		b.WriteString("\n\n" + blk)
+	}
 	for _, pi := range ins {
 		if inputs == nil {
 			inputs = map[string]string{}
@@ -243,11 +250,11 @@ func isRetryOrReturn(in *instance, n *node) bool {
 	return len(previousRefusal(in)) > 0 || (in != nil && n != nil && in.ReturnedTo[n.name] != nil)
 }
 
-func (c *cycle) promptPreamble(in *instance, n *node) string {
-	return c.promptPreambleWithForked(in, n, false)
+func (c *cycle) promptPreamble(in *instance, n *node, notesPath string) string {
+	return c.promptPreambleWithForked(in, n, false, notesPath)
 }
 
-func (c *cycle) promptPreambleWithForked(in *instance, n *node, resumePrior bool) string {
+func (c *cycle) promptPreambleWithForked(in *instance, n *node, resumePrior bool, notesPath string) string {
 	var b strings.Builder
 	// The rules for the run open every agent prompt the engine issues, ahead
 	// of the definition's text, which stays as written: the same template
@@ -264,8 +271,20 @@ func (c *cycle) promptPreambleWithForked(in *instance, n *node, resumePrior bool
 		}
 		// The two units are named whole: a name is a handle, and a Map key
 		// in it may hold any character, so nothing is cut out of it.
-		fmt.Fprintf(&b, "this is unit %s; the attempt before it, unit %s, was lost while running; its workspace %s may hold partial work\n\n",
+		fmt.Fprintf(&b, "this is unit %s; the attempt before it, unit %s, was lost while running; its workspace %s may hold partial work\n",
 			name, pred.Predecessor, c.workdir(in))
+		hasAlloc := len(allocatedOf(n)) > 0
+		switch {
+		case notesPath != "" && hasAlloc:
+			fmt.Fprintf(&b, "Check %s and the allocated artifact paths below for any partial work from the lost attempt.\n", notesPath)
+		case notesPath != "":
+			fmt.Fprintf(&b, "Check %s for any partial work from the lost attempt.\n", notesPath)
+		case hasAlloc:
+			b.WriteString("Check the allocated artifact paths below for any partial work from the lost attempt.\n")
+		}
+		b.WriteString("\n")
+	} else if in.Attempt > 1 && notesPath != "" {
+		fmt.Fprintf(&b, "This is attempt %d of this step; %s may already hold partial work from an earlier attempt.\n\n", in.Attempt, notesPath)
 	}
 	if why := previousRefusal(in); why != nil {
 		b.WriteString(attemptNote("Your predecessor's output was refused", why, "Avoid this."))
@@ -797,6 +816,7 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 		if err := commit(); err != nil {
 			return SubmitResult{}, err
 		}
+		unitSettled := in.Unit
 		if err := c.emit(in, JournalAccepted, Accepted, AcceptedData{
 			Output:    raw,
 			Plan:      plan,
@@ -805,6 +825,7 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 		}); err != nil {
 			return SubmitResult{}, err
 		}
+		c.signalHeadlessSettled(unitSettled)
 		return SubmitResult{Class: Accepted}, nil
 	}
 
@@ -832,6 +853,7 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 	if raw, err = c.citationsMarked(raw); err != nil {
 		return SubmitResult{}, err
 	}
+	unitSettled := in.Unit
 	if err := c.emit(in, JournalAccepted, Accepted, AcceptedData{
 		Output:    raw,
 		Plan:      plan,
@@ -840,6 +862,7 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 	}); err != nil {
 		return SubmitResult{}, err
 	}
+	c.signalHeadlessSettled(unitSettled)
 	return SubmitResult{Class: Accepted}, nil
 }
 

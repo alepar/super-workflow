@@ -541,7 +541,7 @@ func TestHeadlessRoleCLIFlagsAndSeedParitySplitting(t *testing.T) {
 			_ = os.WriteFile(status, []byte(`{"exited":true,"code":0}`), 0o600)
 			return
 		}
-		if slices.Contains(argv, "--settings") {
+		if slices.Contains(argv, "--input-format") {
 			seedArgvs = append(seedArgvs, slices.Clone(argv))
 			guard := `{"type":"system","subtype":"hook_response","hook_event":"SessionStart","stderr":"wf-seed-guard\n","exit_code":0}` + "\n"
 			initEv := `{"type":"system","subtype":"init","permissionMode":"dontAsk","mcp_servers":[]}` + "\n"
@@ -1371,6 +1371,7 @@ func TestCodexMCPConfigDisabledAndJournalCredentialRedaction(t *testing.T) {
 					"mcp_servers.existing.enabled=false",
 					"mcp_servers.stdio={<redacted>}",
 					"mcp_servers.remote={<redacted>}",
+					`mcp_servers.stdio.enabled_tools=["ping"]`,
 					"mcp_servers.stdio.required=true",
 				} {
 					if !strings.Contains(j, want) {

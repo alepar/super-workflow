@@ -25,7 +25,7 @@ const (
 
 	// sqliteCacheVersion versions the JSON layout of run_meta and instances
 	// rows. A mismatch is never an error: the cache is rebuilt from events.
-	sqliteCacheVersion = 11
+	sqliteCacheVersion = 12
 )
 
 type cachedSegment struct {
@@ -118,7 +118,9 @@ type cachedInstance struct {
 	BreakpointArrival int64
 	Gen               int
 	UnitApprovalHold  int64
-	NilChildren       []string `json:",omitempty"`
+	NextLaunchCause   LaunchCause `json:",omitempty"`
+	UnitLaunchCause   LaunchCause `json:",omitempty"`
+	NilChildren       []string    `json:",omitempty"`
 }
 
 func encodeRunMeta(st *runState) ([]byte, error) {
@@ -302,8 +304,12 @@ func decodeRunMeta(raw []byte, def *Def) (*runState, error) {
 
 func encodeInstance(in *instance) ([]byte, error) {
 	var approvalHold int64
-	if in.Unit != nil && in.Unit.Held != nil {
-		approvalHold = in.Unit.Held.approvalHold
+	var unitLaunchCause LaunchCause
+	if in.Unit != nil {
+		unitLaunchCause = in.Unit.launchCause
+		if in.Unit.Held != nil {
+			approvalHold = in.Unit.Held.approvalHold
+		}
 	}
 	var nilChildren []string
 	for k, v := range in.Children {
@@ -319,6 +325,8 @@ func encodeInstance(in *instance) ([]byte, error) {
 		BreakpointArrival: in.breakpointArrival,
 		Gen:               in.gen,
 		UnitApprovalHold:  approvalHold,
+		NextLaunchCause:   in.nextLaunchCause,
+		UnitLaunchCause:   unitLaunchCause,
 		NilChildren:       nilChildren,
 	})
 }
@@ -334,8 +342,12 @@ func decodeInstance(raw []byte) (*instance, error) {
 	in.arrivalSeq = ci.ArrivalSeq
 	in.breakpointArrival = ci.BreakpointArrival
 	in.gen = ci.Gen
-	if in.Unit != nil && in.Unit.Held != nil {
-		in.Unit.Held.approvalHold = ci.UnitApprovalHold
+	in.nextLaunchCause = ci.NextLaunchCause
+	if in.Unit != nil {
+		in.Unit.launchCause = ci.UnitLaunchCause
+		if in.Unit.Held != nil {
+			in.Unit.Held.approvalHold = ci.UnitApprovalHold
+		}
 	}
 	// Restore the initialized empty maps newInstance creates so reflect.DeepEqual
 	// matches a fresh foldRun exactly.

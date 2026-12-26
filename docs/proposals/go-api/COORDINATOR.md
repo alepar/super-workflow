@@ -633,8 +633,10 @@ launches with `--dangerously-skip-permissions` (still honoring any explicit
 (requiring `agy` 1.6.0 or newer, checked via `agy --version` before login or
 launch) launches with `--no-server --new-project --mode auto --dangerously-skip-permissions --output-format stream-json`
 (omitting `--sandbox` and `"agentMode":""`, while still passing any explicit
-allow/deny tool rules via `--settings`; 1-turn `Seed` bridge launches always
-stay strictly `read-only` / `dontAsk`). Pass `run --headless-sandbox <mode>`
+allow/deny tool rules via `--settings`; 1-turn `Seed` bridge launches stay
+clamped to `read-only` / `dontAsk`, except on Codex when `--headless-sandbox inherit`
+or `--headless-role-sandbox <role>=inherit` is explicitly set so the caller's
+ambient Codex config/profile governs the bridge). Pass `run --headless-sandbox <mode>`
 (`off`, `workspace-write`, `read-only`, `danger-full-access`, `inherit`) for a
 run-wide sandbox policy, or repeatable `run --headless-role-sandbox <role=mode>`
 (`role_sandbox` in `profiles.toml`) to confine or open specific roles matching a
@@ -684,11 +686,16 @@ variable set to a handle of its own, new at every start and shown as
 by a name in its environment (herdr-threads reads `HERDR_THREADS_SEAT_NAME`;
 drop the coordinator's own pane identity with `--child-env-drop` when you
 use it); `run --headless-no-mcp`, `run --headless-mcp-config <abs-path>`,
+`run --headless-builtin-tools <tools>`, `run --headless-no-skills`,
+`run --headless-disable-skill <abs-path>`,
 `run --headless-allow-tool <rule>`, `run --headless-disallow-tool <rule>` and
 `run --headless-min-mcp-tools <server=N>`
-set run-wide headless MCP, minimum per-server MCP tool count and tool-permission defaults, while
+set run-wide headless MCP, built-in tool, skill, minimum per-server MCP tool count and tool-permission defaults, while
 `run --headless-role-no-mcp <role>`,
 `run --headless-role-mcp-config <role=abs-path>`,
+`run --headless-role-builtin-tools <role=tools>`,
+`run --headless-role-no-skills <role>`,
+`run --headless-role-disable-skill <role=abs-path>`,
 `run --headless-role-allow-tool <role=rule>`,
 `run --headless-role-disallow-tool <role=rule>` and
 `run --headless-role-min-mcp-tools <role=server=N>` (each repeatable) layer
@@ -697,19 +704,25 @@ a qualified state name such as `child/State` or `State`, with qualified state
 names taking precedence over label matches, layered over static
 `Agent.Dispatch` options and `SpawnGraph` `NodeSpec.Tools`; setting `noMCP`
 without `mcpConfig` on a higher layer clears any inherited `mcpConfig` and
-`minMCPTools` so a reasoning or judge role loads zero MCP servers, while allow,
-deny and `minMCPTools` entries merge additively; Codex translates `noMCP` and
-`mcpConfig` `{"disabled": true}` entries via
-`codex [-p <profile>] mcp list --json` into per-server
+`minMCPTools` so a reasoning or judge role loads zero MCP servers, `builtinTools`
+replaces inherited built-in tools with sole `"default"` restoring harness defaults
+and `"none"` disabling all built-in tools — passed verbatim to Claude `--tools`,
+so include `"Bash"` for children that run `wf done`/`failed` — `noSkills` clears
+inherited `disabledSkillPaths` and passes `--disable-slash-commands` on Claude
+and agy, while `disabledSkillPaths`, allow, deny and `minMCPTools` entries merge
+additively; Codex translates `noMCP` and `mcpConfig` `{"disabled": true}` entries
+via `codex [-p <profile>] mcp list --json` into per-server
 `-c mcp_servers.<name>.enabled=false`, stdio/HTTP `mcpConfig` JSON into
 `-c mcp_servers.<name>={...}` TOML overrides with `env_vars` /
 `env_http_headers` environment indirection (redacted as
 `mcp_servers.<name>={<redacted>}` in journaled `argv`), MCP-scoped tool rules into
-`enabled_tools`/`disabled_tools`, and `minMCPTools` into
-`-c mcp_servers.<name>.required=true` for active servers, while unsupported or
-partial options on any harness record deduplicated `DegradedHarnessCapability`
-entries and byte-0 supervisor `--init-policy` checks verify failed MCP servers,
-`minMCPTools` counts, and fork/resume `InitSnapshot` parity where supported);
+`enabled_tools`/`disabled_tools` (including on bridge seeds for cache parity),
+`disabledSkillPaths` into `-c skills.config=[{path=...,enabled=false}]`, and
+`minMCPTools` into `-c mcp_servers.<name>.required=true` for active servers,
+while unsupported or partial options on any harness record deduplicated
+`DegradedHarnessCapability` entries and byte-0 supervisor `--init-policy` checks
+verify failed MCP servers, `minMCPTools` counts, and fork/resume `InitSnapshot`
+parity where supported);
 `run --headless-persist-leaf-forks`
 disables default `--ephemeral` leaf forks on harnesses whose
 `ForkMeta.EphemeralLeafForks` is true (Codex), persisting leaf rollout files
@@ -774,23 +787,29 @@ Drive gives each child its prompt on stdin (`--single-shot`, on by default; turn
 `--single-shot=false`), and seeds 1-turn cross-model/cross-effort `ForkFrom` bridges
 when `--seed-fork` is on (default true; turn off with `--seed-fork=false`). A
 child launched without `--single-shot` is started with the brief that tells it to fetch its
-prompt, as `spawn` without `--single-shot` does. When a state declares `ForkFrom` of an earlier agent state whose headless child ran in the same workspace, program, and login home, a single-shot first attempt forks that upstream session directly when model and effort match, or runs one 1-turn read-only bridge fork first when model or effort changes across at least `--fork-min` (default 3) sibling units (falling back to a direct cross-model fork below `--fork-min`, or to a fresh session on harness/context mismatch, unsupported cross-model fork, or unsupported CLI version; when an upstream or retry-fork parent ran on a different harness or with an incompatible model/effort on a harness without cross-model fork support, the child launches fresh with `FORKED=false` and journals a degraded `fork skipped` record). On a verifier-driven retry or `SendBack`/`Reject` return, when the state's own prior cleanly-settled headless launch persisted a session (an unforked first attempt, a downstream `ForkFrom` target, a Claude leaf, or a Codex leaf under `--headless-persist-leaf-forks`), a single-shot launch instead forks that prior session directly with the escalated model or effort when compatible and `WritableFork` permits (taking precedence over `ForkFrom`, and falling back cleanly to a fresh session if any check fails, if re-offered after a crash, or when disabled by `NoForkRetry` or `--fork-retries=false`); when the prior launch was an ephemeral leaf fork (no rollout persisted on disk), the retry cleanly re-forks its upstream `ForkFrom` parent (or launches fresh when no `ForkFrom` is declared) without recording `DegradedForkSessionMissing`. Units are counted
+prompt, as `spawn` without `--single-shot` does. When a state declares `ForkFrom` of an earlier agent state whose headless child ran in the same workspace, program, and login home, a single-shot attempt (including retries after kills, crashes, timeouts, transient aborts, or `Unavailable` backoffs) forks that upstream session directly when model, effort, and prompt-prefix tool/skill signature match, or runs one 1-turn bridge fork first when model, effort, or tool/skill prefix changes across at least `--fork-min` (default 3) sibling units (falling back to a direct cross-model fork below `--fork-min`, or to a fresh session on `LostCauseForkMCPMismatch`, harness/context mismatch, unsupported cross-model fork, or unsupported CLI version; when an upstream or retry-fork parent ran on a different harness or with an incompatible model/effort on a harness without cross-model fork support, the child launches fresh with `FORKED=false` and journals a degraded `fork skipped` record). On a verifier-driven retry or `SendBack`/`Reject` return, when the state's own prior cleanly-settled headless launch persisted a session (an unforked first attempt, a downstream `ForkFrom` target, a Claude leaf, or a Codex leaf under `--headless-persist-leaf-forks`), a single-shot launch instead forks that prior session directly with the escalated model or effort when compatible and `WritableFork` permits (taking precedence over `ForkFrom`, and falling back to upstream `ForkFrom` or fresh if disabled by `NoForkRetry` or `--fork-retries=false` or if any check fails); when the prior launch was an ephemeral leaf fork (no rollout persisted on disk), the retry cleanly re-forks its upstream `ForkFrom` parent (or launches fresh when no `ForkFrom` is declared) without recording `DegradedForkSessionMissing`. Units are counted
 together for bridge seeding only when their children are launched alike: same upstream session, harness,
-model, effort, workspace, program, login home and prompt-prefix tool policy (`noMCP`, `mcpConfig` and `disallowedTools`, which the bridge seed also carries while omitting extra `allowedTools`; a bridge seed whose `init` reports a failed MCP server is rejected and never copied). Only a unit's first child is a
-bridge copy: one started again gets the prompt in full. Each bridge seed is launched to run
+model, effort, workspace, program, login home, effective seed sandbox (`inherit` vs default `read-only`), and prompt-prefix tool/skill signature (`Headless.ToolPrefixKey` / `HeadlessSeedData.ToolSig`, which the bridge seed also carries; a bridge seed whose `init` reports a failed MCP server is rejected and never copied). Retries after kills/losses remain eligible to copy a matching verified bridge seed; only `LostCauseForkMCPMismatch` (or an incompatible/missing session) forces a fresh launch. Each bridge seed is launched to run
 no tool, verified from its stdout stream before any child copies it. On Claude, the seed launch allows no tool (it names the two search tools a copy's
 allow list adds, for a path that does not exist, because both must send the
 same tools for the copies to read from cache), and its own hook refuses every
 tool call, including one your own settings would allow; its stream must show that mode and
 that hook having run, so on an installation that runs only its
-organization's hooks no Claude seed is ever copied (such an installation still pays for each seed's two short turns: turn seeds off there with `--seed-fork=false`). On Codex, the seed or bridge launch installs no hook; instead it runs in a `read-only` sandbox with `approval_policy="never"`, and its stream must show a completed single turn (`thread.started`, `turn.started`, `turn.completed`) with no tool, command, file-change, MCP, or web-search item. A seed is reserved in the
+organization's hooks no Claude seed is ever copied (such an installation still pays for each seed's two short turns: turn seeds off there with `--seed-fork=false`). On Codex, the seed or bridge launch installs no hook; instead it runs in a `read-only` sandbox with `approval_policy="never"` (or inherits the caller's ambient Codex config/profile when `--headless-sandbox inherit` or `--headless-role-sandbox <role>=inherit` is set), and its stream must show a completed single turn (`thread.started`, `turn.started`, `turn.completed`) with no tool, command, file-change, MCP, or web-search item. A seed is reserved in the
 journal and started under one hold of the run's lock, so a stopped run
 starts none and a run pays for one seed of a part at most; one that does
 not end cleanly, or whose end was never recorded, is not
 copied, and its units get the part as they would without one. Seeding
 takes 40s at most, or half the hand-out window if that is less, lock waits
-included; then the children start either way. Only the drive that started a seed copies
-it: another drive, a fork of the run and a `spawn` by hand do not.
+included; then the children start either way. A restarted `drive` (or `spawn`)
+reuses any already-journaled `OK: true` bridge seed matching the launch context
+and verified on disk unless `--seed-fork=false` (`SpawnOptions.NoBridgeSeeds`)
+disables bridge copying. On non-fork-target, non-return-target headless children
+whose harness supports `EarlySettle` (Claude `-p` via a `PostToolUse` `Bash`
+hook reading `SUPER_WF_SETTLE_FILE`, and Codex `app-server` via intentional
+`turn/interrupt` on `<status>.settled`), committing `done` or a terminal child
+`failed` writes `<status>.settled` so the child ends cleanly without paying for
+a closing turn while preserving final usage (`Partial: false`).
 On same-model forked launches whose parent context is at least 4,096 tokens,
 harvesting verifies turn-1 cache-read parity (at least half the parent context)
 when both the parent's final turn and the child's first turn report comparable

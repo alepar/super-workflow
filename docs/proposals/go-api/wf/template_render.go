@@ -19,6 +19,7 @@ type templateRenderContext struct {
 	workspace, output, submit string
 	fileSubmit                bool
 	artifacts                 *string
+	notes                     string
 	returned                  json.RawMessage
 	target                    prompttmpl.Target
 }
@@ -84,6 +85,21 @@ func assembleTemplate(n *node, t *checkedTemplate, section string, source prompt
 				}
 			}
 			write(text)
+		}
+		if slot.Kind == prompttmpl.ArtifactsSlot && known && ctx.notes != "" {
+			if text != "" {
+				write("\n\n")
+				write(ctx.notes)
+			} else if appended && body.Len() != 0 {
+				if rendered := body.String(); rendered[len(rendered)-1] == '\n' {
+					write("\n")
+				} else {
+					write("\n\n")
+				}
+				write(ctx.notes)
+			} else {
+				write(ctx.notes)
+			}
 		}
 		return nil
 	}
@@ -188,6 +204,13 @@ func templateArtifactBlock(artifacts []templateArtifact) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
+func templateNotesBlock(path string) string {
+	if path == "" {
+		return ""
+	}
+	return fmt.Sprintf("## Scratch Notes\n\nNotes file (optional, persists across retries of this step): %s\n\nYou may write checkpoint notes or intermediate findings here so a retry of this step can resume without redoing finished work. This file is optional and is not submitted as an artifact.", path)
+}
+
 func (c *cycle) renderTypedTemplate(in *instance, n *node, submit string, target prompttmpl.Target, modelClass string) (string, map[string]string, []ObservedData, bool, error) {
 	full, _, originals, reads, ok, err := c.renderTypedTemplateBoth(in, n, promptSubmit{canonical: submit, delivered: submit}, target, modelClass, forkNone)
 	return full, originals, reads, ok, err
@@ -226,13 +249,17 @@ func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit promptSubm
 	if err != nil {
 		return "", "", nil, nil, false, c.failErr(in, n, err)
 	}
+	notesPath, err := c.notesFilePath(in, n)
+	if err != nil {
+		return "", "", nil, nil, false, c.failErr(in, n, err)
+	}
 	workspace := c.workdir(in)
 	if workspace == "" {
 		// Library callers may leave Workspace unset; commands then run
 		// in their working directory.
 		workspace = "."
 	}
-	ctx := templateRenderContext{workspace: workspace, submit: submit.canonical, artifacts: &artifacts, target: target}
+	ctx := templateRenderContext{workspace: workspace, submit: submit.canonical, artifacts: &artifacts, notes: templateNotesBlock(notesPath), target: target}
 	if in.Unit != nil && (in.Unit.State == UnitHanded || in.Unit.State.claimed()) {
 		ctx.output, err = c.outputPath(in.Unit.Name)
 		if err != nil {
@@ -310,7 +337,7 @@ func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit promptSubm
 	if err := c.copyReturnedArtifacts(in, n); err != nil {
 		return "", "", nil, nil, false, c.failErr(in, n, err)
 	}
-	preamble := c.promptPreamble(in, n)
+	preamble := c.promptPreamble(in, n, notesPath)
 	fullText := preamble + rendered.Prompt
 	deliveredText := fullText
 	forkedNames := forkedInputNames(k)
@@ -340,9 +367,9 @@ func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit promptSubm
 			err := fmt.Errorf("live template is missing context for slots %v", delivered.Unresolved)
 			return "", "", nil, nil, false, c.failErr(in, n, err)
 		}
-		deliveredText = c.promptPreambleWithForked(in, n, fork.priorTurn()) + delivered.Prompt
+		deliveredText = c.promptPreambleWithForked(in, n, fork.priorTurn(), notesPath) + delivered.Prompt
 	} else if fork.priorTurn() && isRetryOrReturn(in, n) {
-		deliveredText = c.promptPreambleWithForked(in, n, true) + rendered.Prompt
+		deliveredText = c.promptPreambleWithForked(in, n, true, notesPath) + rendered.Prompt
 	}
 	return fullText, deliveredText, originals, reads, true, nil
 }

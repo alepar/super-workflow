@@ -1020,3 +1020,192 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 		}
 	})
 }
+
+func TestClaudeBuiltinToolsNoSkillsAndSkillIsolation(t *testing.T) {
+	cl := harness.HeadlessFor("claude")
+
+	t.Run("non-seed passes --tools verbatim without injecting Bash and --disable-slash-commands for NoSkills", func(t *testing.T) {
+		plan, err := cl.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
+			Workspace:    "/w",
+			StateDir:     "/s",
+			WF:           "/bin/wf",
+			BuiltinTools: []string{"Read", "Grep", "Read"},
+			NoSkills:     true,
+		})
+		if err != nil {
+			t.Fatalf("BuildLaunch: %v", err)
+		}
+		if len(plan.Unsupported) != 0 {
+			t.Fatalf("unexpected Unsupported: %+v", plan.Unsupported)
+		}
+		idx := slices.Index(plan.Argv, "--tools")
+		if idx < 0 || idx+1 >= len(plan.Argv) || plan.Argv[idx+1] != "Grep,Read" {
+			t.Fatalf("expected --tools Grep,Read verbatim (no Bash), got %v", plan.Argv)
+		}
+		if !slices.Contains(plan.Argv, "--disable-slash-commands") {
+			t.Fatalf("expected --disable-slash-commands on NoSkills, got %v", plan.Argv)
+		}
+		if permIdx := slices.Index(plan.Argv, "--dangerously-skip-permissions"); idx >= permIdx {
+			t.Errorf("--tools (idx %d) should precede permission flags (idx %d): %v", idx, permIdx, plan.Argv)
+		}
+	})
+
+	t.Run("none emits empty --tools arg and default emits default on both normal and seed", func(t *testing.T) {
+		for _, seed := range []bool{false, true} {
+			nonePlan, err := cl.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
+				StateDir:     "/s",
+				Seed:         seed,
+				ForkOf:       "parent-1",
+				BuiltinTools: []string{"none"},
+				NoSkills:     true,
+			})
+			if err != nil {
+				t.Fatalf("BuildLaunch(seed=%v, none): %v", seed, err)
+			}
+			idx := slices.Index(nonePlan.Argv, "--tools")
+			if idx < 0 || idx+1 >= len(nonePlan.Argv) || nonePlan.Argv[idx+1] != "" {
+				t.Fatalf("seed=%v none: expected --tools \"\", got %v", seed, nonePlan.Argv)
+			}
+			if !slices.Contains(nonePlan.Argv, "--disable-slash-commands") {
+				t.Fatalf("seed=%v: expected --disable-slash-commands, got %v", seed, nonePlan.Argv)
+			}
+			if seed {
+				if settingsIdx := slices.Index(nonePlan.Argv, "--settings"); idx >= settingsIdx {
+					t.Errorf("seed --tools (idx %d) must precede --settings (idx %d): %v", idx, settingsIdx, nonePlan.Argv)
+				}
+			}
+
+			defPlan, err := cl.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
+				StateDir:     "/s",
+				Seed:         seed,
+				BuiltinTools: []string{"default"},
+			})
+			if err != nil {
+				t.Fatalf("BuildLaunch(seed=%v, default): %v", seed, err)
+			}
+			dIdx := slices.Index(defPlan.Argv, "--tools")
+			if dIdx < 0 || dIdx+1 >= len(defPlan.Argv) || defPlan.Argv[dIdx+1] != "default" {
+				t.Fatalf("seed=%v default: expected --tools default, got %v", seed, defPlan.Argv)
+			}
+		}
+	})
+
+	t.Run("DisabledSkillPaths reports skill-isolation unsupported without passing --disable-slash-commands", func(t *testing.T) {
+		plan, err := cl.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
+			StateDir:           "/s",
+			DisabledSkillPaths: []string{"/skills/foo/SKILL.md"},
+		})
+		if err != nil {
+			t.Fatalf("BuildLaunch: %v", err)
+		}
+		if slices.Contains(plan.Argv, "--disable-slash-commands") {
+			t.Fatalf("Claude must not silently map DisabledSkillPaths to --disable-slash-commands: %v", plan.Argv)
+		}
+		if len(plan.Unsupported) != 1 || plan.Unsupported[0].Feature != "skill-isolation" {
+			t.Fatalf("expected skill-isolation UnsupportedOption, got %+v", plan.Unsupported)
+		}
+	})
+
+	t.Run("ToolPrefixKey includes BuiltinTools and NoSkills and ignores default and DisabledSkillPaths", func(t *testing.T) {
+		if got := cl.ToolPrefixKey(harness.HeadlessToolPolicy{BuiltinTools: []string{"default"}}); got != "" {
+			t.Errorf("ToolPrefixKey(default) = %q, want empty", got)
+		}
+		if got := cl.ToolPrefixKey(harness.HeadlessToolPolicy{DisabledSkillPaths: []string{"/a/SKILL.md"}}); got != "" {
+			t.Errorf("ToolPrefixKey(DisabledSkillPaths) = %q, want empty", got)
+		}
+		k1 := cl.ToolPrefixKey(harness.HeadlessToolPolicy{BuiltinTools: []string{"Read", "Grep"}, NoSkills: true})
+		k2 := cl.ToolPrefixKey(harness.HeadlessToolPolicy{BuiltinTools: []string{"Grep", "Read"}, NoSkills: true})
+		if k1 == "" || k1 != k2 || !strings.Contains(k1, `builtin-tools=["Grep","Read"]`) || !strings.Contains(k1, "no-skills") {
+			t.Errorf("unexpected Claude ToolPrefixKey: k1=%q k2=%q", k1, k2)
+		}
+		kNone := cl.ToolPrefixKey(harness.HeadlessToolPolicy{BuiltinTools: []string{"none"}})
+		if kNone == "" || kNone == k1 {
+			t.Errorf("none ToolPrefixKey = %q, want distinct non-empty", kNone)
+		}
+	})
+}
+
+func TestCodexSeedSandboxInherit(t *testing.T) {
+	cx := harness.HeadlessFor("codex")
+
+	t.Run("exec fork seed omits sandbox_mode on SandboxInherit and retains read-only otherwise", func(t *testing.T) {
+		inheritArgv := strings.Join(buildArgv(t, cx, harness.HeadlessSpawn{
+			Seed:     true,
+			ForkOf:   "thread-1",
+			StateDir: "/s",
+			Sandbox:  harness.SandboxInherit,
+		}), " ")
+		if strings.Contains(inheritArgv, "sandbox_mode") || strings.Contains(inheritArgv, "read-only") {
+			t.Fatalf("fork seed with SandboxInherit must omit sandbox_mode=read-only:\n%s", inheritArgv)
+		}
+		for _, sb := range []harness.HeadlessSandbox{harness.SandboxDefault, harness.SandboxOff, harness.SandboxReadOnly, harness.SandboxWorkspaceWrite, harness.SandboxDangerFullAccess} {
+			argv := strings.Join(buildArgv(t, cx, harness.HeadlessSpawn{
+				Seed:     true,
+				ForkOf:   "thread-1",
+				StateDir: "/s",
+				Sandbox:  sb,
+			}), " ")
+			if !strings.Contains(argv, `sandbox_mode="read-only"`) {
+				t.Errorf("fork seed with Sandbox=%q must retain sandbox_mode=\"read-only\":\n%s", sb, argv)
+			}
+		}
+	})
+
+	t.Run("exec fresh seed omits -s read-only on SandboxInherit and retains read-only otherwise", func(t *testing.T) {
+		inheritArgv := buildArgv(t, cx, harness.HeadlessSpawn{
+			Seed:     true,
+			StateDir: "/s",
+			Sandbox:  harness.SandboxInherit,
+		})
+		if slices.Contains(inheritArgv, "-s") || slices.Contains(inheritArgv, "read-only") {
+			t.Fatalf("fresh seed with SandboxInherit must omit -s read-only: %v", inheritArgv)
+		}
+		defArgv := strings.Join(buildArgv(t, cx, harness.HeadlessSpawn{
+			Seed:     true,
+			StateDir: "/s",
+			Sandbox:  harness.SandboxDefault,
+		}), " ")
+		if !strings.Contains(defArgv, "-s read-only") {
+			t.Fatalf("fresh seed with SandboxDefault must retain -s read-only:\n%s", defArgv)
+		}
+	})
+
+	t.Run("app-server seed omits sandboxMode and sandboxPolicy on SandboxInherit while keeping Cwd=StateDir", func(t *testing.T) {
+		ctx := harness.LaunchContext{
+			Dir: t.TempDir(),
+			Env: []string{harness.CodexTransportVar + "=app-server", "CODEX_HOME=" + t.TempDir()},
+		}
+		inheritPlan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Seed:      true,
+			ForkOf:    "thread-1",
+			Workspace: "/w",
+			StateDir:  "/s",
+			Sandbox:   harness.SandboxInherit,
+		})
+		if err != nil || inheritPlan.Driver == nil {
+			t.Fatalf("app-server inherit seed BuildLaunch: %+v, %v", inheritPlan, err)
+		}
+		rawInherit := string(inheritPlan.Driver.Config)
+		if !strings.Contains(rawInherit, `"cwd":"/s"`) {
+			t.Errorf("app-server inherit seed config missing cwd=/s: %s", rawInherit)
+		}
+		if strings.Contains(rawInherit, `"sandboxMode"`) || strings.Contains(rawInherit, `"sandboxPolicy"`) {
+			t.Errorf("app-server inherit seed config must omit sandboxMode/sandboxPolicy: %s", rawInherit)
+		}
+
+		roPlan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Seed:      true,
+			ForkOf:    "thread-1",
+			Workspace: "/w",
+			StateDir:  "/s",
+			Sandbox:   harness.SandboxWorkspaceWrite,
+		})
+		if err != nil || roPlan.Driver == nil {
+			t.Fatalf("app-server non-inherit seed BuildLaunch: %+v, %v", roPlan, err)
+		}
+		rawRO := string(roPlan.Driver.Config)
+		if !strings.Contains(rawRO, `"cwd":"/s"`) || !strings.Contains(rawRO, `"sandboxMode":"read-only"`) || !strings.Contains(rawRO, `"type":"readOnly"`) {
+			t.Errorf("app-server non-inherit seed config must retain readOnly sandbox: %s", rawRO)
+		}
+	})
+}

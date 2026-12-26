@@ -412,6 +412,7 @@ type cycle struct {
 	dirtyUsageUnits    map[string]bool
 	usageCleanFrom     int64
 	appended           bool
+	pendingSettled     []string
 	st                 *runState
 	// dry folds records into st without appending them (validate): the
 	// journal and the after-append hook never see them.
@@ -919,7 +920,9 @@ func (e *Engine) withRunModeBy(run RunID, by time.Time, dry bool, check func([]J
 		}
 	}
 	runErr := f(c)
-	if ferr := c.flushCache(runErr); ferr != nil && runErr == nil {
+	ferr := c.flushCache(runErr)
+	c.flushHeadlessSettled()
+	if ferr != nil && runErr == nil {
 		return ferr
 	}
 	return runErr
@@ -1001,7 +1004,9 @@ func (e *Engine) withTelemetry(run RunID, f func(c *cycle) error) error {
 		return err
 	}
 	runErr := f(c)
-	if ferr := c.flushCache(runErr); ferr != nil && runErr == nil {
+	ferr := c.flushCache(runErr)
+	c.flushHeadlessSettled()
+	if ferr != nil && runErr == nil {
 		return ferr
 	}
 	return runErr
@@ -2297,9 +2302,13 @@ func (c *cycle) failToken(token, reason string, class FailureClass) (SubmitResul
 	}
 	n := in.node()
 	before := in.Attempt
+	u := in.Unit
 	oc, why := failedOutcome(reason, class)
 	if err := c.failByChild(in, n, oc, []string{why}, why); err != nil {
 		return res, err
+	}
+	if u != nil && u.State == UnitFailed {
+		c.signalHeadlessSettled(u)
 	}
 	res.Class, res.Refusal = oc, []string{why}
 	c.driveAfterDecision(in)

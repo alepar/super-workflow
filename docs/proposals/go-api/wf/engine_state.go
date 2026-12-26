@@ -228,6 +228,9 @@ type instance struct {
 	LastRefusal       []string `json:",omitempty"`
 	SubmittedRefusals int      `json:",omitempty"`
 	LastRefusedUnit   string   `json:",omitempty"`
+	// nextLaunchCause tracks why the next attempt of Cur is launched; unexported
+	// so it stays out of runState.digest(), mirrored in cachedInstance.
+	nextLaunchCause LaunchCause
 	// LastFailure is the reasons of the failure that scheduled the last
 	// backoff on this state visit (an unavailable working directory or
 	// adapter): the wait text and status show it while the instance waits. A
@@ -239,6 +242,11 @@ type instance struct {
 	// Kept across the coordinator's give-up halt and a person's retry of it;
 	// cleared by any other failure, on state entry and on acceptance.
 	LastBlocked []string `json:",omitempty"`
+	// ForkParityFailed is set when an attempt on this state visit was lost due
+	// to LostCauseForkMCPMismatch, so later retries of this visit launch fresh
+	// instead of re-forking. Cleared on acceptance, observation completion, and
+	// state transitions.
+	ForkParityFailed bool `json:",omitempty"`
 
 	// Exhausted is the kind of the exhaustion halt the instance stands on
 	// (RefusedData.Exhausted): set by that halt, cleared by every other halt,
@@ -441,7 +449,8 @@ type cmdIntent struct {
 func newInstance(id, parent string, d *Def) *instance {
 	in := &instance{
 		ID: id, Parent: parent, DefName: d.name, def: d, Phase: phaseReady, Attempt: 1,
-		Tokens: map[string]tokenInfo{}, Counters: map[string]int{}, Visits: map[string]int{},
+		nextLaunchCause: LaunchCauseInitial,
+		Tokens:          map[string]tokenInfo{}, Counters: map[string]int{}, Visits: map[string]int{},
 		Outputs: map[string]json.RawMessage{}, Computed: map[string]json.RawMessage{},
 		Observed: map[string]ObservedData{}, Artifacts: map[string]ArtifactRef{},
 		Children: map[string]json.RawMessage{}, Answers: map[string]string{},
@@ -602,9 +611,11 @@ func (st *runState) apply(r JournalRecord) error {
 			in.Artifacts[name] = a
 		}
 	case *AcceptedData:
+		openRefusals := in.Refusals
 		in.Refusals, in.OpenRefusal, in.RefusalFP = 0, nil, ""
 		in.LastRefusal, in.LastFailure, in.LastBlocked = nil, nil, nil
 		in.SubmittedRefusals, in.LastRefusedUnit = 0, ""
+		in.ForkParityFailed = false
 		in.RecoveryNote, in.RecoveryClass = "", ""
 		in.accept(r.State, d.Output, d.Computed)
 		if !d.Computed {
@@ -617,9 +628,9 @@ func (st *runState) apply(r JournalRecord) error {
 			in.acceptUnit(r.State, unitName)
 			st.recordRetiredHeadless(in.Unit)
 			if d.UnitUsage != nil {
-				st.recordUnitUsageWith(in, in.Unit, *d.UnitUsage, r.At, false)
+				st.recordUnitUsageWith(in, in.Unit, *d.UnitUsage, UnitOutcomeAccepted, openRefusals, r.At, false)
 			} else {
-				st.recordLegacyUnitUsage(in, in.Unit, r.State, r.At)
+				st.recordLegacyUnitUsage(in, in.Unit, r.State, UnitOutcomeAccepted, openRefusals, r.At)
 			}
 		}
 		if u := in.Unit; u != nil && !u.State.terminal() && u.Bound != "" {
@@ -631,6 +642,7 @@ func (st *runState) apply(r JournalRecord) error {
 	case *CompletedByObservationData:
 		in.Refusals, in.OpenRefusal, in.RefusalFP = 0, nil, ""
 		in.SubmittedRefusals, in.LastRefusedUnit = 0, ""
+		in.ForkParityFailed = false
 		in.acceptUnit(r.State, "")
 		in.chose(d.Plan)
 	case *RejectedData:
@@ -769,12 +781,18 @@ func (st *runState) apply(r JournalRecord) error {
 			in.Counters[c]++
 		}
 		in.noteReturns(in.Pending, d.To)
+		if in.ReturnedTo[d.To] != nil {
+			in.nextLaunchCause = LaunchCauseSendBack
+		} else {
+			in.nextLaunchCause = LaunchCauseInitial
+		}
 		in.Cur = d.To
 		in.Visits[d.To]++
 		in.Attempt, in.Spent, in.FPs = 1, 0, nil
 		in.Refusals, in.OpenRefusal, in.RefusalFP, in.LastRefusal, in.LastFailure = 0, nil, "", nil, nil
 		in.SubmittedRefusals, in.LastRefusedUnit = 0, ""
 		in.LastBlocked = nil
+		in.ForkParityFailed = false
 		in.RecoveryNote, in.RecoveryClass = "", ""
 		in.Exhausted, in.Reissued = "", false
 		in.Recovery, in.RecoveryUsed, in.Stales = false, false, 0
@@ -789,15 +807,17 @@ func (st *runState) apply(r JournalRecord) error {
 	case *LeaseExpiredData:
 		in.Lease = nil
 		in.LastRefusedUnit = ""
+		in.nextLaunchCause = LaunchCauseLost
 		in.reissue()
 	case *BackoffScheduledData:
+		openRefusals := in.Refusals
 		in.LastRefusedUnit = ""
 		if u := in.Unit; u != nil && !u.State.terminal() {
 			st.recordRetiredHeadless(u)
 			if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
-				st.recordUnitUsageWith(in, u, *d.UnitUsage, r.At, false)
+				st.recordUnitUsageWith(in, u, *d.UnitUsage, UnitOutcomeBackoff, openRefusals, r.At, false)
 			} else {
-				st.recordLegacyUnitUsage(in, u, r.State, r.At)
+				st.recordLegacyUnitUsage(in, u, r.State, UnitOutcomeBackoff, openRefusals, r.At)
 			}
 			if d.ChildFailed {
 				st.noteFailedClaim(u, d.Class, d.Reasons)
@@ -808,6 +828,7 @@ func (st *runState) apply(r JournalRecord) error {
 				st.endedUnits[u.Name] = ended
 			}
 		}
+		in.nextLaunchCause = LaunchCauseBackoff
 		if p := in.Pending; p != nil && len(p.Results) > 0 {
 			// An unavailable edge effect (B1): the retry re-applies it and the
 			// effects after it.
@@ -991,21 +1012,23 @@ func (st *runState) apply(r JournalRecord) error {
 			// Settled for the join, attempt still running: the unit stays live.
 		case d.Cancelled:
 			if u := child.Unit; u != nil && !u.State.terminal() {
+				openRefusals := child.Refusals
 				st.recordRetiredHeadless(u)
 				if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
-					st.recordUnitUsageWith(child, u, *d.UnitUsage, r.At, false)
+					st.recordUnitUsageWith(child, u, *d.UnitUsage, UnitOutcomeWithdrawn, openRefusals, r.At, false)
 				} else {
-					st.recordLegacyUnitUsage(child, u, child.Cur, r.At)
+					st.recordLegacyUnitUsage(child, u, child.Cur, UnitOutcomeWithdrawn, openRefusals, r.At)
 				}
 			}
 			child.endUnit(st, UnitWithdrawn)
 		default:
 			if u := child.Unit; u != nil && !u.State.terminal() {
+				openRefusals := child.Refusals
 				st.recordRetiredHeadless(u)
 				if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
-					st.recordUnitUsageWith(child, u, *d.UnitUsage, r.At, false)
+					st.recordUnitUsageWith(child, u, *d.UnitUsage, UnitOutcomeFailed, openRefusals, r.At, false)
 				} else {
-					st.recordLegacyUnitUsage(child, u, child.Cur, r.At)
+					st.recordLegacyUnitUsage(child, u, child.Cur, UnitOutcomeFailed, openRefusals, r.At)
 				}
 			}
 			child.endUnit(st, UnitFailed)
@@ -1040,16 +1063,18 @@ func (st *runState) apply(r JournalRecord) error {
 		if in.heldUnit() != nil {
 			// A released hold: the held attempt ends failed and the next is queued,
 			// with no retry spent.
+			openRefusals := in.Refusals
 			in.LastRefusedUnit = ""
 			if u := in.Unit; u != nil && !u.State.terminal() {
 				st.recordRetiredHeadless(u)
 				if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
-					st.recordUnitUsageWith(in, u, *d.UnitUsage, r.At, false)
+					st.recordUnitUsageWith(in, u, *d.UnitUsage, UnitOutcomeFailed, openRefusals, r.At, false)
 				} else {
-					st.recordLegacyUnitUsage(in, u, r.State, r.At)
+					st.recordLegacyUnitUsage(in, u, r.State, UnitOutcomeFailed, openRefusals, r.At)
 				}
 			}
 			in.endUnit(st, UnitFailed)
+			in.nextLaunchCause = LaunchCauseHeld
 			in.reissue()
 			break
 		}
@@ -1083,6 +1108,9 @@ func (st *runState) apply(r JournalRecord) error {
 			}
 			in.Pending.BlockedCause = d.BlockedCause
 			break
+		}
+		if in.nextLaunchCause != LaunchCauseRefusal {
+			in.nextLaunchCause = LaunchCauseRetry
 		}
 		in.reissue()
 	case *coordinatorAttachment:
@@ -1370,6 +1398,7 @@ func (in *instance) chose(p EdgePlan) {
 
 func (in *instance) halt(st *runState, reason string) {
 	in.endUnit(st, UnitFailed)
+	in.nextLaunchCause = LaunchCauseFailed
 	in.Phase, in.Reason, in.Cmd, in.Exhausted, in.Recovery = phaseHalted, reason, nil, "", false
 	in.Token, in.Issued, in.Undecided = "", nil, nil
 }
@@ -1629,13 +1658,7 @@ func (c *cycle) effectiveToolPolicy(in *instance, requireAbsMCP bool) (ToolPolic
 				return ToolPolicy{}, fmt.Errorf("%w: --headless-disallow-tool: %s", ErrRejected, why)
 			}
 		}
-		baseTP := ToolPolicy{
-			NoMCP:           cfg.NoMCP,
-			MCPConfig:       cfg.MCPConfig,
-			AllowedTools:    cfg.ExtraAllowedTools,
-			DisallowedTools: cfg.DisallowedTools,
-			MinMCPTools:     cfg.MinMCPTools,
-		}
+		baseTP := cfg.baseToolPolicy()
 		if why := validateToolPolicy(baseTP, false); why != "" {
 			return ToolPolicy{}, fmt.Errorf("%w: %s", ErrRejected, why)
 		}
@@ -1695,6 +1718,26 @@ func (c *cycle) effectiveToolPolicy(in *instance, requireAbsMCP bool) (ToolPolic
 			return ToolPolicy{}, fmt.Errorf("%w: %s", ErrRejected, why)
 		}
 	}
+	if len(eff.DisabledSkillPaths) > 0 {
+		ws := c.workspace()
+		resolved := make([]string, 0, len(eff.DisabledSkillPaths))
+		for _, sp := range eff.DisabledSkillPaths {
+			if !filepath.IsAbs(sp) {
+				if ws != "" {
+					sp = filepath.Join(ws, sp)
+				} else if requireAbsMCP {
+					return ToolPolicy{}, fmt.Errorf("%w: skill path %q is workspace-relative, but the run has no workspace", ErrRejected, sp)
+				}
+			}
+			if why := validateSkillPath(sp, !requireAbsMCP); why != "" {
+				return ToolPolicy{}, fmt.Errorf("%w: disabledSkillPaths: %s", ErrRejected, why)
+			}
+			if !slices.Contains(resolved, sp) {
+				resolved = append(resolved, sp)
+			}
+		}
+		eff.DisabledSkillPaths = resolved
+	}
 	for _, r := range eff.AllowedTools {
 		if why := validateToolRule(r); why != "" {
 			return ToolPolicy{}, fmt.Errorf("%w: allowedTools: %s", ErrRejected, why)
@@ -1752,6 +1795,7 @@ var settledRunResult = json.RawMessage(`{"Exit":0,"Stdout":"","Stderr":""}`)
 // failed folds a failed attempt the Engine already decided: a fallback edge, a
 // halt or a re-issue.
 func (in *instance) failed(st *runState, class OutcomeClass, d RefusedData, state string, at time.Time) {
+	openRefusals := in.Refusals
 	in.Refusals, in.OpenRefusal, in.RefusalFP = 0, nil, ""
 	in.LastFail = class
 	in.CapPending = ""
@@ -1764,12 +1808,16 @@ func (in *instance) failed(st *runState, class OutcomeClass, d RefusedData, stat
 	if in.Unit != nil {
 		unitName = in.Unit.Name
 	}
+	outcome := UnitOutcomeFailed
+	if class == Refused && d.Submitted {
+		outcome = UnitOutcomeRefused
+	}
 	if u := in.Unit; u != nil && !u.State.terminal() {
 		st.recordRetiredHeadless(u)
 		if d.UnitUsage != nil {
-			st.recordUnitUsageWith(in, u, *d.UnitUsage, at, false)
+			st.recordUnitUsageWith(in, u, *d.UnitUsage, outcome, openRefusals, at, false)
 		} else {
-			st.recordLegacyUnitUsage(in, u, state, at)
+			st.recordLegacyUnitUsage(in, u, state, outcome, openRefusals, at)
 		}
 		if d.ChildFailed {
 			st.noteFailedClaim(u, class, d.Reasons)
@@ -1821,6 +1869,14 @@ func (in *instance) failed(st *runState, class OutcomeClass, d RefusedData, stat
 		}
 	default:
 		in.reissue()
+	}
+	switch {
+	case class == Refused && d.Submitted:
+		in.nextLaunchCause = LaunchCauseRefusal
+	case class == Stale:
+		in.nextLaunchCause = LaunchCauseStale
+	default:
+		in.nextLaunchCause = LaunchCauseFailed
 	}
 }
 

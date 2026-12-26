@@ -955,7 +955,7 @@ func TestForkFromCrossModelBridgeDirectBelowMinAndRetryFallback(t *testing.T) {
 				return
 			}
 			// Claude stream: 1-turn guarded stream for bridge (Seed), normal turn-ended stream for agents.
-			if slices.Contains(argv, "--settings") {
+			if slices.Contains(argv, "--input-format") {
 				if failBridge {
 					_ = os.WriteFile(out, []byte(sdSeedGuard+sdSeedInit+`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{}}]}}`+"\n"+sdSeedOK), 0o600)
 					return
@@ -1031,7 +1031,7 @@ func TestForkFromCrossModelBridgeDirectBelowMinAndRetryFallback(t *testing.T) {
 			if h == "claude" {
 				scoutSession = argAfter(proc.argvs[0], "--session-id")
 				bridgeSession = argAfter(proc.argvs[1], "--session-id")
-				if argAfter(proc.argvs[1], "--resume") != scoutSession || !slices.Contains(proc.argvs[1], "--fork-session") || !slices.Contains(proc.argvs[1], "--settings") {
+				if argAfter(proc.argvs[1], "--resume") != scoutSession || !slices.Contains(proc.argvs[1], "--fork-session") || !slices.Contains(proc.argvs[1], "--input-format") || !strings.Contains(argAfter(proc.argvs[1], "--settings"), "wf-seed-guard") {
 					t.Fatalf("claude bridge argv = %q", proc.argvs[1])
 				}
 			} else {
@@ -1056,7 +1056,8 @@ func TestForkFromCrossModelBridgeDirectBelowMinAndRetryFallback(t *testing.T) {
 				}
 			}
 
-			// Verify retry fallback: children exited without done (turn-ended), so next Step restarts them fresh with FORKED=false!
+			// Verify retry after AttemptLost(LostCauseDied): children exited without done (turn-ended),
+			// so next Step restarts them and re-forks the bridge session with FORKED=true (and no prior-turn resume note).
 			if _, err := drv.Step(e); err != nil {
 				t.Fatal(err)
 			}
@@ -1067,11 +1068,23 @@ func TestForkFromCrossModelBridgeDirectBelowMinAndRetryFallback(t *testing.T) {
 				t.Fatalf("%s: after retry starts = %d, want 8", h, proc.starts)
 			}
 			for i := 5; i < 8; i++ {
-				if slices.Contains(proc.argvs[i], "--resume") || slices.Contains(proc.argvs[i], "fork") {
-					t.Fatalf("%s retry child %d must NOT fork: %q", h, i, proc.argvs[i])
+				if h == "claude" {
+					if argAfter(proc.argvs[i], "--resume") != bridgeSession || !slices.Contains(proc.argvs[i], "--fork-session") {
+						t.Fatalf("claude retry child %d did not re-fork bridge %s: %q", i, bridgeSession, proc.argvs[i])
+					}
+				} else {
+					if !slices.Contains(proc.argvs[i], "fork") || !slices.Contains(proc.argvs[i], bridgeSession) || !slices.Contains(proc.argvs[i], "--ephemeral") {
+						t.Fatalf("codex retry child %d did not re-fork bridge %s with --ephemeral: %q", i, bridgeSession, proc.argvs[i])
+					}
 				}
-				if !strings.Contains(proc.stdins[i], "FRESH-BODY") || strings.Contains(proc.stdins[i], "FORKED-BODY") {
-					t.Fatalf("%s retry child %d stdin must render FORKED=false:\n%s", h, i, proc.stdins[i])
+				if !strings.Contains(proc.stdins[i], "FORKED-BODY") || strings.Contains(proc.stdins[i], "FRESH-BODY") {
+					t.Fatalf("%s retry child %d stdin must render FORKED=true:\n%s", h, i, proc.stdins[i])
+				}
+				if strings.Contains(proc.stdins[i], "resumes a forked copy of your prior session") {
+					t.Fatalf("%s retry child %d stdin must NOT claim prior-session resume:\n%s", h, i, proc.stdins[i])
+				}
+				if !strings.Contains(proc.stdins[i], "was lost while running") {
+					t.Fatalf("%s retry child %d stdin missing lost-predecessor note:\n%s", h, i, proc.stdins[i])
 				}
 			}
 			_ = state
@@ -2291,7 +2304,7 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 				_ = os.WriteFile(out, []byte(claudeAgentTurnStream("s-opus", "claude-opus-4-6", 200, 7800, 0, 50)), 0o600)
 				return
 			}
-			if slices.Contains(argv, "--settings") {
+			if slices.Contains(argv, "--input-format") {
 				// 1-turn Sonnet bridge forking Opus Scout: 0 cacheRead, 8100 cacheWrite -> bridge context = 8150!
 				_ = os.WriteFile(out, []byte(claudeOneTurnBridgeStream("s-bridge", "claude-sonnet-4-6", 50, 8100, 0)), 0o600)
 				return

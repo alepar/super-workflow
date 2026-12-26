@@ -177,7 +177,7 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 			_ = os.WriteFile(stdout, []byte(`{"type":"system","subtype":"init","session_id":"scout-s"}`+"\n"+`{"type":"result","subtype":"success","is_error":false}`+"\n"), 0o600)
 			return
 		}
-		if slices.Contains(argv, "--settings") {
+		if slices.Contains(argv, "--input-format") {
 			guard := `{"type":"system","subtype":"hook_response","hook_event":"SessionStart","stderr":"wf-seed-guard\n","exit_code":0}` + "\n"
 			initEv := `{"type":"system","subtype":"init","permissionMode":"dontAsk"}` + "\n"
 			okEv := `{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1}` + "\n"

@@ -3,6 +3,8 @@ package wf
 import (
 	"cmp"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -15,6 +17,77 @@ import (
 // run's. A fork drops the source's records at its rewound record and
 // watches only the children it spawns itself.
 func (c *cycle) headlessInert() bool { return c.dry || c.e.recordedReplay }
+
+// allowEarlySettle reports whether a headless launch of in on target should
+// arm clean early-settle (<status>.settled). Fork targets and SendBack/Reject
+// return targets keep full untrimmed sessions so downstream forks and retry
+// forks inherit a complete parent turn.
+func (c *cycle) allowEarlySettle(in *instance, target string) bool {
+	if c == nil || c.headlessInert() || in == nil || c.st == nil {
+		return false
+	}
+	hl := harness.HeadlessFor(target)
+	if hl == nil || !hl.Capabilities().EarlySettle.Supported() {
+		return false
+	}
+	if c.headless().customCmd(target) != nil {
+		return false
+	}
+	n := in.node()
+	if isForkTarget(c.st.def, n) || isReturnTarget(n) {
+		return false
+	}
+	return true
+}
+
+// signalHeadlessSettled queues <hs.Status>.settled to be written atomically
+// after the cycle commits its journal and cache writes, never failing an
+// already-committed journal write.
+func (c *cycle) signalHeadlessSettled(u *unit) {
+	if c == nil || c.headlessInert() || u == nil {
+		return
+	}
+	hs := headlessOf(u)
+	if hs == nil || !hs.EarlySettle || hs.Status == "" {
+		return
+	}
+	p := headlessSettledPath(hs.Status)
+	if !slices.Contains(c.pendingSettled, p) {
+		c.pendingSettled = append(c.pendingSettled, p)
+	}
+}
+
+func (c *cycle) flushHeadlessSettled() {
+	if c == nil || len(c.pendingSettled) == 0 {
+		return
+	}
+	paths := c.pendingSettled
+	c.pendingSettled = nil
+	for _, p := range paths {
+		writeHeadlessSettled(p)
+	}
+}
+
+func writeHeadlessSettled(path string) {
+	if path == "" {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
+		return
+	}
+	_, werr := tmp.Write([]byte("settled\n"))
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		_ = os.Remove(tmp.Name())
+		return
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+}
 
 // headlessOf is u's headless child started for its latest offer, nil when
 // none was started for it.

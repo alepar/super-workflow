@@ -198,7 +198,15 @@ opens):
   `total_tokens`, `first_turn_input_tokens`, `first_turn_cache_read_tokens`,
   `first_turn_cache_write_tokens`, `cache_drop_count`,
   `cache_drop_lost_tokens`, `fork_cache_status`, `fork_parent_context`,
-  `cost_usd`, `cost_reported`, `partial`, `usage_unavailable`, and `ended_at`.
+  `cost_usd`, `cost_reported`, `partial`, `usage_unavailable`, `outcome`,
+  `submission_refusals`, `launch_cause`, and `ended_at`. (`outcome` is a closed
+  `wf.UnitOutcome` enum: `accepted`, `refused`, `failed`, `lost`, `withdrawn`,
+  `backoff`, `held`, `late_vote`, `seed`, `coordinator`; `submission_refusals`
+  counts open `JournalSubmissionRefused` records on the attempt; `launch_cause`
+  is a closed `wf.LaunchCause` enum: `initial`, `refusal`, `send_back`, `lost`,
+  `backoff`, `stale`, `failed`, `held`, `retry`, derived purely from existing
+  journal events and backfilled retroactively when opening pre-v12 `run.db`
+  caches.)
 - `usage_by_label` (`PRIMARY KEY (run_id, label)`): inclusive per-label totals
   (`is_total = 0`) plus one deduped `TOTAL` row (`is_total = 1`) with
   `unit_count`, `unreported_cost_units`, `unknown_usage_units`, `partial_units`,
@@ -708,60 +716,99 @@ so `PromptTemplate`s and `PromptTemplateFor` sections can branch with
 resolution, and ordered `@<label>` routing deterministically in wave play or `Cap(n)`.
 
 Per-role agent capability hints (`wf.Writable()`, `wf.Network()`, `wf.Shell()`,
-`wf.Browser()`) and trajectory forking (`wf.ForkFrom(upstream)`) are closed
+`wf.Browser()`), visit-scoped scratch notes (`wf.NotesFile(name)`), and
+trajectory forking (`wf.ForkFrom(upstream)`) are closed
 `DispatchOption`s on `Agent.Dispatch(...)` (`wf.ForkFrom` is also accepted on
 `Map.Dispatch(...)` and `SpawnGraph.Dispatch(...)`, where child agent states
-inherit it unless overridden); they flow through `Inspect`, `Render`, `Hash`,
-`Lint`, and `Instruction.Dispatch`. When a single-shot headless child forks an
-exited upstream session on a compatible harness (Claude or Codex; same model
-and effort fork directly, and cross-model fan-outs of at least `DefaultForkMin`
-units run a 1-turn read-only bridge fork first), `wf.Forked()` evaluates to
-`true` in the delivered prompt (`FORKED` `Flag` in `PromptTemplate` for
-`{{#if FORKED}}...{{else}}...{{/if}}`) while `PromptHash` stays pinned to the
-`FORKED=false` full prompt and any incompatible launch falls back cleanly to a
-fresh session with `FORKED=false`. Harnesses whose `ForkMeta.EphemeralLeafForks`
-is `true` (Codex) launch leaf forked children (any forked launch whose state is
-not itself a downstream `ForkFrom` target) with `--ephemeral` by default to
-preserve the parent's prompt-cache routing key (Claude leaves remain persisted
-and resumable, and retries of an ephemeral leaf re-fork the upstream `ForkFrom`
-parent or launch fresh when none is declared); `HeadlessConfig.PersistLeafForks`
+inherit it unless overridden; `wf.NotesFile` allocates a deterministic path
+under `<RunDir>/scratch/notes/...` inside `StateDir` that persists across
+retries of the same visit, stays distinct across states and `SendBack` revisits,
+is never recorded in `SubmittedData.Artifacts`, and is surfaced in prompts and
+lost-attempt preambles alongside any allocated artifact paths); they flow
+through `Inspect`, `Render`, `Hash`, `Lint`, and `Instruction.Dispatch`. When a
+single-shot headless child forks an exited upstream session on a compatible
+harness (Claude or Codex; same model and effort fork directly, and cross-model
+fan-outs of at least `DefaultForkMin` units run a 1-turn bridge fork first,
+clamped to `read-only` unless `SandboxInherit` is explicitly requested),
+`wf.Forked()` evaluates to `true` in the delivered prompt (`FORKED` `Flag` in
+`PromptTemplate` for `{{#if FORKED}}...{{else}}...{{/if}}`) while `PromptHash`
+stays pinned to the `FORKED=false` full prompt and any incompatible launch falls
+back cleanly to a fresh session with `FORKED=false`. Retries after kills,
+crashes, timeouts, transient aborts, or `Unavailable` backoffs re-fork the
+upstream `ForkFrom` session (and reuse already-journaled `OK: true` bridge seeds
+verified on disk across restarted `RunDriver` processes unless
+`SpawnOptions.NoBridgeSeeds` / `--seed-fork=false` opts out), reserving forced
+fresh fallback for `LostCauseForkMCPMismatch` and missing/incompatible sessions.
+Harnesses whose `ForkMeta.EphemeralLeafForks` is `true` (Codex) launch leaf
+forked children (any forked launch whose state is not itself a downstream
+`ForkFrom` target) with `--ephemeral` by default to preserve the parent's
+prompt-cache routing key (Claude leaves remain persisted and resumable, and
+retries of an ephemeral leaf re-fork the upstream `ForkFrom` parent or launch
+fresh when none is declared); `HeadlessConfig.PersistLeafForks`
 (`run --headless-persist-leaf-forks`) opts a run into persisting leaf rollouts
-for rollout debugging, prior-attempt retry-forking and resume.
+for rollout debugging, prior-attempt retry-forking and resume. On non-fork-target,
+non-return-target headless children whose harness supports
+`HeadlessCapabilities.EarlySettle` (Claude `-p` via a `PostToolUse` `Bash` hook
+checking `SUPER_WF_SETTLE_FILE`, and Codex `app-server` via intentional
+`turn/interrupt` on `<status>.settled`), committing `JournalAccepted`,
+`JournalLateVote`, or terminal child `UnitFailed` writes `<status>.settled` so
+the child terminates cleanly before paying for a closing model turn while
+preserving final usage and `Partial: false` (`<status>.stop` remains reserved
+for forced mid-turn aborts).
 
-Per-role MCP and tool-permission policies (`wf.ToolPolicy`) layer across four
-sources in precedence order: run-wide `HeadlessConfig` (`--headless-no-mcp`,
-`--headless-mcp-config`, `--headless-allow-tool`, `--headless-disallow-tool`,
-`--headless-min-mcp-tools <server=N>`), static `Agent.Dispatch(...)` options
+Per-role MCP, built-in tool, skill, and tool-permission policies (`wf.ToolPolicy`)
+layer across four sources in precedence order: run-wide `HeadlessConfig`
+(`--headless-no-mcp`, `--headless-mcp-config`, `--headless-builtin-tools`,
+`--headless-no-skills`, `--headless-disable-skill`, `--headless-allow-tool`,
+`--headless-disallow-tool`, `--headless-min-mcp-tools <server=N>`, and matching
+`profiles.toml` `[profiles.<name>.headless]` keys `builtin_tools`, `no_skills`,
+`disable_skills`), static `Agent.Dispatch(...)` options
 (`wf.NoMCP()`, `wf.MCPConfig(path)` taking an absolute or clean
-workspace-relative path, `wf.AllowedTools(rules...)`,
+workspace-relative path, `wf.BuiltinTools(names...)` taking bare tool names or
+sole `"default"`/`"none"` sentinels — passed verbatim on Claude `--tools`, where
+headless children need `"Bash"` to run `wf done`/`wf failed`, `wf.NoSkills()`,
+`wf.DisableSkills(paths...)` taking absolute or clean workspace-relative
+`SKILL.md` paths, `wf.AllowedTools(rules...)`,
 `wf.DisallowedTools(rules...)`, and repeatable
 `wf.RequireMCPTools(server, minCount)`, included in `Inspect`, `Render`,
 `Def.Hash()`, and `Lint`), dynamic `SpawnGraph` `NodeSpec.Tools` (journaled for
 resume and `wf.Replay`), and runtime `HeadlessConfig.RoleTools`
 (`--headless-role-no-mcp <role>`, `--headless-role-mcp-config <role=abs-path>`,
+`--headless-role-builtin-tools <role=tools>`, `--headless-role-no-skills <role>`,
+`--headless-role-disable-skill <role=abs-path>`,
 `--headless-role-allow-tool <role=rule>`,
 `--headless-role-disallow-tool <role=rule>`,
-`--headless-role-min-mcp-tools <role=server=N>`, matching state/inherited labels
-first and higher-precedence qualified state names last). Setting `NoMCP` with
-no `MCPConfig` on an overlay clears any inherited `MCPConfig` and `MinMCPTools`
-so pure reasoning or judge states load zero MCP servers; `AllowedTools`,
-`DisallowedTools`, and `MinMCPTools` merge additively, the resolved non-zero
-policy surfaces on `Instruction.Tools`, and bridge seeds (`SeedShared`) plus
-cold-wave stagger group siblings by the target harness's prompt-prefix tool
-signature (`Headless.ToolPrefixKey`, excluding `MinMCPTools`). Each built-in
-harness (`harness.Adapter` and `harness.Headless`, registered via
-`harness.Register(a)` with exhaustive `HeadlessCapabilities`) translates
-supported controls natively — including Codex's cached `codex [-p <profile>] mcp list --json`
-per-server `-c mcp_servers.<name>.enabled=false` for `NoMCP` and `MCPConfig`
+`--headless-role-min-mcp-tools <role=server=N>`, and matching `profiles.toml`
+keys `role_builtin_tools`, `role_no_skills`, `role_disable_skills`, matching
+state/inherited labels first and higher-precedence qualified state names last).
+Setting `NoMCP` with no `MCPConfig` on an overlay clears any inherited
+`MCPConfig` and `MinMCPTools` so pure reasoning or judge states load zero MCP
+servers; `BuiltinTools` replaces inherited `BuiltinTools` when non-empty (and
+sole `"default"` clears back to the harness default); `NoSkills` with no
+`DisabledSkillPaths` clears inherited `DisabledSkillPaths`; `DisabledSkillPaths`,
+`AllowedTools`, `DisallowedTools`, and `MinMCPTools` merge additively, the
+resolved non-zero policy surfaces on `Instruction.Tools`, and bridge seeds
+(`SeedShared`) plus cold-wave stagger group and match siblings by the target
+harness's prompt-prefix signature (`Headless.ToolPrefixKey` /
+`HeadlessSeedData.ToolSig`, excluding `MinMCPTools`) and effective seed sandbox
+(`HeadlessSeedData.Sandbox`). Each built-in harness (`harness.Adapter` and
+`harness.Headless`, registered via `harness.Register(a)` with exhaustive
+`HeadlessCapabilities` including `BuiltinTools`, `NoSkills`, per-path
+`SkillIsolation`, and `EarlySettle`) translates supported controls natively —
+including Claude's `--tools` and `--disable-slash-commands` (applied identically
+on seeds and forks), AGY's `--disable-slash-commands`, and Codex's cached
+`codex [-p <profile>] mcp list --json` per-server
+`-c mcp_servers.<name>.enabled=false` for `NoMCP` and `MCPConfig`
 `{"disabled": true}` entries, stdio/HTTP `MCPConfig` JSON-to-TOML translation
 (using `LaunchPlan.Env` + `env_vars` / `env_http_headers` indirection for
 server credentials and redacting `mcp_servers.<name>={<redacted>}` in journaled
-`Argv`), MCP-scoped `enabled_tools`/`disabled_tools`,
-and `-c mcp_servers.<name>.required=true` for configured/injected servers in
-`MinMCPTools` — and reports unsupported or partial knobs in
-`LaunchPlan.Unsupported`, which `spawn` and `SeedShared` record once per run as
-deduplicated `DegradedHarnessCapability` entries without failing multi-harness
-workflows. On harnesses with byte-0 init stream observation (`InitMCPStatus` /
+`Argv`), MCP-scoped `enabled_tools`/`disabled_tools` (preserved on Codex bridge
+seeds for cache parity), per-path `-c skills.config=[{path=...,enabled=false}]`
+for `DisabledSkillPaths`, and `-c mcp_servers.<name>.required=true` for
+configured/injected servers in `MinMCPTools` — and reports unsupported or
+partial knobs in `LaunchPlan.Unsupported`, which `spawn` and `SeedShared` record
+once per run as deduplicated `DegradedHarnessCapability` entries without failing
+multi-harness workflows. On harnesses with byte-0 init stream observation (`InitMCPStatus` /
 `InitToolList`: Claude's `system/init` `mcp_servers` and `tools`, and Codex's
 `app-server --stdio` `thread.init` from `mcpServerStatus/list`, which executes a
 synchronous `OnInit` gate before `turn/start` so failed MCP checks spend zero LLM

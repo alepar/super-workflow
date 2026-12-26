@@ -53,28 +53,34 @@ type ProfileWorkflow struct {
 // ProfileHeadless configures headless child launch defaults under
 // [profiles.<name>.headless] or [profiles.<name>.workflows.<def>.headless].
 type ProfileHeadless struct {
-	Harness          string                    `toml:"harness"`
-	Sandbox          string                    `toml:"sandbox"`
-	Profile          string                    `toml:"profile"`
-	SubscriptionOnly *bool                     `toml:"subscription_only"`
-	NoMCP            *bool                     `toml:"no_mcp"`
-	MCPConfig        string                    `toml:"mcp_config"`
-	SkipMCPCheck     *bool                     `toml:"skip_mcp_check"`
-	PersistLeafForks *bool                     `toml:"persist_leaf_forks"`
-	HandleEnv        string                    `toml:"handle_env"`
-	EnvDrop          []string                  `toml:"env_drop"`
-	Family           map[string]string         `toml:"family"`
-	FamilyHomes      map[string]string         `toml:"family_homes"`
-	FamilyBins       map[string]string         `toml:"family_bins"`
-	AllowTool        []string                  `toml:"allow_tool"`
-	DisallowTool     []string                  `toml:"disallow_tool"`
-	MinMCPTools      map[string]int            `toml:"min_mcp_tools"`
-	RoleNoMCP        []string                  `toml:"role_no_mcp"`
-	RoleMCPConfig    map[string]string         `toml:"role_mcp_config"`
-	RoleSandbox      map[string]string         `toml:"role_sandbox"`
-	RoleAllowTool    map[string][]string       `toml:"role_allow_tool"`
-	RoleDisallowTool map[string][]string       `toml:"role_disallow_tool"`
-	RoleMinMCPTools  map[string]map[string]int `toml:"role_min_mcp_tools"`
+	Harness           string                    `toml:"harness"`
+	Sandbox           string                    `toml:"sandbox"`
+	Profile           string                    `toml:"profile"`
+	SubscriptionOnly  *bool                     `toml:"subscription_only"`
+	NoMCP             *bool                     `toml:"no_mcp"`
+	MCPConfig         string                    `toml:"mcp_config"`
+	SkipMCPCheck      *bool                     `toml:"skip_mcp_check"`
+	PersistLeafForks  *bool                     `toml:"persist_leaf_forks"`
+	HandleEnv         string                    `toml:"handle_env"`
+	EnvDrop           []string                  `toml:"env_drop"`
+	Family            map[string]string         `toml:"family"`
+	FamilyHomes       map[string]string         `toml:"family_homes"`
+	FamilyBins        map[string]string         `toml:"family_bins"`
+	AllowTool         []string                  `toml:"allow_tool"`
+	DisallowTool      []string                  `toml:"disallow_tool"`
+	MinMCPTools       map[string]int            `toml:"min_mcp_tools"`
+	BuiltinTools      []string                  `toml:"builtin_tools"`
+	NoSkills          *bool                     `toml:"no_skills"`
+	DisableSkills     []string                  `toml:"disable_skills"`
+	RoleNoMCP         []string                  `toml:"role_no_mcp"`
+	RoleMCPConfig     map[string]string         `toml:"role_mcp_config"`
+	RoleSandbox       map[string]string         `toml:"role_sandbox"`
+	RoleAllowTool     map[string][]string       `toml:"role_allow_tool"`
+	RoleDisallowTool  map[string][]string       `toml:"role_disallow_tool"`
+	RoleMinMCPTools   map[string]map[string]int `toml:"role_min_mcp_tools"`
+	RoleBuiltinTools  map[string][]string       `toml:"role_builtin_tools"`
+	RoleNoSkills      []string                  `toml:"role_no_skills"`
+	RoleDisableSkills map[string][]string       `toml:"role_disable_skills"`
 }
 
 // ProfileLookupOptions configures where LoadProfileCatalog and ResolveProfile
@@ -176,23 +182,26 @@ func validEnvDropPattern(v string) bool {
 
 func cloneHeadlessConfig(in HeadlessConfig) HeadlessConfig {
 	out := HeadlessConfig{
-		Other:             maps.Clone(in.Other),
-		Homes:             maps.Clone(in.Homes),
-		Bins:              maps.Clone(in.Bins),
-		EnvDrop:           slices.Clone(in.EnvDrop),
-		NoMCP:             in.NoMCP,
-		MCPConfig:         in.MCPConfig,
-		ExtraAllowedTools: slices.Clone(in.ExtraAllowedTools),
-		DisallowedTools:   slices.Clone(in.DisallowedTools),
-		MinMCPTools:       maps.Clone(in.MinMCPTools),
-		Sandbox:           in.Sandbox,
-		RoleSandbox:       maps.Clone(in.RoleSandbox),
-		Profile:           in.Profile,
-		SubscriptionOnly:  in.SubscriptionOnly,
-		All:               in.All,
-		HandleEnv:         in.HandleEnv,
-		SkipMCPCheck:      in.SkipMCPCheck,
-		PersistLeafForks:  in.PersistLeafForks,
+		Other:              maps.Clone(in.Other),
+		Homes:              maps.Clone(in.Homes),
+		Bins:               maps.Clone(in.Bins),
+		EnvDrop:            slices.Clone(in.EnvDrop),
+		NoMCP:              in.NoMCP,
+		MCPConfig:          in.MCPConfig,
+		ExtraAllowedTools:  slices.Clone(in.ExtraAllowedTools),
+		DisallowedTools:    slices.Clone(in.DisallowedTools),
+		MinMCPTools:        maps.Clone(in.MinMCPTools),
+		BuiltinTools:       slices.Clone(in.BuiltinTools),
+		NoSkills:           in.NoSkills,
+		DisabledSkillPaths: slices.Clone(in.DisabledSkillPaths),
+		Sandbox:            in.Sandbox,
+		RoleSandbox:        maps.Clone(in.RoleSandbox),
+		Profile:            in.Profile,
+		SubscriptionOnly:   in.SubscriptionOnly,
+		All:                in.All,
+		HandleEnv:          in.HandleEnv,
+		SkipMCPCheck:       in.SkipMCPCheck,
+		PersistLeafForks:   in.PersistLeafForks,
 	}
 	if len(in.Cmd) > 0 {
 		out.Cmd = make(map[string][]string, len(in.Cmd))
@@ -340,6 +349,28 @@ func validateAndBuildProfileHeadless(base *HeadlessConfig, ph *ProfileHeadless) 
 		}
 		out.MinMCPTools[srv] = n
 	}
+	if len(ph.BuiltinTools) > 0 {
+		if err := form.CheckBuiltinTools(ph.BuiltinTools); err != nil {
+			return nil, fmt.Errorf("builtin_tools: %w", err)
+		}
+		if len(ph.BuiltinTools) == 1 && ph.BuiltinTools[0] == form.BuiltinToolsDefault {
+			out.BuiltinTools = nil
+		} else {
+			out.BuiltinTools = appendUniqueTools(nil, ph.BuiltinTools)
+		}
+	}
+	if ph.NoSkills != nil {
+		out.NoSkills = *ph.NoSkills
+		if out.NoSkills && len(ph.DisableSkills) == 0 {
+			out.DisabledSkillPaths = nil
+		}
+	}
+	for _, sp := range ph.DisableSkills {
+		if why := validateSkillPath(sp, false); why != "" {
+			return nil, fmt.Errorf("disable_skills: %s", why)
+		}
+		out.DisabledSkillPaths = appendUniqueTools(out.DisabledSkillPaths, []string{sp})
+	}
 	for _, role := range slices.Sorted(maps.Keys(ph.RoleSandbox)) {
 		if !validRoleSelector(role) {
 			return nil, fmt.Errorf("role_sandbox: invalid role selector %q", role)
@@ -421,6 +452,46 @@ func validateAndBuildProfileHeadless(base *HeadlessConfig, ph *ProfileHeadless) 
 		}
 		layerRoles[role] = tp
 	}
+	for _, role := range slices.Sorted(maps.Keys(ph.RoleBuiltinTools)) {
+		if !validRoleSelector(role) {
+			return nil, fmt.Errorf("role_builtin_tools: invalid role selector %q", role)
+		}
+		names := ph.RoleBuiltinTools[role]
+		if len(names) == 0 {
+			return nil, fmt.Errorf("role_builtin_tools[%q]: requires at least one tool name", role)
+		}
+		if err := form.CheckBuiltinTools(names); err != nil {
+			return nil, fmt.Errorf("role_builtin_tools[%q]: %w", role, err)
+		}
+		tp := layerRoles[role]
+		tp.BuiltinTools = appendUniqueTools(nil, names)
+		layerRoles[role] = tp
+	}
+	for _, role := range ph.RoleNoSkills {
+		if !validRoleSelector(role) {
+			return nil, fmt.Errorf("role_no_skills: invalid role selector %q", role)
+		}
+		tp := layerRoles[role]
+		tp.NoSkills = true
+		layerRoles[role] = tp
+	}
+	for _, role := range slices.Sorted(maps.Keys(ph.RoleDisableSkills)) {
+		if !validRoleSelector(role) {
+			return nil, fmt.Errorf("role_disable_skills: invalid role selector %q", role)
+		}
+		paths := ph.RoleDisableSkills[role]
+		if len(paths) == 0 {
+			return nil, fmt.Errorf("role_disable_skills[%q]: requires at least one skill path", role)
+		}
+		tp := layerRoles[role]
+		for _, sp := range paths {
+			if why := validateSkillPath(sp, false); why != "" {
+				return nil, fmt.Errorf("role_disable_skills[%q]: %s", role, why)
+			}
+			tp.DisabledSkillPaths = appendUniqueTools(tp.DisabledSkillPaths, []string{sp})
+		}
+		layerRoles[role] = tp
+	}
 	for _, role := range slices.Sorted(maps.Keys(layerRoles)) {
 		tp := layerRoles[role]
 		if why := validateToolPolicy(tp, false); why != "" {
@@ -454,11 +525,17 @@ var headlessFlagNames = []string{
 	"headless-allow-tool",
 	"headless-disallow-tool",
 	"headless-min-mcp-tools",
+	"headless-builtin-tools",
+	"headless-no-skills",
+	"headless-disable-skill",
 	"headless-role-no-mcp",
 	"headless-role-mcp-config",
 	"headless-role-allow-tool",
 	"headless-role-disallow-tool",
 	"headless-role-min-mcp-tools",
+	"headless-role-builtin-tools",
+	"headless-role-no-skills",
+	"headless-role-disable-skill",
 	"headless-skip-mcp-check",
 	"headless-sandbox",
 	"headless-role-sandbox",
@@ -529,6 +606,20 @@ func overlayCLIHeadless(profileCfg *HeadlessConfig, cliCfg HeadlessConfig, set m
 			return nil, fmt.Errorf("tool rule %q cannot appear in both allowed and disallowed tools", r)
 		}
 	}
+	if len(cliCfg.BuiltinTools) > 0 {
+		if len(cliCfg.BuiltinTools) == 1 && cliCfg.BuiltinTools[0] == form.BuiltinToolsDefault {
+			out.BuiltinTools = nil
+		} else {
+			out.BuiltinTools = appendUniqueTools(nil, cliCfg.BuiltinTools)
+		}
+	}
+	if set["headless-no-skills"] {
+		out.NoSkills = cliCfg.NoSkills
+		if out.NoSkills && len(cliCfg.DisabledSkillPaths) == 0 && !set["headless-disable-skill"] {
+			out.DisabledSkillPaths = nil
+		}
+	}
+	out.DisabledSkillPaths = appendUniqueTools(out.DisabledSkillPaths, cliCfg.DisabledSkillPaths)
 	for k, v := range cliCfg.Other {
 		if out.Other == nil {
 			out.Other = map[string]string{}

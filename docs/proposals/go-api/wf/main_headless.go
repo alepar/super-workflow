@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -121,6 +122,26 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		f.headless.MinMCPTools[srv] = n
 		return nil
 	})
+	fs.Func("headless-builtin-tools", "tools: comma-separated built-in tool names (or \"default\" or \"none\") for headless children where supported; repeatable", func(v string) error {
+		names, err := form.ParseBuiltinToolsFlag(v)
+		if err != nil {
+			return err
+		}
+		next := append(slices.Clone(f.headless.BuiltinTools), names...)
+		if err := form.CheckBuiltinTools(next); err != nil {
+			return err
+		}
+		f.headless.BuiltinTools = next
+		return nil
+	})
+	fs.BoolVar(&f.headless.NoSkills, "headless-no-skills", false, "disable slash commands and skills on headless children where supported")
+	fs.Func("headless-disable-skill", "file: absolute SKILL.md path to disable on headless children where supported; repeatable", func(v string) error {
+		if why := validateSkillPath(v, false); why != "" {
+			return errors.New(why)
+		}
+		f.headless.DisabledSkillPaths = appendUniqueTools(f.headless.DisabledSkillPaths, []string{v})
+		return nil
+	})
 	ensureRole := func(role string) (ToolPolicy, error) {
 		if !validRoleSelector(role) {
 			return ToolPolicy{}, fmt.Errorf("invalid role selector %q", role)
@@ -213,6 +234,54 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		f.headless.RoleTools[role] = tp
 		return nil
 	})
+	fs.Func("headless-role-builtin-tools", "role=tools: comma-separated built-in tool names (or \"default\" or \"none\") for states matching label or qualified state name role; repeatable", func(v string) error {
+		role, names, err := form.ParseRoleBuiltinToolsFlag(v)
+		if err != nil {
+			return err
+		}
+		tp, err := ensureRole(role)
+		if err != nil {
+			return err
+		}
+		next := append(slices.Clone(tp.BuiltinTools), names...)
+		if err := form.CheckBuiltinTools(next); err != nil {
+			return err
+		}
+		tp.BuiltinTools = next
+		f.headless.RoleTools[role] = tp
+		return nil
+	})
+	fs.Func("headless-role-no-skills", "role: disable slash commands and skills (and any inherited disabled skill paths) for states matching label or qualified state name role; repeatable", func(v string) error {
+		tp, err := ensureRole(v)
+		if err != nil {
+			return err
+		}
+		if len(tp.DisabledSkillPaths) > 0 {
+			return fmt.Errorf("cannot combine --headless-role-no-skills with --headless-role-disable-skill for role %q", v)
+		}
+		tp.NoSkills = true
+		f.headless.RoleTools[v] = tp
+		return nil
+	})
+	fs.Func("headless-role-disable-skill", "role=file: absolute SKILL.md path to disable for states matching label or qualified state name role; repeatable", func(v string) error {
+		role, sp, err := form.ParseRoleSkillPathFlag(v)
+		if err != nil {
+			return err
+		}
+		tp, err := ensureRole(role)
+		if err != nil {
+			return err
+		}
+		if why := validateSkillPath(sp, false); why != "" {
+			return errors.New(why)
+		}
+		if tp.NoSkills {
+			return fmt.Errorf("cannot combine --headless-role-disable-skill with --headless-role-no-skills for role %q", role)
+		}
+		tp.DisabledSkillPaths = appendUniqueTools(tp.DisabledSkillPaths, []string{sp})
+		f.headless.RoleTools[role] = tp
+		return nil
+	})
 	fs.BoolVar(&f.headless.SkipMCPCheck, "headless-skip-mcp-check", false, "disable the automatic init-event MCP server connection health check for headless children")
 	fs.Func("headless-sandbox", "mode: sandbox policy for headless children where the harness supports it (off, read-only, workspace-write, danger-full-access, inherit; default: off)", func(v string) error {
 		sb, err := harness.ParseHeadlessSandbox(v)
@@ -266,7 +335,8 @@ func (cfg HeadlessConfig) orNil() *HeadlessConfig {
 	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.Bins) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 &&
 		!cfg.SubscriptionOnly && cfg.All == "" && cfg.HandleEnv == "" &&
 		!cfg.NoMCP && cfg.MCPConfig == "" && len(cfg.ExtraAllowedTools) == 0 && len(cfg.DisallowedTools) == 0 &&
-		len(cfg.MinMCPTools) == 0 && len(cfg.RoleTools) == 0 && len(cfg.RoleSandbox) == 0 && !cfg.SkipMCPCheck && !cfg.PersistLeafForks &&
+		len(cfg.MinMCPTools) == 0 && len(cfg.BuiltinTools) == 0 && !cfg.NoSkills && len(cfg.DisabledSkillPaths) == 0 &&
+		len(cfg.RoleTools) == 0 && len(cfg.RoleSandbox) == 0 && !cfg.SkipMCPCheck && !cfg.PersistLeafForks &&
 		cfg.Sandbox == "" && cfg.Profile == "" {
 		return nil
 	}

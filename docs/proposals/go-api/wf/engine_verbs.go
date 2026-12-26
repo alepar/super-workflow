@@ -652,6 +652,7 @@ func (e *Engine) DoneEscalated(run RunID, name string, s Submission, escalated [
 			}); err != nil {
 				return err
 			}
+			c.signalHeadlessSettled(u)
 			if c.e.opts.deferPostSubmit {
 				return nil
 			}

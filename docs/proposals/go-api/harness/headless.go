@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 )
 
 // ParentVar is the environment entry the engine's spawn verb gives a headless
@@ -21,6 +23,10 @@ const ParentVar = "SUPER_WF_PARENT"
 
 // ClaimVar names the claim token a headless child was started for.
 const ClaimVar = "SUPER_WF_CLAIM"
+
+// SettleFileVar names the settled marker file path watched by early-settle
+// hooks (e.g. Claude PostToolUse) once wf done or terminal wf failed commits.
+const SettleFileVar = "SUPER_WF_SETTLE_FILE"
 
 func parentSession(v string) string {
 	_, s, ok := strings.Cut(v, ":")
@@ -91,7 +97,9 @@ type HeadlessCapabilities struct {
 	MCPConfig       Capability
 	AllowedTools    Capability
 	DisallowedTools Capability
+	BuiltinTools    Capability
 	RequiredMCP     Capability
+	NoSkills        Capability
 	SkillIsolation  Capability
 
 	// Confinement & profiles
@@ -108,6 +116,7 @@ type HeadlessCapabilities struct {
 	CrossModelFork     Capability
 	EphemeralLeafForks Capability
 	SessionResume      Capability
+	EarlySettle        Capability
 	LoginHomeEnv       Capability
 	SubscriptionProof  Capability
 }
@@ -171,6 +180,7 @@ type HeadlessDriveIO struct {
 	ChildStdout io.Reader      // pipe from child's stdout
 	StreamOut   io.Writer      // normalized JSONL output (.stdout)
 	Log         io.Writer      // diagnostic log (.stderr)
+	SettledPath string         // early-settle marker path (<status>.settled), empty when disabled
 	// OnInit, when non-nil, is called synchronously by the driver after
 	// emitting the byte-0 init event to StreamOut and before starting the
 	// model turn, passing the observed HeadlessInit reading directly.
@@ -232,19 +242,25 @@ type HeadlessSpawn struct {
 	MCPConfig          string
 	ExtraAllowedTools  []string
 	DisallowedTools    []string
+	BuiltinTools       []string
 	MinMCPTools        map[string]int
+	NoSkills           bool
 	DisabledSkillPaths []string
 	Sandbox            HeadlessSandbox
 	Profile            string
+	SettledPath        string
 }
 
 // HeadlessToolPolicy is the subset of wf.ToolPolicy passed into Headless.ToolPrefixKey
 // so each harness hashes only the knobs that alter its prompt tool-definition prefix.
 type HeadlessToolPolicy struct {
-	NoMCP           bool
-	MCPConfig       string
-	AllowedTools    []string
-	DisallowedTools []string
+	NoMCP              bool
+	MCPConfig          string
+	AllowedTools       []string
+	DisallowedTools    []string
+	BuiltinTools       []string
+	NoSkills           bool
+	DisabledSkillPaths []string
 }
 
 // ForkMeta describes static properties of a headless CLI's session fork capability.
@@ -339,7 +355,9 @@ func validateHeadless(name string, hl Headless) error {
 		{"MCPConfig", caps.MCPConfig},
 		{"AllowedTools", caps.AllowedTools},
 		{"DisallowedTools", caps.DisallowedTools},
+		{"BuiltinTools", caps.BuiltinTools},
 		{"RequiredMCP", caps.RequiredMCP},
+		{"NoSkills", caps.NoSkills},
 		{"SkillIsolation", caps.SkillIsolation},
 		{"Sandbox", caps.Sandbox},
 		{"Profile", caps.Profile},
@@ -350,6 +368,7 @@ func validateHeadless(name string, hl Headless) error {
 		{"CrossModelFork", caps.CrossModelFork},
 		{"EphemeralLeafForks", caps.EphemeralLeafForks},
 		{"SessionResume", caps.SessionResume},
+		{"EarlySettle", caps.EarlySettle},
 		{"LoginHomeEnv", caps.LoginHomeEnv},
 		{"SubscriptionProof", caps.SubscriptionProof},
 	}
@@ -464,10 +483,10 @@ func HeadlessLoginArgv(hl Headless, bin string) ([]string, func([]byte, int) boo
 
 // HeadlessScrub returns every environment variable pattern scrubbed from
 // headless children (every registered harness's markers, ParentVar, ClaimVar,
-// and every headless harness's IdentityVars).
+// SettleFileVar, and every headless harness's IdentityVars).
 func HeadlessScrub() []string {
 	registryRead.Store(true)
-	out := append(MarkerNames(), ParentVar, ClaimVar)
+	out := append(MarkerNames(), ParentVar, ClaimVar, SettleFileVar)
 	for _, a := range registry {
 		if hl := a.Headless(); hl != nil {
 			out = append(out, hl.EnvSpec().IdentityVars...)
@@ -602,8 +621,10 @@ func (codexHeadless) Capabilities() HeadlessCapabilities {
 		MCPConfig:          Partial("translates stdio and streamable-HTTP servers from MCP JSON into -c mcp_servers.<name>={...} TOML overrides"),
 		AllowedTools:       Partial("supports MCP rules (mcp__<server>__<tool>) via -c mcp_servers.<server>.enabled_tools; built-in tool rules are unsupported"),
 		DisallowedTools:    Partial("supports MCP rules (mcp__<server>__<tool> / mcp__<server>__*) via -c mcp_servers.<server>.disabled_tools/enabled=false; built-in tool rules are unsupported"),
+		BuiltinTools:       Unsupported("codex CLI has no built-in tool allowlist flag"),
 		RequiredMCP:        Native("passes -c mcp_servers.<name>.required=true and verifies per-server tool counts via app-server byte-0 init (codex exec fallback enforces startup only)"),
-		SkillIsolation:     Partial("disables named SKILL.md paths via -c skills.config=[{path=...,enabled=false}]; no blanket disable flag"),
+		NoSkills:           Unsupported("codex CLI has no stable blanket skill-disable flag; use DisableSkills for per-path skills.config"),
+		SkillIsolation:     Native("disables named SKILL.md paths via -c skills.config=[{path=...,enabled=false}]"),
 		Sandbox:            Native("passes -s or -c sandbox_mode=... (and SandboxPolicy on app-server); defaults to danger-full-access"),
 		Profile:            Native("passes -p <profile> via codex exec --json fallback (codex app-server rejects --profile)"),
 		CapabilityHints:    Unsupported("codex headless does not map wf.Network, wf.Shell, or wf.Browser hints to CLI flags"),
@@ -613,6 +634,7 @@ func (codexHeadless) Capabilities() HeadlessCapabilities {
 		CrossModelFork:     Native("supports cross-model and cross-effort forks with 1-turn bridge"),
 		EphemeralLeafForks: Native("passes --ephemeral on leaf forks to preserve parent prompt_cache_key"),
 		SessionResume:      Native("passes codex exec resume <id>"),
+		EarlySettle:        Native("app-server driver interrupts the turn cleanly when the settled marker is present; codex exec falls back to natural turn end"),
 		LoginHomeEnv:       Native("isolated via CODEX_HOME"),
 		SubscriptionProof:  Native("verifies ChatGPT subscription login via codex login status"),
 	}
@@ -708,7 +730,9 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 		}
 		argv = append(argv, "fork", "--skip-git-repo-check")
 		if req.Seed {
-			argv = append(argv, "-c", `sandbox_mode="read-only"`)
+			if req.Sandbox != SandboxInherit {
+				argv = append(argv, "-c", `sandbox_mode="read-only"`)
+			}
 		} else {
 			switch req.Sandbox {
 			case SandboxInherit:
@@ -732,7 +756,10 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 		return LaunchPlan{Argv: append(argv, "--json", req.ForkOf, "-"), Env: mcpEnv, NoInitEvent: true, Unsupported: unsup}, nil
 	}
 	if req.Seed {
-		argv := []string{bin, "exec", "--skip-git-repo-check", "-s", string(SandboxReadOnly)}
+		argv := []string{bin, "exec", "--skip-git-repo-check"}
+		if req.Sandbox != SandboxInherit {
+			argv = append(argv, "-s", string(SandboxReadOnly))
+		}
 		if req.Profile != "" {
 			argv = append(argv, "-p", req.Profile)
 		}
@@ -846,8 +873,10 @@ func (claudeHeadless) Capabilities() HeadlessCapabilities {
 		MCPConfig:          Native("passes --mcp-config <file>"),
 		AllowedTools:       Native("appends rules to --allowedTools"),
 		DisallowedTools:    Native("passes --disallowedTools"),
+		BuiltinTools:       Native(`passes --tools <csv> (or --tools "" for none)`),
 		RequiredMCP:        Native("verifies connected MCP servers and per-server minimum tool counts from system/init"),
-		SkillIsolation:     Partial("passes --disable-slash-commands (disables all slash commands/skills rather than per-path)"),
+		NoSkills:           Native("passes --disable-slash-commands"),
+		SkillIsolation:     Unsupported("claude -p has no per-path skill disable flag; use NoSkills for --disable-slash-commands"),
 		Sandbox:            Partial("maps off/danger-full-access (default) to --dangerously-skip-permissions, workspace-write to --permission-mode auto/dontAsk with scoped --allowedTools, and read-only to --permission-mode dontAsk without workspace writes; claude -p has no OS sandbox flag"),
 		Profile:            Unsupported("claude -p has no configuration profile flag"),
 		CapabilityHints:    Unsupported("claude -p does not map wf.Network, wf.Shell, or wf.Browser hints to CLI flags"),
@@ -857,6 +886,7 @@ func (claudeHeadless) Capabilities() HeadlessCapabilities {
 		CrossModelFork:     Native("supports cross-model and cross-effort forks with 1-turn guarded bridge"),
 		EphemeralLeafForks: Unsupported("claude -p forks preserve prompt cache without an ephemeral mode flag"),
 		SessionResume:      Native("passes --resume <id>"),
+		EarlySettle:        Native("PostToolUse Bash hook stops before the next model turn when the settled marker is present"),
 		LoginHomeEnv:       Native("isolated via CLAUDE_CONFIG_DIR"),
 		SubscriptionProof:  Native("verifies claude.ai subscription login via claude auth status"),
 	}
@@ -925,7 +955,11 @@ func (claudeHeadless) SessionID(string) string { return newUUID() }
 
 func claudeToolPrefixKey(p HeadlessToolPolicy) string {
 	disallowed := canonicalSortedNonEmpty(p.DisallowedTools)
-	if !p.NoMCP && p.MCPConfig == "" && len(disallowed) == 0 {
+	builtin := canonicalSortedNonEmpty(p.BuiltinTools)
+	if len(builtin) == 1 && builtin[0] == form.BuiltinToolsDefault {
+		builtin = nil
+	}
+	if !p.NoMCP && p.MCPConfig == "" && len(disallowed) == 0 && len(builtin) == 0 && !p.NoSkills {
 		return ""
 	}
 	var b strings.Builder
@@ -939,18 +973,30 @@ func claudeToolPrefixKey(p HeadlessToolPolicy) string {
 		b.WriteString("mcp-config=")
 		b.WriteString(strconv.Quote(p.MCPConfig))
 	}
-	if len(disallowed) > 0 {
+	writeList := func(label string, items []string) {
+		if len(items) == 0 {
+			return
+		}
 		if b.Len() > 0 {
 			b.WriteByte(' ')
 		}
-		b.WriteString("disallowed-tools=[")
-		for i, r := range disallowed {
+		b.WriteString(label)
+		b.WriteString("=[")
+		for i, r := range items {
 			if i > 0 {
 				b.WriteByte(',')
 			}
 			b.WriteString(strconv.Quote(r))
 		}
 		b.WriteByte(']')
+	}
+	writeList("disallowed-tools", disallowed)
+	writeList("builtin-tools", builtin)
+	if p.NoSkills {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString("no-skills")
 	}
 	return b.String()
 }
@@ -969,6 +1015,9 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 	}
 	if req.Ephemeral {
 		unsup = append(unsup, UnsupportedOption{Feature: "ephemeral", Reason: caps.EphemeralLeafForks.Reason})
+	}
+	if len(req.DisabledSkillPaths) > 0 {
+		unsup = append(unsup, UnsupportedOption{Feature: "skill-isolation", Reason: caps.SkillIsolation.Reason})
 	}
 
 	argv := []string{bin, "-p"}
@@ -1000,7 +1049,19 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 	if req.MCPConfig != "" {
 		argv = append(argv, "--mcp-config", req.MCPConfig)
 	}
-	if len(req.DisabledSkillPaths) > 0 {
+	if builtin := canonicalSortedNonEmpty(req.BuiltinTools); len(builtin) > 0 {
+		var arg string
+		switch {
+		case len(builtin) == 1 && builtin[0] == form.BuiltinToolsNone:
+			arg = ""
+		case len(builtin) == 1 && builtin[0] == form.BuiltinToolsDefault:
+			arg = form.BuiltinToolsDefault
+		default:
+			arg = form.FormatBuiltinToolsFlag(builtin)
+		}
+		argv = append(argv, "--tools", arg)
+	}
+	if req.NoSkills {
 		argv = append(argv, "--disable-slash-commands")
 	}
 	if len(req.DisallowedTools) > 0 {
@@ -1028,6 +1089,11 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 	default:
 		argv = append(argv, "--dangerously-skip-permissions")
 	}
+	var launchEnv []string
+	if req.SettledPath != "" {
+		argv = append(argv, "--settings", claudeSettleSettings)
+		launchEnv = append(launchEnv, SettleFileVar+"="+req.SettledPath)
+	}
 	argv = append(argv, "--add-dir", req.StateDir, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--allowedTools")
 	if req.WF != "" {
 		argv = append(argv, "Bash("+req.WF+" *)")
@@ -1043,6 +1109,7 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 	}
 	return LaunchPlan{
 		Argv:        append(argv, req.ExtraAllowedTools...),
+		Env:         launchEnv,
 		Unsupported: unsup,
 	}, nil
 }

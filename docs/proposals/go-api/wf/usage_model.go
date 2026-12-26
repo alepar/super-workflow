@@ -6,24 +6,59 @@ import (
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
+// UnitOutcome classifies how a materialized usage row's unit ended (or
+// identifies synthetic seed and coordinator rows).
+type UnitOutcome string
+
+const (
+	UnitOutcomeAccepted    UnitOutcome = "accepted"
+	UnitOutcomeRefused     UnitOutcome = "refused"
+	UnitOutcomeFailed      UnitOutcome = "failed"
+	UnitOutcomeLost        UnitOutcome = "lost"
+	UnitOutcomeWithdrawn   UnitOutcome = "withdrawn"
+	UnitOutcomeBackoff     UnitOutcome = "backoff"
+	UnitOutcomeHeld        UnitOutcome = "held"
+	UnitOutcomeLateVote    UnitOutcome = "late_vote"
+	UnitOutcomeSeed        UnitOutcome = "seed"
+	UnitOutcomeCoordinator UnitOutcome = "coordinator"
+)
+
+// LaunchCause classifies why an agent unit attempt was launched.
+type LaunchCause string
+
+const (
+	LaunchCauseInitial  LaunchCause = "initial"
+	LaunchCauseRefusal  LaunchCause = "refusal"
+	LaunchCauseSendBack LaunchCause = "send_back"
+	LaunchCauseLost     LaunchCause = "lost"
+	LaunchCauseBackoff  LaunchCause = "backoff"
+	LaunchCauseStale    LaunchCause = "stale"
+	LaunchCauseFailed   LaunchCause = "failed"
+	LaunchCauseHeld     LaunchCause = "held"
+	LaunchCauseRetry    LaunchCause = "retry"
+)
+
 // UnitUsageSnapshot records harvested transcript/stream usage and resolved
 // labels for a settled or held agent unit.
 type UnitUsageSnapshot struct {
-	Unit              string                `json:"unit"`
-	Instance          string                `json:"instance,omitempty"`
-	State             string                `json:"state"`
-	Effort            string                `json:"effort,omitempty"`
-	Attempt           int                   `json:"attempt,omitempty"`
-	SessionID         string                `json:"sessionId,omitempty"`
-	Labels            []string              `json:"labels,omitempty"`
-	Usage             harness.Usage         `json:"usage,omitzero"`
-	CumulativeUsage   *harness.Usage        `json:"cumulativeUsage,omitempty"`
-	HasUsage          bool                  `json:"hasUsage,omitempty"`
-	HeadlessFinal     bool                  `json:"headlessFinal,omitempty"`
-	Partial           bool                  `json:"partial,omitempty"`
-	ForkCacheStatus   ForkCacheStatus       `json:"forkCacheStatus,omitempty"`
-	ForkParentContext int64                 `json:"forkParentContext,omitempty"`
-	Init              *harness.InitSnapshot `json:"init,omitempty"`
+	Unit               string                `json:"unit"`
+	Instance           string                `json:"instance,omitempty"`
+	State              string                `json:"state"`
+	Effort             string                `json:"effort,omitempty"`
+	Attempt            int                   `json:"attempt,omitempty"`
+	SessionID          string                `json:"sessionId,omitempty"`
+	Outcome            UnitOutcome           `json:"outcome,omitempty"`
+	SubmissionRefusals int                   `json:"submissionRefusals,omitempty"`
+	LaunchCause        LaunchCause           `json:"launchCause,omitempty"`
+	Labels             []string              `json:"labels,omitempty"`
+	Usage              harness.Usage         `json:"usage,omitzero"`
+	CumulativeUsage    *harness.Usage        `json:"cumulativeUsage,omitempty"`
+	HasUsage           bool                  `json:"hasUsage,omitempty"`
+	HeadlessFinal      bool                  `json:"headlessFinal,omitempty"`
+	Partial            bool                  `json:"partial,omitempty"`
+	ForkCacheStatus    ForkCacheStatus       `json:"forkCacheStatus,omitempty"`
+	ForkParentContext  int64                 `json:"forkParentContext,omitempty"`
+	Init               *harness.InitSnapshot `json:"init,omitempty"`
 }
 
 // CoordinatorUsageSnapshot records a baseline or final transcript reading for
@@ -48,6 +83,9 @@ type UnitUsageRow struct {
 	Effort                    string          `json:"effort,omitempty"`
 	Attempt                   int             `json:"attempt,omitempty"`
 	SessionID                 string          `json:"sessionId,omitempty"`
+	Outcome                   UnitOutcome     `json:"outcome,omitempty"`
+	SubmissionRefusals        int             `json:"submissionRefusals,omitempty"`
+	LaunchCause               LaunchCause     `json:"launchCause,omitempty"`
 	Labels                    []string        `json:"labels"`
 	InputTokens               int64           `json:"inputTokens"`
 	OutputTokens              int64           `json:"outputTokens"`

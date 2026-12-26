@@ -135,6 +135,44 @@ func isForkTarget(root *Def, target *node) bool {
 	return walk(root)
 }
 
+// isReturnTarget reports whether target is an agent state that a downstream
+// state in target.def may return work to via an explicit SendBack edge or an
+// automatic wf.Reject return (when Def.Returns is not statically zero and a
+// downstream Compute or checked Agent is reachable from target).
+func isReturnTarget(target *node) bool {
+	if target == nil || target.def == nil {
+		return false
+	}
+	if _, isAgent := target.kind.(*agentKind); !isAgent {
+		return false
+	}
+	for _, n := range target.def.nodes {
+		for _, e := range n.edges {
+			if e.sendBack != nil && e.to == target {
+				return true
+			}
+		}
+	}
+	b := target.def.returnsBudget()
+	returnsOff := constPart(b) <= 0 && len(b.Counters()) == 0
+	if returnsOff {
+		return false
+	}
+	reached := reach(target)
+	for _, n := range target.def.nodes {
+		if n == target || !reached[n] {
+			continue
+		}
+		if _, isCompute := n.kind.(*computeKind); isCompute {
+			return true
+		}
+		if ak, isAgent := n.kind.(*agentKind); isAgent && len(ak.checkNames) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // effectiveForkFromNode returns the upstream target node declared on in's own
 // state or inherited from the nearest enclosing Map or SpawnGraph spawner.
 func effectiveForkFromNode(st *runState, in *instance) *node {
@@ -276,6 +314,45 @@ func (st *runState) isUnpersistedEphemeralUnit(unitName string) bool {
 	return false
 }
 
+type forkPlanKind uint8
+
+const (
+	forkPlanNone forkPlanKind = iota
+	forkPlanPriorAttempt
+	forkPlanUpstream
+)
+
+type forkPlan struct {
+	kind      forkPlanKind
+	priorUnit string
+}
+
+// resolveForkPlan decides whether the live hand-out offer claim of unit u in
+// instance in is eligible to fork a prior attempt or an upstream ForkFrom
+// session. Retries after LostCauseForkMCPMismatch launch fresh until the
+// instance leaves the current state visit.
+func (c *cycle) resolveForkPlan(in *instance, u *unit, claim string) forkPlan {
+	if c == nil || c.st == nil || in == nil || u == nil || claim == "" {
+		return forkPlan{}
+	}
+	if in.Settled || u.State != UnitHanded || len(u.Offered) == 0 || u.Offered[len(u.Offered)-1] != claim || in.ForkParityFailed {
+		return forkPlan{}
+	}
+	if retryCand := c.retryForkCandidateUnit(in); retryCand != "" {
+		if !c.st.isUnpersistedEphemeralUnit(retryCand) {
+			return forkPlan{kind: forkPlanPriorAttempt, priorUnit: retryCand}
+		}
+		if effectiveForkFromNode(c.st, in) != nil {
+			return forkPlan{kind: forkPlanUpstream}
+		}
+		return forkPlan{}
+	}
+	if effectiveForkFromNode(c.st, in) != nil {
+		return forkPlan{kind: forkPlanUpstream}
+	}
+	return forkPlan{}
+}
+
 // collectPendingForkSourceUnits records any retired headless unit names that
 // SpawnWith or previewWarmKeys should drain before resolving fork sources for
 // unit u of in.
@@ -292,20 +369,13 @@ func (c *cycle) collectPendingForkSourceUnits(in *instance, u *unit, claim strin
 		}
 		(*dst)[name] = true
 	}
-	if retryUnit := c.retryForkCandidateUnit(in); retryUnit != "" {
-		if !u.firstOfferOfAttempt(claim) {
-			return
-		}
-		add(c.pendingRetiredHeadlessUnit(retryUnit))
-		if c.st.isUnpersistedEphemeralUnit(retryUnit) {
-			add(c.pendingForkUpstreamUnit(in))
-		}
-		return
+	plan := c.resolveForkPlan(in, u, claim)
+	switch plan.kind {
+	case forkPlanPriorAttempt:
+		add(c.pendingRetiredHeadlessUnit(plan.priorUnit))
+	case forkPlanUpstream:
+		add(c.pendingForkUpstreamUnit(in))
 	}
-	if !u.firstChild(claim) {
-		return
-	}
-	add(c.pendingForkUpstreamUnit(in))
 }
 
 // resolveForkUpstream resolves in's effective ForkFrom upstream session and

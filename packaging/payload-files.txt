@@ -54,6 +54,7 @@ docs/proposals/go-api/form/profile.go
 docs/proposals/go-api/form/revs.go
 docs/proposals/go-api/form/rewind.go
 docs/proposals/go-api/form/templates.go
+docs/proposals/go-api/form/tools.go
 docs/proposals/go-api/fsx/fsx.go
 docs/proposals/go-api/fsx/runtime.go
 docs/proposals/go-api/gh/gh.go
